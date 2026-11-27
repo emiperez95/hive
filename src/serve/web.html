@@ -503,8 +503,8 @@
 
   .jump-bottom {
     position: absolute;
-    bottom: 16px;
-    right: 24px;
+    bottom: calc(100% + 12px);
+    right: 16px;
     z-index: 5;
     width: 40px;
     height: 40px;
@@ -1009,6 +1009,7 @@
     border-radius: 20px 20px 0 0;
     box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.03);
     transition: transform 0.25s ease, opacity 0.25s ease;
+    position: relative;
   }
 
   .bottom-bar.collapsed {
@@ -1850,6 +1851,157 @@
   }
   .freeze-btn:active { background: var(--primary-container); color: #fff; }
 
+  /* ============================================
+     CONVERSATION-FIRST LIST, DIALOGS, TABLET LAYOUT
+     ============================================ */
+  .hdr-btn { min-width: 44px; min-height: 44px; justify-content: center; border-radius: 8px; }
+  .hdr-btn.muted { background: var(--tertiary-fixed); color: var(--on-tertiary-fixed); }
+  .header-icon { display: none; }
+  .list-tab { padding: 8px 4px; white-space: nowrap; }
+  .session-list { padding-bottom: 104px; }
+  .conv-row .meta span { white-space: nowrap; flex-shrink: 0; }
+  .conv-row .meta span:first-child { flex-shrink: 1; }
+  .conv-row-wrap { margin-bottom: 10px; border-radius: 0.5rem; }
+  .session-item.selected { background: var(--primary-fixed); }
+  .emoji-box { position: relative; }
+  .ping-dot {
+    position: absolute; top: -3px; right: -3px; width: 10px; height: 10px;
+    border-radius: 50%; background: var(--primary);
+    border: 2px solid var(--surface-container-lowest);
+  }
+  .conv-row .meta { justify-content: space-between; }
+  .conv-row .meta span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .fold-row {
+    display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px;
+    margin-top: 6px; padding: 0 4px; border: none; background: none; cursor: pointer;
+    font-family: inherit; font-size: 13px; font-weight: 600; color: var(--on-surface-variant); text-align: left;
+  }
+  .fold-row .fold-label { flex: 1; }
+  .fold-row .material-symbols-outlined { font-size: 18px; }
+  .proj-head { display: flex; align-items: center; gap: 4px; }
+  .proj-toggle {
+    flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 48px;
+    padding: 0 4px; border: none; background: none; cursor: pointer; font-family: inherit;
+    text-align: left; color: var(--on-surface);
+  }
+  .proj-toggle > .material-symbols-outlined { font-size: 18px; color: var(--on-surface-variant); }
+  .proj-emoji {
+    width: 28px; height: 28px; border-radius: 8px; background: var(--surface-container-high);
+    display: flex; align-items: center; justify-content: center; font-size: 15px; flex-shrink: 0;
+  }
+  .proj-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .proj-name.has { font-weight: 700; }
+  .proj-count { font-size: 12px; color: var(--on-surface-variant); }
+  .proj-mute {
+    width: 44px; height: 44px; border: none; border-radius: 8px; background: none; cursor: pointer;
+    color: var(--on-surface-variant); display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .proj-mute .material-symbols-outlined { font-size: 18px; }
+  .proj-mute.muted { color: var(--tertiary); }
+  .proj-body { padding: 2px 0 10px 12px; }
+  .proj-wt {
+    display: flex; align-items: center; gap: 6px; padding: 8px 2px 6px;
+    font-size: 12px; font-weight: 700; color: var(--on-surface-variant);
+  }
+  .proj-wt .material-symbols-outlined { font-size: 14px; }
+  .proj-wt-state { margin-left: auto; font-weight: 400; }
+  .proj-empty { padding: 4px 2px 8px; font-size: 12px; color: var(--on-surface-variant); }
+  .arch-row {
+    display: flex; align-items: center; gap: 8px; min-height: 44px; margin-top: 8px;
+    font-size: 12px; color: var(--on-surface-variant);
+  }
+  .arch-row span { flex: 1; }
+  .link-btn {
+    min-height: 44px; padding: 0 12px; border: none; background: none; cursor: pointer;
+    font-family: inherit; font-size: 12px; font-weight: 700; color: var(--primary);
+  }
+  #sheetModal { z-index: 250; }
+  .nc-project {
+    display: flex; align-items: center; gap: 12px; padding: 10px 12px;
+    border-radius: 12px; background: var(--surface-container-low);
+  }
+  .nc-pinfo { flex: 1; min-width: 0; }
+  .nc-pname { font-size: 13px; font-weight: 700; }
+  .nc-psub { font-size: 12px; color: var(--on-surface-variant); margin-top: 2px; }
+  .nc-opt {
+    display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 0 12px; margin-bottom: 6px;
+    border: 1px solid var(--outline); border-radius: 12px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .nc-opt:has(input:checked) { border: 2px solid var(--primary); padding: 0 11px; }
+  .nc-opt input { accent-color: var(--primary); width: 18px; height: 18px; flex-shrink: 0; }
+  .nc-opt-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nc-opt-sub { font-size: 12px; font-weight: 400; color: var(--on-surface-variant); flex-shrink: 0; }
+  .nc-input {
+    width: 100%; padding: 12px 14px; border: 1px solid var(--outline); border-radius: 12px;
+    background: var(--surface); font-family: 'Inter', sans-serif; font-size: 16px; line-height: 1.5;
+    color: var(--on-surface); resize: none; outline: none;
+  }
+  .nc-input:focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(0, 88, 190, 0.15); }
+  .nc-input.mono { font-family: 'SF Mono', 'Menlo', monospace; font-size: 15px; }
+  .nc-hint { font-size: 12px; color: var(--on-surface-variant); margin-top: 6px; line-height: 1.45; }
+  .primary-btn {
+    width: 100%; min-height: 48px; margin-top: 14px; border: none; border-radius: 9999px; cursor: pointer;
+    background: var(--primary-container); color: #fff; font-family: inherit; font-size: 14px; font-weight: 700;
+  }
+  .primary-btn:disabled { opacity: 0.5; cursor: default; }
+  .form-msg {
+    margin-top: 12px; padding: 10px 12px; border-radius: 12px; font-size: 12px; font-weight: 600; line-height: 1.45;
+    background: var(--primary-fixed); color: var(--on-primary-fixed);
+  }
+  .form-msg.error { background: var(--error-container); color: var(--error); }
+  .ts-text { padding: 10px 12px; border-radius: 12px; background: var(--surface-container-low); font-size: 14px; line-height: 1.55; margin-bottom: 12px; }
+  .ts-opt {
+    display: block; width: 100%; padding: 12px 14px; margin-bottom: 8px; text-align: left; cursor: pointer;
+    border: 1px solid var(--outline); border-radius: 12px; background: var(--surface-container-lowest);
+    font-family: inherit; color: var(--on-surface);
+  }
+  .ts-opt:disabled { border-color: var(--outline-variant); background: var(--surface); color: var(--on-surface-variant); cursor: default; }
+  .ts-opt b { display: block; font-size: 13px; font-weight: 700; }
+  .ts-opt span { display: block; font-size: 12px; line-height: 1.45; color: var(--on-surface-variant); margin-top: 3px; }
+  .ts-wt { padding: 12px 14px; margin-bottom: 8px; border: 2px solid var(--primary); border-radius: 12px; }
+  .ts-wt b { display: block; font-size: 13px; margin-bottom: 8px; }
+  .stat-total { display: flex; align-items: baseline; gap: 8px; }
+  .stat-total b { font-size: 26px; font-weight: 700; }
+  .stat-total span, .stat-note { font-size: 12px; color: var(--on-surface-variant); }
+  .stat-row { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 4px 0; }
+  .stat-row .m { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stat-row .t { color: var(--on-surface-variant); }
+  .stat-row .c { width: 56px; text-align: right; font-weight: 700; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
+  .chip { padding: 3px 10px; border-radius: 9999px; background: var(--primary-fixed); color: var(--on-primary-fixed); font-size: 11px; font-weight: 700; }
+  .chip.branch { background: var(--surface-container); color: var(--on-surface); font-family: 'SF Mono', 'Menlo', monospace; }
+  .todo-done-item .todo-text { color: var(--on-surface-variant); text-decoration: line-through; }
+  .info-actions { display: flex; gap: 8px; }
+  .info-actions .freeze-btn { margin-bottom: 0; }
+  .freeze-btn.danger { border-color: var(--error); color: var(--error); }
+
+  @media (min-width: 700px) {
+    .app { flex-direction: row; }
+    .session-list-view, .session-list-view.hidden {
+      display: flex; width: 320px; flex-shrink: 0;
+      background: var(--surface-container-low);
+      border-right: 1px solid rgba(194, 198, 214, 0.5);
+    }
+    .session-list-view .header { background: var(--surface-container-low); }
+    .session-list { padding: 0 12px 104px; }
+    .session-list-view .header { padding: 10px 12px; }
+    .session-list-view .conn-label { display: none; }
+    .list-tabs { margin: 8px 12px 2px; }
+    .list-tab { font-size: 12px; }
+    .detail-view { display: flex; flex: 1; min-width: 0; }
+    .detail-view:not(.active) > * { display: none; }
+    .detail-view:not(.active)::before {
+      content: 'Select a conversation'; margin: auto;
+      font-size: 14px; color: var(--on-surface-variant);
+    }
+    .detail-view .back-btn { display: none; }
+    .info-overlay, .modal-overlay { align-items: center; }
+    .info-sheet, .modal-sheet { max-width: 560px; border-radius: 16px; }
+    .modal-handle { display: none; }
+    .modal-header { padding-top: 16px; }
+    .picker-overlay { left: 50%; right: auto; top: 5vh; bottom: 5vh; width: 560px; margin-left: -280px; border-radius: 16px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25); overflow: hidden; }
+  }
+
 </style>
 </head>
 <body>
@@ -1859,9 +2011,12 @@
     <div class="header">
       <div class="header-left">
         <span class="material-symbols-outlined header-icon">sensors</span>
-        <h1>SESSIONS</h1>
+        <h1>hive</h1>
       </div>
       <div class="header-right">
+        <button class="hdr-btn" id="muteBtn" onclick="toggleGlobalMute()" aria-label="Mute all notifications" aria-pressed="false">
+          <span class="material-symbols-outlined">notifications</span>
+        </button>
         <button class="hdr-btn" onclick="openStats()" aria-label="Usage">
           <span class="material-symbols-outlined">insights</span>
         </button>
@@ -1872,7 +2027,9 @@
       </div>
     </div>
     <div class="list-tabs">
-      <button class="list-tab active" data-tab="active" onclick="switchListTab('active')">Active</button>
+      <button class="list-tab active" data-tab="attention" onclick="switchListTab('attention')">Attention</button>
+      <button class="list-tab" data-tab="active" onclick="switchListTab('active')">Live</button>
+      <button class="list-tab" data-tab="projects" onclick="switchListTab('projects')">Projects</button>
       <button class="list-tab" data-tab="resume" onclick="switchListTab('resume')">Resume</button>
     </div>
     <div class="offline-banner" id="offlineBanner" hidden>
@@ -1882,7 +2039,7 @@
     <div class="session-list" id="sessionList">
       <div class="loading"><span class="dot-pulse">Loading sessions...</span></div>
     </div>
-    <button class="fab" onclick="openPicker()">
+    <button class="fab" onclick="openPicker()" aria-label="New conversation">
       <span class="material-symbols-outlined">add</span>
     </button>
   </div>
@@ -1904,10 +2061,13 @@
     <div class="chat-area" id="chatArea">
       <div class="chat-empty">No messages yet</div>
     </div>
-    <button class="jump-bottom hidden" id="jumpBottom" onclick="jumpToBottom()">
-      <span class="material-symbols-outlined">keyboard_arrow_down</span>
-    </button>
     <div class="bottom-bar">
+      <!-- Anchored to the TOP of the bar, whatever its height (TTS row, quick actions):
+           the bar no longer hides on scroll, so a fixed offset from the view's bottom
+           put this on top of the send button. -->
+      <button class="jump-bottom hidden" id="jumpBottom" onclick="jumpToBottom()" aria-label="Jump to the latest message">
+        <span class="material-symbols-outlined">keyboard_arrow_down</span>
+      </button>
       <div class="tts-bar" id="ttsBar">
         <button class="tts-btn" id="ttsBtn" onclick="speakLastMessage()">
           <span class="material-symbols-outlined tts-icon">volume_up</span>
@@ -1938,7 +2098,7 @@
 <!-- Picker modal (full screen) -->
 <div class="picker-overlay" id="pickerModal">
   <div class="picker-header">
-    <span class="picker-title">Connect Session</span>
+    <span class="picker-title">New conversation</span>
     <button class="picker-close" onclick="closePicker()">
       <span class="material-symbols-outlined">close</span>
     </button>
@@ -1960,6 +2120,20 @@
       </button>
     </div>
     <div class="modal-body" id="infoModalContent"></div>
+  </div>
+</div>
+
+<!-- Shared sheet: new conversation, start a todo -->
+<div class="info-overlay" id="sheetModal" onclick="closeSheet(event)">
+  <div class="info-sheet">
+    <div class="modal-handle"><div class="modal-handle-bar"></div></div>
+    <div class="modal-header">
+      <span class="modal-title" id="sheetTitle"></span>
+      <button class="modal-close" onclick="closeSheet()" aria-label="Close">
+        <span class="material-symbols-outlined">close</span>
+      </button>
+    </div>
+    <div class="modal-body" id="sheetContent"></div>
   </div>
 </div>
 
@@ -2001,7 +2175,7 @@ let frozenList = []; // frozen Claude windows (from /api/frozen)
 let conversations = []; // closed/resumable conversations (from /api/conversations)
 let conversationsLoaded = false;
 let conversationsFailed = false; // last fetch threw and we have nothing to show
-let listTab = 'active'; // 'active' (live sessions) | 'resume' (closed conversations)
+let listTab = 'attention'; // 'attention' | 'projects' | 'active' (live sessions) | 'resume' (closed conversations)
 let selectedSession = null;
 let selectedWindow = null; // pane id (e.g. "%1") when a specific window is selected
 let expandedSessions = new Set(); // session names whose accordion is open
@@ -2357,8 +2531,7 @@ function openWfResult(id) {
   }
   mc.innerHTML = `<div class="wf-result">${html}</div>`;
   if (window.Prism) Prism.highlightAllUnder(mc);
-  document.getElementById('toolModal').classList.add('active');
-  history.pushState({ view: 'modal' }, '');
+  openOverlay('toolModal');
 }
 
 // Compute unified diff between two arrays of lines using LCS
@@ -2497,13 +2670,12 @@ document.addEventListener('click', (e) => {
   const mc = document.getElementById('modalContent');
   mc.innerHTML = renderModalContent(info.name, info.detail);
   if (window.Prism) Prism.highlightAllUnder(mc);
-  document.getElementById('toolModal').classList.add('active');
-  history.pushState({ view: 'modal' }, '');
+  openOverlay('toolModal');
 });
 
 function closeModal(event) {
   if (event && event.target !== document.getElementById('toolModal') && !event.target.classList.contains('modal-close') && !event.target.closest('.modal-close')) return;
-  document.getElementById('toolModal').classList.remove('active');
+  closeOverlay('toolModal');
 }
 
 // --- Status helpers ---
@@ -2630,6 +2802,8 @@ function renderWindowRow(s, w) {
 
 function renderList() {
   if (listTab === 'resume') { renderResumeList(); return; }
+  if (listTab === 'attention') { renderAttentionList(); return; }
+  if (listTab === 'projects') { renderProjectsList(); return; }
   const el = document.getElementById('sessionList');
   if (!sessions.length) {
     el.innerHTML = '<div class="loading">No sessions found</div>';
@@ -2876,6 +3050,16 @@ function postWebEvent(event, session, useBeacon) {
 
 // --- Navigation (uses History API so iOS back gesture works) ---
 function openConversation(name, paneId) {
+  const st = { view: 'detail', session: name, window: paneId || null };
+  // Already in a conversation (the tablet's two panes): swap it in place, or Back
+  // would walk through every conversation looked at.
+  if (navState().view === 'detail') history.replaceState(st, '');
+  else history.pushState(st, '');
+  enterConversation(name, paneId);
+}
+
+// Show a conversation WITHOUT touching history — also what `popstate` calls.
+function enterConversation(name, paneId) {
   stopTts();
   selectedSession = name;
   postWebEvent('web_view', name);
@@ -2883,10 +3067,10 @@ function openConversation(name, paneId) {
   currentMessages = [];
   lastMessagesJson = '';
   wasAtBottom = true;
-  history.pushState({ view: 'detail', session: name, window: selectedWindow }, '');
   showDetailView();
   fetchMessages();
   startMessagePolling();
+  if (isWide()) renderList(); // move the "selected" highlight
 }
 
 function selectSession(encodedName) {
@@ -2923,6 +3107,7 @@ function showList() {
   stopTts();
   document.getElementById('listView').classList.remove('hidden');
   document.getElementById('detailView').classList.remove('active');
+  if (isWide()) renderList();
 }
 
 function showDetailView() {
@@ -2957,36 +3142,20 @@ function stopMessagePolling() {
   if (msgPollTimer) { clearInterval(msgPollTimer); msgPollTimer = null; }
 }
 
-// Handle browser back gesture / back button
+// Back gesture / back button: render the entry we landed on (see Navigation).
 window.addEventListener('popstate', (e) => {
-  // Close info modal first
-  if (document.getElementById('infoModal').classList.contains('active')) {
-    document.getElementById('infoModal').classList.remove('active');
-    if (selectedSession) {
-      history.pushState({ view: 'detail', session: selectedSession }, '');
+  const st = e.state || { view: 'list' };
+  syncOverlays(st.view === 'overlay' ? st.open : []);
+  const base = navBase(st);
+  if (base.view === 'detail' && base.session) {
+    if (selectedSession !== base.session || (selectedWindow || null) !== (base.window || null)) {
+      enterConversation(base.session, base.window || null);
+    } else {
+      showDetailView();
     }
-    return;
+  } else if (selectedSession || document.getElementById('detailView').classList.contains('active')) {
+    showList();
   }
-  // Close tool modal
-  if (document.getElementById('toolModal').classList.contains('active')) {
-    document.getElementById('toolModal').classList.remove('active');
-    // Re-push state so detail view stays
-    if (selectedSession) {
-      history.pushState({ view: 'detail', session: selectedSession }, '');
-    }
-    return;
-  }
-  // Close picker modal
-  if (document.getElementById('pickerModal').classList.contains('active')) {
-    document.getElementById('pickerModal').classList.remove('active');
-    return;
-  }
-  // Close usage/stats modal
-  if (document.getElementById('statsModal').classList.contains('active')) {
-    document.getElementById('statsModal').classList.remove('active');
-    return;
-  }
-  showList();
 });
 
 // Push initial state so first back doesn't leave the page
@@ -3089,9 +3258,11 @@ async function fetchSessions() {
 
     // Only re-render the list when either set actually changed. (The Resume tab
     // renders from `conversations`, refreshed separately by fetchConversations.)
-    if (listTab === 'active' && (json !== lastSessionsJson || frJson !== lastFrozenJson)) {
+    if (listTab !== 'resume' && (json !== lastSessionsJson || frJson !== lastFrozenJson)) {
       renderList();
     }
+    checkPendingOpen();
+    if (auxTick++ % 3 === 0) fetchAux();
     lastSessionsJson = json;
     lastFrozenJson = frJson;
 
@@ -3145,6 +3316,7 @@ function switchListTab(tab) {
   }
   renderList();
   if (tab === 'resume') fetchConversations();
+  if (tab === 'projects') fetchProjects();
 }
 
 function esc(s) {
@@ -3423,30 +3595,29 @@ async function toggleSkip(sessionName) {
 let pickerProjects = [];
 
 async function openPicker() {
-  history.pushState({ view: 'picker' }, '');
-  document.getElementById('pickerModal').classList.add('active');
+  openOverlay('pickerModal');
   document.getElementById('pickerSearch').value = '';
   document.getElementById('pickerList').innerHTML = '<div class="loading"><span class="dot-pulse">Loading projects...</span></div>';
   try {
     const res = await fetch('/api/projects');
     pickerProjects = await res.json();
-    renderPickerList(pickerProjects);
+    projectsData = pickerProjects;
+    filterPicker();
   } catch (e) {
     document.getElementById('pickerList').innerHTML = '<div class="loading">Failed to load projects</div>';
   }
 }
 
 function closePicker() {
-  if (document.getElementById('pickerModal').classList.contains('active')) {
-    document.getElementById('pickerModal').classList.remove('active');
-    history.back();
-  }
+  closeOverlay('pickerModal');
 }
 
 function filterPicker() {
   const query = document.getElementById('pickerSearch').value.toLowerCase();
+  // Archived projects stay out of the way until you search for one.
   const filtered = pickerProjects.filter(p => {
-    const name = (p.display_name || p.key || '').toLowerCase();
+    if (!query) return !p.archived;
+    const name = ((p.display_name || '') + ' ' + (p.key || '')).toLowerCase();
     return name.includes(query) || (p.emoji || '').includes(query);
   });
   renderPickerList(filtered);
@@ -3464,7 +3635,7 @@ function renderPickerList(projects) {
     const exists = p.exists;
     const dotColor = exists ? 'var(--secondary)' : 'var(--outline)';
     const statusLabel = exists ? 'Running' : 'Not started';
-    return `<div class="picker-item" data-session-name="${esc(p.session_name)}">
+    return `<div class="picker-item" data-key="${encodeURIComponent(p.key)}">
       <div class="picker-emoji">${emoji}</div>
       <div class="picker-info">
         <div class="picker-name">${esc(name)}</div>
@@ -3481,24 +3652,10 @@ function renderPickerList(projects) {
 document.getElementById('pickerList').addEventListener('click', (e) => {
   const item = e.target.closest('.picker-item');
   if (!item) return;
-  const sessionName = item.getAttribute('data-session-name');
-  if (sessionName) connectProject(sessionName);
+  const key = item.getAttribute('data-key');
+  if (key) openNewConversation(key);
 });
 
-async function connectProject(sessionName) {
-  try {
-    await fetch('/api/connect', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_name: sessionName })
-    });
-  } catch (e) { /* ignore */ }
-  document.getElementById('pickerModal').classList.remove('active');
-  // Pop the picker state
-  history.back();
-  lastSessionsJson = '';
-  fetchSessions();
-}
 
 // --- Session Info Modal ---
 let currentInfoSession = null;
@@ -3515,8 +3672,7 @@ function relativeTime(ts) {
 }
 
 async function openStats() {
-  history.pushState({ view: 'stats' }, '');
-  document.getElementById('statsModal').classList.add('active');
+  openOverlay('statsModal');
   document.getElementById('statsContent').innerHTML = '<div class="loading"><span class="dot-pulse">Loading...</span></div>';
   try {
     const res = await fetch('/api/stats?days=7');
@@ -3528,10 +3684,7 @@ async function openStats() {
 
 function closeStatsModal(event) {
   if (event && event.target !== document.getElementById('statsModal') && !event.target.classList.contains('modal-close') && !event.target.closest('.modal-close')) return;
-  if (document.getElementById('statsModal').classList.contains('active')) {
-    document.getElementById('statsModal').classList.remove('active');
-    history.back();
-  }
+  closeOverlay('statsModal');
 }
 
 function switchStatsTab(tab) {
@@ -3619,8 +3772,7 @@ function renderStats(d) {
 async function openSessionInfo() {
   if (!selectedSession) return;
   currentInfoSession = selectedSession;
-  history.pushState({ view: 'info' }, '');
-  document.getElementById('infoModal').classList.add('active');
+  openOverlay('infoModal');
   document.getElementById('infoModalContent').innerHTML = '<div class="loading"><span class="dot-pulse">Loading...</span></div>';
 
   try {
@@ -3634,10 +3786,7 @@ async function openSessionInfo() {
 
 function closeInfoModal(event) {
   if (event && event.target !== document.getElementById('infoModal') && !event.target.classList.contains('modal-close') && !event.target.closest('.modal-close')) return;
-  if (document.getElementById('infoModal').classList.contains('active')) {
-    document.getElementById('infoModal').classList.remove('active');
-    history.back();
-  }
+  closeOverlay('infoModal');
 }
 
 function renderInfoModal(data) {
@@ -3652,6 +3801,10 @@ function renderInfoModal(data) {
     if (live.cpu > 0) meta += `<span class="badge cpu">${live.cpu.toFixed(1)}% CPU</span>`;
     html += '<div class="info-meta-badges">' + meta + '</div>';
   }
+
+  // Spend, work in the tree, board column, notes — for the conversation, when there is one.
+  html += renderConvExtras();
+  currentInfoTodos = data.todos || [];
 
   // Section 1: Directory & Ports
   html += '<div class="info-section">';
@@ -3670,7 +3823,7 @@ function renderInfoModal(data) {
   html += '<div class="info-section">';
   html += '<div class="info-section-title">Todos</div>';
   html += '<div id="infoTodoList">';
-  html += renderTodoList(data.todos || []);
+  html += renderTodoList(currentInfoTodos) + renderDoneTodos();
   html += '</div>';
   html += '<div class="todo-add-row">';
   html += '<input type="text" id="todoAddInput" placeholder="Add a todo..." onkeydown="if(event.key===\'Enter\'){event.preventDefault();addTodo();}">';
@@ -3718,12 +3871,22 @@ function renderInfoModal(data) {
     html += '</div>';
   }
 
+  // Fork / close THIS conversation's window (the session and its other windows stay).
+  if (infoConv()) {
+    html += '<div class="info-section"><div class="info-section-title">Conversation</div><div class="info-actions">';
+    html += '<button class="freeze-btn" onclick="forkConv()">Fork</button>';
+    html += '<button class="freeze-btn danger" onclick="closeConvWindow()">Close window</button>';
+    html += '</div></div>';
+  }
+
   // Section 6: Danger zone
   html += '<div class="info-section" style="padding-top:8px">';
   html += '<button class="kill-session-btn" onclick="confirmKillSession()"><span class="material-symbols-outlined">power_settings_new</span>Kill Session</button>';
   html += '</div>';
 
   document.getElementById('infoModalContent').innerHTML = html;
+  loadConvExtras();
+  loadTodoLists();
 }
 
 // Freeze one Claude window of the current session. The window list comes from the live
@@ -3749,8 +3912,7 @@ async function freezeWindow(i) {
     });
     const r = await res.json();
     if (r.error) { alert('Freeze failed: ' + r.error); return; }
-    closeInfoModal();
-    history.back(); // back to the session list
+    backToList();
     lastSessionsJson = ''; lastFrozenJson = '';
     fetchSessions();
   } catch (e) { /* ignore */ }
@@ -3795,8 +3957,7 @@ async function confirmKillSession() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session: name })
     });
-    closeInfoModal();
-    history.back(); // go back to session list
+    backToList();
     lastSessionsJson = '';
     fetchSessions();
   } catch (e) { /* ignore */ }
@@ -3837,71 +3998,654 @@ async function toggleFlag(flag, btn) {
 
 function renderTodoList(todos) {
   if (!todos || !todos.length) {
-    return '<div style="padding:8px 0;font-size:13px;color:var(--outline)">No active todos</div>';
+    return '<div style="padding:8px 0;font-size:13px;color:var(--on-surface-variant)">No active todos</div>';
   }
   return todos.map((t, i) => {
     return `<div class="todo-item">
       <span class="todo-text">${esc(t)}</span>
       <div class="todo-actions">
-        <button class="todo-action-btn done-btn" onclick="todoDone(${i + 1})"><span class="material-symbols-outlined" style="font-size:18px">check</span></button>
-        <button class="todo-action-btn delete-btn" onclick="todoDelete(${i + 1})"><span class="material-symbols-outlined" style="font-size:18px">delete</span></button>
+        <button class="todo-action-btn" aria-label="Start this todo" onclick="openTodoStart(${i})"><span class="material-symbols-outlined" style="font-size:18px">play_arrow</span></button>
+        <button class="todo-action-btn done-btn" aria-label="Mark done" onclick="todoDone(${i})"><span class="material-symbols-outlined" style="font-size:18px">check</span></button>
+        <button class="todo-action-btn delete-btn" aria-label="Delete" onclick="todoDelete(${i})"><span class="material-symbols-outlined" style="font-size:18px">delete</span></button>
       </div>
     </div>`;
   }).join('');
 }
 
 async function addTodo() {
-  if (!currentInfoSession) return;
   const input = document.getElementById('todoAddInput');
-  const text = input.value.trim();
+  const text = input ? input.value.trim() : '';
   if (!text) return;
   input.value = '';
+  await todoAct('add', null, text);
+}
+
+// The server's index is 0-based. These used to send i + 1, so "done" and "delete"
+// acted on the todo BELOW the one tapped (and did nothing on the last).
+function todoDone(index) { return todoAct('done', index); }
+function todoDelete(index) { return todoAct('delete', index); }
+
+
+// ============================================================================
+// Navigation. ONE rule: the history entry says what is on screen.
+//
+// Every entry is {view:'list'}, {view:'detail', session, window} or
+// {view:'overlay', base:<list|detail>, open:[ids]}; `popstate` renders whatever
+// entry it lands on. Before this, the handler guessed from which modal happened to
+// be open — and a modal closed by its own X had already hidden itself before calling
+// history.back(), so the handler found nothing open and fell through to the list.
+// That is what threw a conversation back to the list when its info sheet was closed.
+// ============================================================================
+const OVERLAY_IDS = ['infoModal', 'toolModal', 'pickerModal', 'statsModal', 'sheetModal'];
+function navState() { return history.state || { view: 'list' }; }
+function navBase(st) { return st.view === 'overlay' ? st.base : st; }
+function syncOverlays(open) {
+  for (const id of OVERLAY_IDS) document.getElementById(id).classList.toggle('active', open.includes(id));
+}
+function openOverlay(id) {
+  const st = navState();
+  const open = (st.view === 'overlay' ? st.open : []).filter(x => x !== id).concat(id);
+  history.pushState({ view: 'overlay', base: navBase(st), open }, '');
+  syncOverlays(open);
+}
+function closeOverlay(id) {
+  const st = navState();
+  if (st.view === 'overlay' && st.open[st.open.length - 1] === id) history.back();
+  else document.getElementById(id).classList.remove('active');
+}
+// Close every open overlay, back to the list or conversation underneath.
+function closeAllOverlays() {
+  const st = navState();
+  if (st.view === 'overlay') history.go(-st.open.length);
+}
+// Leave the conversation too (it was frozen or killed).
+function backToList() {
+  const st = navState();
+  const n = (st.view === 'overlay' ? st.open.length : 0) + (navBase(st).view === 'detail' ? 1 : 0);
+  if (n) history.go(-n); else showList();
+}
+const isWide = () => window.matchMedia('(min-width: 700px)').matches;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function postJson(path, body) {
+  const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  return res.json();
+}
+
+// ============================================================================
+// Conversation-first list: Attention / Live / Projects.
+// The tier and the order come from the server (`attention`, `attention_rank`),
+// the same ones the terminal sidebar and Ctrl+g use. Nothing is ranked here.
+// ============================================================================
+let boardById = {};       // conversation id -> board card (title, stage)
+let lastBoardJson = '';
+let ambient = {};         // global_mute, muted_projects
+let projectsData = null;  // /api/projects
+let lastProjectsJson = '';
+let expandedProjects = new Set();
+let showArchived = false;
+let folds = { skipped: false, frozen: false };
+try { folds = Object.assign(folds, JSON.parse(localStorage.getItem('hive.folds') || '{}')); } catch (e) {}
+let auxTick = 0;
+let pendingOpen = null;   // {session, known:Set<pane>, until} — a conversation we just started
+
+function fmtSecs(n) {
+  if (n < 60) return n + 's';
+  if (n < 3600) return Math.floor(n / 60) + 'm';
+  if (n < 86400) return Math.floor(n / 3600) + 'h';
+  return Math.floor(n / 86400) + 'd';
+}
+function convTitle(s, w) {
+  const card = w.session_id && boardById[w.session_id];
+  if (card && card.title) return card.title;
+  if (w.title) return w.title;
+  if ((s.windows || []).length > 1) return windowLabel(w);
+  return extractEmoji(s.name).rest || s.name;
+}
+// Blocked and working rows show how long they have HELD that state: their
+// last_activity is stamped by every tool call and would always read "now".
+function rowAge(w) {
+  if ((w.attention === 0 || w.attention === 3) && w.state_secs != null) {
+    return (w.attention === 0 ? 'waiting ' : 'for ') + fmtSecs(w.state_secs);
+  }
+  return w.last_activity ? relativeTime(w.last_activity) : '';
+}
+function renderConvRow(s, w, place) {
+  const si = (w.attention === 1)
+    ? { label: 'Review', color: 'var(--primary)', dotColor: 'var(--primary)' }
+    : statusInfo(w);
+  const { emoji } = extractEmoji(s.name);
+  const sel = (s.name === selectedSession && w.pane_id === selectedWindow) ? ' selected' : '';
+  const ping = w.unseen ? '<span class="ping-dot" role="img" aria-label="Unseen change"></span>' : '';
+  return `<div class="conv-row-wrap">
+    <div class="session-item conv-row${sel}" onclick="selectWindow('${encodeURIComponent(s.name)}','${encodeURIComponent(w.pane_id)}')">
+      <div class="emoji-box">${emoji || '\u{1F4BB}'}${ping}</div>
+      <div class="info">
+        <div class="name-row">
+          <div class="name">${esc(convTitle(s, w))}</div>
+          <div class="status-indicator">
+            <span class="status-dot" style="background:${si.dotColor}"></span>
+            <span class="status-label" style="color:${si.color}">${si.label}</span>
+          </div>
+        </div>
+        <div class="meta"><span>${esc(place)}</span><span>${esc(rowAge(w))}</span></div>
+      </div>
+    </div>
+  </div>`;
+}
+function foldHead(k, label, n) {
+  return `<button class="fold-row" aria-expanded="${!!folds[k]}" onclick="toggleFold('${k}')">
+    <span class="material-symbols-outlined">${folds[k] ? 'expand_more' : 'chevron_right'}</span>
+    <span class="fold-label">${label}</span><span>${n}</span></button>`;
+}
+function toggleFold(k) {
+  folds[k] = !folds[k];
+  try { localStorage.setItem('hive.folds', JSON.stringify(folds)); } catch (e) {}
+  renderList();
+}
+function renderFolds() {
+  const skipped = sessions.filter(s => s.skipped);
+  let h = '';
+  if (skipped.length) {
+    h += foldHead('skipped', 'Skipped', skipped.length);
+    if (folds.skipped) h += skipped.map(s => renderSessionItem(s, true)).join('');
+  }
+  if (frozenList.length) {
+    h += foldHead('frozen', 'Frozen', frozenList.length);
+    if (folds.frozen) h += frozenList.map(renderFrozenItem).join('');
+  }
+  return h;
+}
+function renderAttentionList() {
+  const el = document.getElementById('sessionList');
+  const rows = [];
+  for (const s of sessions) {
+    if (s.skipped) continue;
+    for (const w of (s.windows || [])) rows.push({ s, w });
+  }
+  rows.sort((a, b) => (a.w.attention_rank ?? 1e9) - (b.w.attention_rank ?? 1e9));
+  const names = ['Needs you', 'Ready for review', 'Idle', 'Working'];
+  let html = '';
+  for (let t = 0; t < 4; t++) {
+    const mine = rows.filter(r => (r.w.attention || 0) === t);
+    if (!mine.length) continue;
+    html += `<div class="section-header">${names[t]} · ${mine.length}</div>`;
+    html += mine.map(r => renderConvRow(r.s, r.w, extractEmoji(r.s.name).rest || r.s.name)).join('');
+  }
+  if (!rows.length) html = '<div class="loading">No live conversations</div>';
+  el.innerHTML = html + renderFolds();
+}
+
+async function fetchProjects() {
   try {
-    const res = await fetch('/api/todos', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session: currentInfoSession, action: 'add', text: text })
-    });
-    const result = await res.json();
-    if (result.ok) {
-      document.getElementById('infoTodoList').innerHTML = renderTodoList(result.todos);
+    const j = await (await fetch('/api/projects')).text();
+    if (j === lastProjectsJson) return;
+    lastProjectsJson = j;
+    projectsData = JSON.parse(j);
+    if (listTab === 'projects') renderList();
+  } catch (e) { /* keep last */ }
+}
+function projectInfo() {
+  const bySession = new Map(sessions.map(s => [s.name, s]));
+  return (projectsData || []).map(p => {
+    const places = [{ label: null, session: p.session_name }]
+      .concat((p.worktrees || []).map(w => ({ label: w.branch, session: w.session_name })));
+    let count = 0;
+    for (const pl of places) {
+      pl.s = bySession.get(pl.session);
+      pl.frozen = frozenList.filter(f => f.session_name === pl.session);
+      count += (pl.s ? (pl.s.windows || []).length : 0) + pl.frozen.length;
+    }
+    return { p, places, count };
+  });
+}
+function renderProjectsList() {
+  const el = document.getElementById('sessionList');
+  if (!projectsData) { el.innerHTML = '<div class="loading"><span class="dot-pulse">Loading projects...</span></div>'; return; }
+  const info = projectInfo();
+  // A project with conversations is never hidden, archived or not: you can't hide what's running.
+  const hidden = info.filter(i => i.p.archived && !i.count).length;
+  const shown = info.filter(i => showArchived || !i.p.archived || i.count);
+  shown.sort((a, b) => ((b.count > 0) - (a.count > 0)) || a.p.display_name.localeCompare(b.p.display_name));
+  let html = shown.map(renderProject).join('');
+  if (hidden) {
+    html += `<div class="arch-row"><span>${showArchived ? 'Showing ' + hidden + ' archived projects' : hidden + ' archived projects hidden'}</span>
+      <button class="link-btn" onclick="toggleArchived()">${showArchived ? 'Hide' : 'Show'}</button></div>`;
+  }
+  el.innerHTML = html || '<div class="loading">No projects</div>';
+}
+function renderProject(i) {
+  const p = i.p, key = encodeURIComponent(p.key);
+  const open = expandedProjects.has(p.key);
+  const muted = (ambient.muted_projects || []).includes(p.key);
+  let h = `<div class="proj-head">
+    <button class="proj-toggle" aria-expanded="${open}" onclick="toggleProject('${key}')">
+      <span class="material-symbols-outlined">${open ? 'expand_more' : 'chevron_right'}</span>
+      <span class="proj-emoji">${p.emoji || '\u{1F4C1}'}</span>
+      <span class="proj-name${i.count ? ' has' : ''}">${esc(p.display_name)}</span>
+      <span class="proj-count">${i.count || ''}</span>
+    </button>
+    <button class="proj-mute${muted ? ' muted' : ''}" aria-label="${muted ? 'Unmute' : 'Mute'} ${esc(p.display_name)}" onclick="toggleProjectMute('${key}')">
+      <span class="material-symbols-outlined">${muted ? 'notifications_off' : 'notifications'}</span>
+    </button>
+  </div>`;
+  if (!open) return h;
+  h += '<div class="proj-body">';
+  for (const pl of i.places) {
+    if (pl.label) {
+      h += `<div class="proj-wt"><span class="material-symbols-outlined">account_tree</span>${esc(pl.label)}<span class="proj-wt-state">${pl.s ? 'running' : 'not running'}</span></div>`;
+    }
+    if (pl.s) h += (pl.s.windows || []).map(w => renderConvRow(pl.s, w, pl.label || 'project checkout')).join('');
+    h += pl.frozen.map(renderFrozenItem).join('');
+  }
+  if (!i.count) h += '<div class="proj-empty">No conversations</div>';
+  h += `<button class="freeze-btn" onclick="openNewConversation('${key}')"><span class="material-symbols-outlined" style="font-size:18px">add</span>New conversation</button>`;
+  return h + '</div>';
+}
+function toggleProject(k) {
+  k = decodeURIComponent(k);
+  if (!expandedProjects.delete(k)) expandedProjects.add(k);
+  renderList();
+}
+function toggleArchived() { showArchived = !showArchived; renderList(); }
+
+// --- Mute (global in the header, per project in the Projects view) ---
+function renderMuteBtn() {
+  const b = document.getElementById('muteBtn');
+  const on = !!ambient.global_mute;
+  b.classList.toggle('muted', on);
+  b.setAttribute('aria-pressed', on);
+  b.setAttribute('aria-label', on ? 'Notifications are muted. Unmute' : 'Mute all notifications');
+  b.querySelector('.material-symbols-outlined').textContent = on ? 'notifications_off' : 'notifications';
+}
+async function toggleGlobalMute() {
+  try {
+    const r = await postJson('/api/toggle-mute', {});
+    if (typeof r.global_mute === 'boolean') { ambient.global_mute = r.global_mute; renderMuteBtn(); }
+  } catch (e) { /* ignore */ }
+}
+async function toggleProjectMute(k) {
+  try { await postJson('/api/toggle-project-mute', { key: decodeURIComponent(k) }); } catch (e) { /* ignore */ }
+  await fetchAmbient();
+  renderList();
+}
+async function fetchAmbient() {
+  try { ambient = await (await fetch('/api/ambient')).json(); renderMuteBtn(); } catch (e) { /* keep last */ }
+}
+// Slower-moving data the list decorates itself with: mute flags, board titles, projects.
+async function fetchAux() {
+  fetchAmbient();
+  try {
+    const j = await (await fetch('/api/board')).text();
+    if (j !== lastBoardJson) {
+      lastBoardJson = j;
+      const cards = JSON.parse(j);
+      boardById = {};
+      for (const c of (Array.isArray(cards) ? cards : [])) boardById[c.id] = c;
+      if (listTab !== 'resume') renderList();
+    }
+  } catch (e) { /* keep last */ }
+  if (listTab === 'projects' || !projectsData) fetchProjects();
+}
+
+// After starting a conversation, open it as soon as its window shows up.
+function followSession(session) {
+  if (!session) return;
+  const s = sessions.find(x => x.name === session);
+  pendingOpen = { session, known: new Set(((s && s.windows) || []).map(w => w.pane_id)), until: Date.now() + 45000 };
+  lastSessionsJson = '';
+  fetchSessions();
+}
+function checkPendingOpen() {
+  if (!pendingOpen) return;
+  if (Date.now() > pendingOpen.until) { pendingOpen = null; return; }
+  if (navState().view === 'overlay') return; // still closing the dialog
+  const s = sessions.find(x => x.name === pendingOpen.session);
+  const w = s && (s.windows || []).find(w => !pendingOpen.known.has(w.pane_id));
+  if (!w) return;
+  pendingOpen = null;
+  openConversation(s.name, w.pane_id);
+}
+
+// ============================================================================
+// The shared sheet: "New conversation" and "Start this todo".
+// ============================================================================
+function openSheet(title) {
+  document.getElementById('sheetTitle').textContent = title;
+  if (!document.getElementById('sheetModal').classList.contains('active')) openOverlay('sheetModal');
+}
+function closeSheet(event) {
+  if (event && event.target !== document.getElementById('sheetModal') && !event.target.closest('.modal-close')) return;
+  closeOverlay('sheetModal');
+}
+function formMsg(text, isError) {
+  const el = document.getElementById('sheetMsg');
+  if (!el) return;
+  el.hidden = !text;
+  el.textContent = text || '';
+  el.classList.toggle('error', !!isError);
+}
+async function waitJob(id) {
+  for (;;) {
+    await sleep(1500);
+    const j = await (await fetch('/api/job?id=' + id)).json();
+    if (j.state === 'ok') return j.session;
+    if (j.state === 'error') throw new Error(j.message || 'Failed');
+    formMsg((j.message || 'Creating worktree…') + ' Project hooks can take a few minutes.', false);
+  }
+}
+
+// --- New conversation ---
+let ncProject = null, ncWhere = '', ncBranch = '', ncPrompt = '';
+async function openNewConversation(k) {
+  const key = decodeURIComponent(k);
+  if (!projectsData) await fetchProjects();
+  ncProject = (projectsData || []).find(p => p.key === key);
+  if (!ncProject) return;
+  ncWhere = ''; ncBranch = ''; ncPrompt = '';
+  renderNewConv();
+  openSheet('New conversation');
+}
+function renderNewConv() {
+  const p = ncProject;
+  const opt = (val, label, sub) => `<label class="nc-opt">
+    <input type="radio" name="ncWhere" value="${esc(val)}" ${ncWhere === val ? 'checked' : ''} onchange="setNcWhere(this.value)">
+    <span class="nc-opt-label">${esc(label)}</span><span class="nc-opt-sub">${esc(sub)}</span></label>`;
+  let h = `<div class="nc-project">
+    <div class="proj-emoji" style="width:40px;height:40px;font-size:20px">${p.emoji || '\u{1F4C1}'}</div>
+    <div class="nc-pinfo"><div class="nc-pname">${esc(p.display_name)}</div>
+      <div class="nc-psub">${p.auth_profile ? esc(p.auth_profile) + ' profile' : 'Default profile'} · ${p.exists ? 'session running' : 'session not running'}</div></div>
+    <button class="link-btn" onclick="changeNewConvProject()">Change</button></div>`;
+  h += '<div class="info-section-title">Where</div>';
+  h += opt('', 'Project checkout', p.exists ? 'running' : '');
+  for (const w of (p.worktrees || [])) h += opt('wt:' + w.branch, w.branch, 'worktree · ' + (w.exists ? 'running' : 'not running'));
+  h += opt('new', 'New worktree…', '');
+  if (ncWhere === 'new') {
+    h += `<input type="text" id="ncBranch" class="nc-input mono" placeholder="branch-name" aria-label="Branch name" autocapitalize="off" autocorrect="off" spellcheck="false" value="${esc(ncBranch)}" oninput="ncBranch=this.value">`;
+  }
+  h += `<label class="info-section-title" for="ncPrompt" style="display:block">First message (optional)</label>
+    <textarea id="ncPrompt" class="nc-input" rows="3" placeholder="What should Claude start on?" oninput="ncPrompt=this.value">${esc(ncPrompt)}</textarea>
+    <div class="form-msg" id="sheetMsg" hidden></div>
+    <button class="primary-btn" id="sheetGo" onclick="submitNewConv()">Start conversation</button>`;
+  document.getElementById('sheetContent').innerHTML = h;
+}
+function setNcWhere(v) { ncWhere = v; renderNewConv(); }
+function changeNewConvProject() {
+  const pickerOpen = document.getElementById('pickerModal').classList.contains('active');
+  closeOverlay('sheetModal');
+  if (!pickerOpen) setTimeout(openPicker, 60);
+}
+async function submitNewConv() {
+  const body = { project: ncProject.key };
+  if (ncPrompt.trim()) body.prompt = ncPrompt.trim();
+  if (ncWhere === 'new') {
+    if (!ncBranch.trim()) { formMsg('Enter a branch name.', true); return; }
+    body.new_branch = ncBranch.trim();
+  } else if (ncWhere.startsWith('wt:')) {
+    body.branch = ncWhere.slice(3);
+  }
+  const btn = document.getElementById('sheetGo');
+  btn.disabled = true;
+  formMsg(ncWhere === 'new' ? 'Creating the worktree. Project hooks can take a few minutes.' : 'Starting…', false);
+  try {
+    const r = await postJson('/api/new-conversation', body);
+    if (r.error) throw new Error(r.error);
+    const session = r.job != null ? await waitJob(r.job) : r.session;
+    lastProjectsJson = '';
+    closeAllOverlays();
+    followSession(session);
+  } catch (e) {
+    formMsg(e.message || 'Could not start the conversation.', true);
+    const b = document.getElementById('sheetGo');
+    if (b) b.disabled = false;
+  }
+}
+
+// --- Start a todo ---
+let ts = null; // {session, text, project, wtOpen, branch, source}
+function todoSendTarget() {
+  const s = sessions.find(x => x.name === ts.session);
+  const wins = (s && s.windows) || [];
+  const w = wins.find(w => w.pane_id === selectedWindow) || (wins.length === 1 ? wins[0] : null);
+  return { s, w };
+}
+async function openTodoStart(idx) {
+  const text = currentInfoTodos[idx];
+  if (text == null) return;
+  ts = { session: currentInfoSession, text, project: undefined, wtOpen: false, branch: '', source: '' };
+  renderTodoStart();
+  openSheet('Start this todo');
+  try {
+    const t = await (await fetch('/api/todo-target?session=' + encodeURIComponent(ts.session))).json();
+    ts.project = t.project || null;
+  } catch (e) { ts.project = null; }
+  renderTodoStart();
+}
+function renderTodoStart() {
+  const { s, w } = todoSendTarget();
+  const blocked = w && statusInfo(w).needsAction;
+  let why = '';
+  if (!w) why = 'No single conversation is selected in this session.';
+  else if (blocked) why = `Not now: "${convTitle(s, w)}" is waiting on a decision, and sending would answer it.`;
+  let h = `<div class="ts-text">${esc(ts.text)}</div>`;
+  h += `<button class="ts-opt" ${why ? 'disabled' : ''} onclick="todoDispatch('send')"><b>Send to this conversation</b>
+    <span>${esc(why || 'Typed into "' + convTitle(s, w) + '" and submitted.')}</span></button>`;
+  h += `<button class="ts-opt" onclick="todoDispatch('new')"><b>New conversation here</b>
+    <span>A new window in ${esc(extractEmoji(ts.session).rest || ts.session)}, started with this todo.</span></button>`;
+  if (ts.project && !ts.wtOpen) {
+    h += `<button class="ts-opt" onclick="openTodoWorktree()"><b>New worktree</b><span>A new branch of ${esc(ts.project)}, with a conversation started on this todo.</span></button>`;
+  } else if (ts.project) {
+    h += `<div class="ts-wt"><b>New worktree</b>
+      <input type="text" id="tsBranch" class="nc-input mono" aria-label="Branch name" autocapitalize="off" autocorrect="off" spellcheck="false" value="${esc(ts.branch)}" oninput="ts.branch=this.value" placeholder="${ts.source ? '' : 'suggesting a name…'}">
+      <div class="nc-hint">${ts.source ? 'Suggested from ' + esc(ts.source === 'ticket' ? 'the ticket key in the todo' : ts.source === 'model' ? 'your recent branch names' : 'the todo text') + '. Edit it if you want another name.' : ''}</div>
+      <button class="primary-btn" id="sheetGo" onclick="todoDispatch('worktree')">Create and start</button></div>`;
+  }
+  h += '<div class="form-msg" id="sheetMsg" hidden></div>';
+  h += '<div class="nc-hint" style="text-align:center">Starting a todo does not tick it off. It stays in the list until you mark it done.</div>';
+  document.getElementById('sheetContent').innerHTML = h;
+}
+async function openTodoWorktree() {
+  ts.wtOpen = true;
+  renderTodoStart();
+  try {
+    const r = await (await fetch('/api/todo-branch?session=' + encodeURIComponent(ts.session) + '&text=' + encodeURIComponent(ts.text))).json();
+    // Don't overwrite what was typed while the suggestion was on its way.
+    if (!ts.branch) ts.branch = r.branch || '';
+    ts.source = r.source || 'slug';
+  } catch (e) { ts.source = 'slug'; }
+  if (ts && ts.wtOpen) renderTodoStart();
+}
+async function todoDispatch(mode) {
+  const body = { session: ts.session, text: ts.text, mode, switch: false };
+  if (mode === 'send') {
+    const { w } = todoSendTarget();
+    if (!w) return;
+    body.window = w.pane_id;
+  }
+  if (mode === 'worktree') {
+    if (!ts.branch.trim()) { formMsg('Enter a branch name.', true); return; }
+    body.branch = ts.branch.trim();
+  }
+  for (const b of document.querySelectorAll('#sheetContent button')) b.disabled = true;
+  formMsg(mode === 'worktree' ? 'Creating the worktree. Project hooks can take a few minutes.' : 'Starting…', false);
+  try {
+    const r = await postJson('/api/todo-dispatch', body);
+    if (r.error) throw new Error(r.error);
+    const session = mode === 'worktree' ? await waitJob(r.job) : ts.session;
+    closeAllOverlays();
+    if (mode !== 'send') followSession(session);
+  } catch (e) {
+    renderTodoStart();
+    formMsg(e.message || 'Could not start it.', true);
+  }
+}
+
+// ============================================================================
+// Conversation info: spend, work in the tree, board column, notes.
+// ============================================================================
+let currentInfoTodos = [];
+let currentInfoDone = [];
+let showDoneTodos = false;
+let notesTimer = null;
+// The conversation the info sheet is about: the selected window, else the only one.
+function infoConv() {
+  const s = sessions.find(x => x.name === currentInfoSession);
+  const wins = (s && s.windows) || [];
+  const w = wins.find(w => w.pane_id === selectedWindow) || (wins.length === 1 ? wins[0] : null);
+  return (w && w.session_id) ? { s, w, id: w.session_id } : null;
+}
+function fmtTokens(n) {
+  if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + 'M';
+  if (n >= 1e3) return Math.round(n / 1e3) + 'k';
+  return String(n || 0);
+}
+function fmtUsd(v) { return '$' + (v >= 100 ? v.toFixed(0) : v.toFixed(2)); }
+function renderConvExtras() {
+  const c = infoConv();
+  if (!c) return '';
+  const card = boardById[c.id];
+  let h = '<div class="info-section"><div class="info-section-title">Spend</div><div id="infoSpend"><div class="stat-note">Loading…</div></div></div>';
+  h += '<div class="info-section"><div class="info-section-title">Work in the tree</div><div id="infoTree"><div class="stat-note">Loading…</div></div>';
+  if (card) {
+    const stage = { now: 'Now', waiting: 'Waiting', later: 'Later', done: 'Done' }[card.stage] || 'Now';
+    const since = card.stage_at ? ' · ' + relativeTime(card.stage_at) : '';
+    const note = card.stage_note ? ' · ' + esc(card.stage_note) : '';
+    h += `<div class="stat-row"><span class="m" style="font-weight:400;color:var(--on-surface-variant)">Board column</span><a class="link-btn" style="display:flex;align-items:center;text-decoration:none" href="/board">${stage}${since}${note}</a></div>`;
+  }
+  h += '</div>';
+  h += `<div class="info-section"><label class="info-section-title" for="infoNotes" style="display:block">Notes</label>
+    <textarea id="infoNotes" class="nc-input" rows="3" placeholder="Notes for this conversation" oninput="scheduleNotesSave()"></textarea>
+    <div class="nc-hint" id="infoNotesState"></div></div>`;
+  return h;
+}
+async function loadConvExtras() {
+  const c = infoConv();
+  if (!c) return;
+  const id = c.id;
+  fetch('/api/conv-notes?id=' + encodeURIComponent(id)).then(r => r.json()).then(r => {
+    const el = document.getElementById('infoNotes');
+    // Only fill an untouched box: a late answer must not replace what is being typed.
+    if (el && !el.dataset.dirty && infoConv() && infoConv().id === id) el.value = r.notes || '';
+  }).catch(() => {});
+  try {
+    const r = await (await fetch('/api/conv-stats?id=' + encodeURIComponent(id))).json();
+    if (!infoConv() || infoConv().id !== id) return;
+    renderSpend(r);
+    renderTree(r.worktree);
+  } catch (e) {
+    const el = document.getElementById('infoSpend');
+    if (el) el.innerHTML = '<div class="stat-note">Could not load.</div>';
+  }
+}
+function renderSpend(r) {
+  const el = document.getElementById('infoSpend');
+  if (!el) return;
+  if (r.error) { el.innerHTML = `<div class="stat-note">${esc(r.error)}</div>`; return; }
+  const t = r.totals || {};
+  let h = '<div class="stat-total">';
+  h += r.cost_usd != null ? `<b>${fmtUsd(r.cost_usd)}</b><span>this conversation</span>` : `<b>${fmtTokens(t.output)}</b><span>output tokens</span>`;
+  h += '</div>';
+  const rows = (models, costs, sub) => Object.keys(models || {}).map(m => {
+    const u = models[m];
+    const cost = costs && costs[m] != null ? fmtUsd(costs[m]) : '—';
+    return `<div class="stat-row"><span class="m">${sub ? '↳ ' : ''}${esc(m)}</span><span class="t">${fmtTokens(u.output)} out · ${fmtTokens(u.cache_read)} cache</span><span class="c">${cost}</span></div>`;
+  }).join('');
+  const usage = r.usage || {};
+  h += rows(usage.main, r.cost_main, false);
+  if (usage.sidechain && Object.keys(usage.sidechain).length) {
+    h += '<div class="stat-note" style="margin-top:6px">Subagents</div>' + rows(usage.sidechain, r.cost_sidechain, true);
+  }
+  if ((r.unpriced_models || []).length) {
+    h += `<div class="stat-note" style="margin-top:6px">No rate set for ${esc(r.unpriced_models.join(', '))}, so its cost is left out.</div>`;
+  }
+  el.innerHTML = h;
+}
+function renderTree(wt) {
+  const el = document.getElementById('infoTree');
+  if (!el) return;
+  if (!wt) { el.innerHTML = '<div class="stat-note">Not a git working tree.</div>'; return; }
+  let chips = `<span class="chip branch">${esc(wt.branch || 'detached')}</span>`;
+  if (wt.dirty) chips += `<span class="chip">${wt.dirty} changed</span>`;
+  if (wt.untracked) chips += `<span class="chip">${wt.untracked} untracked</span>`;
+  if (wt.ahead) chips += `<span class="chip">${wt.ahead} ahead</span>`;
+  if (wt.behind) chips += `<span class="chip">${wt.behind} behind</span>`;
+  if (wt.merged) chips += '<span class="chip">merged</span>';
+  el.innerHTML = `<div class="chips">${chips}</div>` + (wt.base ? `<div class="stat-note">Base ${esc(wt.base)}</div>` : '');
+}
+function scheduleNotesSave() {
+  const el = document.getElementById('infoNotes');
+  const c = infoConv();
+  if (!el || !c) return;
+  el.dataset.dirty = '1';
+  const id = c.id, state = document.getElementById('infoNotesState');
+  if (state) state.textContent = '';
+  clearTimeout(notesTimer);
+  notesTimer = setTimeout(async () => {
+    try {
+      const r = await postJson('/api/conv-notes', { id, notes: el.value });
+      if (state) state.textContent = r.error ? 'Not saved: ' + r.error : 'Saved';
+    } catch (e) { if (state) state.textContent = 'Not saved'; }
+  }, 700);
+}
+function renderDoneTodos() {
+  if (!currentInfoDone.length) return '';
+  let h = `<button class="fold-row" aria-expanded="${showDoneTodos}" onclick="showDoneTodos=!showDoneTodos;refreshTodoList()">
+    <span class="material-symbols-outlined">${showDoneTodos ? 'expand_more' : 'chevron_right'}</span>
+    <span class="fold-label">Done</span><span>${currentInfoDone.length}</span></button>`;
+  if (!showDoneTodos) return h;
+  // Newest first; the index sent is the server's own (position in the done list).
+  for (let i = currentInfoDone.length - 1; i >= 0; i--) {
+    h += `<div class="todo-item todo-done-item"><span class="todo-text">${esc(currentInfoDone[i])}</span>
+      <div class="todo-actions"><button class="todo-action-btn" aria-label="Reopen" onclick="todoAct('reopen', ${i})"><span class="material-symbols-outlined" style="font-size:18px">undo</span></button></div></div>`;
+  }
+  return h;
+}
+function refreshTodoList() {
+  const el = document.getElementById('infoTodoList');
+  if (el) el.innerHTML = renderTodoList(currentInfoTodos) + renderDoneTodos();
+}
+async function loadTodoLists() {
+  try {
+    const r = await (await fetch('/api/todos?session=' + encodeURIComponent(currentInfoSession))).json();
+    currentInfoTodos = r.todos || [];
+    currentInfoDone = r.done || [];
+    refreshTodoList();
+  } catch (e) { /* keep what session-info gave us */ }
+}
+async function todoAct(action, index, text) {
+  if (!currentInfoSession) return;
+  try {
+    const body = { session: currentInfoSession, action };
+    if (index != null) body.index = index;
+    if (text != null) body.text = text;
+    const r = await postJson('/api/todos', body);
+    if (r.ok) {
+      currentInfoTodos = r.todos || [];
+      currentInfoDone = r.done || [];
+      refreshTodoList();
       lastSessionsJson = '';
       fetchSessions();
     }
   } catch (e) { /* ignore */ }
 }
-
-async function todoDone(index) {
-  if (!currentInfoSession) return;
+async function closeConvWindow() {
+  const c = infoConv();
+  if (!c || !confirm('Close this window? The conversation stays on disk and can be resumed.')) return;
   try {
-    const res = await fetch('/api/todos', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session: currentInfoSession, action: 'done', index: index })
-    });
-    const result = await res.json();
-    if (result.ok) {
-      document.getElementById('infoTodoList').innerHTML = renderTodoList(result.todos);
-      lastSessionsJson = '';
-      fetchSessions();
-    }
+    const r = await postJson('/api/close-window', { id: c.id });
+    if (r.error) { alert('Close failed: ' + r.error); return; }
+    backToList();
+    lastSessionsJson = '';
+    fetchSessions();
   } catch (e) { /* ignore */ }
 }
-
-async function todoDelete(index) {
-  if (!currentInfoSession) return;
+async function forkConv() {
+  const c = infoConv();
+  if (!c) return;
   try {
-    const res = await fetch('/api/todos', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session: currentInfoSession, action: 'delete', index: index })
-    });
-    const result = await res.json();
-    if (result.ok) {
-      document.getElementById('infoTodoList').innerHTML = renderTodoList(result.todos);
-      lastSessionsJson = '';
-      fetchSessions();
-    }
+    const r = await postJson('/api/fork', { id: c.id });
+    if (r.error) { alert('Fork failed: ' + r.error); return; }
+    closeAllOverlays();
+    followSession(r.session);
   } catch (e) { /* ignore */ }
 }
 
@@ -3921,14 +4665,9 @@ document.getElementById('chatArea').addEventListener('scroll', () => {
   const chatArea = document.getElementById('chatArea');
   const atBottom = chatArea.scrollHeight - chatArea.scrollTop - chatArea.clientHeight < 40;
   const btn = document.getElementById('jumpBottom');
-  const bar = document.querySelector('.bottom-bar');
-  if (atBottom) {
-    btn.classList.add('hidden');
-    bar.classList.remove('collapsed');
-  } else {
-    btn.classList.remove('hidden');
-    bar.classList.add('collapsed');
-  }
+  // The input bar stays put. Hiding it while scrolled up resized the chat area, which
+  // changed whether we were "at the bottom", which showed it again — the view flapped.
+  btn.classList.toggle('hidden', atBottom);
 });
 
 // --- iOS keyboard viewport fix ---
@@ -3953,6 +4692,7 @@ window.addEventListener('resize', updateAppHeight);
 updateAppHeight();
 
 // Start polling
+fetchAux();
 fetchSessions();
 pollTimer = setInterval(fetchSessions, 1500);
 // Warm the resumable set once at startup so the Resume tab paints on first tap

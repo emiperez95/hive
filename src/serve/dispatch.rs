@@ -293,13 +293,18 @@ pub fn start_worktree_job(
             None,
             false,
             "worktree",
-            startup_runs_claude.then_some(prompt.as_str()),
+            (startup_runs_claude && !prompt.is_empty()).then_some(prompt.as_str()),
             false,
             false,
         )
         .and_then(|session| {
             if !startup_runs_claude {
-                crate::common::conversations::start_task_in_session(&session, &prompt)?;
+                // An empty prompt (a worktree made from the web's "new conversation")
+                // still gets its Claude window, just with nothing typed into it.
+                crate::common::conversations::start_in_session(
+                    &session,
+                    (!prompt.is_empty()).then_some(prompt.as_str()),
+                )?;
             }
             Ok(session)
         });

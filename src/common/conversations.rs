@@ -428,7 +428,45 @@ pub fn resolve_session_target(session: &str) -> Option<SessionTarget> {
 /// project / worktree registry. Does NOT switch — the TUI and the web each move a
 /// different client, so that's the caller's half.
 pub fn start_task_in_session(session: &str, prompt: &str) -> Result<String> {
-    let startup = format!("claude {}", crate::common::tmux::sh_quote(prompt));
+    start_in_session(session, Some(prompt))
+}
+
+/// Start a fresh conversation in a registered project (`branch` = `None`) or one of
+/// its worktrees, optionally with a first message. Returns the tmux session it runs
+/// in. Does NOT switch any client: the web calls this for a phone, which has none.
+///
+/// This is what the web's "+" must do. `/api/connect` only ever created a missing
+/// session with the project's startup command, so picking a project that was already
+/// running did nothing at all.
+pub fn start_conversation(
+    project: &str,
+    branch: Option<&str>,
+    prompt: Option<&str>,
+) -> Result<String> {
+    let projects = ProjectRegistry::load();
+    let config = projects
+        .projects
+        .get(project)
+        .ok_or_else(|| anyhow!("unknown project '{project}'"))?;
+    let session = match branch {
+        None => ProjectRegistry::session_name(project, config),
+        Some(b) => WorktreeState::load()
+            .get(project, b)
+            .ok_or_else(|| anyhow!("unknown worktree '{project}/{b}'"))?
+            .session_name
+            .clone(),
+    };
+    start_in_session(&session, prompt.filter(|p| !p.trim().is_empty()))?;
+    Ok(session)
+}
+
+/// The shared half of [`start_task_in_session`] and [`start_conversation`]: a new
+/// `claude` window (with `prompt` as its first message, when there is one).
+pub fn start_in_session(session: &str, prompt: Option<&str>) -> Result<String> {
+    let startup = match prompt {
+        Some(p) => format!("claude {}", crate::common::tmux::sh_quote(p)),
+        None => "claude".to_string(),
+    };
     let target = resolve_session_target(session);
     if let Some(t) = &target {
         activate_project(&t.project);

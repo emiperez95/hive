@@ -72,6 +72,32 @@ impl FocusSignal {
 /// The ambient payload (`/api/ambient`, `/api/ambient-wait`): where the attached
 /// client is, the mute flags, and the focus generation it reflects. `gen` lets the
 /// page drop a slow poll answer that a pushed one has already overtaken.
+/// A project's registered worktrees for `/api/projects`: branch, session, and whether
+/// that session is up.
+fn project_worktrees(
+    worktrees: &crate::common::worktree::WorktreeState,
+    key: &str,
+    existing: &[String],
+) -> Vec<serde_json::Value> {
+    let mut wts: Vec<(String, serde_json::Value)> = worktrees
+        .worktrees
+        .values()
+        .filter(|w| w.project_key == key)
+        .map(|w| {
+            (
+                w.branch.clone(),
+                serde_json::json!({
+                    "branch": w.branch,
+                    "session_name": w.session_name,
+                    "exists": existing.contains(&w.session_name),
+                }),
+            )
+        })
+        .collect();
+    wts.sort_by(|a, b| a.0.cmp(&b.0));
+    wts.into_iter().map(|(_, v)| v).collect()
+}
+
 fn ambient_json(gen: u64) -> String {
     let clients = crate::common::tmux::list_clients();
     let muted = crate::common::persistence::is_globally_muted();
@@ -933,6 +959,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             (Method::Get, "/api/projects") => {
                 let registry = ProjectRegistry::load();
                 let existing = get_current_tmux_session_names();
+                let worktrees = crate::common::worktree::WorktreeState::load();
                 let mut projects: Vec<serde_json::Value> = registry
                     .projects
                     .iter()
@@ -949,6 +976,8 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
                             "archived": config.archived,
                             // The env: sorts group by it before the project name.
                             "auth_profile": config.auth_profile.as_deref().unwrap_or(""),
+                            // Places a conversation can start in besides the checkout.
+                            "worktrees": project_worktrees(&worktrees, key, &existing),
                         })
                     })
                     .collect();
@@ -1176,6 +1205,81 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
                 let _ = request.respond(Response::from_string(json).with_header(header));
             }
 
+            // Start a conversation in a project, one of its worktrees, or a worktree
+            // created for it. Only registered keys are accepted, never a path: this is
+            // reachable from the LAN.
+            (Method::Post, "/api/new-conversation") => {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                let json = (|| -> Result<String, String> {
+                    let req: serde_json::Value =
+                        serde_json::from_str(&body).map_err(|_| "invalid request")?;
+                    let field = |k: &str| {
+                        req.get(k)
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    };
+                    let project = field("project").ok_or("missing project")?;
+                    let prompt = field("prompt");
+                    if let Some(branch) = field("new_branch") {
+                        if !ProjectRegistry::load().projects.contains_key(&project) {
+                            return Err(format!("unknown project '{project}'"));
+                        }
+                        if !crate::serve::dispatch::valid_branch(&branch) {
+                            return Err(format!("'{branch}' isn't a valid branch name"));
+                        }
+                        let id = crate::serve::dispatch::start_worktree_job(
+                            &jobs,
+                            project,
+                            branch,
+                            prompt.unwrap_or_default(),
+                        );
+                        return Ok(format!(r#"{{"ok":true,"job":{id}}}"#));
+                    }
+                    let session = crate::common::conversations::start_conversation(
+                        &project,
+                        field("branch").as_deref(),
+                        prompt.as_deref(),
+                    )
+                    .map_err(|e| format!("{e:#}"))?;
+                    Ok(serde_json::json!({ "ok": true, "session": session }).to_string())
+                })()
+                .unwrap_or_else(|e| serde_json::json!({ "error": e }).to_string());
+                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                let _ = request.respond(Response::from_string(json).with_header(header));
+            }
+
+            // Fork a live conversation into a new window beside it. The session is
+            // looked up server-side from the id, like `/api/close-window`.
+            (Method::Post, "/api/fork") => {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                let json = (|| -> Result<String, String> {
+                    let req: serde_json::Value =
+                        serde_json::from_str(&body).map_err(|_| "invalid request")?;
+                    let id = req.get("id").and_then(|v| v.as_str()).ok_or("missing id")?;
+                    let session = shared_conversations
+                        .lock()
+                        .ok()
+                        .and_then(|cs| {
+                            cs.iter()
+                                .find(|c| c.id == id && c.lifecycle == "live")
+                                .and_then(|c| c.placement.as_ref().map(|p| p.session_name.clone()))
+                        })
+                        .ok_or("not a live conversation")?;
+                    let src = crate::common::fork::ForkSource::locate(id)
+                        .map_err(|e| format!("{e:#}"))?;
+                    let dst = crate::common::fork::ForkTarget::beside(&src, session);
+                    let forked = crate::common::fork::fork(&src, &dst, None, false)
+                        .map_err(|e| format!("{e:#}"))?;
+                    Ok(serde_json::json!({ "ok": true, "session": forked.session }).to_string())
+                })()
+                .unwrap_or_else(|e| serde_json::json!({ "error": e }).to_string());
+                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                let _ = request.respond(Response::from_string(json).with_header(header));
+            }
+
             (Method::Post, "/api/connect") => {
                 let mut body = String::new();
                 let _ = request.as_reader().read_to_string(&mut body);
@@ -1358,10 +1462,14 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
                             crate::common::conversations::start_task_in_session(&session, &text)
                                 .map_err(|e| format!("{e:#}"))?;
                             // The new window is the session's current one, so a
-                            // session-level switch lands on it.
-                            let clients = crate::common::tmux::list_clients();
-                            if let Some(c) = crate::common::tmux::pick_client(&clients) {
-                                crate::common::tmux::switch_client_to(&c.tty, &session, None);
+                            // session-level switch lands on it. The phone passes
+                            // `switch: false`: it has no tmux client, and moving the
+                            // one on the desk from another room is a surprise.
+                            if req.get("switch").and_then(|v| v.as_bool()) != Some(false) {
+                                let clients = crate::common::tmux::list_clients();
+                                if let Some(c) = crate::common::tmux::pick_client(&clients) {
+                                    crate::common::tmux::switch_client_to(&c.tty, &session, None);
+                                }
                             }
                             Ok(r#"{"ok":true}"#.into())
                         }

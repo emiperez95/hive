@@ -1330,6 +1330,8 @@ into explicitly.
 | GET | `/api/todos?session=X` | Active + done todos for one session (`{todos, done}`) |
 | POST | `/api/todos` | Manage todos: `{"session": "...", "action": "add|done|delete|reopen", ...}` — `reopen` indexes the DONE list; replies with both lists |
 | POST | `/api/connect` | Create/attach session: `{"session_name": "..."}` |
+| POST | `/api/new-conversation` | Start a conversation: `{"project", "branch"?, "prompt"?}` opens a `claude` window in the project's (or that worktree's) session; `{"project", "new_branch", "prompt"?}` creates the worktree first and answers `{job}` for `/api/job`. Registered keys only, never a path |
+| POST | `/api/fork` | Fork a live conversation into a window beside it: `{"id"}` (session looked up server-side) |
 | POST | `/api/kill-session` | Kill tmux session (with frontend confirmation): `{"session": "..."}` |
 | GET | `/api/frozen` | List frozen Claude windows (key, session_name, window_label, note, relative) |
 | POST | `/api/freeze` | Freeze one window: `{"session","window_index","window_name","cwd","session_id","note"}` |
@@ -1356,6 +1358,33 @@ into explicitly.
 | GET | `/hls/{id}/*.m4s` | Proxy HLS fMP4 segments from TTS server |
 
 **Frontend features (web.html):**
+
+- **Conversation-first list, four tabs**: Attention (the server's tiers and `attention_rank`, pings,
+  time held in a state), Live (sessions, as before), Projects (project → worktree → conversation,
+  per-project mute, archived hidden unless they have conversations) and Resume. Skipped and Frozen
+  fold at the bottom. It reads the same endpoints as the terminal sidebar and ranks nothing itself.
+- **Two panes from 700px** (an iPad mini in either orientation): the list is a 320px column beside
+  the conversation; selecting another conversation REPLACES the history entry, so Back doesn't walk
+  through every one looked at.
+- **"+" starts a conversation** (`/api/new-conversation`): project → checkout, a worktree, or a new
+  worktree → optional first message. `/api/connect` only ever created a missing session with the
+  project's startup command, so on a running project the old picker did nothing.
+- **Start a todo** (▶): send to the conversation (refused while it blocks on a decision), a new
+  conversation, or a new worktree. The page passes `switch: false` to `/api/todo-dispatch`: a phone
+  has no tmux client, and moving the one on the desk is a surprise.
+- **Info sheet**: spend, git state, board column, notes, done todos (reopen), fork, close window.
+
+> **Gotcha: the history entry is the state.** Every entry is `list`, `detail` or
+> `overlay {base, open}` and `popstate` renders the one it lands on (`openOverlay` / `closeOverlay`).
+> The old handler guessed from which modal was open, but a modal closed by its own X hid itself
+> BEFORE calling `history.back()`, so the handler found nothing open and showed the list: closing
+> the info sheet threw you out of the conversation. New overlays go in `OVERLAY_IDS`.
+
+> **Gotcha: the input bar must not hide on scroll.** It did, which resized the chat, which changed
+> "at the bottom", which showed it again: the view flapped.
+
+> **Gotcha: `/api/todos` indices are 0-based.** The page sent `i + 1`, so done/delete hit the todo
+> below the one tapped.
 
 - Light theme based on Google Stitch designs (Inter font, Material Symbols icons, glass blur effects)
 - Session list: emoji in rounded squares, status labels (Idle=green, Busy=red), CPU/mem, todo count badges
