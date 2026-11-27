@@ -67,7 +67,11 @@ pub(crate) fn pack_conversation(
     } else {
         &c.note
     };
-    let plan = boxes::plan_pack(
+    let opts = PackOptions {
+        force,
+        with_ignored,
+    };
+    let mut plan = boxes::plan_pack(
         &PackSource {
             id: &id,
             cwd: &c.cwd,
@@ -75,11 +79,37 @@ pub(crate) fn pack_conversation(
             placement,
             pids: &c.pids,
         },
-        &PackOptions {
-            force,
-            with_ignored,
-        },
+        &opts,
     )?;
+    // The project's own checkout: its other conversations go with it (`plan_siblings`
+    // gates the running ones, before any window is stopped).
+    let others: Vec<&crate::common::registry::Conversation> = reg
+        .conversations
+        .values()
+        .filter(|o| {
+            o.parent.as_deref() == Some(plan.manifest.project_key.as_str())
+                && o.host.is_none()
+                && o.location.is_none()
+                && o.id.as_str() != id
+        })
+        .collect();
+    let candidates: Vec<PackSource> = others
+        .iter()
+        .map(|o| PackSource {
+            id: o.id.as_str(),
+            cwd: &o.cwd,
+            note: &o.note,
+            placement: o.placement.as_ref().map(|p| {
+                (
+                    p.session_name.as_str(),
+                    p.window_index.as_str(),
+                    p.window_name.as_str(),
+                )
+            }),
+            pids: &o.pids,
+        })
+        .collect();
+    boxes::plan_siblings(&mut plan, &candidates, &opts)?;
     if !plan.overridden.is_empty() {
         eprintln!("warning: packing anyway (--force); this will be lost:");
         for b in &plan.overridden {
@@ -89,22 +119,60 @@ pub(crate) fn pack_conversation(
 
     // Stop the process only once nothing can refuse the pack any more. The window's
     // files are then quiescent, which is what makes the snapshot consistent.
-    let frozen_window = if let Some(p) = &c.placement {
-        frozen::freeze_window(
+    //
+    // The project's other running conversations stop with it. Highest window index first:
+    // a window is killed by index, and with tmux's `renumber-windows` each kill shifts the
+    // ones above it down.
+    let riding: std::collections::HashSet<&str> = plan
+        .siblings
+        .iter()
+        .map(|s| s.sibling.id.as_str())
+        .collect();
+    let mut running: Vec<(&crate::common::registry::Conversation, &str)> = others
+        .iter()
+        .filter(|o| riding.contains(o.id.as_str()))
+        .map(|o| (*o, o.note.as_str()))
+        .chain(std::iter::once((c, note)))
+        .filter(|(o, _)| o.placement.is_some())
+        .collect();
+    let index_of = |o: &crate::common::registry::Conversation| {
+        o.placement
+            .as_ref()
+            .and_then(|p| p.window_index.parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    running.sort_by_key(|(o, _)| std::cmp::Reverse(index_of(o)));
+    let mut frozen_window = false;
+    for (o, why) in running {
+        let Some(p) = &o.placement else { continue };
+        let froze = frozen::freeze_window(
             &FreezeTarget {
                 session_name: p.session_name.clone(),
                 window_index: p.window_index.clone(),
                 window_name: p.window_name.clone(),
-                cwd: c.cwd.clone(),
-                claude_session_id: Some(id.clone()),
+                cwd: o.cwd.clone(),
+                claude_session_id: Some(o.id.as_str().to_string()),
                 host: None,
             },
-            note,
-        )?;
-        true
-    } else {
-        false
-    };
+            why,
+        );
+        if let Err(e) = froze {
+            let already = if frozen_window {
+                "\nother windows of the project were already frozen; thaw them from the 💤 bucket"
+            } else {
+                ""
+            };
+            bail!("{e:#}{already}");
+        }
+        frozen_window = true;
+    }
+    if !plan.siblings.is_empty() {
+        eprintln!(
+            "project '{}': {} other conversation(s) travel with it",
+            plan.manifest.project_key,
+            plan.siblings.len()
+        );
+    }
 
     // Say what the box is worth: complete by construction (it ran under `srt`), or only as
     // complete as what we could see.
@@ -127,7 +195,8 @@ pub(crate) fn pack_conversation(
     }
 
     match boxes::write_box(&plan) {
-        Ok(dir) => Ok((id, dir, plan.manifest)),
+        // Re-read: `write_box` settles what the box holds (the bundle, the siblings).
+        Ok(dir) => Ok((id, dir.clone(), boxes::read_manifest(&dir)?)),
         Err(e) if frozen_window => Err(anyhow!(
             "{e:#}\nthe window was frozen before the pack failed; thaw it from the 💤 bucket to resume"
         )),
@@ -303,6 +372,7 @@ fn ship(
     via_ssh: bool,
 ) -> Result<()> {
     let v = via(r, via_ssh);
+    register_project_on(r, &m.project_key);
     send_box(r, &v, id, dir)?;
     let out = remote_op(
         r,
@@ -330,14 +400,32 @@ fn ship(
     // none of it may leave this machine believing the conversation is still its own (it
     // would offer a local thaw of something now running elsewhere).
     ship_mark(id, Some(r.name.clone()), None)?;
-    // The project's own checkout went with it: the project lives there now.
+    // The project's own checkout went with it: the project lives there now, and so do
+    // its other conversations.
     if m.main_checkout {
         crate::common::projects::set_lives_on(&m.project_key, Some(&r.name))?;
     }
-    if remove_local {
+    for s in &m.siblings {
+        if let Err(e) = ship_mark(&s.id, Some(r.name.clone()), None) {
+            eprintln!("warning: could not record that {} moved: {e:#}", s.id);
+        }
+    }
+    // A project's own checkout is always set aside (its changes stashed, nothing
+    // discarded): left dirty it would refuse the project's own return. Not in the
+    // shared-filesystem rig, where that path is the other machine's checkout by now.
+    let shared = std::env::var_os("HIVE_BOX_SHARED_PATHS").is_some();
+    if remove_local || (m.main_checkout && !shared) {
         if let Err(e) = ship_mark(id, Some(r.name.clone()), Some(m)) {
             eprintln!("warning: this machine's working copy was kept: {e:#}");
         }
+    }
+    if !m.siblings.is_empty() {
+        println!(
+            "project '{}' now lives on {}: {} conversations",
+            m.project_key,
+            r.name,
+            m.siblings.len() + 1
+        );
     }
     if not_running {
         println!(
@@ -416,6 +504,9 @@ pub fn run_box_pull(
     // intact. The one exception is the shared-paths rig, where that copy occupies the very
     // path we restore onto and has to go first.
     let local = remote::local_name();
+    // A project's own checkout is always released (stashed) on the machine giving it up:
+    // see `ship`.
+    let remove_remote = remove_remote || m.main_checkout;
     let release_first = shared && remove_remote;
     if release_first {
         remote_op(
@@ -427,13 +518,18 @@ pub fn run_box_pull(
             Some(&local),
         )?;
     }
-    let (m, settings) = restore_box(&id, false, false).map_err(|e| {
+    // A box that came back over HTTP is as untrusted as one PUT to us.
+    let from_network = matches!(v, Via::Http(_));
+    let (m, settings) = restore_box(&id, false, false, from_network).map_err(|e| {
         anyhow!(
             "{e:#}\nthe conversation was not restored here; it is packed and frozen on {}",
             r.name
         )
     })?;
     boxes::set_location(&id, None)?;
+    for s in &m.siblings {
+        boxes::set_location(&s.id, None)?;
+    }
     if !release_first {
         if let Err(e) = remote_op(
             &r,
@@ -450,8 +546,17 @@ pub fn run_box_pull(
             );
         }
     }
-    println!("{id} is back on this machine");
+    if m.siblings.is_empty() {
+        println!("{id} is back on this machine");
+    } else {
+        println!(
+            "project '{}' is back on this machine: {} conversations",
+            m.project_key,
+            m.siblings.len() + 1
+        );
+    }
     thaw_box(&m, settings);
+    thaw_siblings(&m);
     Ok(())
 }
 
@@ -471,6 +576,10 @@ pub fn run_box_mark(id: &str, location: Option<&str>, remove_worktree: bool) -> 
     // start work in it, the same as the machine that runs `push` records for itself.
     if m.main_checkout {
         crate::common::projects::set_lives_on(&m.project_key, location)?;
+    }
+    // …and so did the project's other conversations.
+    for s in &m.siblings {
+        ship_mark(&s.id, location.map(String::from), None)?;
     }
     Ok(())
 }
@@ -505,19 +614,28 @@ fn ship_mark(id: &str, location: Option<String>, remove: Option<&boxes::Manifest
 }
 
 pub fn run_box_unpack(target: &str, thaw: bool, force: bool, sandbox: bool) -> Result<()> {
-    unpack_box(target, thaw, force, sandbox).map(|_| ())
+    unpack_box(target, thaw, force, sandbox, false).map(|_| ())
 }
 
 /// [`run_box_unpack`], returning why the conversation is not running when it was restored
 /// but would not start — for a caller that has to pass that on (the HTTP endpoint).
+///
+/// `from_network`: the request arrived over HTTP rather than from the CLI (see
+/// `UnpackOptions::from_network`).
 pub(crate) fn unpack_box(
     target: &str,
     thaw: bool,
     force: bool,
     sandbox: bool,
+    from_network: bool,
 ) -> Result<Option<String>> {
-    let (m, settings) = restore_box(target, force, sandbox)?;
-    Ok(if thaw { thaw_box(&m, settings) } else { None })
+    let (m, settings) = restore_box(target, force, sandbox, from_network)?;
+    if !thaw {
+        return Ok(None);
+    }
+    let warning = thaw_box(&m, settings);
+    thaw_siblings(&m);
+    Ok(warning)
 }
 
 /// Restore a box's files onto this machine without starting anything. Returns its manifest
@@ -526,6 +644,7 @@ fn restore_box(
     target: &str,
     force: bool,
     sandbox: bool,
+    from_network: bool,
 ) -> Result<(boxes::Manifest, Option<String>)> {
     let dir = resolve_box(target)?;
     let m = boxes::read_manifest(&dir)?;
@@ -535,8 +654,21 @@ fn restore_box(
         // Before anything is restored: a missing `srt` should cost nothing.
         crate::common::sandbox::require_srt()?;
     }
-    let id = boxes::unpack(&dir, &UnpackOptions { force })?;
+    let id = boxes::unpack(
+        &dir,
+        &UnpackOptions {
+            force,
+            from_network,
+        },
+    )?;
     println!("unpacked {} onto {}", id, m.root);
+    if !m.siblings.is_empty() {
+        println!(
+            "restored {} other conversation(s) of project '{}'",
+            m.siblings.len(),
+            m.project_key
+        );
+    }
     // Its own checkout just landed here, so here is where the project lives.
     if m.main_checkout {
         crate::common::projects::set_lives_on(&m.project_key, None)?;
@@ -597,6 +729,41 @@ fn thaw_box(m: &boxes::Manifest, settings: Option<String>) -> Option<String> {
     }
 }
 
+/// Resume the project's other conversations that were running when it was packed. Each one
+/// arrived with a frozen entry (`boxes::restore_siblings`), so one that will not start
+/// stays in the 💤 bucket; that is reported as a note, never as the move having failed.
+fn thaw_siblings(m: &boxes::Manifest) {
+    for s in m.siblings.iter().filter(|s| s.resume) {
+        let short = &s.id[..s.id.len().min(8)];
+        match frozen::thaw_window(&s.id) {
+            Ok(session) => println!("resumed {short} in session '{session}'"),
+            Err(e) => {
+                println!("note: {short} is restored but was not resumed ({e:#}); it is frozen")
+            }
+        }
+    }
+}
+
+/// Make sure the remote knows the project a box belongs to: an unpack refuses a project
+/// that is not registered there. Sent over ssh (`hive project import -`, which keeps a
+/// project the remote already has) — never through the box, because a registration names
+/// the directory a box may be written into, and the box API takes requests from the LAN.
+/// Best effort: without ssh the unpack itself says what is missing.
+fn register_project_on(r: &crate::common::config::RemoteConfig, key: &str) {
+    let sent = crate::cli::project::export_toml(Some(key))
+        .and_then(|toml| remote::remote_hive_run_stdin(r, &["project", "import", "-"], &toml));
+    match sent {
+        Ok(out) if out.contains("imported 1 ") => {
+            println!("registered project '{key}' on {}", r.name)
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!(
+            "note: could not check that project '{key}' is registered on {} ({e:#})",
+            r.name
+        ),
+    }
+}
+
 pub fn run_box_list() -> Result<()> {
     let all = boxes::list_boxes();
     if all.is_empty() {
@@ -610,13 +777,18 @@ pub fn run_box_list() -> Result<()> {
             .and_then(|o| o.location.as_deref())
             .map(|l| format!("  → {l}"))
             .unwrap_or_default();
+        let others = match m.siblings.len() {
+            0 => String::new(),
+            n => format!("  +{n} conversations"),
+        };
         println!(
-            "{}  {}  {}  packed {} on {}{}",
+            "{}  {}  {}  packed {} on {}{}{}",
             &m.id[..m.id.len().min(8)],
             m.worktree_key.as_deref().unwrap_or(&m.project_key),
             m.branch,
             m.packed_at,
             m.packed_on,
+            others,
             at
         );
     }

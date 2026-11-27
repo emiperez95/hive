@@ -63,6 +63,44 @@ pub fn remote_hive_run(r: &RemoteConfig, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// [`remote_hive_run`] with `input` on the remote command's stdin.
+pub fn remote_hive_run_stdin(r: &RemoteConfig, args: &[&str], input: &str) -> Result<String> {
+    use std::io::Write;
+    let cmd = std::iter::once(REMOTE_PATH.to_string())
+        .chain(std::iter::once(sh_quote(&remote_hive(r))))
+        .chain(args.iter().map(|a| sh_quote(a)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut child = Command::new(ssh_program())
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            &r.ssh,
+            &cmd,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| anyhow!("failed to run ssh: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A remote that exits early closes the pipe; its status is what gets reported.
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!(
+            "`hive {}` failed on {}: {}",
+            args.join(" "),
+            r.name,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 fn rsync_rsh() -> String {
     format!("{} -o BatchMode=yes", ssh_program())
 }
@@ -147,11 +185,49 @@ pub fn attach_windows() -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// The tmux default for `set-clipboard`: tmux sets the terminal's clipboard for its own
+/// copies but drops a clipboard escape written by a program inside a pane.
+const CLIPBOARD_DEFAULT: &str = "external";
+
+/// Whether hive should switch `set-clipboard` to `on`. Only from the default: an explicit
+/// `off` is someone's decision and stays.
+fn should_allow_clipboard(current: &str) -> bool {
+    current.trim() == CLIPBOARD_DEFAULT
+}
+
+/// Let text copied in a remote conversation reach this machine's clipboard.
+///
+/// The copy runs on the remote: Claude there writes its own tmux's buffer, that tmux sends
+/// the terminal clipboard escape (OSC 52) to its client, and its client is the ssh pane in
+/// THIS tmux. With the default `external` this tmux drops it, and the text stays on the
+/// other machine's clipboard. Measured with two private servers: the copy arrives with `on`
+/// and not without. `get-clipboard off` (tmux ≥ 3.6, ignored where unknown) keeps it one
+/// way: a program in a pane may set the clipboard, never read it.
+fn allow_remote_clipboard() {
+    let tmux = |args: &[&str]| Command::new("tmux").args(args).output();
+    let current = tmux(&["show", "-sv", "set-clipboard"])
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    if should_allow_clipboard(&current) {
+        let _ = tmux(&["set", "-s", "get-clipboard", "off"]);
+        let _ = tmux(&["set", "-s", "set-clipboard", "on"]);
+    }
+}
+
 /// What the REMOTE shell runs to attach: tmux, found via [`REMOTE_PATH`], on the exact window
-/// (`=` so a longer session name can't be prefix-matched).
+/// (`=` so a longer session name can't be prefix-matched). First it makes the same
+/// `set-clipboard` change there as [`allow_remote_clipboard`] makes here — the copy has to
+/// cross both servers, and a reboot of the remote resets its half.
 fn attach_shell(session: &str, window_index: &str) -> String {
+    format!("{REMOTE_PATH}; {}", attach_script(session, window_index))
+}
+
+/// [`attach_shell`] without the PATH prefix (apart so a test can run it against a fake
+/// `tmux`: the prefix puts Homebrew's first).
+fn attach_script(session: &str, window_index: &str) -> String {
     format!(
-        "{REMOTE_PATH} tmux attach-session -t {}",
+        "[ \"$(tmux show -sv set-clipboard 2>/dev/null)\" = {CLIPBOARD_DEFAULT} ] \
+         && tmux set -s set-clipboard on; exec tmux attach-session -t {}",
         sh_quote(&format!("={session}:{window_index}"))
     )
 }
@@ -236,6 +312,8 @@ pub fn attach_window(
     let local_session = crate::common::config::REMOTE_SESSION.to_string();
     let name = attach_window_name(host, remote_session, window_index);
     let cmd = attach_command(&r, remote_session, window_index, ports);
+    // Every time: either tmux server may have restarted since the last click.
+    allow_remote_clipboard();
 
     let tmux = |args: &[&str]| Command::new("tmux").args(args).output();
     let session_alive = tmux(&["has-session", "-t", &exact(&local_session)])
@@ -467,5 +545,53 @@ mod tests {
         let c = attach_shell("🛰 Argus", "2");
         assert!(c.starts_with("PATH="), "{c}");
         assert!(c.ends_with("tmux attach-session -t '=🛰 Argus:2'"), "{c}");
+    }
+
+    #[test]
+    fn clipboard_is_opened_only_from_the_tmux_default() {
+        assert!(should_allow_clipboard("external\n"));
+        assert!(!should_allow_clipboard("on"));
+        // An explicit `off` is a decision; an unreadable value is not a reason to write.
+        assert!(!should_allow_clipboard("off"));
+        assert!(!should_allow_clipboard(""));
+    }
+
+    /// The remote half runs through a real shell with a fake `tmux` on PATH: the option is
+    /// switched only from the default, and the attach still runs either way.
+    #[test]
+    fn the_remote_attach_sets_the_clipboard_option_only_from_the_default() {
+        let dir = std::env::temp_dir().join(format!("hive-attach-clip-{}", std::process::id()));
+        let bin = dir.join(".local").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("tmux");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nif [ \"$1\" = show ]; then echo \"$CLIP\"; else echo \"$*\" >> \"$HOME/calls\"; fi\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = |clip: &str| {
+            let _ = std::fs::remove_file(dir.join("calls"));
+            let ok = Command::new("sh")
+                .arg("-c")
+                .arg(attach_script("🛰 Argus", "2"))
+                .env("HOME", &dir)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env_remove("TMUX")
+                .env("CLIP", clip)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            std::fs::read_to_string(dir.join("calls")).unwrap_or_default()
+        };
+        assert_eq!(
+            run("external"),
+            "set -s set-clipboard on\nattach-session -t =🛰 Argus:2\n"
+        );
+        assert_eq!(run("off"), "attach-session -t =🛰 Argus:2\n");
+        assert_eq!(run("on"), "attach-session -t =🛰 Argus:2\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

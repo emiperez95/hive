@@ -99,8 +99,13 @@ pub fn handle(mut request: Request) {
                 "unpack" => {
                     // No `force` from another machine: it is what lets an unpack replace a
                     // transcript longer than the box's, i.e. turns that exist only here.
-                    let warning =
-                        crate::cli::boxes::unpack_box(&id, flag("thaw"), false, flag("sandbox"))?;
+                    let warning = crate::cli::boxes::unpack_box(
+                        &id,
+                        flag("thaw"),
+                        false,
+                        flag("sandbox"),
+                        true,
+                    )?;
                     Ok(match warning {
                         Some(w) => {
                             serde_json::json!({ "ok": true, "resumed": false, "warning": w })

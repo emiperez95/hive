@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 650 tests (610 unit + 40 CLI smoke)
+cargo test                # 657 tests (616 unit + 41 CLI smoke)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1089 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 610 unit + 40 smoke.
+> `cargo test` prints 1102 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 616 unit + 41 smoke.
 
 ## The TUI (conversation-first)
 
@@ -94,7 +94,7 @@ hive task list|show|add|move|set|done|link [-p <project>]  # the project's task 
 hive task set <id> --append '…'|-           # add to a task's body (`-` = stdin); --body rewrites it, '' clears
 hive task schema|lint [-p <project>]        # the board's header rules / tasks that break them (read-only)
 hive task boards                            # which projects have a board
-hive box pack <conv> [--force] [--without-ignored]  # pack a conversation + its tree into ~/.hive/boxes/<id>
+hive box pack <conv> [--force] [--without-ignored]  # pack a conversation + its tree into ~/.hive/boxes/<id> (a project's own checkout: the whole project)
 hive box unpack <id|path> [--thaw] [--sandbox]      # restore a box here (runs project hooks, optionally resumes)
 hive box push <conv> <remote> / pull <conv>         # move it to / back from another machine (HTTP if the remote has an api, else ssh)
 hive box send <id> <remote>                         # transfer an already-packed box (push minus the pack)
@@ -493,7 +493,7 @@ src/
 │   ├── web.html            embedded mobile-first SPA (HTML/CSS/JS)
 │   └── web_types.rs        SessionView, ProcessView, ConversationMessage, ToolSummary (web JSON)
 └── tests/
-    └── cli_smoke.rs        40 integration tests: CLI arg parsing, read-only commands, todo roundtrip, box/federation round trips
+    └── cli_smoke.rs        41 integration tests: CLI arg parsing, read-only commands, todo roundtrip, box/federation round trips
 ```
 
 (The classic session-first TUI lived in `src/tui/` — removed in the cutover; see git history
@@ -569,7 +569,7 @@ All hive data lives under `~/.hive/`. The janus-wt-portal agent is installed to 
 │   ├── sidebar-trace.log      # every sidebar click and switch (always on, 256KB cap)
 │   └── debug.log              # debug log (--debug)
 ├── boxes/                     # packed conversations, one dir per conversation id (see Remote boxes)
-│   └── <uuid>/                #   manifest.json, commits.bundle, staged.patch, tree/, transcript.jsonl, memory/, …
+│   └── <uuid>/                #   manifest.json, commits.bundle, staged.patch, tree/, transcript.jsonl, side/, memory/, siblings/, …
 │                              #   (`<uuid>.tmp-*` / `.incoming-*` / `.outgoing-*` are in-flight scratch)
 └── projects/                  # per-project config
     └── {project_key}/
@@ -1975,6 +1975,9 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 Full design, evidence and **as-built deviations / unverified parts** are in
 `docs/remote-boxes.md`; read its *As built* section before changing anything here. The shape:
 
+(`docs/what-a-move-carries.md` is the plain inventory: what travels, what does not, what differs
+on arrival. Keep it in step with `boxes.rs` when the box format changes.)
+
 - A conversation is files, the process is disposable. `hive box pack` writes
   `~/.hive/boxes/<uuid>/` (bundle of commits on no remote, `git diff --cached --binary`, an rsync
   of the tree incl. ignored files, transcript + memory, overlay, todos); `unpack` is the inverse
@@ -2009,6 +2012,28 @@ Full design, evidence and **as-built deviations / unverified parts** are in
   `remote_post`); `Enter` opens an `@host:<window>` ssh window (`remote::attach_remote`).
 - `[sandbox]` / `--sandbox` run the conversation under `srt` with a write set derived from the box; `deny_read` adds paths it must not even read (kernel-enforced).
 - **A remote conversation has ONE row here, `"<session> @<host>"`.** The ssh window attached to it lives in the hidden `__hive_remote` session (`config::REMOTE_SESSION`, filtered like `__hive_web`), named `"<session> @<host>:<index>"`. The sidebar click, the list's `Enter` and `Ctrl+g` all go through `remote::attach_window`, so they share that window; `/api/ambient` maps a client sitting in it back to the remote row (the sidebar's "you are here"), and `Ctrl+n/p` stop on every remote session the sidebar lists, opening its attach window on first visit: the stops come from this machine's own `/api/active` (`session::listed_remote_sessions` — the sidebar's source, one localhost request, no other machine contacted on a keypress), falling back to the attach windows already open when the dashboard is down.
+- **A box of a project's own checkout is the whole project.** Every conversation parented to
+  the project itself travels in `siblings/<id>/` (transcript, overlay, frozen entry, memory of
+  another transcript dir), and each conversation's `<uuid>/` directory beside its transcript
+  (subagent and workflow transcripts, saved tool results, custom title) goes as `side/`.
+  `boxes::plan_siblings` gates every RUNNING one before any window is stopped; they are frozen
+  highest window index first (a kill is by index and `renumber-windows` shifts the rest), arrive
+  with a frozen entry and are resumed there (`Sibling.resume`); frozen ones arrive frozen. Both
+  machines record the siblings' `location` like the box's own conversation, so they become
+  `@host` rows here and `reopen_conversation` refuses them. Pulling ANY conversation of the
+  project brings all of it back. Linked worktrees still move one conversation at a time, and a
+  conversation with no cwd (so no parent) is not found and stays.
+- **A machine with no checkout fetches the history from the project's remote.** The manifest
+  carries `origin_url`; `start_checkout_from_origin` does init + `remote add` + fetch (240s cap,
+  undone on failure) and the box restores onto it. Before, a pushed project with dirty files
+  could not land anywhere new: the box holds only commits on no remote. Over HTTP the URL must
+  name another host (`is_network_url`, plus git's own `GIT_ALLOW_PROTOCOL=https:ssh:git`) — a
+  local path would let another machine copy any repository here into a project and ask for it
+  back. The CLI (a person, or an ssh session) may use any URL.
+- **`push` registers the project on the remote over ssh** (`hive project import -`, which keeps
+  an existing one), never through the box: a registration names where a box may be written, and
+  the box API is open to the LAN. A released main checkout is now always stashed (`ship`, and
+  the remote's `mark` on `pull`), or its own project could not come back onto it.
 - **A project lives on one machine.** Shipping a project's own checkout records the host in `cache/project-hosts.json` (`projects::set_lives_on`); `connect`, new conversation, `wt new` and todo dispatch call `projects::require_local` and refuse until the box is unpacked back here. A bare `claude` started by hand is not stopped. Linked worktrees can still ship on their own.
 - A main-checkout box unpacks onto a machine with no repo (it is `git init`-ed: no remote to clone), and a released main checkout is stashed, not left dirty. `box pull` runs `boxes::check_target` before the remote packs and before it releases its copy.
 - On macOS the remote's `hive web` must run in the desktop session (a LaunchAgent), or Claude there cannot read its login from the keychain; under `srt` the keychain also needs `<user cache dir>/mds` writable. A Claude under `srt` in tmux does not accept typed input yet — see `docs/remote-boxes.md`.
@@ -2040,6 +2065,13 @@ Full design, evidence and **as-built deviations / unverified parts** are in
   (`confirmed_status`, the `index_confirmed` rule), and a running window with no readable status
   blocks the pack. The gather therefore sets `Conversation.pids` on every run, not only when
   sampling resources.
+- **Copying text out of a remote conversation needs `set-clipboard on` in BOTH tmux servers.** The
+  copy runs on the remote (Claude there fills its own tmux's buffer), that tmux sends OSC 52 to
+  its client, and its client is the ssh pane in the local tmux — which drops it under the default
+  `external`, leaving the text on the other machine's clipboard. `remote::attach_window` switches
+  the local server (`allow_remote_clipboard`, with `get-clipboard off` so a pane can set the
+  clipboard but not read it) and the attach command switches the remote one, on every attach
+  (either server may have restarted). Only from the default: an explicit `off` stays.
 - Commands run over ssh get `remote::REMOTE_PATH` prefixed: a non-interactive macOS shell has no Homebrew or `~/.local/bin` on PATH.
 
 ## Tmux Integration
@@ -2055,13 +2087,13 @@ Full design, evidence and **as-built deviations / unverified parts** are in
 
 ## Testing
 
-650 distinct tests. Run with `cargo test`.
+657 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1089 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 439 · bin 610 (the superset — adds cli/daemon/serve)
-> · smoke 40.
+> `cargo test` prints 1102 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 445 · bin 616 (the superset — adds cli/daemon/serve)
+> · smoke 41.
 
-**Unit tests (610)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (616)** — in-module `#[cfg(test)]` blocks:
 - `cli/sidebar/`: `model` (attention follows the server rank across sessions, Live groups by
   session in server order, Skipped/Frozen fold and nest project → worktree, Projects view puts
   busy projects first and never hides an archived one with conversations, held-for vs
@@ -2098,7 +2130,9 @@ Full design, evidence and **as-built deviations / unverified parts** are in
   ignored, gc drops ended conversations), and `annotate_attention` — including
   **the probe-call-count contract** (idle windows only, skipped sessions never,
   no shelling out on an empty cwd)
-- `common/boxes.rs`: the gate; bundle of unpushed commits under the BRANCH ref (not `HEAD`);
+- `common/boxes.rs`: a checkout started from the project's remote (and refused / cleaned up for a
+  local path from the network or an unreachable one), `is_network_url`, side-directory copies
+  that skip links, manifest versions; the gate; bundle of unpushed commits under the BRANCH ref (not `HEAD`);
   staged patch holds only the index; `--without-ignored`; worktree round trip identical incl. a
   deleted tracked file; unpack refuses a dirty main checkout / non-empty worktree path
 - `common/federation.rs`, `remote.rs`, `registry.rs`: merge rules (host tag, local live wins,
@@ -2182,7 +2216,7 @@ Full design, evidence and **as-built deviations / unverified parts** are in
   blocked-vs-working split, closed convs contributing no status/resources, auth-profile
   defaulting, payload-free status labels)
 
-**Integration tests (40)** — `tests/cli_smoke.rs`, run the actual binary:
+**Integration tests (41)** — `tests/cli_smoke.rs`, run the actual binary:
 - `--version`, `--help`, all subcommand help pages
 - Read-only commands exit 0 (project list, wt list, todo list, conversations)
 - Invalid args exit non-zero
@@ -2197,7 +2231,8 @@ Full design, evidence and **as-built deviations / unverified parts** are in
 - Boxes and federation, each in isolated `$HOME`s with a private tmux server and a fake `claude`
   (which writes its own `sessions/<pid>.json`, as the pack gate requires of a running window):
   pack → unpack → thaw round trip, incl. the refusal to overwrite a longer local transcript and
-  `--force`; push/pull between two homes over a fake ssh; the same over HTTP (opt-in, path-checked);
+  `--force`; push/pull between two homes over a fake ssh; a whole project moved to a machine that
+  has neither the project nor a checkout (closed, frozen and two running conversations) and back; the same over HTTP (opt-in, path-checked);
   a project that lives elsewhere refuses local work; project export/import; a remote's parked
   conversation listed and thawed there; a sandboxed thaw confined to the box's path set;
   `web --bind` loopback

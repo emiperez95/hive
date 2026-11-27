@@ -229,6 +229,12 @@ pub fn run_project_list(all: bool) -> Result<()> {
 /// machine. Paths are written as registered: the other machine must have them at the same
 /// absolute location, which is what a box needs anyway.
 pub fn run_project_export(key: Option<&str>) -> Result<()> {
+    print!("{}", export_toml(key)?);
+    Ok(())
+}
+
+/// The registry (or one project of it) as the TOML `project import` reads.
+pub fn export_toml(key: Option<&str>) -> Result<String> {
     let mut reg = ProjectRegistry::load();
     if let Some(k) = key {
         reg.projects.retain(|name, _| name == k);
@@ -237,8 +243,7 @@ pub fn run_project_export(key: Option<&str>) -> Result<()> {
         }
     }
     reg.worktrees_root = None;
-    print!("{}", toml::to_string_pretty(&reg)?);
-    Ok(())
+    Ok(toml::to_string_pretty(&reg)?)
 }
 
 /// Merge projects from a TOML file (`-` for stdin). Existing keys are kept unless `force`:

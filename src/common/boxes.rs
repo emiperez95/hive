@@ -10,9 +10,17 @@
 //!   staged.patch       `git diff --cached --binary`
 //!   tree/              rsync of the working tree, minus `.git`
 //!   transcript.jsonl   + memory/ of the transcript's slug
+//!   side/              what Claude keeps beside the transcript in `<uuid>/`: subagent and
+//!                      workflow transcripts, saved tool results, a custom title
 //!   overlay.json       the conversation's sidecar entry
 //!   todos.json         the session's active + done todos
+//!   siblings/<uuid>/   the project's OTHER conversations, when the box is the project's own
+//!                      checkout: transcript.jsonl, side/, overlay.json, frozen.json, memory/
 //! ```
+//!
+//! A project lives on one machine, so a box of its own checkout is the whole project: every
+//! conversation parented to it travels, running ones are stopped and resumed on the other
+//! side, frozen ones arrive frozen. Linked worktrees still move one conversation at a time.
 //!
 //! `unpack` is the inverse and is deliberately conservative: nothing that exists only on
 //! the target is overwritten (a dirty main checkout, a non-empty worktree path, a longer
@@ -43,7 +51,9 @@ use crate::common::projects::{expand_tilde, ProjectRegistry};
 use crate::common::registry::{resolve_parent, ConversationSidecar};
 use crate::common::worktree::{WorktreeEntry, WorktreeState};
 
-pub const MANIFEST_VERSION: u32 = 1;
+/// 2 added `origin_url`, `siblings` and `side/`. A version-1 box (no siblings) still reads;
+/// an older hive refuses a version-2 box rather than dropping the siblings silently.
+pub const MANIFEST_VERSION: u32 = 2;
 
 /// `manifest.json` — identity of the conversation and where it lived.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,6 +95,26 @@ pub struct Manifest {
     /// and the box carries the ones that hold conversation state. Absent ⇒ best effort.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<Vec<String>>,
+    /// `origin`'s URL, when the checkout has one. A machine with no checkout of the project
+    /// fetches the history from there: the box carries only commits that are on no remote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_url: Option<String>,
+    /// The project's other conversations (see the module doc). Only on a main-checkout box.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<Sibling>,
+}
+
+/// One of the project's other conversations, carried in `siblings/<id>/`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sibling {
+    pub id: String,
+    pub profile: String,
+    pub slug: String,
+    /// Its launch dir — inside the box's `root`.
+    pub cwd: String,
+    /// It was running when the project was packed, so it is resumed where the box lands.
+    #[serde(default)]
+    pub resume: bool,
 }
 
 // ─── The gate ────────────────────────────────────────────────────────────────
@@ -606,14 +636,17 @@ pub struct PackPlan {
     pub transcript: PathBuf,
     /// Reasons the gate refused (only non-empty when `--force` overrode it).
     pub overridden: Vec<String>,
+    /// The project's other conversations to carry (see [`plan_siblings`]).
+    pub siblings: Vec<SiblingSource>,
 }
 
-/// Resolve identity and run the gate, without side effects.
-pub fn plan_pack(src: &PackSource, opts: &PackOptions) -> Result<PackPlan> {
-    let transcript = crate::common::jsonl::resolve_jsonl_path(src.cwd, Some(src.id))
-        .ok_or_else(|| anyhow!("no transcript on disk for {}", src.id))?;
-    let (profile, slug) = profile_and_slug(&transcript)?;
+pub struct SiblingSource {
+    pub sibling: Sibling,
+    pub transcript: PathBuf,
+}
 
+/// The gate for one conversation as the registry sees it. Empty ⇒ safe to stop.
+fn blockers_for(src: &PackSource) -> Vec<String> {
     let live = src.placement.is_some();
     let status = if live {
         live_status(src.id, src.pids)
@@ -627,6 +660,73 @@ pub fn plan_pack(src: &PackSource, opts: &PackOptions) -> Result<PackPlan> {
     if live && status.is_none() {
         blockers.push("it is running and Claude's status for it could not be read".to_string());
     }
+    blockers
+}
+
+/// Add the project's other conversations to a main-checkout plan. `candidates` are the
+/// conversations parented to the project itself (the caller reads them off the registry);
+/// the box's own conversation and anything without a transcript are skipped.
+///
+/// Every running one goes through the same gate as the box's own conversation, and all of
+/// them are checked before the caller stops any window: moving a project must not cut one
+/// conversation's turn because another was idle.
+pub fn plan_siblings(
+    plan: &mut PackPlan,
+    candidates: &[PackSource],
+    opts: &PackOptions,
+) -> Result<()> {
+    if !plan.manifest.main_checkout {
+        return Ok(());
+    }
+    let root = Path::new(&plan.manifest.root);
+    let mut refused = Vec::new();
+    for src in candidates {
+        if src.id == plan.manifest.id || !valid_id(src.id) || !Path::new(src.cwd).starts_with(root)
+        {
+            continue;
+        }
+        let Some(transcript) = crate::common::jsonl::resolve_jsonl_path(src.cwd, Some(src.id))
+        else {
+            continue;
+        };
+        let Ok((profile, slug)) = profile_and_slug(&transcript) else {
+            continue;
+        };
+        let short = &src.id[..src.id.len().min(8)];
+        refused.extend(
+            blockers_for(src)
+                .into_iter()
+                .map(|b| format!("{short}: {b}")),
+        );
+        plan.siblings.push(SiblingSource {
+            sibling: Sibling {
+                id: src.id.to_string(),
+                profile,
+                slug,
+                cwd: src.cwd.to_string(),
+                resume: src.placement.is_some(),
+            },
+            transcript,
+        });
+    }
+    if !refused.is_empty() && !opts.force {
+        bail!(
+            "not safe to pack the project: other conversations in it are not idle\n  - {}\n\
+             wait for them, or pass --force to pack anyway (these are lost on unpack)",
+            refused.join("\n  - ")
+        );
+    }
+    plan.overridden.extend(refused);
+    Ok(())
+}
+
+/// Resolve identity and run the gate, without side effects.
+pub fn plan_pack(src: &PackSource, opts: &PackOptions) -> Result<PackPlan> {
+    let transcript = crate::common::jsonl::resolve_jsonl_path(src.cwd, Some(src.id))
+        .ok_or_else(|| anyhow!("no transcript on disk for {}", src.id))?;
+    let (profile, slug) = profile_and_slug(&transcript)?;
+
+    let blockers = blockers_for(src);
     if !blockers.is_empty() && !opts.force {
         bail!(
             "not safe to pack {}:\n  - {}\nwait for it to go idle, or pass --force to pack anyway \
@@ -683,6 +783,9 @@ pub fn plan_pack(src: &PackSource, opts: &PackOptions) -> Result<PackPlan> {
         .map(|(s, i, n)| (s.to_string(), i.to_string(), n.to_string()))
         .unwrap_or_default();
 
+    let origin_url = git(root_path, &["remote", "get-url", "origin"])
+        .ok()
+        .filter(|u| !u.is_empty());
     let manifest = Manifest {
         version: MANIFEST_VERSION,
         id: src.id.to_string(),
@@ -706,11 +809,14 @@ pub fn plan_pack(src: &PackSource, opts: &PackOptions) -> Result<PackPlan> {
         with_ignored: opts.with_ignored,
         has_bundle: false, // settled by pack_worktree
         sandbox: crate::common::sandbox::recorded_write_set(src.id),
+        origin_url,
+        siblings: Vec::new(), // settled by write_box, from the plan
     };
     Ok(PackPlan {
         manifest,
         transcript,
         overridden: blockers,
+        siblings: Vec::new(),
     })
 }
 
@@ -730,8 +836,10 @@ pub fn write_box(plan: &PackPlan) -> Result<PathBuf> {
         }
         let mut manifest = m.clone();
         manifest.has_bundle = packed.has_bundle;
+        manifest.siblings = plan.siblings.iter().map(|s| s.sibling.clone()).collect();
 
         fs::copy(&plan.transcript, tmp.join("transcript.jsonl"))?;
+        copy_side_dir(&plan.transcript, &tmp.join("side"))?;
         let memory = plan.transcript.parent().map(|p| p.join("memory"));
         if let Some(mem) = memory.filter(|p| p.is_dir()) {
             fs::create_dir_all(tmp.join("memory"))?;
@@ -740,6 +848,35 @@ pub fn write_box(plan: &PackPlan) -> Result<PathBuf> {
                 &format!("{}/", mem.display()),
                 &format!("{}/", tmp.join("memory").display()),
             ])?;
+        }
+
+        // The project's other conversations. Read AFTER the caller froze the running ones,
+        // so their frozen entries (what resumes them on the other side) are in the state.
+        let sidecar = ConversationSidecar::load();
+        let frozen = crate::common::frozen::FrozenState::load();
+        let mut memories = vec![(m.profile.clone(), m.slug.clone())];
+        for s in &plan.siblings {
+            let d = tmp.join("siblings").join(&s.sibling.id);
+            fs::create_dir_all(&d)?;
+            fs::copy(&s.transcript, d.join("transcript.jsonl"))?;
+            copy_side_dir(&s.transcript, &d.join("side"))?;
+            if let Some(o) = sidecar.conversations.get(&s.sibling.id) {
+                fs::write(d.join("overlay.json"), serde_json::to_string_pretty(o)?)?;
+            }
+            if let Some(f) = frozen.get(&s.sibling.id) {
+                fs::write(d.join("frozen.json"), serde_json::to_string_pretty(f)?)?;
+            }
+            // Memory is per transcript directory: once for each one the box's own
+            // conversation does not already cover (a conversation launched in a subfolder).
+            let dir_key = (s.sibling.profile.clone(), s.sibling.slug.clone());
+            if !memories.contains(&dir_key) {
+                if let Some(mem) = s.transcript.parent().map(|p| p.join("memory")) {
+                    if mem.is_dir() {
+                        copy_dir_no_links(&mem, &d.join("memory"))?;
+                    }
+                }
+                memories.push(dir_key);
+            }
         }
 
         let overlay = ConversationSidecar::load()
@@ -785,6 +922,119 @@ pub fn write_box(plan: &PackPlan) -> Result<PathBuf> {
             Err(e)
         }
     }
+}
+
+/// Copy a directory's regular files, skipping symbolic links: what lands in a box outside
+/// `tree/` must hold none ([`validate_received`] refuses the whole box otherwise), and on
+/// unpack nothing may be written through a link that already exists at the target.
+fn copy_dir_no_links(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for e in fs::read_dir(src)? {
+        let e = e?;
+        let ft = e.file_type()?;
+        let to = dst.join(e.file_name());
+        if ft.is_dir() {
+            copy_dir_no_links(&e.path(), &to)?;
+        } else if ft.is_file() {
+            if to
+                .symlink_metadata()
+                .is_ok_and(|md| md.file_type().is_symlink())
+            {
+                fs::remove_file(&to)?;
+            }
+            fs::copy(e.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Claude keeps a conversation's subagent and workflow transcripts, saved tool results and
+/// custom title in a directory named after it, beside the transcript (`<slug>/<uuid>/`).
+/// Copy it to `dest` when there is one.
+fn copy_side_dir(transcript: &Path, dest: &Path) -> Result<()> {
+    let side = transcript.with_extension("");
+    if side.is_dir() {
+        copy_dir_no_links(&side, dest)?;
+    }
+    Ok(())
+}
+
+/// Whether `url` names a repository on another host over a transport git treats as safe:
+/// `https://`, `ssh://`, `git://`, or the scp form `user@host:path`. A local path, `file://`
+/// and a transport helper (`ext::…`, which runs a command) are not.
+///
+/// This is the rule for a box that arrived over the network: its manifest chooses the URL
+/// this machine fetches, so a local path would let another machine copy any repository
+/// here into a project and then ask for it back.
+pub fn is_network_url(url: &str) -> bool {
+    if url.starts_with('-') || url.contains("::") || url.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    if ["https://", "ssh://", "git://"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        return true;
+    }
+    match url.split_once(':') {
+        // More than one character before the colon: `C:\repo` is a drive, not a host.
+        Some((host, path)) => {
+            host.len() > 1 && !host.contains('/') && !path.is_empty() && !path.starts_with('/')
+                || host.contains('@') && !host.contains('/') && !path.is_empty()
+        }
+        None => false,
+    }
+}
+
+/// How long a first fetch of a project's history may take before the unpack gives up.
+/// Under the 300s a pushing machine waits for the unpack's answer (`federation::http_request`),
+/// so a slow remote is reported as that, not as "whether it was unpacked is not known".
+const FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(240);
+
+/// Start the project's checkout on a machine that has none, from its remote: `init`, add
+/// `origin`, fetch. The box then restores onto it as onto any clean checkout. On failure
+/// what was created is removed again, so a retry starts from nothing.
+fn start_checkout_from_origin(
+    m: &Manifest,
+    repo: &Path,
+    url: &str,
+    from_network: bool,
+) -> Result<()> {
+    if url.starts_with('-') || (from_network && !is_network_url(url)) {
+        bail!(
+            "the box names '{url}' as the project's remote, which this machine will not fetch \
+             for a request from another machine; clone the project at {} here first",
+            repo.display()
+        );
+    }
+    let existed = repo.exists();
+    fs::create_dir_all(repo)?;
+    let made = (|| -> Result<()> {
+        git(repo, &["init", "-q", "-b", &m.branch])?;
+        git(repo, &["remote", "add", "origin", url])?;
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(repo).args(["fetch", "--quiet", "origin"]);
+        if from_network {
+            // git's own allow-list, whatever the URL parsed as above.
+            cmd.env("GIT_ALLOW_PROTOCOL", "https:ssh:git");
+        }
+        crate::common::gitcmd::run_capped(cmd, FETCH_LIMIT).ok_or_else(|| {
+            anyhow!(
+                "could not fetch {url} on this machine (no access to it, offline, or it took \
+                 too long); clone the project at {} here and send the box again",
+                repo.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if made.is_err() {
+        let _ = fs::remove_dir_all(repo.join(".git"));
+        if !existed {
+            let _ = fs::remove_dir(repo);
+        }
+    }
+    made
 }
 
 /// A box id becomes a directory name and a URL segment: ASCII letters, digits and dashes
@@ -1055,9 +1305,9 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest> {
     let raw = fs::read_to_string(dir.join("manifest.json"))
         .with_context(|| format!("{} has no manifest.json (incomplete box?)", dir.display()))?;
     let m: Manifest = serde_json::from_str(&raw)?;
-    if m.version != MANIFEST_VERSION {
+    if m.version == 0 || m.version > MANIFEST_VERSION {
         bail!(
-            "box version {} is not supported (this hive reads {})",
+            "box version {} is not supported (this hive reads up to {})",
             m.version,
             MANIFEST_VERSION
         );
@@ -1142,6 +1392,9 @@ pub fn repo_for(m: &Manifest) -> Result<PathBuf> {
 
 pub struct UnpackOptions {
     pub force: bool,
+    /// The request came from another machine over HTTP (not the CLI, which a person or an
+    /// authenticated ssh session runs): the box may only name a remote on another host.
+    pub from_network: bool,
 }
 
 /// Restore a box onto this machine. Returns the frozen-entry key (the conversation id),
@@ -1219,6 +1472,52 @@ pub fn unpack(src: &Path, opts: &UnpackOptions) -> Result<String> {
         }
     }
 
+    // The project's other conversations: everything that could refuse, before anything is
+    // touched.
+    for s in &m.siblings {
+        let cwd = Path::new(&s.cwd);
+        if !valid_id(&s.id)
+            || !valid_profile(&s.profile)
+            || !valid_slug(&s.slug)
+            || !cwd.is_absolute()
+            || !cwd.starts_with(&root)
+            || cwd
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!("box {} lists a conversation with an unsafe id, profile, slug or directory; refusing", m.id);
+        }
+        if !home.join(&s.profile).is_dir() {
+            bail!(
+                "{} does not exist here — log in to that Claude profile on this machine first",
+                home.join(&s.profile).display()
+            );
+        }
+        let boxed = src.join("siblings").join(&s.id).join("transcript.jsonl");
+        let incoming = fs::metadata(&boxed)
+            .map_err(|_| {
+                anyhow!(
+                    "box {} lists conversation {} but does not hold it",
+                    m.id,
+                    s.id
+                )
+            })?
+            .len();
+        let here = home
+            .join(&s.profile)
+            .join("projects")
+            .join(&s.slug)
+            .join(format!("{}.jsonl", s.id));
+        let have = fs::metadata(&here).map(|md| md.len()).unwrap_or(0);
+        if have > incoming && !opts.force {
+            bail!(
+                "this machine already has a longer transcript for {} ({have} > {incoming} bytes); \
+                 it has turns the box doesn't — pass --force to overwrite",
+                s.id
+            );
+        }
+    }
+
     // Project hooks, as a fresh `hive wt new` would run them. What they report (allocated
     // ports, a session-name override) becomes the registered worktree's metadata.
     let mut metadata = serde_json::json!({ "ports": m.ports });
@@ -1233,6 +1532,13 @@ pub fn unpack(src: &Path, opts: &UnpackOptions) -> Result<String> {
     // Asked before the unpack creates it: a checkout we initialise is as new to Claude as a
     // worktree is.
     let fresh_main = m.main_checkout && !is_own_checkout(&repo);
+    // No checkout here and the project has a remote: its history comes from there (the box
+    // holds only what is on no remote). Without one, `unpack_worktree` starts an empty
+    // repository and the bundle is the whole history.
+    if let (true, Some(url)) = (fresh_main, m.origin_url.as_deref()) {
+        check_target(&m, &root)?;
+        start_checkout_from_origin(&m, &repo, url, opts.from_network)?;
+    }
     unpack_worktree(src, &m, &repo, &root, &mut || {
         if m.worktree_key.is_none() {
             return Ok(());
@@ -1276,8 +1582,19 @@ pub fn unpack(src: &Path, opts: &UnpackOptions) -> Result<String> {
         }
     }
 
+    // A checkout started from the remote: have the branch track it, as a clone would.
+    if fresh_main && m.origin_url.is_some() {
+        let upstream = format!("origin/{}", m.branch);
+        if git_ok(&repo, &["rev-parse", "--verify", "-q", &upstream]) {
+            let _ = git(&repo, &["branch", "-q", "--set-upstream-to", &upstream]);
+        }
+    }
+
     fs::create_dir_all(&slug_dir)?;
     fs::copy(&box_transcript, &target_transcript)?;
+    if src.join("side").is_dir() {
+        copy_dir_no_links(&src.join("side"), &slug_dir.join(&m.id))?;
+    }
     if src.join("memory").is_dir() {
         fs::create_dir_all(slug_dir.join("memory"))?;
         rsync(&[
@@ -1286,6 +1603,7 @@ pub fn unpack(src: &Path, opts: &UnpackOptions) -> Result<String> {
             &format!("{}/", slug_dir.join("memory").display()),
         ])?;
     }
+    restore_siblings(src, &home, &m)?;
 
     // Register the worktree so the conversation resolves to its parent here too.
     if let Some(key) = &m.worktree_key {
@@ -1319,6 +1637,63 @@ pub fn unpack(src: &Path, opts: &UnpackOptions) -> Result<String> {
     Ok(m.id)
 }
 
+/// Put the project's other conversations where Claude and hive look for them: transcript,
+/// side directory, memory, overlay, and — for one that was frozen or running — the frozen
+/// entry it is resumed from. [`unpack`] has already checked every one of them.
+fn restore_siblings(src: &Path, home: &Path, m: &Manifest) -> Result<()> {
+    use crate::common::frozen::{FrozenEntry, FrozenState};
+    let mut parked: Vec<FrozenEntry> = Vec::new();
+    for s in &m.siblings {
+        let d = src.join("siblings").join(&s.id);
+        let slug_dir = home.join(&s.profile).join("projects").join(&s.slug);
+        fs::create_dir_all(&slug_dir)?;
+        fs::copy(
+            d.join("transcript.jsonl"),
+            slug_dir.join(format!("{}.jsonl", s.id)),
+        )?;
+        if d.join("side").is_dir() {
+            copy_dir_no_links(&d.join("side"), &slug_dir.join(&s.id))?;
+        }
+        if d.join("memory").is_dir() {
+            copy_dir_no_links(&d.join("memory"), &slug_dir.join("memory"))?;
+        }
+        let overlay = fs::read_to_string(d.join("overlay.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        ConversationSidecar::edit(&s.id, |o| *o = overlay)?;
+        if let Some(boxed) = fs::read_to_string(d.join("frozen.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<FrozenEntry>(&raw).ok())
+        {
+            // Identity and location come from the manifest (checked), never from the
+            // entry: it names a directory and a Claude profile to start a process in.
+            parked.push(FrozenEntry {
+                cwd: s.cwd.clone(),
+                claude_session_id: Some(s.id.clone()),
+                claude_config_dir: profile_config_dir(&s.profile),
+                sandbox: None,
+                ..boxed
+            });
+        }
+    }
+    if !parked.is_empty() {
+        let mut state = FrozenState::load();
+        for e in parked {
+            state.frozen.insert(e.key(), e);
+        }
+        state.save()?;
+    }
+    Ok(())
+}
+
+/// `CLAUDE_CONFIG_DIR` for a profile dir name on THIS machine; `None` for the default.
+fn profile_config_dir(profile: &str) -> Option<String> {
+    (profile != ".claude")
+        .then(|| dirs::home_dir().map(|h| h.join(profile).to_string_lossy().to_string()))
+        .flatten()
+}
+
 fn merge_todos(session: &str, incoming: BoxTodos) {
     use crate::common::persistence::*;
     let mut active = load_session_todos();
@@ -1341,9 +1716,7 @@ fn merge_todos(session: &str, incoming: BoxTodos) {
 
 /// The frozen entry that `thaw_window` resumes from, built from a box's manifest.
 pub fn frozen_entry_for(m: &Manifest) -> crate::common::frozen::FrozenEntry {
-    let claude_config_dir = (m.profile != ".claude")
-        .then(|| dirs::home_dir().map(|h| h.join(&m.profile).to_string_lossy().to_string()))
-        .flatten();
+    let claude_config_dir = profile_config_dir(&m.profile);
     crate::common::frozen::FrozenEntry {
         session_name: m.session_name.clone(),
         window_name: m.window_name.clone(),
@@ -1417,6 +1790,8 @@ mod tests {
             with_ignored: true,
             has_bundle: p.has_bundle,
             sandbox: None,
+            origin_url: None,
+            siblings: vec![],
         }
     }
 
@@ -1644,6 +2019,122 @@ mod tests {
         assert_eq!(sh(&dst, &["symbolic-ref", "--short", "HEAD"]), "main");
         assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "one");
         assert_eq!(sh(&dst, &["status", "--porcelain"]), "?? b.txt");
+    }
+
+    #[test]
+    fn a_project_with_a_remote_starts_its_checkout_from_it_on_a_machine_without_one() {
+        // Everything pushed plus dirty files: the box has NO bundle, so the history has to
+        // come from the remote. Before, the empty repository had no way to find the commit.
+        let tmp = tempdir("fromorigin");
+        let (origin, main) = init_repo(&tmp);
+        fs::write(main.join("a.txt"), "edited here").unwrap();
+        fs::write(main.join("new.txt"), "untracked").unwrap();
+        let status = sh(&main, &["status", "--porcelain"]);
+        let box_dir = tmp.join("box");
+        let p = pack_worktree(&main, &box_dir, true).unwrap();
+        assert!(!p.has_bundle && p.main_checkout);
+        let mut m = manifest_for(&main, &p, "id1");
+        let url = origin.to_string_lossy().to_string();
+        m.origin_url = Some(url.clone());
+
+        let dst = tmp.join("elsewhere").join("proj");
+        m.root = dst.to_string_lossy().into();
+        // A request from another machine may not point this one at a local path…
+        let err = start_checkout_from_origin(&m, &dst, &url, true).unwrap_err();
+        assert!(err.to_string().contains("will not fetch"), "{err}");
+        assert!(!dst.exists(), "a refusal leaves nothing behind");
+        // …and a remote that cannot be fetched leaves nothing behind either.
+        let gone = tmp.join("no-such.git").to_string_lossy().to_string();
+        assert!(start_checkout_from_origin(&m, &dst, &gone, false).is_err());
+        assert!(!dst.exists());
+
+        start_checkout_from_origin(&m, &dst, &url, false).unwrap();
+        unpack_worktree(&box_dir, &m, &dst, &dst, &mut || Ok(())).unwrap();
+        assert_eq!(sh(&dst, &["rev-parse", "HEAD"]), p.head);
+        assert_eq!(sh(&dst, &["symbolic-ref", "--short", "HEAD"]), "main");
+        assert_eq!(sh(&dst, &["status", "--porcelain"]), status);
+        assert_eq!(sh(&dst, &["remote", "get-url", "origin"]), url);
+        assert_eq!(
+            fs::read_to_string(dst.join("a.txt")).unwrap(),
+            "edited here"
+        );
+    }
+
+    #[test]
+    fn only_a_url_on_another_host_counts_as_a_network_remote() {
+        for ok in [
+            "https://github.com/o/r.git",
+            "ssh://git@github.com/o/r.git",
+            "git://example.org/r.git",
+            "git@github.com:o/r.git",
+            "mini:repos/r.git",
+        ] {
+            assert!(is_network_url(ok), "{ok}");
+        }
+        for bad in [
+            "/Users/me/Projects/secret",
+            "../secret",
+            "file:///Users/me/secret",
+            "ext::sh -c touch% /tmp/x",
+            "-oProxyCommand=x",
+            "C:\\repos\\r",
+            "host:",
+            "a b@host:r",
+            "",
+        ] {
+            assert!(!is_network_url(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn copying_a_side_directory_skips_links_and_never_writes_through_one() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempdir("sidecopy");
+        let src = tmp.join("src");
+        fs::create_dir_all(src.join("subagents")).unwrap();
+        fs::write(src.join("subagents/a.jsonl"), "agent").unwrap();
+        fs::write(src.join("custom-title.json"), "{}").unwrap();
+        let secret = tmp.join("secret");
+        fs::write(&secret, "do not copy").unwrap();
+        symlink(&secret, src.join("link")).unwrap();
+
+        let dst = tmp.join("dst");
+        fs::create_dir_all(&dst).unwrap();
+        // A link already sitting where a file will land must not be written through.
+        let victim = tmp.join("victim");
+        fs::write(&victim, "untouched").unwrap();
+        symlink(&victim, dst.join("custom-title.json")).unwrap();
+
+        copy_dir_no_links(&src, &dst).unwrap();
+        assert_eq!(
+            fs::read_to_string(dst.join("subagents/a.jsonl")).unwrap(),
+            "agent"
+        );
+        assert!(dst.join("link").symlink_metadata().is_err(), "link skipped");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(dst
+            .join("custom-title.json")
+            .symlink_metadata()
+            .unwrap()
+            .is_file());
+    }
+
+    #[test]
+    fn an_older_box_still_reads_and_a_newer_one_is_refused() {
+        let tmp = tempdir("versions");
+        let (_o, main) = init_repo(&tmp);
+        let box_dir = tmp.join("box");
+        let p = pack_worktree(&main, &box_dir, true).unwrap();
+        let mut v = serde_json::to_value(manifest_for(&main, &p, "id1")).unwrap();
+        // Version 1: no `origin_url`, no `siblings`.
+        v["version"] = 1.into();
+        assert!(v.get("siblings").is_none() && v.get("origin_url").is_none());
+        fs::write(box_dir.join("manifest.json"), v.to_string()).unwrap();
+        let m = read_manifest(&box_dir).unwrap();
+        assert!(m.siblings.is_empty() && m.origin_url.is_none());
+        v["version"] = (MANIFEST_VERSION + 1).into();
+        fs::write(box_dir.join("manifest.json"), v.to_string()).unwrap();
+        assert!(read_manifest(&box_dir).is_err());
     }
 
     #[test]

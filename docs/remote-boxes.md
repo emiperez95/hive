@@ -417,6 +417,63 @@ pass `host`, so it cannot resume a remote closed row yet. The not-running path i
 unit tests of the merge, the settle pass and the rows — it was not exercised against a real
 closed remote conversation, because the only one available was running.
 
+### Copying text out of a remote conversation (2026-11-17)
+
+Selecting text in the attach window copied it to the OTHER machine's clipboard. The selection
+is Claude's (its fullscreen UI owns the mouse), so the copy runs there: six attempts were found
+as six buffers in the homeserver's tmux, and its `pbpaste` held the last one.
+
+The path back is remote tmux → OSC 52 → its client, which is the ssh pane inside the local
+tmux → the terminal. tmux's default `set-clipboard external` drops a clipboard escape written
+by a program in a pane, and here that program is the remote tmux. Measured with a private
+server on each machine: a `tmux load-buffer -w` inside the remote pane shows up as a buffer
+in the local server with `set-clipboard on`, and not with `external`.
+
+hive now sets it on every attach, on both sides (`remote::allow_remote_clipboard` here, a
+prefix of the attach command there), only when the value is the default `external`. Locally
+it also sets `get-clipboard off` (tmux ≥ 3.6), so the change lets a pane write the clipboard,
+not read it. The last hop (local tmux → Ghostty) was confirmed by hand, not by a test.
+
+### Moving a project, not a conversation (2026-11-18)
+
+Asked to move the `network` project to the homeserver, the push would have failed and, had it
+worked, would have moved one conversation of thirteen. Three gaps, all closed:
+
+1. **No way to land on a machine without the checkout.** `network` has a GitHub remote, every
+   commit pushed and 16 modified files. The box therefore had no bundle, and the empty
+   repository `unpack` initialised had no remote to find `head` in ("commit … is not in … and
+   was not bundled"). Argus only worked because it has no remote, so its bundle was the whole
+   history. The manifest now carries `origin_url` and the target fetches from it first.
+2. **Only the box's own conversation moved.** The other twelve transcripts stayed behind,
+   invisible on the homeserver and still resumable here against the checkout left behind.
+   A main-checkout box now carries every conversation parented to the project (`siblings/`).
+3. **Claude's per-conversation directory was left behind** (`<slug>/<uuid>/`: subagent and
+   workflow transcripts, saved tool results, a custom title). One frozen `network` conversation
+   has 100 MB there. It now travels as `side/`, for the box's own conversation and each sibling.
+
+Decisions that are not obvious from the code:
+
+- **Push by conversation stays the entry point.** Shipping a project's own checkout already
+  meant "the project lives there"; the siblings follow from that rule rather than from a new
+  command, and a pull of any one of them brings the project back.
+- **Running siblings are stopped and resumed, frozen ones arrive frozen.** All are gated
+  before the first window is frozen. A sibling that will not resume stays frozen on the target
+  and is reported as a note: the push's "NOT running there" warning is about the box's own
+  conversation only.
+- **The project is registered on the remote over ssh, not through the box.** The box API is
+  unauthenticated and "inside a registered project" is what bounds where it writes; a box that
+  could register its own project would choose that bound itself.
+- **The URL rule is for requests from the network only.** See `is_network_url`.
+- **Refusals are whole.** A sibling whose Claude profile is missing on the target, or whose
+  transcript is longer there, refuses the unpack before anything is written — the sender
+  marks every sibling as moved, so a partial restore would lose track of the ones skipped.
+  That refusal still arrives after the local windows were frozen (no preflight yet).
+
+Not covered: a conversation with no cwd has no parent and is not found; conversations in the
+project's linked worktrees stay (they move one at a time); the global `~/.claude/CLAUDE.md`
+and user-level skills are not part of any project. Verified by a smoke test over the fake-ssh
+rig (local-path remote); the HTTP path with a real remote was first run on the actual move.
+
 ## Open questions
 
 - Ignored artifacts: rsync (default on same OS/arch, measured cheap) vs rebuild via hooks.

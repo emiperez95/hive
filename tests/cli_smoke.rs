@@ -1115,6 +1115,317 @@ HOME='{hb}' TMUX_TMPDIR='{tb}' exec sh -c "$*"
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Moving a project's own checkout moves the PROJECT: every conversation parented to it
+/// (closed and frozen ones included, with the files Claude keeps beside each transcript),
+/// onto a machine that has neither the project registered nor a checkout of it — the
+/// history is fetched from the project's remote. A conversation of another project stays.
+/// Then the whole thing comes back.
+#[test]
+fn moving_a_main_checkout_moves_every_conversation_of_the_project() {
+    let root = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        // Short: tmux's socket lives under here and a Unix socket path caps at ~104 bytes.
+        .join(format!("hive-smoke-mv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (ha, hb) = (root.join("home-a"), root.join("home-b"));
+    let (ta, tb) = (root.join("tmux-a"), root.join("tmux-b"));
+    let bin = root.join("bin");
+    for d in [&ha, &hb, &ta, &tb, &bin, &hb.join(".claude")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let argv_log = root.join("claude-argv");
+    let fake = bin.join("claude");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho \"$HOME $@\" >> '{}'\n\
+             mkdir -p \"$HOME/.claude/sessions\"\n\
+             printf '{{\"pid\":%s,\"sessionId\":\"%s\",\"status\":\"idle\"}}' $$ \"$2\" \
+             > \"$HOME/.claude/sessions/$$.json\"\nsleep 30\n",
+            argv_log.display()
+        ),
+    )
+    .unwrap();
+    let proj = root.join("proj");
+    let other = root.join("other");
+    // Fake ssh, as in `box_push_pull_between_two_homes`. Before B unpacks, A's checkout at
+    // the shared path is removed: B is a machine that has never had this project.
+    let shim = bin.join("fakessh");
+    std::fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+while [ $# -gt 0 ]; do case "$1" in -o|-l|-p|-i) shift 2;; -*) shift;; *) break;; esac; done
+shift
+cd '{hb}' || exit 1
+case "$*" in *unpack*) rm -rf '{proj}';; esac
+HOME='{hb}' TMUX_TMPDIR='{tb}' exec sh -c "$*"
+"#,
+            hb = hb.display(),
+            tb = tb.display(),
+            proj = proj.display(),
+        ),
+    )
+    .unwrap();
+    for f in [&fake, &shim] {
+        Command::new("chmod").arg("+x").arg(f).output().unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_as = |home: &std::path::Path, tmux: &std::path::Path, args: &[&str]| {
+        let o = hive_cmd()
+            .args(args)
+            .env("HOME", home)
+            .env("PATH", &path)
+            .env("SHELL", "/bin/sh")
+            .env("TMUX_TMPDIR", tmux)
+            .env("HIVE_SSH", &shim)
+            .env("HIVE_BOX_SHARED_PATHS", "1")
+            // A checkout started on a "machine" with no git identity still has to stash.
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "a@b")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "a@b")
+            .env_remove("TMUX")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "hive {args:?}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    let a = |args: &[&str]| run_as(&ha, &ta, args);
+    let b = |args: &[&str]| run_as(&hb, &tb, args);
+
+    // The project: a pushed base, one commit that is on no remote, and uncommitted work.
+    let origin = root.join("origin.git");
+    Command::new("git")
+        .args(["init", "-q", "--bare"])
+        .arg(&origin)
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["clone", "-q"])
+        .arg(&origin)
+        .arg(&proj)
+        .output()
+        .unwrap();
+    git_in(&proj, &["config", "user.email", "a@b"]);
+    git_in(&proj, &["config", "user.name", "t"]);
+    std::fs::write(proj.join("a.txt"), "base\n").unwrap();
+    git_in(&proj, &["add", "."]);
+    git_in(&proj, &["commit", "-qm", "base"]);
+    git_in(&proj, &["branch", "-M", "main"]);
+    git_in(&proj, &["push", "-q", "origin", "main"]);
+    std::fs::write(proj.join("local.txt"), "not pushed").unwrap();
+    git_in(&proj, &["add", "."]);
+    git_in(&proj, &["commit", "-qm", "local only"]);
+    std::fs::write(proj.join("a.txt"), "edited\n").unwrap();
+    std::fs::write(proj.join("untracked.txt"), "un").unwrap();
+    let status = git_in(&proj, &["status", "--short"]);
+    let log = git_in(&proj, &["log", "--oneline"]);
+    std::fs::create_dir_all(&other).unwrap();
+    git_in(&other, &["init", "-q", "-b", "main"]);
+
+    // Machine A knows both projects. Machine B knows neither.
+    for (key, dir) in [("proj", &proj), ("other", &other)] {
+        a(&[
+            "project",
+            "add",
+            key,
+            "--emoji",
+            "📁",
+            "--path",
+            dir.to_str().unwrap(),
+        ]);
+    }
+    let transcript = |home: &std::path::Path, dir: &std::path::Path, id: &str| {
+        let slug_dir = home
+            .join(".claude/projects")
+            .join(dir.to_str().unwrap().replace('/', "-"));
+        std::fs::create_dir_all(&slug_dir).unwrap();
+        std::fs::write(
+            slug_dir.join(format!("{id}.jsonl")),
+            format!(
+                r#"{{"type":"user","cwd":"{}","sessionId":"{id}","timestamp":"2026-10-20T10:00:00Z","message":{{"role":"user","content":"hello"}}}}
+"#,
+                dir.display()
+            ),
+        )
+        .unwrap();
+        slug_dir
+    };
+    let main_id = "aaaaaaaa-0000-0000-0000-000000000001";
+    let closed_id = "bbbbbbbb-0000-0000-0000-000000000002";
+    let frozen_id = "cccccccc-0000-0000-0000-000000000003";
+    let other_id = "dddddddd-0000-0000-0000-000000000004";
+    let slug_a = transcript(&ha, &proj, main_id);
+    transcript(&ha, &proj, closed_id);
+    transcript(&ha, &proj, frozen_id);
+    transcript(&ha, &other, other_id);
+    // What Claude keeps beside a transcript.
+    std::fs::create_dir_all(slug_a.join(closed_id).join("subagents")).unwrap();
+    std::fs::write(
+        slug_a.join(closed_id).join("subagents/agent-1.jsonl"),
+        "subagent turn\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(ha.join(".hive/cache")).unwrap();
+    std::fs::write(
+        ha.join(".hive/cache/frozen.json"),
+        format!(
+            r#"{{"frozen":{{"{frozen_id}":{{"session_name":"📁 proj","window_name":"parked","window_index":"2","cwd":"{}","claude_session_id":"{frozen_id}","note":"waiting on a reply","frozen_at":"2026-10-21T10:00:00Z"}}}}}}"#,
+            proj.display()
+        ),
+    )
+    .unwrap();
+
+    a(&[
+        "remote",
+        "add",
+        "b",
+        "--ssh",
+        "me@b",
+        "--hive-path",
+        env!("CARGO_BIN_EXE_hive"),
+    ]);
+
+    // ── push ────────────────────────────────────────────────────────────────────────
+    let out = a(&["box", "push", &main_id[..8], "b"]);
+    assert!(out.contains("registered project 'proj' on b"), "{out}");
+    assert!(
+        out.contains("project 'proj' now lives on b: 3 conversations"),
+        "{out}"
+    );
+    // B registered the project and built its checkout from the remote + the box.
+    assert!(b(&["project", "list"]).contains("proj"));
+    assert_eq!(git_in(&proj, &["status", "--short"]), status);
+    assert_eq!(git_in(&proj, &["log", "--oneline"]), log);
+    assert_eq!(
+        git_in(&proj, &["remote", "get-url", "origin"]),
+        origin.to_str().unwrap()
+    );
+    // Every conversation of the project is on B, with its side files; the other project's is not.
+    let slug_b = hb
+        .join(".claude/projects")
+        .join(proj.to_str().unwrap().replace('/', "-"));
+    for id in [main_id, closed_id, frozen_id] {
+        assert!(
+            slug_b.join(format!("{id}.jsonl")).is_file(),
+            "{id} reached B"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(slug_b.join(closed_id).join("subagents/agent-1.jsonl")).unwrap(),
+        "subagent turn\n"
+    );
+    assert!(!hb
+        .join(".claude/projects")
+        .join(other.to_str().unwrap().replace('/', "-"))
+        .exists());
+    // The frozen one arrived frozen, with its note; A no longer offers to thaw it.
+    let frozen_b = std::fs::read_to_string(hb.join(".hive/cache/frozen.json")).unwrap();
+    assert!(
+        frozen_b.contains(frozen_id) && frozen_b.contains("waiting on a reply"),
+        "{frozen_b}"
+    );
+    let frozen_a = std::fs::read_to_string(ha.join(".hive/cache/frozen.json")).unwrap();
+    assert!(!frozen_a.contains(frozen_id), "{frozen_a}");
+    // A records all three as living on b, and nothing about the other project.
+    let sidecar: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(ha.join(".hive/cache/conversations.json")).unwrap(),
+    )
+    .unwrap();
+    for id in [main_id, closed_id, frozen_id] {
+        assert_eq!(sidecar["conversations"][id]["location"], "b", "{id}");
+    }
+    assert!(sidecar["conversations"][other_id]["location"].is_null());
+    // The box's own conversation was resumed on B.
+    let mut resumed = String::new();
+    for _ in 0..50 {
+        if let Ok(s) = std::fs::read_to_string(&argv_log) {
+            resumed = s;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(
+        resumed.trim(),
+        format!("{} --resume {main_id}", hb.display()),
+        "push said: {out}"
+    );
+
+    // On B, pick the frozen one up again: the project now has two conversations running.
+    b(&["stage", "now", "--id", frozen_id]);
+    let both_running = |home: &std::path::Path| {
+        let want = [main_id, frozen_id].map(|id| format!("{} --resume {id}", home.display()));
+        for _ in 0..50 {
+            let seen = std::fs::read_to_string(&argv_log).unwrap_or_default();
+            if want.iter().all(|w| seen.lines().any(|l| l == w)) {
+                // …and each has written the status record the pack gate reads.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    };
+    assert!(both_running(&hb), "both resumed on B");
+
+    // ── pull: by any conversation of the project ────────────────────────────────────
+    // Both windows on B are stopped, and both are running again here afterwards.
+    let out = a(&["box", "pull", &main_id[..8]]);
+    assert!(
+        out.contains("project 'proj' is back on this machine: 3 conversations"),
+        "{out}"
+    );
+    assert_eq!(git_in(&proj, &["status", "--short"]), status);
+    assert_eq!(git_in(&proj, &["log", "--oneline"]), log);
+    let sidecar = std::fs::read_to_string(ha.join(".hive/cache/conversations.json")).unwrap();
+    assert!(
+        !sidecar.contains("\"location\""),
+        "A owns them again: {sidecar}"
+    );
+    assert!(both_running(&ha), "both resumed on A: {out}");
+    let frozen_a = std::fs::read_to_string(ha.join(".hive/cache/frozen.json")).unwrap();
+    assert!(
+        !frozen_a.contains(frozen_id),
+        "thawed, so no longer parked: {frozen_a}"
+    );
+    let sidecar_b: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(hb.join(".hive/cache/conversations.json")).unwrap(),
+    )
+    .unwrap();
+    for id in [main_id, closed_id, frozen_id] {
+        assert!(
+            sidecar_b["conversations"][id]["location"].is_string(),
+            "{id}"
+        );
+    }
+    let frozen_b = std::fs::read_to_string(hb.join(".hive/cache/frozen.json")).unwrap();
+    assert!(!frozen_b.contains(frozen_id), "{frozen_b}");
+
+    for t in [&ta, &tb] {
+        Command::new("tmux")
+            .arg("kill-server")
+            .env("TMUX_TMPDIR", t)
+            .env_remove("TMUX")
+            .output()
+            .ok();
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn project_export_import_roundtrip() {
     let root = std::fs::canonicalize(std::env::temp_dir())
