@@ -112,6 +112,11 @@ fn main() -> Result<()> {
         Some(Command::Task { command }) => cli::task::run_task(command),
         Some(Command::Spread { count }) => cli::session::run_spread(count),
         Some(Command::Collapse) => cli::session::run_collapse(),
+        Some(Command::Open {
+            urls,
+            dry_run,
+            dedupe,
+        }) => cli::open::run_open(&urls, dry_run, dedupe),
         Some(Command::Stats { days }) => cli::stats::run_stats(days),
         Some(Command::Conversations { list }) => {
             cli::conversations::run_conversations(conv_opts(&args, list))

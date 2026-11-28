@@ -24,6 +24,59 @@ fn should_notify(
     notify_override || !(global_mute || project_muted || session_muted)
 }
 
+/// The link of the Artifact a PostToolUse payload just published, if it did.
+///
+/// Only a page publish counts (not a read, a list or an asset upload), and only
+/// one whose result carries the link: a refused publish opened nothing.
+fn published_artifact_url(json: &serde_json::Value) -> Option<String> {
+    let input = json.get("tool_input");
+    let action = input.and_then(|i| i.get("action")).and_then(|v| v.as_str());
+    let asset = input
+        .and_then(|i| i.get("asset"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if asset || action.is_some_and(|a| a != "publish") {
+        return None;
+    }
+    // Measured: the hook gets the tool's STRUCTURED result (`{"url": …, "seq": 3,
+    // "updated": true, …}`), not the text the model reads. The text forms are kept
+    // for a version that sends them.
+    let response = json.get("tool_response")?;
+    if let Some(url) = response.get("url").and_then(|v| v.as_str()) {
+        return crate::common::chrome::artifact_id(url).map(|_| url.to_string());
+    }
+    let text = match response {
+        serde_json::Value::String(s) => s.clone(),
+        other => {
+            let t = crate::common::jsonl::tool_result_text(other);
+            if t.is_empty() {
+                other.to_string()
+            } else {
+                t
+            }
+        }
+    };
+    crate::common::jsonl::artifact_outcome(&text).0
+}
+
+/// Claude opens a tab for an Artifact it publishes, even when one is already
+/// open. `hive open --dedupe` waits for that tab and closes it in favour of the
+/// older one. Detached: the tab may take seconds to appear and a hook must not.
+fn collapse_duplicate_tabs(url: &str) {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let _ = Command::new(exe)
+        .args(["open", "--dedupe", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+}
+
 /// Process a hook event from stdin
 pub fn run_hook(event_type: &str) -> Result<()> {
     use std::io::BufRead;
@@ -106,6 +159,11 @@ pub fn run_hook(event_type: &str) -> Result<()> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                 .to_string();
+            if tool_name == "Artifact" {
+                if let Some(url) = published_artifact_url(&json) {
+                    collapse_duplicate_tabs(&url);
+                }
+            }
             HookEvent::PostToolUse {
                 session_id,
                 cwd,
@@ -283,7 +341,7 @@ pub fn run_hook(event_type: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::should_notify;
+    use super::{published_artifact_url, should_notify};
 
     #[test]
     fn test_notifies_when_nothing_is_muted() {
@@ -304,5 +362,60 @@ mod tests {
         assert!(should_notify(false, true, false, true));
         assert!(should_notify(false, false, true, true));
         assert!(should_notify(true, true, true, true));
+    }
+
+    #[test]
+    fn a_publish_result_names_the_artifact_and_nothing_else_does() {
+        let payload = |input: serde_json::Value, response: serde_json::Value| serde_json::json!({"tool_name": "Artifact", "tool_input": input, "tool_response": response});
+        let ok =
+            "Published /tmp/p.html at https://claude.ai/artifact/abc (Version 2, version id 1-a)";
+        let url = Some("https://claude.ai/artifact/abc".to_string());
+        // `action` omitted means publish; the response may be text or blocks.
+        assert_eq!(
+            published_artifact_url(&payload(
+                serde_json::json!({"file_path": "/tmp/p.html"}),
+                ok.into()
+            )),
+            url
+        );
+        assert_eq!(
+            published_artifact_url(&payload(
+                serde_json::json!({"action": "publish"}),
+                serde_json::json!([{"type": "text", "text": ok}])
+            )),
+            url
+        );
+        // What Claude actually sends: the structured result.
+        assert_eq!(
+            published_artifact_url(&payload(
+                serde_json::json!({"file_path": "/tmp/p.html"}),
+                serde_json::json!({"url": "https://claude.ai/artifact/abc", "seq": 3, "updated": true})
+            )),
+            url
+        );
+        assert_eq!(
+            published_artifact_url(&payload(
+                serde_json::json!({}),
+                serde_json::json!({"url": "https://example.com/not-an-artifact"})
+            )),
+            None
+        );
+        // A read mentions the link too, and opened no tab.
+        assert_eq!(
+            published_artifact_url(&payload(serde_json::json!({"action": "read"}), ok.into())),
+            None
+        );
+        assert_eq!(
+            published_artifact_url(&payload(serde_json::json!({"asset": true}), ok.into())),
+            None
+        );
+        // A refused publish carries no link.
+        assert_eq!(
+            published_artifact_url(&payload(
+                serde_json::json!({}),
+                "Refused: read it first".into()
+            )),
+            None
+        );
     }
 }
