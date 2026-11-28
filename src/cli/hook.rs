@@ -24,7 +24,6 @@ fn should_notify(
     notify_override || !(global_mute || project_muted || session_muted)
 }
 
-/// Process a hook event from stdin
 /// The link of the Artifact a PostToolUse payload just published, if it did.
 ///
 /// Only a page publish counts (not a read, a list or an asset upload), and only
@@ -78,6 +77,7 @@ fn collapse_duplicate_tabs(url: &str) {
         .spawn();
 }
 
+/// Process a hook event from stdin
 pub fn run_hook(event_type: &str) -> Result<()> {
     use std::io::BufRead;
 

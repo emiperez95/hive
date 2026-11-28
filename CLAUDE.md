@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 562 tests (530 unit + 32 CLI smoke)
+cargo test                # 590 tests (558 unit + 32 CLI smoke)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 945 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 530 unit + 32 smoke.
+> `cargo test` prints 994 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 558 unit + 32 smoke.
 
 ## The TUI (conversation-first)
 
@@ -440,6 +440,7 @@ src/
 │   ├── sidebar/            terminal sidebar for a Ghostty split: api (HTTP client) · model (pure rows/views) ·
 │   │                         render (draw + click map) · editor (notes text editor) · mod (state, input)
 │   ├── fork.rs             run_fork(): `hive fork` — source from $CLAUDE_PID, target beside / --wt / --to
+│   ├── open.rs             run_open(): `hive open` — focus the tab that has the URL, else a new one; `--dedupe` for the publish hook
 │   ├── hook.rs             run_hook(): parse stdin JSON, update state, notify (honors muted projects)
 │   ├── setup.rs            run_setup(), run_uninstall(), is_hive_hook_command()
 │   ├── worktree.rs         run_wt_new/delete/list/import(): full worktree lifecycle
@@ -461,7 +462,7 @@ src/
 │   ├── tmux.rs             tmux helpers (list-sessions/windows, switch, send-keys, kill, get_all_windows, layout)
 │   ├── process.rs          Claude process detection, process tree, build_cmdline_map/parse_resume_id
 │   ├── ports.rs            listening port detection via libproc (macOS only, #[cfg] guarded)
-│   ├── chrome.rs           Chrome tab detection via AppleScript (macOS only, #[cfg] guarded)
+│   ├── chrome.rs           Chrome over JXA: tabs matched to ports, and tab reuse — find/focus/reload/close by id (macOS only, #[cfg] guarded)
 │   ├── terminal.rs         the emulator around tmux — Ghostty (detect, spread/collapse, sidebar split)
 │   ├── ghostty.rs          what hive wants from a Ghostty config — read by `hive setup`, never written
 │   ├── jsonl.rs            JSONL parsing + transcript scan (all auth profiles), mtime-keyed scan cache
@@ -579,7 +580,7 @@ Files are created on demand — `muted-projects.txt` only exists once you mute a
 
 macOS-only features use `#[cfg(target_os = "macos")]` with empty stubs for other platforms:
 - `ports.rs`: `get_listening_ports_for_pids()` — uses `libproc`
-- `chrome.rs`: `get_chrome_tabs()`, `focus_all_matched_tabs()` — uses JXA (sees all Chrome profiles)
+- `chrome.rs`: `get_chrome_tabs()`, `focus_all_matched_tabs()`, and tab reuse's `all_tabs()` / `focus_tab()` / `close_duplicates()` — uses JXA (sees all Chrome profiles). Off macOS, `hive open` falls back to `xdg-open` and always opens a new tab
 - `terminal.rs`: `pane_count()`, `spread_panes()`, `collapse_panes()`, the Ghostty sidebar split helpers — AppleScript against the emulator `detect()` finds (Ghostty)
 
 ## Conversations TUI (`hive` / `hive conversations`, `prefix + s`, `prefix + d`, `prefix + a`)
@@ -1284,7 +1285,10 @@ reads) it
 spawns a detached `hive open --dedupe <url>`, which polls up to 8s for a second tab on that
 Artifact, closes all but the oldest, and focuses + reloads the one kept
 (`collapse_duplicates`). It never closes the only tab showing a page, and a first publish with
-no tab open is left exactly as Claude made it. Detached because the tab can take seconds to
+no tab open is left exactly as Claude made it. The listing it decided from is old by the time
+it acts, so the one script that closes checks again (`close_duplicates`): the tab being kept
+must still be open on the URL it was listed with, or nothing is closed, and a duplicate that
+has navigated since is left alone. Detached because the tab can take seconds to
 appear and a hook must not (the hook itself returns in ~20ms).
 
 > **Gotcha — a plain page publish says `Published <file> at <url>`**, not `… Artifact at
@@ -1292,10 +1296,18 @@ appear and a hook must not (the hook itself returns in ~20ms).
 > the second, so the web's Artifact cards and `conv_work` missed every ordinary publish —
 > found because the hook, fed a real result, did nothing.
 
+**Every JXA call is capped at 5s** (`jxa`): a Chrome that isn't answering, or macOS asking
+whether the terminal may control it, must not hold the hook's worker or the TUI. Its stdout is
+drained on a thread, since a long tab listing can fill the pipe and a child blocked on a full
+pipe looks exactly like a hung one. `focus_tab` counts the tab being SELECTED as success;
+raising the window is best effort, because System Events lists only the current Space's
+windows and Chrome's window index can point past them — a throw there used to read as "no
+such tab" and open a duplicate.
+
 **In the TUI**: the conversation detail lists `Artifacts (n)` and `Links (n)` (newest 10; a
 link that only repeats a listed Artifact is dropped) from `conv_work`, loaded on the detail's
 worker thread. `Tab` / `Shift+Tab` walk them, `Enter` opens the selected one through the same
-path, `Esc` lets go of the selection first. The profile for a new tab is the CONVERSATION's
+path (on its own thread; the footer says what happened), `Esc` lets go of the selection first. The profile for a new tab is the CONVERSATION's
 auth profile, not the popup's environment.
 
 ## Web Dashboard (`hive web`)
@@ -2066,13 +2078,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-562 distinct tests. Run with `cargo test`.
+590 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 945 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 383 · bin 530 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 994 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 404 · bin 558 (the superset — adds cli/daemon/serve)
 > · smoke 32.
 
-**Unit tests (530)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (558)** — in-module `#[cfg(test)]` blocks:
 - `cli/sidebar/`: `model` (attention follows the server rank across sessions, Live groups by
   session in server order, Skipped/Frozen fold and nest project → worktree, Projects view puts
   busy projects first and never hides an archived one with conversations, held-for vs
@@ -2087,6 +2099,14 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   wins; opacity < 1 or unset still dims; `C-n` → 0x0e / `C-\` → 0x1c; only root keys bound to hive
   count (not prefix ones); a chord is offered only for a byte nothing sends yet, and never alongside a
   config that already has the essentials; config files read in load order
+- `common/chrome.rs` (tab reuse): `artifact_id` from every link form and not from a look-alike
+  host; an Artifact matches whatever its query and fragment while other URLs keep their query;
+  matching tabs come oldest first; the profile follows the config dir with `CHROME_PROFILE` on
+  top; a URL cannot break out of the close script (`js_tab_list`)
+- `cli/hook.rs`: `published_artifact_url` — the structured result Claude sends, the text forms,
+  and nothing for a read, an asset upload or a refused publish
+- `cli/conversations.rs` (pages): `next_page` lets go past either end; `detail_pages` drops a
+  link that repeats a listed Artifact, and the row drawn as selected is the page Enter opens
 - `common/terminal.rs`: emulator detection — `$TERM_PROGRAM`, a tmux client's
   `client_termtype`/`termname` (Ghostty by either; an unrecognised terminal is `None`, never mistaken
   for Ghostty), and the most recent non-control client wins even over an older attached Ghostty one

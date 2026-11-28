@@ -39,7 +39,11 @@ pub fn run_open(urls: &[String], dry_run: bool, dedupe: bool) -> Result<()> {
         match chrome::open_or_focus(url, &profile) {
             Opened::Focused { reloaded: true } => println!("focused and reloaded the open tab"),
             Opened::Focused { reloaded: false } => println!("focused the open tab"),
-            Opened::New { profile } => println!("opened in Chrome profile {profile}"),
+            Opened::New { profile } if cfg!(target_os = "macos") => {
+                println!("opened in Chrome profile {profile}")
+            }
+            // Elsewhere the launcher is the default browser; no profile was chosen.
+            Opened::New { .. } => println!("opened in the default browser"),
             Opened::Failed => {
                 eprintln!("could not open {url}");
                 failed = true;

@@ -236,7 +236,7 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
         /// Only collapse duplicate tabs of the URL (used by the publish hook)
-        #[arg(long, hide = true)]
+        #[arg(long, hide = true, conflicts_with = "dry_run")]
         dedupe: bool,
     },
     /// Show usage stats from the activity log

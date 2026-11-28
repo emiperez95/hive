@@ -269,15 +269,45 @@ fn parse_open_tabs(output: &str) -> Vec<OpenTab> {
         .collect()
 }
 
+/// Longest one JXA call may take. A Chrome that is not answering, or macOS
+/// asking whether this terminal may control it, would otherwise hold the caller
+/// (the TUI's opener, the hook's detached worker) for as long as it liked.
+#[cfg(target_os = "macos")]
+const JXA_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run a JXA script; `None` on failure, a script error or the time limit.
 #[cfg(target_os = "macos")]
 fn jxa(script: &str) -> Option<String> {
-    let out = std::process::Command::new("osascript")
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("osascript")
         .args(["-l", "JavaScript", "-e", script])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    // Drained on its own thread: a tab listing can outgrow the pipe buffer, and a
+    // child blocked on a full pipe would look exactly like one that hung.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        stdout.read_to_string(&mut out).ok().map(|_| out)
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break status,
+            None if start.elapsed() >= JXA_LIMIT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(15)),
+        }
+    };
+    let out = reader.join().ok()??;
+    status.success().then(|| out.trim_end().to_string())
 }
 
 /// Every tab in every window of every Chrome profile. Empty when Chrome is not
@@ -324,10 +354,16 @@ for (var w = 0; w < wins.length; w++) {{
     if (i < 0) continue;
     wins[w].activeTabIndex = i + 1;
     if ({reload}) wins[w].tabs[i].reload();
-    var proc = Application('System Events').processes.byName('Google Chrome');
-    proc.windows[w].actions.byName('AXRaise').perform();
-    proc.frontmost = true;
+    // The tab is selected: that is the success. Raising the window is best
+    // effort — System Events lists only the windows of the current Space, so
+    // Chrome's index can point past its list, and a throw here would report a
+    // miss for a tab that was found (and the caller would open a duplicate).
     r = 'ok';
+    try {{
+        var proc = Application('System Events').processes.byName('Google Chrome');
+        try {{ proc.windows[w].actions.byName('AXRaise').perform(); }} catch (e) {{}}
+        proc.frontmost = true;
+    }} catch (e) {{}}
     break;
 }}
 r;
@@ -343,34 +379,64 @@ pub fn focus_tab(_tab: &OpenTab, _reload: bool) -> bool {
     false
 }
 
-/// Close tabs by id. Returns how many were closed.
+/// The `[id, url]` pairs of `tabs` as a JavaScript array literal.
+fn js_tab_list(tabs: &[OpenTab]) -> String {
+    let pairs: Vec<String> = tabs
+        .iter()
+        .map(|t| {
+            // A JSON string is a valid JS string literal, whatever the URL holds.
+            let url = serde_json::to_string(&t.url).unwrap_or_else(|_| "\"\"".into());
+            format!("['{}',{}]", t.tab_id, url)
+        })
+        .collect();
+    format!("[{}]", pairs.join(","))
+}
+
+/// Close duplicate tabs, keeping `keep`. Returns how many were closed.
+///
+/// The listing the caller decided from is already old, so everything is checked
+/// again inside the one script that closes: `keep` must still be open on the URL
+/// it was listed with, or nothing is closed (it would be the last tab on the
+/// page); and a duplicate that has since navigated is somebody's other page now.
 #[cfg(target_os = "macos")]
-pub fn close_tabs(tabs: &[OpenTab]) -> usize {
-    if tabs.is_empty() {
+pub fn close_duplicates(keep: &OpenTab, close: &[OpenTab]) -> usize {
+    if close.is_empty() {
         return 0;
     }
-    let ids: Vec<String> = tabs.iter().map(|t| format!("'{}'", t.tab_id)).collect();
     let script = format!(
         r#"
 var chrome = Application('Google Chrome');
-var want = [{ids}];
+var keep = {keep}[0];
+var want = {close};
 var wins = chrome.windows();
-var n = 0;
+var now = {{}};
+var at = {{}};
 for (var w = 0; w < wins.length; w++) {{
     var ids = wins[w].tabs.id().map(String);
-    for (var i = ids.length - 1; i >= 0; i--) {{
-        if (want.indexOf(ids[i]) >= 0) {{ wins[w].tabs[i].close(); n++; }}
+    var urls = wins[w].tabs.url();
+    for (var i = 0; i < ids.length; i++) {{ now[ids[i]] = urls[i]; at[ids[i]] = wins[w]; }}
+}}
+var n = 0;
+if (now[keep[0]] === keep[1]) {{
+    for (var k = 0; k < want.length; k++) {{
+        var id = want[k][0];
+        if (now[id] !== want[k][1]) continue;
+        // By id, looked up again: closing one tab shifts the indices of the rest.
+        var win = at[id];
+        var i = win.tabs.id().map(String).indexOf(id);
+        if (i >= 0) {{ win.tabs[i].close(); n++; }}
     }}
 }}
 n;
 "#,
-        ids = ids.join(","),
+        keep = js_tab_list(std::slice::from_ref(keep)),
+        close = js_tab_list(close),
     );
     jxa(&script).and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn close_tabs(_tabs: &[OpenTab]) -> usize {
+pub fn close_duplicates(_keep: &OpenTab, _close: &[OpenTab]) -> usize {
     0
 }
 
@@ -444,7 +510,7 @@ pub fn collapse_duplicates(url: &str, wait: std::time::Duration) -> usize {
     loop {
         let hits = tabs_matching(&all_tabs(), url);
         if hits.len() > 1 {
-            let closed = close_tabs(&hits[1..]);
+            let closed = close_duplicates(&hits[0], &hits[1..]);
             focus_tab(&hits[0], artifact_id(url).is_some());
             return closed;
         }
@@ -620,6 +686,20 @@ mod tests {
         let hits = tabs_matching(&tabs, "https://claude.ai/artifact/abc");
         assert_eq!(hits.iter().map(|t| t.tab_id).collect::<Vec<_>>(), [10, 30]);
         assert!(tabs_matching(&tabs, "https://claude.ai/artifact/none").is_empty());
+    }
+
+    #[test]
+    fn a_url_cannot_break_out_of_the_close_script() {
+        let tab = OpenTab {
+            window_id: 1,
+            tab_id: 7,
+            url: "https://x.test/a'];\"\\</script>\nevil()".to_string(),
+        };
+        let js = js_tab_list(&[tab.clone(), tab]);
+        // One line, and the quote and backslash arrive escaped inside the string.
+        assert!(!js.contains('\n'));
+        assert!(js.starts_with("[['7',\"https://x.test/a'];\\\"\\\\"));
+        assert_eq!(js.matches("['7',").count(), 2);
     }
 
     #[test]
