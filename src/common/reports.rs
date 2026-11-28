@@ -572,14 +572,27 @@ mod tests {
     fn only_one_waiter_holds_a_managers_lock_and_it_frees_itself() {
         let dir = tmp("lock");
         let inbox = Inbox::at(&dir, "mgr");
+        // A lock is released when the LAST copy of its descriptor closes, and a test
+        // running beside this one may be forking a `git` at that instant: the child
+        // holds a copy until its exec. Seen on CI. A real waiter just tries again on
+        // its next pass, so the test does too.
+        let free_soon = || {
+            (0..100).any(|_| {
+                let got = inbox.try_lock().is_some();
+                if !got {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                got
+            })
+        };
         let held = inbox.try_lock().expect("first waiter gets it");
         assert!(inbox.try_lock().is_none());
         drop(held);
         // Released with its holder — no stale file to judge, nothing to take over.
-        assert!(inbox.try_lock().is_some());
+        assert!(free_soon());
         // A lock file left on disk by an earlier build (a pid in it) is just a file.
         std::fs::write(inbox.lock_file(), "12345").unwrap();
-        assert!(inbox.try_lock().is_some());
+        assert!(free_soon());
     }
 
     #[test]
