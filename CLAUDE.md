@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 666 tests (628 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 669 tests (631 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1111 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 628 unit + 35 smoke + 3 remote-view.
+> `cargo test` prints 1114 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 631 unit + 35 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -1859,15 +1859,49 @@ needs `__hive_web`, and calls `ensure_web_autostart` on launch.
   which is half of what this view is for, and a fold is one click between you and
   it every time the panel rebuilds.
 
-- **Live** — conversations grouped by session, then folded `Skipped` / `Frozen`
+- **Live** — conversations grouped by project, then folded `Skipped` / `Frozen`
   sections. One row per CONVERSATION, not per session: a session hosting three of
   them must not collapse to one line. Rows are single-line — the title elides while
-  age and state hold fixed right-aligned columns.
+  the age and the state dot hold fixed right-aligned columns. A worktree session with
+  several conversations keeps a group of its own (`[HIVE] REMOTE-BOXES`).
 - **Projects** — every registered project, layered project → worktree →
   conversation, collapsible one project at a time (the other sections fold as a
   unit; this one can't, since 54 projects would dump at once). It merges live,
   skipped *and* frozen, so a project shows everything hive knows about it.
   Projects with conversations sort first with a count, the rest alphabetically.
+
+**A worktree holding ONE conversation has no heading of its own** (`model::push_body`,
+and the `coupled` closure in the Live arm). Its row sits directly under the project,
+after the checkout's own rows, as ONE line named by its branch alone — `⎇ branch` in place
+of the title, since it is that worktree's only conversation (`Item::Conv { branch }`). A
+frozen one keeps its note after the branch (`Item::Frozen { branch }`, `render::branch_tag`,
+which leaves the note at least half the room): the note is why it was parked. A second line
+for the branch, and branch + title on one line, were both tried and dropped; a worktree with several keeps today's layout — a `⎇` heading
+in Projects and the folds, its own session group in Live. Measured on a real Live list:
+10 groups for 10 conversations, 5 of them one-conversation worktrees at three lines each
+(header, row, blank).
+
+- **"One" is counted per list, by what that list draws.** A worktree with one live and
+  one frozen conversation is coupled in Live and in the Frozen fold, and a two-row `⎇`
+  worktree in Projects, which merges both. Counting everything everywhere would leave a
+  heading over a single visible row.
+- **Coupled rows come before the `⎇` headings.** After a heading, a row reads as that
+  worktree's.
+- A second conversation gives the worktree its heading (or group) back, and closing it
+  folds the row under the project again. Item keys don't include the branch, so the
+  cursor follows the conversation through the move.
+- Live's project header comes from the project (`Place`), not the session name, since a
+  project whose only live conversations are in worktrees has no session row to name it.
+
+**The header's first line carries no 🐝**: it read as the icon of the first project whenever
+that project was hive. (Dropping the blank line between Live groups was also tried, and put
+back: the list read as cramped.)
+
+**One mark per fact on a row.** The state is the coloured dot at the right edge — there
+is no state word beside it (it repeated the dot's colour) and no dot on the left. A ping
+is the blue left edge alone, not an edge plus a dot. The cost is deliberate: the four
+blocked kinds (`perm` / `plan` / `ask` / `edit`) are one yellow dot in the list, and which
+one it is shows in Details.
 
 **Archived projects** are hidden behind a header toggle (33 of 54 here, so it's the
 difference between a 21- and a 54-row list). `/api/projects` reports `archived` and
@@ -1950,7 +1984,7 @@ has waited on you longest).
 
 **Pings stay visible until looked at** (`server::mark_pings`). A turn ending
 (busy → idle) or a conversation starting to wait on a decision marks the row with a
-pulsing dot, sticky until a tmux client *lands* on that window — clicking the row,
+blue left edge, sticky until a tmux client *lands* on that window — clicking the row,
 `Ctrl+g`, or getting there any other way. Going back to busy clears it (answered
 from the phone). A transition in the window you're already on never marks, and a
 first sighting never does either. In memory in the data thread, like `StateAges`.
@@ -2306,13 +2340,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-666 distinct tests. Run with `cargo test`.
+669 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1111 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 445 · bin 628 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1114 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 445 · bin 631 (the superset — adds cli/daemon/serve)
 > · smoke 35 · remote-view 3.
 
-**Unit tests (628)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (631)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -2325,7 +2359,9 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   `cli/conversations.rs` (a remote session and a remote project are groups of their own;
   `remote_allows`; the acting functions refuse on their own; the detail reads nothing local)
 - `cli/sidebar/`: `model` (attention follows the server rank across sessions, Live groups by
-  session in server order, Skipped/Frozen fold and nest project → worktree, Projects view puts
+  project and couples a one-conversation worktree under it while a two-conversation one keeps
+  its session group, a second conversation gives a worktree its heading back, Skipped/Frozen
+  fold and nest project → worktree (one row = coupled, counted per list), Projects view puts
   busy projects first and never hides an archived one with conversations, held-for vs
   last-activity ages, item keys stable across rebuilds), `render` (`layout` shrinks the tallest
   pane first and keeps the list's minimum, never underflows), `editor` (wrap by display width,

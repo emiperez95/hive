@@ -82,6 +82,26 @@ impl Theme {
 
 const TIERS: [&str; 4] = ["NEEDS YOU", "READY FOR REVIEW", "IDLE", "WORKING"];
 
+/// `⎇ branch ` ahead of a coupled FROZEN row's note, cut so the note keeps at
+/// least half the room: the branch says which worktree, the note says why it
+/// is parked. (A live coupled row shows the branch alone.)
+fn branch_tag(branch: Option<&str>, room: usize) -> String {
+    let Some(b) = branch else {
+        return String::new();
+    };
+    let tag = format!("⎇ {b}");
+    let cap = (room / 2).saturating_sub(1);
+    if cap < 3 {
+        return String::new();
+    }
+    let cut = if width(&tag) > cap {
+        fit_cells(&tag, cap).trim_end().to_string()
+    } else {
+        tag
+    };
+    format!("{cut} ")
+}
+
 fn width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
@@ -215,7 +235,8 @@ impl App {
             placed.push((x, label, style));
         }
         placed.reverse();
-        let left = format!(" 🐝 {title}");
+        // No bee here: it read as part of the first project when that one is hive.
+        let left = format!(" {title}");
         let left = fit_cells(&left, (x as usize).saturating_sub(1));
         let mut spans = vec![Span::styled(
             left,
@@ -412,7 +433,12 @@ impl App {
                     hits,
                 );
             }
-            Item::Conv { idx, flat, indent } => {
+            Item::Conv {
+                idx,
+                flat,
+                indent,
+                branch,
+            } => {
                 let Some(c) = self.convs.get(*idx) else {
                     return;
                 };
@@ -454,38 +480,39 @@ impl App {
                 } else {
                     card.fg(title_fg)
                 };
-                let ping = if unseen { "● " } else { "" };
-                let word = model::state_word(&c.status).to_uppercase();
-                // gutter · bar · dot+space · title · space · ping · age · space · word · space · right gutter
-                let tail_w = width(ping) + 3 + 1 + 5 + 1;
-                let title_w = w.saturating_sub(gutter.len() + 1 + 2 + 1 + tail_w + 1);
+                // One mark per fact: the state is the dot on the right (no word
+                // repeating its colour), a ping is the left edge alone.
+                // gutter · bar · space · title · space · age · space · dot · space
+                let title_w = w.saturating_sub(gutter.len() + 1 + 1 + 1 + 4 + 2);
+                // A coupled worktree row is named by its branch alone: it is the
+                // worktree's only conversation, so the branch already says which.
+                let label = match branch {
+                    Some(b) if !*flat => format!("⎇ {b}"),
+                    _ => c.title.clone(),
+                };
+                let place_fg = if current { t.on_current } else { t.faint };
                 out.push(
                     Line::from(vec![
                         Span::raw(gutter.clone()),
                         bar.clone(),
-                        Span::styled("● ", card.fg(t.state(&c.status))),
-                        Span::styled(fit_cells(&c.title, title_w), title_style),
                         Span::styled(" ", card),
-                        Span::styled(ping.to_string(), card.fg(t.primary)),
+                        Span::styled(fit_cells(&label, title_w), title_style),
+                        Span::styled(" ", card),
                         Span::styled(format!("{:>3} ", c.age), card.fg(t.faint)),
-                        Span::styled(
-                            format!("{word:<5}"),
-                            card.fg(t.state(&c.status)).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(" ", card),
+                        Span::styled("● ", card.fg(t.state(&c.status))),
                     ]),
                     whole(w),
                 );
                 // The attention view is ungrouped, so each row says where it lives.
                 if *flat {
-                    let place_fg = if current { t.on_current } else { t.faint };
+                    let place = c.place.line();
                     out.push(
                         Line::from(vec![
                             Span::raw(gutter.clone()),
                             bar,
-                            Span::styled("  ", card),
+                            Span::styled(" ", card),
                             Span::styled(
-                                fit_cells(&c.place.line(), w.saturating_sub(gutter.len() + 5)),
+                                fit_cells(&place, w.saturating_sub(gutter.len() + 3)),
                                 card.fg(place_fg),
                             ),
                             Span::styled(" ", card),
@@ -494,7 +521,11 @@ impl App {
                     );
                 }
             }
-            Item::Frozen { idx, indent } => {
+            Item::Frozen {
+                idx,
+                indent,
+                branch,
+            } => {
                 let Some(fz) = self.frozen.get(*idx) else {
                     return;
                 };
@@ -512,10 +543,13 @@ impl App {
                     t.card
                 });
                 let title_w = w.saturating_sub(gutter.len() + 4 + 1 + width(&age) + 3);
+                let tag = branch_tag(branch.as_deref(), title_w);
+                let title_w = title_w - width(&tag);
                 out.push(
                     Line::from(vec![
                         Span::raw(gutter),
                         Span::styled(" 💤 ", card),
+                        Span::styled(tag, card.fg(t.faint)),
                         Span::styled(fit_cells(&title, title_w), card.fg(t.text)),
                         Span::styled(format!(" {age} "), card.fg(t.faint)),
                         Span::styled(" ", card),
@@ -1262,6 +1296,17 @@ mod tests {
         let (list, bodies) = layout(3, &[(false, 9), (false, 5), (false, 7)]);
         assert_eq!(list, 0);
         assert_eq!(bodies, [1, 1, 1]);
+    }
+
+    #[test]
+    fn branch_tag_leaves_the_title_at_least_half() {
+        assert_eq!(branch_tag(None, 30), "");
+        assert_eq!(branch_tag(Some("pr-534"), 30), "⎇ pr-534 ");
+        let long = branch_tag(Some("feat/automate-the-release-notes"), 30);
+        assert!(width(&long) <= 15, "{long}");
+        assert!(long.starts_with("⎇ feat/"), "{long}");
+        // No room worth a tag: the title keeps the line.
+        assert_eq!(branch_tag(Some("x"), 5), "");
     }
 
     #[test]

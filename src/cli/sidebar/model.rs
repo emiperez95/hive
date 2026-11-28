@@ -367,14 +367,18 @@ pub enum Item {
         open: bool,
     },
     /// Index into the conv rows. `flat` = the two-line attention row.
+    /// `branch` = the only row of its worktree in this list, shown under the
+    /// project with the branch ahead of its title instead of a heading of its own.
     Conv {
         idx: usize,
         flat: bool,
         indent: u8,
+        branch: Option<String>,
     },
     Frozen {
         idx: usize,
         indent: u8,
+        branch: Option<String>,
     },
 }
 
@@ -475,6 +479,7 @@ pub fn build_items(
                     idx,
                     flat: true,
                     indent: 0,
+                    branch: None,
                 }));
             }
         }
@@ -485,28 +490,81 @@ pub fn build_items(
             if live.is_empty() {
                 items.push(Item::Note("No live conversations".into()));
             }
-            let mut last: Option<&str> = None;
-            for i in live {
-                let c = &convs[i];
-                if last != Some(c.session.as_str()) {
-                    // A blank line between sessions: rows are tinted cards, and
-                    // two groups' cards touching read as one block.
-                    if last.is_some() {
-                        items.push(Item::Blank);
-                    }
-                    let (emoji, rest) = split_emoji(&c.session);
-                    items.push(Item::Group {
-                        emoji: emoji.to_string(),
-                        label: if rest.is_empty() { &c.session } else { rest }.to_string(),
-                        key: c.place.key.clone(),
-                    });
-                    last = Some(&c.session);
+            // A worktree session with ONE conversation joins its project's
+            // group; one with several keeps a group of its own, as before.
+            let mut per: HashMap<(&str, &str), usize> = HashMap::new();
+            for &i in &live {
+                if let Some(b) = &convs[i].place.branch {
+                    *per.entry((&convs[i].place.key, b)).or_default() += 1;
                 }
-                items.push(Item::Conv {
-                    idx: i,
-                    flat: false,
-                    indent: 1,
+            }
+            let coupled = |c: &Conv| {
+                c.place
+                    .branch
+                    .as_deref()
+                    .is_some_and(|b| per[&(c.place.key.as_str(), b)] == 1)
+            };
+            let mut keys: Vec<&str> = Vec::new();
+            for &i in &live {
+                if !keys.contains(&convs[i].place.key.as_str()) {
+                    keys.push(&convs[i].place.key);
+                }
+            }
+            // A blank line between groups: without one the list read as cramped.
+            let mut first = true;
+            let mut head = |items: &mut Vec<Item>, emoji: &str, label: &str, key: &str| {
+                if !first {
+                    items.push(Item::Blank);
+                }
+                first = false;
+                items.push(Item::Group {
+                    emoji: emoji.to_string(),
+                    label: label.to_string(),
+                    key: key.to_string(),
                 });
+            };
+            for key in keys {
+                let mine: Vec<usize> = live
+                    .iter()
+                    .copied()
+                    .filter(|&i| convs[i].place.key == key)
+                    .collect();
+                // The checkout's own rows first, then the coupled worktrees.
+                let mut under: Vec<usize> = mine
+                    .iter()
+                    .copied()
+                    .filter(|&i| convs[i].place.branch.is_none())
+                    .collect();
+                under.extend(mine.iter().copied().filter(|&i| coupled(&convs[i])));
+                if let Some(&f) = under.first() {
+                    let p = &convs[f].place;
+                    head(&mut items, &p.emoji, &p.label, &p.key);
+                    items.extend(under.into_iter().map(|i| Item::Conv {
+                        idx: i,
+                        flat: false,
+                        indent: 1,
+                        branch: convs[i].place.branch.clone(),
+                    }));
+                }
+                let mut last: Option<&str> = None;
+                for i in mine {
+                    let c = &convs[i];
+                    if c.place.branch.is_none() || coupled(c) {
+                        continue;
+                    }
+                    if last != Some(c.session.as_str()) {
+                        let (emoji, rest) = split_emoji(&c.session);
+                        let label = if rest.is_empty() { &c.session } else { rest };
+                        head(&mut items, emoji, label, &c.place.key);
+                        last = Some(&c.session);
+                    }
+                    items.push(Item::Conv {
+                        idx: i,
+                        flat: false,
+                        indent: 1,
+                        branch: None,
+                    });
+                }
             }
         }
     }
@@ -535,6 +593,7 @@ pub fn build_items(
                             idx: i,
                             flat: false,
                             indent: 2,
+                            branch: None,
                         },
                     )
                 })
@@ -556,7 +615,11 @@ pub fn build_items(
                 .map(|(i, f)| {
                     (
                         place_of(&f.session_name, projects),
-                        Item::Frozen { idx: i, indent: 2 },
+                        Item::Frozen {
+                            idx: i,
+                            indent: 2,
+                            branch: None,
+                        },
                     )
                 })
                 .collect();
@@ -620,9 +683,33 @@ fn bucket(entries: Vec<(Place, Item)>) -> Vec<Bucket> {
     out
 }
 
+/// The project's own rows, then each worktree that holds ONE row as that row
+/// carrying its branch, then the worktrees with several under a heading each.
+/// Coupled rows go before the headings: after one, a row reads as that
+/// worktree's.
 fn push_body(items: &mut Vec<Item>, b: Bucket) {
     items.extend(b.own);
-    for (branch, v) in b.worktrees {
+    let (single, multi): (Vec<_>, Vec<_>) =
+        b.worktrees.into_iter().partition(|(_, v)| v.len() == 1);
+    for (name, v) in single {
+        items.extend(v.into_iter().map(|it| match it {
+            Item::Conv {
+                idx, flat, indent, ..
+            } => Item::Conv {
+                idx,
+                flat,
+                indent,
+                branch: Some(name.clone()),
+            },
+            Item::Frozen { idx, indent, .. } => Item::Frozen {
+                idx,
+                indent,
+                branch: Some(name.clone()),
+            },
+            other => other,
+        }));
+    }
+    for (branch, v) in multi {
         items.push(Item::Worktree(branch));
         items.extend(v);
     }
@@ -649,6 +736,7 @@ fn projects_view(
                     idx: i,
                     flat: false,
                     indent: 2,
+                    branch: None,
                 },
             )
         })
@@ -656,7 +744,11 @@ fn projects_view(
     entries.extend(frozen.iter().enumerate().map(|(i, f)| {
         (
             place_of(&f.session_name, projects),
-            Item::Frozen { idx: i, indent: 2 },
+            Item::Frozen {
+                idx: i,
+                indent: 2,
+                branch: None,
+            },
         )
     }));
     let mut buckets = bucket(entries);
@@ -937,6 +1029,81 @@ mod tests {
         assert!(matches!(&items[0], Item::Group { label, .. } if label == "hive"));
     }
 
+    #[test]
+    fn live_couples_a_one_conversation_worktree_to_its_project() {
+        let w = |i: &str, n: &str| win(i, n, 2, Some(0), SessionStatus::Waiting);
+        let s = vec![
+            session("🐝 [hive] solo", false, vec![w("1", "solo")]),
+            session("🐝 [hive] pair", false, vec![w("1", "p1"), w("2", "p2")]),
+            session("📁 hive", false, vec![w("1", "main")]),
+            session("📊 [ava] only", false, vec![w("1", "only")]),
+        ];
+        let projects = Projects::new(vec![project("hive", "hive", false)]);
+        let convs = conv_rows(&s, &projects, now());
+        let ex = HashSet::new();
+        let items = build_items(&state(View::Live, &ex), &convs, &[], &projects);
+        let shape: Vec<String> = items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Group { label, .. } => Some(format!("[{label}]")),
+                Item::Conv { idx, branch, .. } => Some(match branch {
+                    Some(b) => format!("{} ⎇ {b}", convs[*idx].title),
+                    None => convs[*idx].title.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        // The checkout's row, then the coupled worktree; the two-conversation
+        // worktree keeps its session group; a project with nothing but one
+        // worktree conversation still gets its header.
+        assert_eq!(
+            shape,
+            [
+                "[ava]",
+                "only ⎇ only",
+                "[hive]",
+                "main",
+                "solo ⎇ solo",
+                "[[hive] pair]",
+                "p1",
+                "p2"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_conversation_gives_the_worktree_its_heading_back() {
+        let w = |i: &str, n: &str| win(i, n, 2, Some(0), SessionStatus::Waiting);
+        let ex: HashSet<String> = ["hive".to_string()].into();
+        let build = |wins| {
+            let convs = conv_rows(
+                &[session("🐝 [hive] wt", false, wins)],
+                &Projects::default(),
+                now(),
+            );
+            build_items(
+                &state(View::Projects, &ex),
+                &convs,
+                &[],
+                &Projects::default(),
+            )
+        };
+        let one = build(vec![w("1", "a")]);
+        assert!(!one.contains(&Item::Worktree("wt".into())));
+        assert!(one
+            .iter()
+            .any(|i| matches!(i, Item::Conv { branch: Some(b), .. } if b == "wt")));
+        let two = build(vec![w("1", "a"), w("2", "b")]);
+        assert!(two.contains(&Item::Worktree("wt".into())));
+        assert!(two.iter().all(|i| !matches!(
+            i,
+            Item::Conv {
+                branch: Some(_),
+                ..
+            }
+        )));
+    }
+
     // Skipped windows have no rank, so the attention view leaves them to the
     // Skipped section rather than dropping them.
     #[test]
@@ -950,7 +1117,10 @@ mod tests {
             session(
                 "📊 [ava] wt-a",
                 true,
-                vec![win("1", "s1", 2, None, SessionStatus::Waiting)],
+                vec![
+                    win("1", "s1", 2, None, SessionStatus::Waiting),
+                    win("2", "s1b", 2, None, SessionStatus::Waiting),
+                ],
             ),
             session(
                 "📊 [ava] wt-b",
@@ -967,14 +1137,23 @@ mod tests {
             &fz,
             &Projects::default(),
         );
-        assert_eq!(titles(&items, &convs), ["live", "s1", "s2"]);
+        // The one-conversation worktree comes first, under the project itself.
+        assert_eq!(titles(&items, &convs), ["live", "s2", "s1", "s1b"]);
         assert!(items.contains(&Item::Section {
             sect: Sect::Skipped,
             n: 2,
             open: true
         }));
+        // Two conversations keep their worktree heading; one is a row carrying
+        // its branch, in the Frozen fold too (counted per list).
         assert!(items.contains(&Item::Worktree("wt-a".into())));
-        assert!(items.contains(&Item::Worktree("wt-b".into())));
+        assert!(!items.contains(&Item::Worktree("wt-b".into())));
+        assert!(items
+            .iter()
+            .any(|i| matches!(i, Item::Conv { branch: Some(b), .. } if b == "wt-b")));
+        assert!(items
+            .iter()
+            .any(|i| matches!(i, Item::Frozen { branch: Some(b), .. } if b == "wt-a")));
         // One project group for both skipped worktrees.
         let groups = items
             .iter()
@@ -1111,6 +1290,7 @@ mod tests {
             idx: 0,
             flat: false,
             indent: 0,
+            branch: None,
         };
         assert_eq!(item.key(&convs, &[]).as_deref(), Some("c:s:2"));
         assert!(Item::Blank.key(&convs, &[]).is_none());
