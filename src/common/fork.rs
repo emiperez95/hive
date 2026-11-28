@@ -30,7 +30,9 @@ use anyhow::{anyhow, Result};
 
 use crate::common::projects::{ensure_tmux_session, ProjectRegistry};
 use crate::common::registry::{resolve_parent, ConversationSidecar};
-use crate::common::tmux::{exact, exact_active_pane, sh_quote};
+use crate::common::tmux::{
+    cat_arg, exact, exact_active_pane, prompt_dir, sh_quote, write_prompt_file, TYPED_COMMAND_MAX,
+};
 use crate::common::worktree::WorktreeState;
 
 /// The conversation being forked, as found on disk.
@@ -170,6 +172,11 @@ pub struct ForkPlan {
     pub new_id: String,
     /// The command typed into the target pane.
     pub command: String,
+    /// The fork's first message.
+    pub prompt: String,
+    /// How `command` carries it: `Some` — it reads this file back, which must hold
+    /// `prompt` before the command is typed ([`fork`] writes it); `None` — inline.
+    pub prompt_file: Option<PathBuf>,
     /// Copy the source transcript here first: the target runs under another profile,
     /// and `--resume` only searches its own.
     pub copy_to: Option<PathBuf>,
@@ -183,13 +190,20 @@ pub fn plan(
     new_id: &str,
     directive: Option<&str>,
     mid_turn: bool,
+    prompt_file: Option<&Path>,
 ) -> ForkPlan {
     let prompt = orientation(&src.id, &src.cwd, &dst.cwd, directive, mid_turn);
     let command = format!(
         "claude --resume {} --fork-session --session-id {} {}",
         src.id,
         new_id,
-        sh_quote(&prompt)
+        // Never typed when it can be read from a file: typed input is cut at about
+        // 1,024 bytes, and the orientation alone takes ~780 of them into a worktree,
+        // so a directive past a sentence used to lose the whole command.
+        match prompt_file {
+            Some(f) => cat_arg(f),
+            None => sh_quote(&prompt),
+        }
     );
     let copy_to = match (src.profile_dir(), dst.profile_dir()) {
         (Some(from), Some(to)) if from != to => {
@@ -205,6 +219,8 @@ pub fn plan(
     ForkPlan {
         new_id: new_id.to_string(),
         command,
+        prompt,
+        prompt_file: prompt_file.map(Path::to_path_buf),
         copy_to,
     }
 }
@@ -238,9 +254,10 @@ pub fn orientation(
              the old checkout are not here."
         ));
     }
-    // One line, directive included: the command is typed into a shell by `send-keys`,
-    // where every newline is an Enter — inside the quotes zsh just keeps reading
-    // (`quote>`), but nothing should depend on that.
+    // One line, directive included. The prompt is normally read back from a file, where
+    // a newline would be safe — but when that file can't be written it is typed by
+    // `send-keys`, where every newline is an Enter, and the two paths must carry the
+    // same text.
     let directive = directive
         .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|d| !d.is_empty());
@@ -272,7 +289,26 @@ pub fn fork(
     mid_turn: bool,
 ) -> Result<Forked> {
     let new_id = new_uuid()?;
-    let p = plan(src, dst, &new_id, directive, mid_turn);
+    let file = prompt_dir().map(|d| d.join(format!("{new_id}.txt")));
+    let mut p = plan(src, dst, &new_id, directive, mid_turn, file.as_deref());
+    let unwritten = match &p.prompt_file {
+        Some(f) => write_prompt_file(f, &p.prompt)
+            .err()
+            .map(|e| format!("couldn't write the fork's prompt to {}: {e}", f.display())),
+        None => Some("no hive cache directory to hold the fork's prompt".to_string()),
+    };
+    if let Some(why) = unwritten {
+        // No file to read back, so the prompt would have to be typed — and a typed
+        // command past the limit is cut and never runs, while this reports a fork.
+        p = plan(src, dst, &new_id, directive, mid_turn, None);
+        if p.command.len() > TYPED_COMMAND_MAX {
+            return Err(anyhow!(
+                "{why}, and the command is too long to type ({} bytes)",
+                p.command.len()
+            ));
+        }
+        eprintln!("hive fork: {why}; typing it instead");
+    }
 
     if let Some(to) = &p.copy_to {
         if !to.exists() {
@@ -400,6 +436,7 @@ mod tests {
             NEW,
             None,
             false,
+            None,
         );
         assert!(p.command.starts_with(&format!(
             "claude --resume {SRC} --fork-session --session-id {NEW} '"
@@ -419,6 +456,7 @@ mod tests {
             NEW,
             None,
             false,
+            None,
         );
         assert_eq!(p.copy_to, None);
     }
@@ -431,6 +469,7 @@ mod tests {
             NEW,
             None,
             false,
+            None,
         );
         assert_eq!(
             p.copy_to,
@@ -448,9 +487,47 @@ mod tests {
             NEW,
             Some("don't run $(rm -rf ~) or `x`"),
             true,
+            None,
         );
         let quoted = p.command.splitn(7, ' ').nth(6).unwrap();
         assert!(quoted.starts_with('\'') && quoted.ends_with('\''));
+        assert_eq!(p.prompt_file, None);
+    }
+
+    #[test]
+    fn a_prompt_file_keeps_the_typed_command_short_whatever_the_directive() {
+        let long = "word ".repeat(2000);
+        let file = PathBuf::from(format!("/h/.hive/cache/prompts/{NEW}.txt"));
+        let p = plan(
+            &src(".claude"),
+            &dst("/wt/hive/a-long-branch-name", None),
+            NEW,
+            Some(&long),
+            true,
+            Some(&file),
+        );
+        // The whole orientation goes to the file, not just the directive…
+        assert_eq!(
+            p.prompt,
+            orientation(
+                SRC,
+                "/p/hive",
+                "/wt/hive/a-long-branch-name",
+                Some(&long),
+                true
+            )
+        );
+        assert_eq!(p.prompt_file.as_deref(), Some(file.as_path()));
+        // …and none of it is typed.
+        assert!(p.command.len() < 300, "typed: {} bytes", p.command.len());
+        assert!(!p.command.contains("word word"));
+        assert!(p
+            .command
+            .ends_with(&format!("\"$(/bin/cat '{}')\"", file.display())));
+        assert_eq!(
+            crate::common::process::parse_resume_id(&p.command).as_deref(),
+            Some(NEW)
+        );
     }
 
     #[test]

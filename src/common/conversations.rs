@@ -464,7 +464,7 @@ pub fn start_conversation(
 /// `claude` window (with `prompt` as its first message, when there is one).
 pub fn start_in_session(session: &str, prompt: Option<&str>) -> Result<String> {
     let startup = match prompt {
-        Some(p) => format!("claude {}", crate::common::tmux::sh_quote(p)),
+        Some(p) => format!("claude {}", crate::common::tmux::prompt_arg(p)),
         None => "claude".to_string(),
     };
     let target = resolve_session_target(session);
@@ -507,7 +507,15 @@ pub fn start_in_session(session: &str, prompt: Option<&str>) -> Result<String> {
             return Err(anyhow!("failed to create session '{session}'"));
         }
     }
-    Ok(format!("Started task in {session} — {startup}"))
+    // Not `startup`: a long prompt is in there as a `$(cat …)` of a cache file.
+    Ok(match prompt {
+        Some(p) => {
+            let head: String = p.chars().take(60).collect();
+            let more = if p.chars().count() > 60 { "…" } else { "" };
+            format!("Started task in {session} — claude '{head}{more}'")
+        }
+        None => format!("Started task in {session} — claude"),
+    })
 }
 
 // ── Recovery frame ──────────────────────────────────────────────────────────
