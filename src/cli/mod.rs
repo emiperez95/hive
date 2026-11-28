@@ -6,6 +6,7 @@
 pub mod conversations;
 pub mod fork;
 pub mod hook;
+pub mod open;
 pub mod project;
 pub mod session;
 pub mod setup;
@@ -222,6 +223,21 @@ pub enum Command {
         /// Give up after this many seconds (default 1800)
         #[arg(long)]
         timeout: Option<u64>,
+    },
+    /// Open a URL in the Chrome tab that already has it, else in a new one
+    ///
+    /// An open Artifact tab is reloaded. A new tab goes to the Chrome profile
+    /// matching CLAUDE_CONFIG_DIR (CHROME_PROFILE overrides).
+    Open {
+        /// The URLs to open
+        #[arg(required = true)]
+        urls: Vec<String>,
+        /// Print what would happen instead of doing it
+        #[arg(long)]
+        dry_run: bool,
+        /// Only collapse duplicate tabs of the URL (used by the publish hook)
+        #[arg(long, hide = true, conflicts_with = "dry_run")]
+        dedupe: bool,
     },
     /// Show usage stats from the activity log
     Stats {
