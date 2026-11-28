@@ -241,10 +241,9 @@ pub struct ConversationOverlay {
     /// back to (`hive report`). Written before Claude starts, like `forked_from`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reports_to: Option<String>,
-    /// The branch it was spawned off — what its report counts commits against. The
-    /// repo's default branch would also count whatever the manager's branch carries.
+    /// Where and off what it was spawned — what its report measures the work against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spawn_base: Option<String>,
+    pub spawn: Option<SpawnInfo>,
     /// When it last ran `hive report` (RFC3339). Unset on a spawned conversation
     /// that has gone idle is "idle but unreported" — a Stop hook can't mean finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,6 +268,24 @@ pub struct ConversationOverlay {
     /// still has to be restarted once.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What `hive spawn` knew when it started a conversation. Recorded then because
+/// nothing later can recover it: the transcript's cwd may not be found from another
+/// profile, and "the base branch" is a name that keeps moving.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpawnInfo {
+    /// The worktree it was started in.
+    pub cwd: String,
+    /// The base branch the worktree was created from — the SAME name `wt new` was
+    /// given, so the report can't compare against a different default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// The commit the worktree started at. Commits are counted from here: `wt new`
+    /// may start from the remote's tip rather than the local base, and the base moves
+    /// on afterwards, so only the commit says which work is the child's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
 }
 
 impl ConversationOverlay {

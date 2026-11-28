@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::common::registry::ConversationStatus;
+use crate::common::registry::{ConversationStatus, SpawnInfo};
 use crate::common::tmux::sh_quote;
 
 /// One report, as the child filed it. The git facts are read by hive at report time,
@@ -64,34 +64,40 @@ pub struct GitFacts {
 }
 
 impl GitFacts {
-    /// `spawn_base`: the branch the child was spawned off. Commits are counted against
-    /// it when it still resolves — "ahead of the repo's default branch" would include
-    /// everything the manager's own branch carries, which is not the child's work.
-    pub fn probe(cwd: &str, spawn_base: Option<&str>) -> Option<Self> {
+    /// The state of the tree at `cwd`, or `None` when it can't be read — never a
+    /// guess. `spawn`: what `hive spawn` recorded; commits are counted from its start
+    /// commit when that still resolves, since "ahead of the repo's default branch"
+    /// would also count whatever the manager's own branch carries.
+    pub fn probe(cwd: &str, spawn: Option<&SpawnInfo>) -> Option<Self> {
         let h = crate::common::worktree_health::health_for_cwd(cwd)?;
+        // Asked again here rather than taken from the health probe, which reads a
+        // FAILED `git status` as zero changes — and zero prints as "clean", the one
+        // word a manager merges on.
+        let status = git_out(cwd, &["status", "--porcelain"])?;
+        let (dirty, untracked) = crate::common::worktree_health::parse_status_counts(&status);
         let mut g = GitFacts {
             branch: h.branch,
             base: h.base,
             ahead: h.ahead,
             behind: h.behind,
-            dirty: h.dirty,
-            untracked: h.untracked,
+            dirty,
+            untracked,
         };
-        if let Some(base) = spawn_base {
-            let range = format!("{base}...HEAD");
-            let out = crate::common::gitcmd::read_only(
-                cwd,
-                &["rev-list", "--left-right", "--count", &range],
-            )
-            .output();
-            if let Some(o) = out.ok().filter(|o| o.status.success()) {
-                // Left of `base...HEAD` is the base side: BEHIND comes first.
-                let (behind, ahead) = crate::common::worktree_health::parse_ahead_behind(
-                    &String::from_utf8_lossy(&o.stdout),
-                );
-                g.base = Some(base.to_string());
+        let count = |range: String| -> Option<usize> {
+            git_out(cwd, &["rev-list", "--count", &range])?
+                .trim()
+                .parse()
+                .ok()
+        };
+        if let Some(sp) = spawn {
+            if let Some(ahead) = sp.start.as_ref().and_then(|s| count(format!("{s}..HEAD"))) {
                 g.ahead = ahead;
-                g.behind = behind;
+                g.behind = sp
+                    .base
+                    .as_ref()
+                    .and_then(|b| count(format!("HEAD..{b}")))
+                    .unwrap_or(0);
+                g.base = sp.base.clone().or(g.base);
             }
         }
         Some(g)
@@ -130,6 +136,14 @@ impl GitFacts {
     }
 }
 
+/// stdout of a read-only `git` in `dir`; `None` when it fails.
+fn git_out(dir: &str, args: &[&str]) -> Option<String> {
+    let o = crate::common::gitcmd::read_only(dir, args).output().ok()?;
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
 /// How far the manager has got through its inbox, as counts of leading reports.
 /// The inbox itself is append-only — two children reporting at once each make one
 /// `O_APPEND` write — and only the manager's side (deliver, `hive inbox`) moves these.
@@ -150,9 +164,16 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    /// `None` without a hive cache dir.
-    pub fn of(manager: &str) -> Option<Self> {
-        crate::common::persistence::cache_dir().map(|d| Self::at(&d.join("inbox"), manager))
+    /// The inbox of conversation `manager`. Refuses anything that isn't a conversation
+    /// id: the id is the file name, and it arrives from a command line (`--from`) and
+    /// from an overlay other processes write.
+    pub fn of(manager: &str) -> Result<Self> {
+        if !crate::common::process::is_uuidish(manager) {
+            return Err(anyhow!("'{manager}' is not a conversation id"));
+        }
+        let dir =
+            crate::common::persistence::cache_dir().ok_or_else(|| anyhow!("no hive cache dir"))?;
+        Ok(Self::at(&dir.join("inbox"), manager))
     }
 
     pub fn at(dir: &Path, manager: &str) -> Self {
@@ -381,14 +402,16 @@ pub fn spawn_detached(args: &[&str]) -> Result<()> {
 /// window, start a waiter that types the pointer once its Claude is up. Costs one
 /// directory lookup when there is nothing pending — the common case.
 pub fn deliver_after_reopen(id: &str) {
-    let pending = Inbox::of(id).is_some_and(|i| i.unannounced() > 0);
+    let pending = Inbox::of(id).is_ok_and(|i| i.unannounced() > 0);
     if pending {
         let _ = spawn_detached(&["deliver", id, "--appear", "120"]);
     }
 }
 
+/// The 8-char form shown everywhere. Never panics on text that isn't an id (a byte
+/// slice would, on a multi-byte character).
 pub fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    id.get(..8).unwrap_or(id)
 }
 
 #[cfg(test)]
@@ -554,6 +577,16 @@ mod tests {
     }
 
     #[test]
+    fn an_inbox_is_only_ever_named_by_a_conversation_id() {
+        assert!(Inbox::of("../../etc/passwd").is_err());
+        assert!(Inbox::of("17da22fd").is_err());
+        assert!(Inbox::of("").is_err());
+        // Not a char boundary at byte 8: must not panic.
+        assert_eq!(short("aééééé"), "aééééé");
+        assert_eq!(short("17da22fd-0e03-452b-954a-a438aea6b131"), "17da22fd");
+    }
+
+    #[test]
     fn the_pointer_is_one_line_and_names_the_command() {
         let a = report("aaaaaaaa-1");
         let b = report("bbbbbbbb-2");
@@ -578,6 +611,64 @@ mod tests {
         assert!(b.contains("Fix the thing.\n- step one\n\nWhen the work is finished"));
         assert!(b.contains("hive report -- '"));
         assert!(b.contains("BLOCKED:"));
+    }
+
+    #[test]
+    fn commits_are_counted_from_where_the_child_started_and_an_unreadable_tree_is_not_clean() {
+        let dir = tmp("git");
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&d)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                ok.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&ok.stderr)
+            );
+            String::from_utf8_lossy(&ok.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "the manager's own work",
+        ]);
+        git(&["commit", "-q", "--allow-empty", "-m", "more of it"]);
+        git(&["checkout", "-q", "-b", "child"]);
+        let spawn = SpawnInfo {
+            cwd: d.clone(),
+            base: Some("main".into()),
+            start: Some(git(&["rev-parse", "HEAD"])),
+        };
+        git(&["commit", "-q", "--allow-empty", "-m", "the child's work"]);
+        std::fs::write(dir.join("left-behind.txt"), "x").unwrap();
+
+        let g = GitFacts::probe(&d, Some(&spawn)).expect("a readable tree");
+        // One commit — not the three a count against nothing-in-particular would give.
+        assert_eq!((g.ahead, g.behind), (1, 0));
+        assert_eq!(g.base.as_deref(), Some("main"));
+        assert_eq!((g.branch.as_str(), g.untracked), ("child", 1));
+
+        // Not a repository: no facts at all, rather than zeros that print as "clean".
+        let plain = tmp("nogit");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(GitFacts::probe(&plain.to_string_lossy(), Some(&spawn)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

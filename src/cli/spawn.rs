@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Result};
 
 use crate::common::fork::{launch, new_uuid, ForkSource, ForkTarget};
 use crate::common::projects::ProjectRegistry;
-use crate::common::registry::{resolve_parent, Conversation, ConversationSidecar};
+use crate::common::registry::{resolve_parent, Conversation, ConversationSidecar, SpawnInfo};
 use crate::common::reports::{self, short, Gate, GitFacts, Inbox, Report};
 use crate::common::tmux::{
     cat_arg, exact_window, prompt_dir, sh_quote, write_prompt_file, TYPED_COMMAND_MAX,
@@ -30,16 +30,9 @@ pub struct SpawnArgs {
 }
 
 pub fn run_spawn(args: SpawnArgs) -> Result<()> {
-    let manager = args
-        .from
-        .clone()
-        .or_else(crate::cli::fork::running_conversation_id)
-        .ok_or_else(|| {
-            anyhow!(
-                "not inside a Claude conversation — pass --from <uuid> to name the manager \
-                 the work reports back to"
-            )
-        })?;
+    // Resolved like every other id argument: the 8-char form is what hive prints, and
+    // a prefix stored as `reports_to` would be a link nothing can follow.
+    let manager = resolve_id(args.from.clone(), "--from")?;
     let task = text_arg(args.brief)?
         .ok_or_else(|| anyhow!("no brief — say what the work is after `--` (or `-` for stdin)"))?;
     let projects = ProjectRegistry::load();
@@ -52,24 +45,31 @@ pub fn run_spawn(args: SpawnArgs) -> Result<()> {
     let startup = config.startup_command.clone();
 
     // Branch off what the manager has checked out when it lives in the same project:
-    // the work comes back to that branch. Another project → its own default base.
-    let base = args.base.clone().or_else(|| {
-        let cwd = ForkSource::locate(&manager).ok()?.cwd;
-        let parent = resolve_parent(&cwd, &WorktreeState::load(), &projects)?;
-        (parent.split('/').next() == Some(args.project.as_str()))
-            .then(|| crate::cli::fork::current_branch(&cwd).ok())
-            .flatten()
-    });
+    // the work comes back to that branch. Another project → its own default base. The
+    // fallbacks are `wt new`'s own, resolved HERE so the name recorded for the report is
+    // the name the worktree was actually created from.
+    let base = args
+        .base
+        .clone()
+        .or_else(|| {
+            let cwd = ForkSource::locate(&manager).ok()?.cwd;
+            let parent = resolve_parent(&cwd, &WorktreeState::load(), &projects)?;
+            (parent.split('/').next() == Some(args.project.as_str()))
+                .then(|| crate::cli::fork::current_branch(&cwd).ok())
+                .flatten()
+        })
+        .or_else(|| config.default_base_branch.clone())
+        .unwrap_or_else(|| "main".to_string());
 
     let session = crate::cli::worktree::run_wt_new(
         &args.project,
         &args.branch,
-        base.as_deref(),
-        false,
+        Some(&base),
+        false, // existing branch
         "worktree",
-        None,
-        false,
-        true,
+        None,  // prompt — ours is typed below, under the minted id
+        false, // auto-approve
+        true,  // no startup command
     )?;
     let key = WorktreeState::make_key(&args.project, &args.branch);
     let mut dst = ForkTarget::registered(&key)?;
@@ -82,9 +82,19 @@ pub fn run_spawn(args: SpawnArgs) -> Result<()> {
 
     // Before launch, like `forked_from`: the id is ours, so the link exists from the
     // child's first moment — a report can never arrive from an unknown child.
+    let start = crate::common::gitcmd::read_only(&dst.cwd, &["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
     ConversationSidecar::edit(&id, |o| {
         o.reports_to = Some(manager.clone());
-        o.spawn_base = base.clone();
+        o.spawn = Some(SpawnInfo {
+            cwd: dst.cwd.clone(),
+            base: Some(base.clone()),
+            start,
+        });
     })?;
     launch(&dst, &command)?;
 
@@ -142,9 +152,8 @@ fn spawn_command(startup: Option<&str>, id: &str, prompt_word: &str) -> String {
 }
 
 pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
-    let child = id
-        .or_else(crate::cli::fork::running_conversation_id)
-        .ok_or_else(|| anyhow!("not inside a Claude conversation — pass --id <uuid>"))?;
+    let explicit = id.is_some();
+    let child = resolve_id(id, "--id")?;
     let summary = text_arg(summary)?.ok_or_else(|| {
         anyhow!("no summary — say what was done after `--` (or `-` to read it from stdin)")
     })?;
@@ -159,28 +168,45 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
             short(&child)
         )
     })?;
-    // The launch dir (the worktree), not wherever this shell has wandered to.
-    let cwd = ForkSource::locate(&child)
-        .map(|s| s.cwd)
-        .or_else(|_| std::env::current_dir().map(|p| p.to_string_lossy().into_owned()))?;
+    // Where the work is: what spawn recorded, else the transcript's launch dir. This
+    // shell's own directory only when it IS the child's shell — with `--id` it belongs
+    // to whoever is asking, and its branch would be reported as the child's.
+    let cwd = overlay
+        .spawn
+        .as_ref()
+        .map(|s| s.cwd.clone())
+        .or_else(|| ForkSource::locate(&child).ok().map(|s| s.cwd))
+        .or_else(|| {
+            (!explicit)
+                .then(|| std::env::current_dir().ok())
+                .flatten()
+                .map(|p| p.to_string_lossy().into_owned())
+        });
     let report = Report {
         child: child.clone(),
         at: chrono::Utc::now().to_rfc3339(),
         summary,
-        parent: resolve_parent(&cwd, &WorktreeState::load(), &ProjectRegistry::load()),
-        git: GitFacts::probe(&cwd, overlay.spawn_base.as_deref()),
-        cwd,
+        parent: cwd
+            .as_deref()
+            .and_then(|c| resolve_parent(c, &WorktreeState::load(), &ProjectRegistry::load())),
+        git: cwd
+            .as_deref()
+            .and_then(|c| GitFacts::probe(c, overlay.spawn.as_ref())),
+        cwd: cwd.unwrap_or_else(|| "(unknown)".to_string()),
     };
-    let inbox = Inbox::of(&manager).ok_or_else(|| anyhow!("no hive cache dir"))?;
+    let inbox = Inbox::of(&manager)?;
     inbox.append(&report)?;
     ConversationSidecar::edit(&child, |o| o.reported_at = Some(report.at.clone()))?;
 
     println!("Reported to manager {}.", short(&manager));
-    if let Some(g) = &report.git {
-        println!("  {}", g.line());
-        if g.dirty + g.untracked > 0 {
-            println!("  ! uncommitted work is not on the branch — commit it and report again");
+    match &report.git {
+        Some(g) => {
+            println!("  {}", g.line());
+            if g.dirty + g.untracked > 0 {
+                println!("  ! uncommitted work is not on the branch — commit it and report again");
+            }
         }
+        None => println!("  ! the worktree's git state could not be read — the report says so"),
     }
     // The pointer is a nudge; the report is already safe in the inbox.
     match reports::spawn_detached(&["deliver", &manager]) {
@@ -195,7 +221,7 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
 /// with nothing unannounced it does nothing. `appear`: for this many seconds a manager
 /// with no window is "not up yet" (just thawed) rather than gone.
 pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -> Result<()> {
-    let inbox = Inbox::of(manager).ok_or_else(|| anyhow!("no hive cache dir"))?;
+    let inbox = Inbox::of(manager)?;
     let timeout = Duration::from_secs(timeout_secs.unwrap_or(DELIVER_TIMEOUT_SECS));
     let appear = Duration::from_secs(appear_secs);
     let start = Instant::now();
@@ -382,8 +408,8 @@ fn grew_with(path: &std::path::Path, from: u64, needle: &str) -> bool {
 }
 
 pub fn run_inbox(id: Option<String>, all: bool, peek: bool) -> Result<()> {
-    let manager = resolve_id(id)?;
-    let inbox = Inbox::of(&manager).ok_or_else(|| anyhow!("no hive cache dir"))?;
+    let manager = resolve_id(id, "--id")?;
+    let inbox = Inbox::of(&manager)?;
     let reports = inbox.load();
     let state = inbox.state();
     let from = if all {
@@ -464,7 +490,7 @@ fn child_state(conv: Option<&Conversation>, reported_at: Option<&str>) -> String
 }
 
 pub fn run_children(id: Option<String>) -> Result<()> {
-    let manager = resolve_id(id)?;
+    let manager = resolve_id(id, "--id")?;
     let sidecar = ConversationSidecar::load();
     let mut kids: Vec<_> = sidecar
         .conversations
@@ -497,18 +523,27 @@ pub fn run_children(id: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// The conversation a manager-side command is about: `--id` (full, or a prefix of one
-/// hive can see), else the one running this.
-fn resolve_id(id: Option<String>) -> Result<String> {
-    let Some(wanted) = id else {
+/// The conversation a command is about: the id given with `flag` (full, or a prefix of
+/// one hive can see), else the one running this. Always a full conversation id — it
+/// becomes an overlay key and an inbox file name.
+fn resolve_id(id: Option<String>, flag: &str) -> Result<String> {
+    use crate::common::process::is_uuidish;
+    let Some(wanted) = id.map(|w| w.trim().to_string()) else {
         return crate::cli::fork::running_conversation_id()
-            .ok_or_else(|| anyhow!("not inside a Claude conversation — pass --id <uuid>"));
+            .filter(|r| is_uuidish(r))
+            .ok_or_else(|| anyhow!("not inside a Claude conversation — pass {flag} <uuid>"));
     };
-    if wanted.len() >= 36 {
+    if is_uuidish(&wanted) {
         return Ok(wanted);
     }
+    if wanted.is_empty() || !wanted.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        bail!("'{wanted}' is not a conversation id ({flag} takes a uuid or a prefix of one)");
+    }
     let reg = crate::common::conversations::gather_conversations();
-    let mut hits = reg.conversations.keys().filter(|k| k.starts_with(&wanted));
+    let mut hits = reg
+        .conversations
+        .keys()
+        .filter(|k| k.starts_with(&wanted) && is_uuidish(k));
     match (hits.next(), hits.next()) {
         (Some(k), None) => Ok(k.clone()),
         (Some(_), Some(_)) => bail!("'{wanted}' matches several conversations"),

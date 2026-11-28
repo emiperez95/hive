@@ -152,7 +152,7 @@ pub fn parse_attach_id(cmd: &str) -> Option<String> {
 
 /// Canonical 8-4-4-4-12 hex UUID shape (a Claude session id), so a stray `--resume`
 /// argument can't be mistaken for one.
-fn is_uuidish(s: &str) -> bool {
+pub fn is_uuidish(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 36 {
         return false;
