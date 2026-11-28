@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 614 tests (579 unit + 35 CLI smoke)
+cargo test                # 666 tests (628 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1032 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 579 unit + 35 smoke.
+> `cargo test` prints 1111 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 628 unit + 35 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -111,6 +111,10 @@ hive web                                    # start web dashboard on port 8375
 hive web --dev                              # dev mode: serve HTML from disk (live reload)
 hive web --tts-host <url>                   # enable TTS read-aloud via TTSQwen service
 hive web --port <N>                         # custom port (default: 8375)
+hive web --bind 127.0.0.1                   # listen on one address (default 0.0.0.0, or `[web] bind`)
+hive remote add <name> --ssh user@host --api http://host:8375   # list another machine's conversations here
+hive remote list                            # each remote: answering or not, and what it reports
+hive remote remove <name>                   # its rows leave every list
 ```
 
 ## Auth Profiles
@@ -535,6 +539,7 @@ src/
 │   ├── setup.rs            run_setup(), run_uninstall(), is_hive_hook_command()
 │   ├── worktree.rs         run_wt_new/delete/list/import(): full worktree lifecycle
 │   ├── project.rs          run_project_add/remove/list/import()
+│   ├── remote.rs           `hive remote add/list/remove` — the machines whose conversations are listed here
 │   ├── task.rs             run_task(): `hive task` — a project's task board (see Task boards)
 │   ├── todo.rs             run_todo*(), resolve_session()
 │   ├── session.rs          run_cycle/spread/collapse/connect/start()
@@ -566,6 +571,7 @@ src/
 │   ├── worktree.rs         worktree lifecycle (types, state, git ops, file ops, hooks, memory seed)
 │   ├── worktree_health.rs  git state of ONE working tree (dirty/ahead/behind/merged), mtime-cached
 │   ├── usage.rs            per-conversation token usage, accumulated incrementally from the transcript
+│   ├── federation.rs       the remote view: one poller per `[[remotes]]` entry, the on-disk snapshot, the merge
 │   └── debug.rs            debug logging to cache dir
 ├── daemon/
 │   ├── hooks.rs            handle_hook_event(): maps HookEvent → SessionState updates
@@ -584,7 +590,8 @@ src/
 │   ├── web.html            embedded mobile-first SPA (HTML/CSS/JS)
 │   └── web_types.rs        SessionView, ProcessView, ConversationMessage, ToolSummary (web JSON)
 └── tests/
-    └── cli_smoke.rs        35 integration tests: CLI arg parsing, read-only commands, todo roundtrip
+    ├── cli_smoke.rs        35 integration tests: CLI arg parsing, read-only commands, todo roundtrip
+    └── remote_view.rs      the two-home test: two $HOMEs, two private tmux servers, two `hive web`s
 ```
 
 (The classic session-first TUI lived in `src/tui/` — removed in the cutover; see git history
@@ -597,7 +604,8 @@ and `docs/permission-approve-reject.md`.)
 - `Conversation` (common/registry.rs) — the base entity, keyed by the Claude conversation UUID
   (the `<uuid>.jsonl` basename): id, cwd, lifecycle, status, last_activity, placement, parent,
   frozen, note, pinned, archived (+ `archive_reason`/`archived_at`), notify_override, title,
-  auth_config_dir, and runtime-only `cpu`/`mem_kb`
+  auth_config_dir, runtime-only `cpu`/`mem_kb`, and `host` — `Some(name)` when it lives on
+  another machine (`is_remote()`; see **Remote view**)
 - `ConversationId` — newtype over the UUID (machine-independent, unlike tmux names)
 - `Lifecycle` — `Live` | `Closed`. **A live tmux placement is the SOLE discriminator** for Live
 - `TmuxPlacement` — where a conversation currently runs (session_name, window_index, window_name,
@@ -644,6 +652,7 @@ All hive data lives under `~/.hive/`. The janus-wt-portal agent is installed to 
 │   ├── conversations.json     # per-conversation overlay: note / pinned / archived (+ reason, when) / mute override / cached parent
 │   ├── conversation-scan.json # mtime-keyed transcript scan cache (warm gather ~6x faster)
 │   ├── conversation-usage.json # byte-offset-keyed token-usage cache (sidebar stats pane)
+│   ├── remote-<name>.json     # the last answer of the `[[remotes]]` entry <name> (see Remote view)
 │   ├── activity.jsonl         # append-only lifecycle/focus event log (feeds `hive stats`)
 │   ├── open-windows.json      # the RECOVERY FRAME: live windows, reconciled by the gather
 │   ├── favorites.txt          # favorite session names
@@ -665,8 +674,9 @@ All hive data lives under `~/.hive/`. The janus-wt-portal agent is installed to 
 ```
 
 Files are created on demand — `muted-projects.txt` only exists once you mute a project, and
-`conversations.json` once a TUI or web loop has cached a parent (or you pin/note a conversation). (Old installs may also have stale `parked.txt` /
-`remote-*.json` on disk; no current code reads them.)
+`conversations.json` once a TUI or web loop has cached a parent (or you pin/note a conversation). (Old installs may also have a stale `parked.txt`
+that no current code reads, and a `remote-<key>.json` from the March 2026 remote monitor: one whose name
+matches a configured remote is read as a snapshot, fails to parse, and counts as none.)
 
 ## Platform Guards
 
@@ -1108,6 +1118,131 @@ autostart and the TUI closed, a window closed in that gap stays in the frame and
 offered. Relatedly, two hive instances watching *different* tmux servers will fight over the
 file, each reconciling it to its own server's windows.
 
+## Remote view — another machine's conversations, listed here (`hive remote`, step 1 "See")
+
+Run hive on a second machine that stays on (a home server), and its conversations appear in
+this machine's TUI, sidebar, board and phone dashboard — and this machine's in that one's, when
+each registers the other. The plan and its build order are in `docs/remote-view-product.md`;
+what an earlier attempt (branch `remote-boxes`, PR #5) found out is in
+`docs/remote-view-learnings.md`. **Only step 1 is built: rows are listed and read-only.**
+Opening one (an ssh attach window), the keys, acting on one and resuming one are steps 2–5.
+
+```toml
+[[remotes]]                       # `hive remote add <name> --ssh … --api …` appends this
+name = "homeserver"               # letters, digits, - and _ : it becomes a file and a session name
+ssh  = "me@10.0.0.9"              # recorded for step 2; not used to list
+api  = "http://10.0.0.9:8375"     # that machine's `hive web`. Without one it lists nothing
+
+[web]
+bind = "0.0.0.0"                  # default. `hive web --bind` wins over it
+export_closed_days = 14           # how long a CLOSED conversation stays in what this machine reports
+```
+
+```
+other machine                                this machine
+hive web ── GET /api/registry ───────────▶  poller thread (1 per remote, 1 s; 300 ms connect, 800 ms read)
+  (its own rows: running, frozen,             └▶ memory + cache/remote-<name>.json
+   closed within export_closed_days)               └▶ gather_conversations_federated → merge_remote, host = <name>
+                                                        └▶ TUI · sidebar · board · phone  (read-only)
+```
+
+**The rules, and where each one lives** (`common/federation.rs`, `ConversationRegistry::merge_remote`):
+
+- **A conversation belongs to the machine that reports it.** Nothing here records where one
+  lives. `host` is set by the merge and by nothing else.
+- **The gather never touches the network.** It merges what the pollers last stored. A remote
+  that is down costs one connect timeout on its own thread.
+- **Rows outlive a silent machine.** The last good answer is on disk; a hive that starts while
+  the remote is down shows those rows at once. After two failed polls in a row they are marked
+  (`host_unreachable`, `@name ✗ 5m` in the TUI's title bar, `@name ✗` in the sidebar's, the
+  `unreachable` field on the wire) and take no place in the attention queue: a "blocked" from
+  three days ago would otherwise sit first. `hive remote remove` drops the block and the file.
+- **Never pass on another machine's rows.** `local_registry_json` exports only rows with no
+  `host`, and the merge drops a row that arrives with one. That is what lets two machines list
+  each other without a row travelling in a circle (`two_machines_listing_each_other_never_echo_a_row`,
+  and the two-home test registers each home with the other).
+- **Running and frozen rows always, closed ones for 14 days.** The reporting machine applies
+  `[web] export_closed_days` before sending. The receiving one applies its own value again,
+  because the `hive-boxes` build still on the server sends its whole registry.
+- **A conversation running here beats a claim for the same id** (the same transcript can be on
+  two disks, from a copied project), and one frozen here beats a remote that merely has it
+  closed. A plain closed local copy yields.
+- **What arrives is data.** Ids must be plain ids (`is_plain_id`). A registry answer is read row
+  by row: a row this build cannot read (a status it has no name for) is retried without its
+  status, then left out, and never costs the others. Anything but a 200 is "no answer", never
+  "no rows" — which is why `/api/registry` says 503 until the first gather.
+- **The two machines may run different builds.** Every wire field defaults, unknown ones are
+  ignored, and the names are the earlier build's: `GET /api/registry`, `"<session> @<host>"`,
+  `__hive_remote` (the hidden session step 2 will use; already filtered like `__hive_web`).
+
+### A remote row names nothing on this machine
+
+Both machines have a `🐝 hive` session, a pane `%1` and a project `hive`. So `merge_remote`
+rewrites every name a local lookup could collide with, and drops the pids:
+
+| On the other machine | In the merged row |
+|---|---|
+| session `🐝 hive` | `🐝 hive @pc` — flags, groups and `SessionView`s key on it |
+| pane `%7` | `%7@pc` — no tmux target here resolves it |
+| parent `hive/feat` | `hive @pc/feat` — a group of its own in Browse, no project here (`project_key` stays `None`); only the icon is borrowed (`bare_group_key`) |
+| no parent | `(unassigned) @pc` — never this machine's `(unassigned)` bucket |
+| pids | dropped — another machine's pids are unrelated processes here |
+
+This is the second line of defence: a local action that forgot to ask `is_remote()` aims at a
+session that does not exist, instead of at the local one of the same name.
+
+### Every local guard (the list from `docs/remote-view-learnings.md` §1, plus what turned up)
+
+| Action | Where it is refused |
+|---|---|
+| Any dashboard request naming a remote session, id or frozen key | **one gate** in `serve/web.rs`, before the handlers (`remote_refusal`): `{"error": "'🐝 hive' runs on pc, not here"}`. Covers send, freeze, thaw, discard, resume, fork, stage, close-window, kill-session, switch, connect, todos, todo-dispatch, conv-notes, and the reads that would look on THIS disk (session-info, conv-stats, conv-work). `/api/messages` answers with one entry saying where it runs. Only `/api/toggle-flag` and `/api/web-event` may name a remote session: skip / favorite are this machine's preferences |
+| freeze | `freeze_target_of` → `None`; `freeze_window` refuses a session that is not on this tmux server **before** writing the entry (it used to record first and kill second) |
+| close window / kill | `close_conversation`; `cli/stage.rs::placement` |
+| resume, thaw | `reopen_conversation`, `target_session` |
+| fork | `fork_beside`; `ForkSource::locate` names the machine when the id is in a snapshot |
+| stage, pin, note, archive, ring-override, todos | the TUI's `remote_allows` (below); the gate for the web |
+| the recovery frame | `live_windows` skips remote rows; the "nothing is live" check that opens the recovery screen counts local rows only |
+| `/metrics` | `RegistrySnapshot::from_registry` counts local rows only — each machine reports its own series |
+| the attention git probe | `annotate_attention` never probes a window with a `host` (its cwd is a path on another disk) |
+| pings | `mark_pings` skips remote sessions: nothing in this step can land on one to clear the mark |
+| the conversation detail | `gather_conv_resources` reads nothing off this machine for a remote row; `ConvDetailState::session()` is `None` |
+| one-shot commands (`hive freeze/close/stage/fork --id`, `cycle-free`, `--list`) | they use the plain gather, which holds no remote row. `federation::elsewhere_note` reads the snapshots so the error says `… runs on pc, not here` |
+
+**In the TUI a remote row takes only the keys in `remote_allows`** — an allowlist, so a key
+added later is refused until someone decides otherwise: the cursor, `Enter`, `→`, and `s` / `v` /
+`m` (flags kept under the listed name). Each screen asks it before its key match (the list, the
+project detail, the conversation detail, Browse's `Del`), and answers in the footer:
+`abc12345 lives on pc — read-only from here`. `Enter` and the digits go through one macro,
+`open_conv!`, which for a remote row says where it runs instead of returning an `Action`.
+A remote machine's project (`"hive @pc"`) opens a detail with `remote: Some(host)`: no `n`, `r`,
+`w`, `a` there.
+
+> **Gotcha — only the two long-running loops merge.** `gather_conversations_federated` is for
+> the TUI loop and the web data thread. `gather_conversations` / `_stats` stay local, and
+> `hive cycle-free` uses `_stats` on purpose: `Ctrl+g` must not pick a row it cannot open.
+
+> **Gotcha — the pollers follow `config.toml` without a restart**, re-reading it every 3 s. A
+> config that cannot be parsed at that moment (saved half-written) changes nothing: read as
+> "no remotes" it would drop every row and every snapshot (`HiveConfig::load_quiet` → `None`).
+
+Not in this step, and how each stands:
+
+- **The board column of a remote card** is this machine's (unset → Now): the stage lives in the
+  other machine's overlay, which is not on the wire.
+- **The sidebar's Frozen section and the phone's Resume actions**: a frozen or closed remote row
+  is in the TUI, on the board and in `/api/conversations` (so the phone's Resume list shows it,
+  and a tap answers "runs on pc, not here"). The sidebar's set-aside section is step 4.
+- **`hive setup` does not write a LaunchAgent** for `hive web` on the server. What that machine
+  needs is in the product document ("What the other machine needs"); the file is still made by hand.
+
+### The server's own dashboard
+
+Nothing new: `hive web` on the server serves the same pages, for the phone, and a machine with
+remotes configured serves them too (the two-home test fetches `/`, `/board`, `/api/board` with
+remotes on both sides). It must run **in the desktop session** (a LaunchAgent in `gui/<uid>`),
+or Claude there cannot read its login from the keychain. `--bind 127.0.0.1` takes it off the
+LAN — but then no other machine can list it either, except through an ssh forward.
+
 ## Frozen Windows (Freeze / Thaw)
 
 Granularity is the **Claude window**, not the tmux session. A project session can host several
@@ -1483,6 +1618,7 @@ into explicitly.
 |--------|------|-------------|
 | GET | `/` | Serve embedded HTML (or from disk in `--dev` mode) |
 | GET | `/metrics` | Prometheus text exposition — see **Metrics** below |
+| GET | `/api/registry` | This machine's OWN conversations as the registry's rows, for a machine that lists them — see **Remote view**. 503 until the first gather |
 | GET | `/api/active` | Active view (live convs grouped by tmux session + bare/startable sessions), projected from the registry; SessionView shape, polled every 1.5s |
 | GET | `/api/conversations` | Closed/frozen conversations for the Resume view (ConversationView) |
 | POST | `/api/resume` | Reopen a closed conversation by id (`claude --resume <id>` in its project session) |
@@ -2170,13 +2306,24 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-614 distinct tests. Run with `cargo test`.
+666 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1032 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 418 · bin 579 (the superset — adds cli/daemon/serve)
-> · smoke 35.
+> `cargo test` prints 1111 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 445 · bin 628 (the superset — adds cli/daemon/serve)
+> · smoke 35 · remote-view 3.
 
-**Unit tests (579)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (628)** — in-module `#[cfg(test)]` blocks:
+- the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
+  earlier build is read, a row with an unknown status keeps its place, an unreachable remote
+  fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
+  and recent closed are listed; local live / local frozen win; a third machine's row and a
+  non-plain id are dropped; an overlay with the old `location` loads and keeps it),
+  `common/config.rs` (a config written by the earlier build loads whole; removing a remote
+  leaves every other line), `serve/server.rs` (the export is local rows only and bounded; two
+  machines never echo a row; a remote window is never probed, never pings, and a silent
+  machine's is unranked), `serve/web.rs` (the gate, whatever field names the target; `--bind`),
+  `cli/conversations.rs` (a remote session and a remote project are groups of their own;
+  `remote_allows`; the acting functions refuse on their own; the detail reads nothing local)
 - `cli/sidebar/`: `model` (attention follows the server rank across sessions, Live groups by
   session in server order, Skipped/Frozen fold and nest project → worktree, Projects view puts
   busy projects first and never hides an archived one with conversations, held-for vs
@@ -2312,8 +2459,23 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 - `task set --help` lists `--append` / `--body`; `task set` with nothing to set fails, and `--body` excludes `--append`
 - `wt prune --dry-run` over an empty registry is a no-op (isolated `$HOME`)
 
-No TUI rendering tests (interactive). No tmux-dependent tests (would need integration test
-infrastructure) — hence the pure `build_active`/`build_browse` functions take their tmux/flag
+**The two-home test (3)** — `tests/remote_view.rs`. Two `$HOME`s stand in for two machines:
+each has a private tmux server (`TMUX_TMPDIR`, `$TMUX` removed — hive spawns a bare `tmux`, so
+that, not `-L`, is what isolates it), its own `hive web` on a free port, and a `[[remotes]]`
+entry for the other. A fake `claude` writes its own `sessions/<pid>.json`. It checks: B's
+running, frozen and closed conversations are listed on A (and A's on B); every action on one is
+refused from A, over HTTP and from the command line, with both machines' windows and files
+unchanged afterwards; B stopped → its rows stay, marked, and survive a restart of A from the
+snapshot; B back → the mark goes; `hive remote remove` → rows and snapshot go. Plus the
+`remote add/list/remove` roundtrip and `--bind 127.0.0.1` not answering on the LAN address.
+**It needs tmux**: skipped with a message where tmux is missing, a failure when `$CI` is set (the
+workflow installs it on both runners).
+
+> **Gotcha — the test's temp root must be canonical** (`/private/tmp` on macOS). A pane's cwd
+> is the resolved path and a transcript is filed under its launch dir's slug; with `/tmp` the
+> fake transcript is never matched and the window reads as not running Claude at all.
+
+No TUI rendering tests (interactive). No other tmux-dependent tests — hence the pure `build_active`/`build_browse` functions take their tmux/flag
 inputs as parameters, which is what makes them unit-testable.
 
 ## Conventions

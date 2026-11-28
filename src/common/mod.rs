@@ -10,6 +10,8 @@ pub mod conv_work;
 // Shared gather: builds the ConversationRegistry for both the TUI and the web.
 pub mod conversations;
 pub mod debug;
+// The remote view: other machines' conversations, polled and merged as rows here.
+pub mod federation;
 // Split a conversation in two: `--resume <id> --fork-session` in another window.
 #[allow(dead_code)]
 pub mod fork;

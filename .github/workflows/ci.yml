@@ -19,6 +19,15 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # tests/remote_view.rs stands two machines up with private tmux servers. Neither
+      # runner image ships tmux, and with `CI` set the test fails rather than skips.
+      - name: Install tmux
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew install tmux
+          else
+            sudo apt-get update && sudo apt-get install -y tmux
+          fi
       - name: Build
         run: cargo build
       - name: Test

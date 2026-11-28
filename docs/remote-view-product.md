@@ -1,6 +1,7 @@
 # Remote view — product document
 
-Written 2026-11-26. Status: proposal, not started. To be built on a new branch from `main`.
+Written 2026-11-26. Status: **step 1 ("See") is built** (branch `remote-view`, 2026-11-28; see
+"Remote view" in `CLAUDE.md` for what the code does). Steps 2–5 are not started.
 What the earlier attempt found out is in [remote-view-learnings.md](remote-view-learnings.md);
 section numbers below (L1, L3, …) point into it.
 

@@ -902,6 +902,21 @@ impl App {
 
     /// Move the tmux client, then give the keyboard back to the work split.
     fn switch_to(&mut self, session: &str, window: Option<&str>) {
+        // A row that lives on another machine names a session that does not exist here
+        // (`"<session> @<host>"`). There is nothing to switch to yet: say where it runs.
+        if let Some(host) = self
+            .convs
+            .iter()
+            .find(|c| c.session == session)
+            .and_then(|c| c.host.clone())
+        {
+            self.flash = Some((
+                format!("runs on {host} — can't be opened from here yet"),
+                Instant::now(),
+            ));
+            terminal::focus_work_split();
+            return;
+        }
         let clients = tmux::list_clients();
         if let Some(c) = tmux::pick_client(&clients) {
             if tmux::switch_client_to(&c.tty, session, window) {

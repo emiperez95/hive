@@ -8,6 +8,7 @@ pub mod fork;
 pub mod hook;
 pub mod open;
 pub mod project;
+pub mod remote;
 pub mod session;
 pub mod setup;
 pub mod sidebar;
@@ -108,6 +109,11 @@ pub enum Command {
     Connect {
         /// Project key from the registry
         key: String,
+    },
+    /// Other machines running hive, whose conversations are listed here
+    Remote {
+        #[command(subcommand)]
+        command: RemoteCommand,
     },
     /// Manage the project registry
     Project {
@@ -337,6 +343,35 @@ pub enum Command {
         /// TTS service URL (e.g. http://10.18.1.2:9800)
         #[arg(long)]
         tts_host: Option<String>,
+        /// Address to listen on (default 0.0.0.0, or `[web] bind`). 127.0.0.1 takes the
+        /// dashboard off the network: reach it through an ssh forward instead
+        #[arg(long)]
+        bind: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RemoteCommand {
+    /// Register another machine running hive: its conversations are listed here
+    Add {
+        /// Short name, shown as @name on its rows (letters, digits, - and _)
+        name: String,
+        /// ssh target (user@host) — recorded for opening its conversations later
+        #[arg(long)]
+        ssh: Option<String>,
+        /// Its dashboard, http://host:8375 (`hive web` must be running there)
+        #[arg(long)]
+        api: Option<String>,
+        /// Where hive is on that machine, when a non-interactive ssh shell can't find it
+        #[arg(long)]
+        hive_path: Option<String>,
+    },
+    /// List the remotes, whether each answers, and what it reports
+    List,
+    /// Remove a remote: its rows leave every list
+    Remove {
+        /// The remote's name
+        name: String,
     },
 }
 

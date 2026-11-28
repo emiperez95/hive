@@ -63,6 +63,9 @@ pub struct Conv {
     pub age: String,
     pub unseen: bool,
     pub skipped: bool,
+    /// The machine it runs on, when that is not this one. Such a row is read-only: a
+    /// click says where it runs.
+    pub host: Option<String>,
 }
 
 impl Conv {
@@ -172,7 +175,24 @@ pub fn conv_rows(
     };
     let mut out = Vec::new();
     for s in sessions {
-        let place = place_of(&s.name, projects);
+        // Another machine's session is `"<session> @<host>"`: place it by the bare name,
+        // so it takes its project's icon, and carry the machine in the key and the label,
+        // so it is a group of its own that reads as living elsewhere (`✗` = not answering).
+        let mut place = match &s.host {
+            Some(h) => place_of(
+                crate::common::registry::bare_session_name(&s.name, h),
+                projects,
+            ),
+            None => place_of(&s.name, projects),
+        };
+        if let Some(h) = &s.host {
+            place.key = format!("{} @{h}", place.key);
+            place.label = format!(
+                "{} @{h}{}",
+                place.label,
+                if s.unreachable { " ✗" } else { "" }
+            );
+        }
         if s.windows.is_empty() {
             out.push(Conv {
                 session: s.name.clone(),
@@ -187,6 +207,7 @@ pub fn conv_rows(
                 age: age_since(s.last_activity.as_deref()),
                 unseen: false,
                 skipped: s.skipped,
+                host: s.host.clone(),
             });
             continue;
         }
@@ -207,6 +228,10 @@ pub fn conv_rows(
                 pane_id: Some(w.pane_id.clone()),
                 title: if named {
                     w.window_name.clone()
+                } else if let Some(t) = &w.title {
+                    // A machine with a stock tmux leaves the window named after the
+                    // process (`2.1.322`); the conversation's own title says more.
+                    t.clone()
                 } else {
                     format!("Window {}", w.window_index)
                 },
@@ -221,6 +246,7 @@ pub fn conv_rows(
                 },
                 unseen: w.unseen,
                 skipped: s.skipped,
+                host: s.host.clone(),
             });
         }
     }
@@ -1105,5 +1131,35 @@ mod tests {
             "needs"
         );
         assert_eq!(dur(3600), "1h");
+    }
+
+    #[test]
+    fn a_remote_session_takes_its_projects_icon_but_is_a_group_of_its_own() {
+        let projects = Projects::new(vec![project("ava", "Avateen", false)]);
+        let mut w = win("1", "2.1.322", 2, None, SessionStatus::Waiting);
+        w.title = Some("Argus build".into());
+        let mut remote = session("📁 Avateen @mini", false, vec![w]);
+        remote.host = Some("mini".into());
+        let local = session(
+            "📁 Avateen",
+            false,
+            vec![win("1", "w", 2, None, SessionStatus::Waiting)],
+        );
+        let rows = conv_rows(&[local, remote.clone()], &projects, now());
+        assert_eq!(rows[0].place.key, "ava");
+        assert_eq!(rows[0].host, None);
+        assert_eq!(
+            rows[1].place.key, "ava @mini",
+            "never merged into the local project"
+        );
+        assert_eq!(rows[1].place.label, "Avateen @mini");
+        assert_eq!(rows[1].place.emoji, "📁", "found by the bare name");
+        assert_eq!(rows[1].host.as_deref(), Some("mini"));
+        // A stock tmux names the window after the process: show the conversation's title.
+        assert_eq!(rows[1].title, "Argus build");
+
+        remote.unreachable = true;
+        let rows = conv_rows(&[remote], &projects, now());
+        assert_eq!(rows[0].place.label, "Avateen @mini ✗");
     }
 }

@@ -141,6 +141,8 @@ pub(crate) fn build_board(
                 return None;
             };
             Some(BoardCard {
+                host: c.host.clone(),
+                unreachable: c.unreachable,
                 id: c.id.clone(),
                 short_id: c.short_id.clone(),
                 title: c.title.clone(),
@@ -301,11 +303,100 @@ pub(crate) fn gather_active_views(reg: &ConversationRegistry, sys: &System) -> V
                 .map(|t| t.len() as u32)
                 .unwrap_or(0),
             messages: Vec::new(),
+            host: None,
+            unreachable: false,
             windows,
         });
     }
 
+    // What is left was claimed by no local tmux session. The remote rows among it are
+    // sessions on other machines; they get views of their own.
+    let remote: Vec<&Conversation> = convs_by_session
+        .into_values()
+        .flatten()
+        .filter(|c| c.is_remote())
+        .collect();
+    results.extend(remote_session_views(&remote, &skipped_sessions));
     results
+}
+
+/// What another machine listing this one should see (`GET /api/registry`): this machine's
+/// OWN conversations — running and frozen always, closed ones while their last activity is
+/// within `closed_days` — as the registry's own rows.
+///
+/// Never a remote row: a machine does not pass on what another one told it. Two machines
+/// that list each other would otherwise hand the same row back and forth.
+pub(crate) fn local_registry_json(
+    reg: &ConversationRegistry,
+    closed_days: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let recent = |c: &Conversation| {
+        c.last_activity
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .is_some_and(|t| (now - t.with_timezone(&chrono::Utc)).num_days() <= closed_days)
+    };
+    let mut mine: Vec<&Conversation> = reg
+        .conversations
+        .values()
+        .filter(|c| !c.is_remote())
+        .filter(|c| c.lifecycle.is_actionable_here() || c.is_frozen() || recent(c))
+        .collect();
+    mine.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    serde_json::to_string(&mine).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// One [`SessionView`] per session on another machine. Its name is the placement's, which
+/// for a remote row is already `"<session> @<host>"` (`merge_remote`), so every lookup by
+/// name stays apart from a local session called the same. No local tmux session is behind
+/// it: no processes, no todos, no attach flag. Skip is the exception — it is this machine's
+/// own preference, kept under the listed name like for any session.
+fn remote_session_views(
+    convs: &[&Conversation],
+    skipped: &std::collections::HashSet<String>,
+) -> Vec<SessionView> {
+    let mut by_session: std::collections::BTreeMap<(String, String), Vec<&Conversation>> =
+        Default::default();
+    for c in convs {
+        if let (Some(host), Some(p)) = (&c.host, &c.placement) {
+            by_session
+                .entry((host.clone(), p.session_name.clone()))
+                .or_default()
+                .push(c);
+        }
+    }
+    by_session
+        .into_iter()
+        .map(|((host, name), mut cs)| {
+            cs.sort_by(|a, b| window_index_of(a).cmp(window_index_of(b)));
+            let windows: Vec<WindowView> =
+                cs.iter().map(|c| conv_to_window_view(c, false)).collect();
+            let mut ports: Vec<u16> = windows.iter().flat_map(|w| w.ports.clone()).collect();
+            ports.sort_unstable();
+            ports.dedup();
+            SessionView {
+                skipped: skipped.contains(&name),
+                name,
+                status: aggregate_status(&windows),
+                cpu: windows.iter().map(|w| w.cpu).sum(),
+                mem_kb: windows.iter().map(|w| w.mem_kb).sum(),
+                ports,
+                processes: Vec::new(),
+                cwd: None,
+                last_activity: windows.iter().filter_map(|w| w.last_activity.clone()).max(),
+                attached: false,
+                // Not a pane on this machine: nothing here may be typed into it.
+                pane: None,
+                claude_continue_failed: false,
+                todo_count: 0,
+                messages: Vec::new(),
+                unreachable: cs.iter().any(|c| c.host_unreachable),
+                host: Some(host),
+                windows,
+            }
+        })
+        .collect()
 }
 
 /// A live conversation's tmux window index (for ordering windows within a session).
@@ -330,6 +421,8 @@ fn conv_to_window_view(c: &Conversation, is_auto_approve: bool) -> WindowView {
     };
     let status = mask_auto_approve(c.status.as_ref().map(|s| s.status.clone()), is_auto_approve);
     WindowView {
+        host: c.host.clone(),
+        title: c.title.clone().filter(|t| !t.is_empty()),
         pane_id: pane_id.clone(),
         window_index: window_index.clone(),
         window_name,
@@ -340,7 +433,8 @@ fn conv_to_window_view(c: &Conversation, is_auto_approve: bool) -> WindowView {
         ports: c.ports.clone(),
         cwd: (!c.cwd.is_empty()).then(|| c.cwd.clone()),
         last_activity: c.last_activity.clone(),
-        pane: Some((session, window_index, pane_id)),
+        // `pane` is what `/api/send` types into. A remote window has none here.
+        pane: (!c.is_remote()).then_some((session, window_index, pane_id)),
         // Filled by `annotate_attention`, which owns the I/O and the clock. Keeping
         // this function pure is what lets the view-building tests run without a git
         // repo or a wall clock.
@@ -501,6 +595,9 @@ pub(crate) fn annotate_attention(
         for w in view.windows.iter_mut() {
             let idle = matches!(w.status, None | Some(SessionStatus::Waiting));
             w.unreviewed_work = idle
+                // Never probe a remote window: its cwd is a path on ANOTHER machine, and
+                // the same path may well be a real, unrelated checkout on this one.
+                && w.host.is_none()
                 && w.cwd
                     .as_deref()
                     .is_some_and(|cwd| !cwd.is_empty() && unreviewed(cwd));
@@ -565,6 +662,11 @@ pub(crate) fn mark_pings(
 ) {
     let mut live: HashSet<String> = HashSet::new();
     for view in views.iter_mut() {
+        // A ping clears when a client lands on the window, and in this step nothing can
+        // land on a remote one: a mark that cannot be cleared is worse than none.
+        if view.host.is_some() {
+            continue;
+        }
         for w in view.windows.iter_mut() {
             let Some(id) = w.session_id.clone() else {
                 continue;
@@ -601,7 +703,9 @@ pub(crate) fn mark_pings(
 fn rank_attention(views: &mut [SessionView]) {
     let mut keys: Vec<(AttentionKey, usize, usize)> = Vec::new();
     for (vi, view) in views.iter().enumerate() {
-        if view.skipped {
+        // A machine that is not answering shows its last state. That is worth listing,
+        // not worth a place in the queue: a "blocked" from three days ago would sit first.
+        if view.skipped || view.unreachable {
             continue;
         }
         for (wi, w) in view.windows.iter().enumerate() {
@@ -661,12 +765,22 @@ fn build_conversation_view(c: &Conversation, projects: &ProjectRegistry) -> Conv
         c.id.as_str().chars().take(8).collect()
     };
     // parent is "project" or "project/branch"; the project part drives emoji/grouping.
-    let project_key = c.parent.as_deref().and_then(|p| {
-        let pk = p.split('/').next().unwrap_or(p);
-        projects.projects.contains_key(pk).then(|| pk.to_string())
-    });
-    let emoji = project_key
+    // A remote row's parent reads `"<project> @<host>[/<branch>]"`, which is no project
+    // here: `project_key` stays `None`, so nothing project-level on this machine (mute,
+    // new conversation, artifacts) is offered for it. Only the emoji is borrowed, from the
+    // project of the same name when this machine has one.
+    let parent_project = c
+        .parent
         .as_deref()
+        .map(|p| p.split('/').next().unwrap_or(p));
+    let project_key = parent_project
+        .filter(|pk| projects.projects.contains_key(*pk))
+        .map(str::to_string);
+    let emoji = parent_project
+        .map(|pk| match &c.host {
+            Some(h) => crate::common::registry::bare_session_name(pk, h),
+            None => pk,
+        })
         .and_then(|pk| projects.projects.get(pk))
         .map(|cfg| cfg.emoji.clone())
         .unwrap_or_default();
@@ -690,6 +804,8 @@ fn build_conversation_view(c: &Conversation, projects: &ProjectRegistry) -> Conv
     });
     ConversationView {
         id: c.id.as_str().to_string(),
+        host: c.host.clone(),
+        unreachable: c.host_unreachable,
         short_id,
         title: c.title.clone(),
         cwd: (!c.cwd.is_empty()).then(|| c.cwd.clone()),
@@ -724,6 +840,8 @@ mod tests {
 
     fn win(id: &str, status: Option<SessionStatus>, cwd: &str) -> WindowView {
         WindowView {
+            host: None,
+            title: None,
             pane_id: "%1".into(),
             window_index: "1".into(),
             window_name: "w".into(),
@@ -746,6 +864,8 @@ mod tests {
 
     fn session(name: &str, skipped: bool, windows: Vec<WindowView>) -> SessionView {
         SessionView {
+            host: None,
+            unreachable: false,
             name: name.into(),
             status: None,
             cpu: 0.0,
@@ -766,6 +886,8 @@ mod tests {
 
     fn conv(id: &str, lifecycle: &str, frozen: bool) -> ConversationView {
         ConversationView {
+            host: None,
+            unreachable: false,
             id: id.into(),
             short_id: id.chars().take(8).collect(),
             title: None,
@@ -1268,5 +1390,219 @@ mod tests {
         assert!(!ping_step(Some(SessionStatus::Working), &mut p, false));
         // A turn ending in the window you're on is not news.
         assert!(!ping_step(Some(SessionStatus::Waiting), &mut p, true));
+    }
+
+    // ── The remote view: export, views, attention ──
+
+    /// A row as `merge_remote` leaves it: hosted, with a placement that names nothing here.
+    fn remote_row(id: &str, session: &str, idx: &str, host: &str) -> Conversation {
+        let wire: Conversation = serde_json::from_value(serde_json::json!({
+            "id": id, "cwd": "/p", "lifecycle": "Live",
+            "last_activity": "2026-11-28T10:00:00Z",
+            "placement": {"session_name": session, "window_index": idx, "window_name": "w",
+                          "pane_id": "%9"},
+        }))
+        .unwrap();
+        let mut reg = ConversationRegistry::default();
+        reg.merge_remote(host, vec![wire], false, 14, chrono::Utc::now());
+        reg.conversations.remove(id).unwrap()
+    }
+
+    #[test]
+    fn remote_sessions_are_named_with_their_host_and_offer_no_pane() {
+        let a = remote_row("aaaa", "📊 Avateen", "2", "mini");
+        let b = remote_row("bbbb", "📊 Avateen", "1", "mini");
+        let views = remote_session_views(&[&a, &b], &Default::default());
+        assert_eq!(views.len(), 1);
+        let v = &views[0];
+        assert_eq!(v.name, "📊 Avateen @mini", "can't collide with a local one");
+        assert_eq!(v.host.as_deref(), Some("mini"));
+        assert!(!v.unreachable && !v.skipped);
+        assert_eq!(v.windows[0].window_index, "1", "ordered by window index");
+        assert!(v.windows.iter().all(|w| w.host.as_deref() == Some("mini")));
+        // Nothing here may be typed into, and no pane id is one of this machine's.
+        assert!(v.pane.is_none() && v.windows.iter().all(|w| w.pane.is_none()));
+        assert_eq!(v.windows[0].pane_id, "%9@mini");
+        // Skip is this machine's preference, kept under the listed name.
+        let skipped = HashSet::from(["📊 Avateen @mini".to_string()]);
+        assert!(remote_session_views(&[&a, &b], &skipped)[0].skipped);
+    }
+
+    #[test]
+    fn two_hosts_with_the_same_session_name_stay_apart() {
+        let a = remote_row("aaaa", "s", "1", "mini");
+        let b = remote_row("bbbb", "s", "1", "nuc");
+        assert_eq!(
+            remote_session_views(&[&a, &b], &Default::default()).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn the_export_is_this_machines_own_rows_and_closed_ones_only_while_recent() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-28T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let row = |id: &str, v: serde_json::Value| -> Conversation {
+            let mut o = serde_json::json!({"id": id, "cwd": "/p", "lifecycle": "Closed"});
+            for (k, val) in v.as_object().unwrap() {
+                o[k] = val.clone();
+            }
+            serde_json::from_value(o).unwrap()
+        };
+        let mut reg = ConversationRegistry::default();
+        let mut put = |c: Conversation| {
+            reg.conversations.insert(c.id.as_str().to_string(), c);
+        };
+        put(row(
+            "live",
+            serde_json::json!({"lifecycle": "Live", "placement": {"session_name": "s"}}),
+        ));
+        put(row(
+            "frozen-old",
+            serde_json::json!({"last_activity": "2026-01-01T00:00:00Z",
+                "frozen": {"note": "parked", "pinned": true, "frozen_at": "2026-01-01T00:00:00Z"}}),
+        ));
+        put(row(
+            "closed-recent",
+            serde_json::json!({"last_activity": "2026-11-20T00:00:00Z"}),
+        ));
+        // Parented, so the registry itself still holds it — the export does not send it.
+        put(row(
+            "closed-old",
+            serde_json::json!({"last_activity": "2026-10-01T00:00:00Z", "parent": "hive"}),
+        ));
+        put(row("closed-undated", serde_json::json!({})));
+        // Another machine's row, as the merge left it: never passed on.
+        put(remote_row("theirs", "s", "1", "mini"));
+
+        let ids = |days: i64| -> Vec<String> {
+            serde_json::from_str::<Vec<serde_json::Value>>(&local_registry_json(&reg, days, now))
+                .unwrap()
+                .iter()
+                .map(|v| v["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(ids(14), vec!["closed-recent", "frozen-old", "live"]);
+        assert_eq!(
+            ids(90),
+            vec!["closed-old", "closed-recent", "frozen-old", "live"]
+        );
+        assert_eq!(ids(0), vec!["frozen-old", "live"]);
+    }
+
+    #[test]
+    fn two_machines_listing_each_other_never_echo_a_row() {
+        // A's own conversation, exported to B, merged there, then B's export read by A:
+        // A must not get its own row back as one of B's.
+        let now = chrono::Utc::now();
+        let mine: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "mine", "cwd": "/p", "lifecycle": "Live",
+            "placement": {"session_name": "s", "window_index": "1"},
+        }))
+        .unwrap();
+        let mut a = ConversationRegistry::default();
+        a.conversations.insert("mine".into(), mine);
+
+        let from_a =
+            crate::common::federation::parse_registry(&local_registry_json(&a, 14, now)).unwrap();
+        let mut b = ConversationRegistry::default();
+        b.merge_remote("a", from_a, false, 14, now);
+        assert_eq!(b.conversations["mine"].host.as_deref(), Some("a"));
+
+        let from_b = local_registry_json(&b, 14, now);
+        assert_eq!(
+            from_b, "[]",
+            "B has nothing of its own, and passes nothing on"
+        );
+        // And if an older build did pass it on, tagged: A drops it on arrival.
+        let tagged = serde_json::to_string(&b.conversations.values().collect::<Vec<_>>()).unwrap();
+        let before = a.conversations.clone();
+        a.merge_remote(
+            "b",
+            crate::common::federation::parse_registry(&tagged).unwrap(),
+            false,
+            14,
+            now,
+        );
+        assert_eq!(a.conversations, before);
+    }
+
+    #[test]
+    fn a_remote_window_is_never_probed_for_unreviewed_work() {
+        let mut remote = win("r", Some(SessionStatus::Waiting), "/same/path/as/local");
+        remote.host = Some("mini".into());
+        let local = win("l", Some(SessionStatus::Waiting), "/same/path/as/local");
+        let mut views = vec![session("s", false, vec![local, remote])];
+        let mut probed = Vec::new();
+        annotate_attention(
+            &mut views,
+            &mut StateAges::default(),
+            &mut |cwd| {
+                probed.push(cwd.to_string());
+                true
+            },
+            Instant::now(),
+        );
+        assert_eq!(probed.len(), 1, "only the local window: {probed:?}");
+        assert!(views[0].windows[0].unreviewed_work && !views[0].windows[1].unreviewed_work);
+    }
+
+    #[test]
+    fn a_remote_window_is_ranked_with_local_ones_unless_its_machine_is_silent() {
+        let blocked = |id: &str| win(id, Some(SessionStatus::PlanReview), "");
+        let mut there = session("s @mini", false, vec![blocked("r")]);
+        there.host = Some("mini".into());
+        let mut silent = session("s @nuc", false, vec![blocked("x")]);
+        silent.host = Some("nuc".into());
+        silent.unreachable = true;
+        let here = session("s", false, vec![win("l", Some(SessionStatus::Working), "")]);
+        let mut views = vec![here, there, silent];
+        annotate_attention(
+            &mut views,
+            &mut StateAges::default(),
+            &mut |_| false,
+            Instant::now(),
+        );
+        assert_eq!(views[1].windows[0].attention_rank, Some(0), "blocked there");
+        assert_eq!(views[0].windows[0].attention_rank, Some(1), "working here");
+        assert_eq!(
+            views[2].windows[0].attention_rank, None,
+            "a three-day-old 'blocked' from a silent machine takes no place in the queue"
+        );
+    }
+
+    #[test]
+    fn a_remote_window_never_pings() {
+        let mut v = session(
+            "s @mini",
+            false,
+            vec![win("r", Some(SessionStatus::Working), "")],
+        );
+        v.host = Some("mini".into());
+        let mut views = vec![v];
+        let mut pings = UnseenPings::default();
+        mark_pings(&mut views, &mut pings, &HashSet::new());
+        views[0].windows[0].status = Some(SessionStatus::PlanReview);
+        mark_pings(&mut views, &mut pings, &HashSet::new());
+        assert!(!views[0].windows[0].unseen, "nothing here could clear it");
+    }
+
+    #[test]
+    fn a_remote_conversation_view_names_its_host_and_no_local_project() {
+        let mut c = remote_row("aaaa", "s", "1", "mini");
+        c.parent = Some("hive @mini/feat".into());
+        c.host_unreachable = true;
+        let mut projects = ProjectRegistry::default();
+        projects.projects.insert(
+            "hive".into(),
+            serde_json::from_value(serde_json::json!({"emoji": "🐝", "project_root": "/x"}))
+                .unwrap(),
+        );
+        let v = build_conversation_view(&c, &projects);
+        assert_eq!(v.host.as_deref(), Some("mini"));
+        assert!(v.unreachable);
+        assert_eq!(v.project_key, None, "not this machine's project");
+        assert_eq!(v.emoji, "🐝", "only the icon is borrowed");
     }
 }

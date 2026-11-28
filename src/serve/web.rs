@@ -114,6 +114,11 @@ fn ambient_json(gen: u64) -> String {
         "tty": client.map(|c| c.tty.clone()),
         "global_mute": muted,
         "muted_projects": muted_projects,
+        // The machines listed here that are not answering: `@name ✗` in a title bar.
+        "remotes_down": crate::common::federation::down_remotes()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
         "gen": gen,
     })
     .to_string()
@@ -222,8 +227,24 @@ struct SendRequest {
 /// Run the HTTP web server on the given port.
 /// When `dev` is true, serves web.html from disk (re-read per request) for live editing.
 /// When `tts_host` is set, enables TTS proxy endpoints.
-pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<()> {
-    let bind_addr = format!("0.0.0.0:{}", port);
+///
+/// `bind` is the address to listen on: the `--bind` flag, else `[web] bind`, else
+/// `0.0.0.0` — the phone, and another machine's remote view, reach it over the LAN.
+pub fn run_web_server(
+    port: u16,
+    dev: bool,
+    tts_host: Option<String>,
+    bind: Option<String>,
+) -> Result<()> {
+    let config = HiveConfig::load();
+    let host = bind
+        .or(config.web.bind)
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| "0.0.0.0".to_string());
+    let lan = bind_is_exposed(&host);
+    let export_closed_days = i64::from(config.web.export_closed_days);
+    let bind_addr = format!("{host}:{port}");
     let server = Server::http(&bind_addr)
         .map_err(|e| anyhow::anyhow!("Failed to bind {}: {}", bind_addr, e))?;
 
@@ -233,13 +254,13 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             .join("src/serve/web.html");
         if path.exists() {
             eprintln!(
-                "Hive web dashboard running at http://0.0.0.0:{} (dev mode)",
-                port
+                "Hive web dashboard running at http://{}:{} (dev mode)",
+                host, port
             );
             eprintln!("  Serving HTML from: {}", path.display());
             Some(path)
         } else {
-            eprintln!("Hive web dashboard running at http://0.0.0.0:{}", port);
+            eprintln!("Hive web dashboard running at http://{}:{}", host, port);
             eprintln!(
                 "  warn: --dev but {} not found, using embedded HTML",
                 path.display()
@@ -247,16 +268,20 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             None
         }
     } else {
-        eprintln!("Hive web dashboard running at http://0.0.0.0:{}", port);
+        eprintln!("Hive web dashboard running at http://{}:{}", host, port);
         None
     };
 
-    // Print access URLs
-    if let Some(hostname) = get_local_hostname() {
-        eprintln!("  Local: http://{}:{}", hostname, port);
-    }
-    for (label, ip) in get_all_ips(port) {
-        eprintln!("  {}: http://{}:{}", label, ip, port);
+    // Print access URLs — only the ones that actually reach it.
+    if lan {
+        if let Some(hostname) = get_local_hostname() {
+            eprintln!("  Local: http://{}:{}", hostname, port);
+        }
+        for (label, ip) in get_all_ips(port) {
+            eprintln!("  {}: http://{}:{}", label, ip, port);
+        }
+    } else {
+        eprintln!("  Bound to {host} only — not reachable from the network");
     }
 
     // Shared data between the data thread and request handlers. `shared_active` is
@@ -274,6 +299,12 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
     let shared_metrics: Arc<Mutex<Option<crate::serve::metrics::RegistrySnapshot>>> =
         Arc::new(Mutex::new(None));
     let metrics_for_thread = Arc::clone(&shared_metrics);
+    // Fourth projection: this machine's OWN conversations as the registry's rows, for
+    // another machine's `GET /api/registry` poll. Serialised once per cycle, so the
+    // handler is a clone. `None` until the first gather: answering `[]` before then would
+    // tell a machine that lists this one that every conversation here is gone.
+    let shared_registry: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let registry_for_thread = Arc::clone(&shared_registry);
 
     // Background data refresh thread (1s interval, same as TUI)
     std::thread::spawn(move || {
@@ -290,7 +321,10 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
         loop {
             // Gather the conversation registry ONCE, then project it into the Active view
             // (session-grouped), the Resume view (closed/frozen), and the metrics snapshot.
-            let reg = crate::common::conversations::gather_conversations_stats(&mut sys);
+            // The federated gather: other machines' rows come along, tagged with their
+            // host. Everything below that acts locally either skips them or cannot reach
+            // them (see `Conversation::is_remote`).
+            let reg = crate::common::conversations::gather_conversations_federated(&mut sys);
             let mut active = gather_active_views(&reg, &sys);
             // Rank for the sidebar's attention view. The git probe runs only for idle
             // windows and is memoized per working tree, so the common tick costs
@@ -333,6 +367,13 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             if let Ok(mut data) = metrics_for_thread.lock() {
                 *data = Some(snapshot);
             }
+            if let Ok(mut data) = registry_for_thread.lock() {
+                *data = Some(crate::serve::server::local_registry_json(
+                    &reg,
+                    export_closed_days,
+                    chrono::Utc::now(),
+                ));
+            }
 
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -351,6 +392,58 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
         // other arm keeps matching the full URL, because the API endpoints parse
         // their own query params.
         let path = url.split('?').next().unwrap_or("/");
+
+        // The remote view, step 1: a row that lives on another machine is read-only here.
+        // One gate, before any handler, so no endpoint — present or future — acts locally
+        // on a session, pane or id that only exists there. A POST's body is read here to
+        // look for one; `prebody` hands it on to the handler.
+        let mut prebody: Option<String> = None;
+        if path.starts_with("/api/") && !REMOTE_SAFE_PATHS.contains(&path) {
+            let named: Vec<String> = if method == Method::Post {
+                let body = read_body(&mut request, &mut prebody);
+                let names = body_targets(&body);
+                prebody = Some(body);
+                names
+            } else {
+                ["session", "id", "key"]
+                    .iter()
+                    .filter_map(|k| query_param(&url, k))
+                    .collect()
+            };
+            let refused = if named.is_empty() {
+                None
+            } else {
+                let active = shared_active.lock().map(|d| d.clone()).unwrap_or_default();
+                let convs = shared_conversations
+                    .lock()
+                    .map(|d| d.clone())
+                    .unwrap_or_default();
+                remote_refusal(&named, &active, &convs)
+            };
+            if let Some((what, host)) = refused {
+                let json = if path == "/api/messages" {
+                    // The phone's chat view expects a list. Its transcript is on the
+                    // other machine, so the one entry says so.
+                    serde_json::json!([{
+                        "role": "assistant",
+                        "text": format!(
+                            "{what} runs on **{host}**. It is listed here, and for now it \
+                             is read and answered on that machine."
+                        ),
+                    }])
+                } else {
+                    serde_json::json!({
+                        "ok": false,
+                        "error": format!("{what} runs on {host}, not here"),
+                        "host": host,
+                    })
+                }
+                .to_string();
+                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                let _ = request.respond(Response::from_string(json).with_header(header));
+                continue;
+            }
+        }
 
         match (method, url.as_str()) {
             (Method::Get, _) if path == "/" => {
@@ -484,8 +577,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             // afterwards (`hive task set`).
             (Method::Post, "/api/task-move") | (Method::Post, "/api/task-add") => {
                 let adding = path == "/api/task-add";
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> serde_json::Value {
                     let Ok(req) = serde_json::from_str::<serde_json::Value>(&body) else {
                         return serde_json::json!({"error": "invalid request"});
@@ -555,8 +647,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             // `null` clears it (reads as Now). The note is kept only for Waiting. Freezing
             // or closing the window is the page's next call, after this one lands.
             (Method::Post, "/api/stage") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Option<String> {
                     use crate::common::registry::{ConversationSidecar, Stage};
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
@@ -592,8 +683,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             // taken from the client — it is the target of a `kill-window`. History
             // stays on disk, so the conversation becomes Closed and resumable.
             (Method::Post, "/api/close-window") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Option<String> {
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                     let id = req.get("id")?.as_str()?;
@@ -617,6 +707,22 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
                 .unwrap_or_else(|| r#"{"error":"not a live conversation"}"#.to_string());
                 let header = Header::from_bytes("Content-Type", "application/json").unwrap();
                 let _ = request.respond(Response::from_string(json).with_header(header));
+            }
+
+            // This machine's own conversations, for a machine that lists them
+            // (`common::federation`). 503 until the first gather: a poller reads anything
+            // but a 200 as "no answer" and keeps what it had.
+            (Method::Get, "/api/registry") => {
+                let json = shared_registry.lock().ok().and_then(|d| d.clone());
+                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                let _ = match json {
+                    Some(json) => request.respond(Response::from_string(json).with_header(header)),
+                    None => request.respond(
+                        Response::from_string(r#"{"error":"starting"}"#)
+                            .with_header(header)
+                            .with_status_code(503),
+                    ),
+                };
             }
 
             (Method::Get, "/metrics") => {
@@ -742,8 +848,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             (Method::Post, "/api/web-event") => {
                 // Web dashboard viewing/focus telemetry — a stream separate from tmux focus.
                 // Accepts normal fetch and `navigator.sendBeacon` (fired on tab-hide/close).
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 if let Ok(req) = serde_json::from_str::<serde_json::Value>(&body) {
                     match req.get("event").and_then(|v| v.as_str()) {
                         Some("web_view") => {
@@ -764,8 +869,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
 
             (Method::Post, "/api/tts-hls") => {
                 if let Some(ref host) = tts_host {
-                    let mut body = String::new();
-                    let _ = request.as_reader().read_to_string(&mut body);
+                    let body = read_body(&mut request, &mut prebody);
 
                     let text_len = serde_json::from_str::<serde_json::Value>(&body)
                         .ok()
@@ -863,8 +967,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             }
 
             (Method::Post, "/api/send") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
 
                 let result: Result<(), String> = (|| {
                     let req: SendRequest =
@@ -905,8 +1008,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             }
 
             (Method::Post, "/api/toggle-flag") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Option<String> {
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                     let session = req.get("session")?.as_str()?;
@@ -1059,8 +1161,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             }
 
             (Method::Post, "/api/conv-notes") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Option<String> {
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                     let id = req.get("id")?.as_str()?;
@@ -1203,8 +1304,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             // client" is nobody. Focus is logged by the `after-select-window` hook, so
             // there is deliberately no `log_focus` call here — it would double-count.
             (Method::Post, "/api/switch") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Option<String> {
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                     let session = req.get("session")?.as_str()?;
@@ -1241,8 +1341,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             // keyed by project key, honoured by the hook notifier for future sessions of
             // that project. Same file the TUI's project-detail `m` writes.
             (Method::Post, "/api/toggle-project-mute") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Option<String> {
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                     let key = req.get("key")?.as_str()?.to_string();
@@ -1276,8 +1375,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             // created for it. Only registered keys are accepted, never a path: this is
             // reachable from the LAN.
             (Method::Post, "/api/new-conversation") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Result<String, String> {
                     let req: serde_json::Value =
                         serde_json::from_str(&body).map_err(|_| "invalid request")?;
@@ -1320,8 +1418,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             // Fork a live conversation into a new window beside it. The session is
             // looked up server-side from the id, like `/api/close-window`.
             (Method::Post, "/api/fork") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Result<String, String> {
                     let req: serde_json::Value =
                         serde_json::from_str(&body).map_err(|_| "invalid request")?;
@@ -1348,8 +1445,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             }
 
             (Method::Post, "/api/connect") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Option<String> {
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                     let session_name = req.get("session_name")?.as_str()?;
@@ -1495,8 +1591,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             //   worktree — a new worktree on `branch`, started on the todo (a job)
             // The todo stays active: starting work isn't finishing it.
             (Method::Post, "/api/todo-dispatch") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Result<String, String> {
                     let req: serde_json::Value =
                         serde_json::from_str(&body).map_err(|_| "invalid request")?;
@@ -1583,8 +1678,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             }
 
             (Method::Post, "/api/todos") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Option<String> {
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                     let session = req.get("session")?.as_str()?.to_string();
@@ -1649,8 +1743,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
 
             (Method::Post, "/api/tts-cancel") => {
                 if let Some(ref host) = tts_host {
-                    let mut body = String::new();
-                    let _ = request.as_reader().read_to_string(&mut body);
+                    let body = read_body(&mut request, &mut prebody);
                     let json = (|| -> Option<String> {
                         let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                         let sid = req.get("session_id")?.as_str()?;
@@ -1672,8 +1765,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             }
 
             (Method::Post, "/api/kill-session") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Option<String> {
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                     let session = req.get("session")?.as_str()?;
@@ -1711,8 +1803,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             (Method::Post, "/api/freeze") => {
                 // Freeze one Claude window. The frontend posts the window's identity (it has
                 // it from /api/active); we kill that window and record it for resume.
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Option<String> {
                     use crate::common::frozen::{freeze_window, FreezeTarget};
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
@@ -1750,8 +1841,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
                 // Reopen a closed (resumable) conversation by id: resume it in its
                 // project/worktree session under its auth profile, creating the session
                 // if needed. Frozen conversations go through /api/thaw instead.
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Option<String> {
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                     let id = req.get("id")?.as_str()?;
@@ -1774,8 +1864,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             }
 
             (Method::Post, "/api/thaw") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Option<String> {
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                     let key = req.get("key")?.as_str()?;
@@ -1792,8 +1881,7 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
             }
 
             (Method::Post, "/api/discard-frozen") => {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
+                let body = read_body(&mut request, &mut prebody);
                 let json = (|| -> Option<String> {
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                     let key = req.get("key")?.as_str()?;
@@ -1940,6 +2028,68 @@ fn project_artifacts_json(project: &str, convs: &[ConversationView]) -> String {
     .to_string()
 }
 
+/// Read the request body once. The remote gate has usually read it already (to look for a
+/// remote target), in which case the handler gets that copy.
+fn read_body(request: &mut tiny_http::Request, prebody: &mut Option<String>) -> String {
+    if let Some(b) = prebody.take() {
+        return b;
+    }
+    let mut body = String::new();
+    let _ = request.as_reader().read_to_string(&mut body);
+    body
+}
+
+/// Endpoints that may name a remote session and act only on this machine's own
+/// preferences: skip / favorite are kept under the listed name (`"<session> @<host>"`),
+/// and a dashboard view of one is this machine's telemetry.
+const REMOTE_SAFE_PATHS: &[&str] = &["/api/toggle-flag", "/api/web-event"];
+
+/// The values in a request body that can name what it acts on: a session by name, a
+/// conversation by id, a frozen entry by key.
+fn body_targets(body: &str) -> Vec<String> {
+    let Ok(req) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    ["session", "session_name", "id", "key", "session_id"]
+        .iter()
+        .filter_map(|k| req.get(k)?.as_str().map(str::to_string))
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// `(what, host)` when any of `named` is a row that lives on another machine: a listed
+/// session name (`"<session> @<host>"`), a conversation id, or a remote window's pane.
+fn remote_refusal(
+    named: &[String],
+    active: &[SessionView],
+    convs: &[ConversationView],
+) -> Option<(String, String)> {
+    for n in named {
+        if let Some(s) = active.iter().find(|s| &s.name == n) {
+            if let Some(host) = &s.host {
+                let bare = crate::common::registry::bare_session_name(n, host);
+                return Some((format!("'{bare}'"), host.clone()));
+            }
+        }
+        if let Some(c) = convs.iter().find(|c| &c.id == n) {
+            if let Some(host) = &c.host {
+                return Some((c.short_id.clone(), host.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// Whether a bind address is reachable from other machines. Anything that is not a
+/// loopback address counts: `0.0.0.0`, `::`, a LAN address, or a name we cannot parse.
+fn bind_is_exposed(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_loopback(),
+        Err(_) => bare != "localhost",
+    }
+}
+
 fn query_param(url: &str, key: &str) -> Option<String> {
     url.split('?').nth(1).and_then(|qs| {
         qs.split('&').find_map(|param| {
@@ -2059,5 +2209,71 @@ mod tests {
         f.bump();
         assert_eq!(waiter.join().unwrap(), 1);
         assert!(t.elapsed() < Duration::from_millis(500));
+    }
+
+    // ── The remote view: the gate and --bind ──
+
+    fn remote_fixtures() -> (Vec<SessionView>, Vec<ConversationView>) {
+        let active: Vec<SessionView> = serde_json::from_value(serde_json::json!([
+            {"name": "🐝 hive", "cpu": 0.0, "mem_kb": 0, "attached": false, "ports": [],
+             "processes": []},
+            {"name": "🐝 hive @mini", "host": "mini", "cpu": 0.0, "mem_kb": 0,
+             "attached": false, "ports": [], "processes": []},
+        ]))
+        .unwrap();
+        let convs: Vec<ConversationView> = serde_json::from_value(serde_json::json!([
+            {"id": "local-id", "short_id": "local-id", "lifecycle": "closed"},
+            {"id": "remote-id", "short_id": "remote-i", "lifecycle": "closed", "host": "mini"},
+        ]))
+        .unwrap();
+        (active, convs)
+    }
+
+    #[test]
+    fn a_request_naming_a_remote_session_or_id_is_refused_whatever_the_field() {
+        let (active, convs) = remote_fixtures();
+        let refused = |body: &str| remote_refusal(&body_targets(body), &active, &convs);
+        // By listed session name: send, kill-session, switch, freeze, todos, connect.
+        assert_eq!(
+            refused(r#"{"session":"🐝 hive @mini","text":"hi"}"#),
+            Some(("'🐝 hive'".into(), "mini".into()))
+        );
+        assert!(refused(r#"{"session_name":"🐝 hive @mini"}"#).is_some());
+        // By conversation id: stage, close-window, fork, resume, conv-notes …
+        assert_eq!(
+            refused(r#"{"id":"remote-id","stage":"done"}"#),
+            Some(("remote-i".into(), "mini".into()))
+        );
+        // … thaw / discard-frozen (`key`), freeze (`session_id`).
+        assert!(refused(r#"{"key":"remote-id"}"#).is_some());
+        assert!(refused(r#"{"session":"🐝 hive","session_id":"remote-id"}"#).is_some());
+    }
+
+    #[test]
+    fn local_requests_pass_the_gate() {
+        let (active, convs) = remote_fixtures();
+        let refused = |body: &str| remote_refusal(&body_targets(body), &active, &convs);
+        assert_eq!(refused(r#"{"session":"🐝 hive","text":"hi"}"#), None);
+        assert_eq!(refused(r#"{"id":"local-id"}"#), None);
+        assert_eq!(refused(r#"{"key":"unknown"}"#), None);
+        assert_eq!(refused("not json"), None);
+        assert_eq!(refused(r#"{"session":""}"#), None);
+        // A `host` field routes nothing and excuses nothing.
+        assert_eq!(refused(r#"{"session":"🐝 hive","host":"mini"}"#), None);
+    }
+
+    #[test]
+    fn only_local_preferences_may_name_a_remote_session() {
+        assert_eq!(REMOTE_SAFE_PATHS, &["/api/toggle-flag", "/api/web-event"]);
+    }
+
+    #[test]
+    fn only_a_loopback_bind_is_off_the_network() {
+        for h in ["127.0.0.1", "::1", "[::1]", "localhost"] {
+            assert!(!bind_is_exposed(h), "{h}");
+        }
+        for h in ["0.0.0.0", "::", "[::]", "10.0.0.5", "mini.local", "0"] {
+            assert!(bind_is_exposed(h), "{h}");
+        }
     }
 }

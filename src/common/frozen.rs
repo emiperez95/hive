@@ -180,6 +180,25 @@ pub struct FreezeTarget {
 /// The parent session and its other windows are left running; if this was the session's last
 /// window, tmux destroys the (now empty) session on its own. Returns the new entry's key.
 pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
+    // The entry below is written BEFORE the window is killed, so a target that names no
+    // session on this tmux server must stop here: otherwise it leaves a frozen entry for a
+    // window that was never ours. That is exactly what a remote row's placement
+    // (`"<session> @<host>"`) is, should one ever get past the callers' own checks.
+    let here = Command::new("tmux")
+        .args([
+            "has-session",
+            "-t",
+            &crate::common::tmux::exact(&target.session_name),
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !here {
+        return Err(anyhow!(
+            "no tmux session '{}' on this machine — nothing was frozen",
+            target.session_name
+        ));
+    }
     // Capture the auth profile before we touch the window.
     let claude_config_dir = capture_config_dir(&target.session_name);
 

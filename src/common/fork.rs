@@ -49,7 +49,12 @@ impl ForkSource {
     pub fn locate(id: &str) -> Result<Self> {
         let transcript =
             crate::common::jsonl::find_jsonl_by_session_id_anywhere(id).ok_or_else(|| {
-                anyhow!("no transcript for conversation {id} under ~/.claude*/projects")
+                match crate::common::federation::elsewhere_note(id) {
+                    Some(note) => anyhow!("{note}: its transcript is there, fork it there"),
+                    None => {
+                        anyhow!("no transcript for conversation {id} under ~/.claude*/projects")
+                    }
+                }
             })?;
         let cwd = crate::common::jsonl::read_cwd_from_jsonl(&transcript)
             .ok_or_else(|| anyhow!("transcript {} records no cwd", transcript.display()))?;
