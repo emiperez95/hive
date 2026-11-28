@@ -63,3 +63,56 @@ settled by rule (the one running here wins). What is still to decide, when a mov
 - whether hive refuses to start work in a project that was moved away, or only warns;
 - what happens to the checkout left behind;
 - which machine's memory wins if both were written.
+
+## The procedure, as done for Secretary (2026-11-28)
+
+Secretary was moved from the laptop to the home server by hand, with its two open
+conversations. These are the steps that were run, in order. It was the easy case: a clean
+checkout on GitHub, no worktrees, no hook scripts, the default Claude profile, and the same
+home path on both machines.
+
+**Before starting, look at both sides.**
+
+| Check | Why |
+|---|---|
+| Laptop: `git status`, unpushed commits, other local branches, stashes, git-ignored files | Whatever git does not hold has to be copied or it is lost. |
+| Server: same absolute home path | Transcripts and memory are filed under the path. A different one means renaming folders. |
+| Server: tmux, Claude logged in, GitHub access, a tmux server already running in the desktop session | A tmux server started from a plain ssh shell cannot read Claude's login. |
+| Server: the project is not already checked out or registered | A second checkout would need a decision, not a copy. |
+| Laptop: every conversation to move is **idle** | A transcript copied mid-turn is cut off. |
+
+**The steps.**
+
+1. **Server: clone at the same path**, and check it is at the commit the laptop is on.
+2. **Server: register it with hive**, with the settings the laptop has in `projects.toml`:
+   `hive project add <key> --emoji … --path … --display-name … --startup …`.
+3. **Laptop: close the windows of the conversations that move** (`hive close --id <id> --now`).
+   The transcripts stay on the laptop's disk.
+4. **Copy to the same paths on the server** (`rsync -a`, nothing deleted):
+   - `~/.claude/projects/<slug>/` — transcripts, their side folders, and `memory/`;
+   - `~/.claude/file-history/<id>/` for each conversation, so edits can still be rewound.
+5. **Check the transcripts are byte-identical** on both sides (`shasum`) before starting anything.
+6. **Server: start each conversation with `claude --resume <id>`**, in a tmux session named as
+   hive names the project (`<emoji> <display name>`), one window each, in the project
+   directory. Not `hive connect`: its `claude -c` resumes whichever transcript is newest, and
+   with two conversations that is a guess. Send the command to a shell window so the window
+   outlives Claude.
+7. **Laptop: check** `hive remote list` and the list: the conversations show as
+   `<session> @<server>`, running. The closed copies on the laptop yield to them.
+8. **Laptop: archive the project** (`hive project archive <key>`), so no work is started in it
+   by accident. The checkout and the transcripts stay as a copy.
+
+**What to expect afterwards.**
+
+- Claude on the server may ask whether to trust the folder, once, because the checkout is new there.
+- "Always allow" decisions and project MCP choices are asked again.
+- The conversations are answered on the server: its dashboard, or an ssh attach. This
+  machine lists them and cannot open them until step 2 of the remote view.
+- Going back is the same procedure the other way: close there, copy the transcripts back,
+  resume here, unarchive the project.
+
+**What Secretary did not need, and another project will.** Uncommitted and ignored files
+(`.env`, a local `.claude/settings.local.json`), a build environment to recreate (a Python
+venv, `node_modules`), registered worktrees and their folders, hook scripts in
+`~/.hive/projects/<key>/`, a task board (Apple Reminders does not exist on the server), a
+second Claude profile, and anything that depends on where the machine sits on the network.
