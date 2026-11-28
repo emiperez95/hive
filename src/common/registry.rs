@@ -237,6 +237,18 @@ pub struct ConversationOverlay {
     /// keeps no link back — a fork is a copy under a new id — so hive records it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<String>,
+    /// The manager conversation this one was spawned by (`hive spawn`) and reports
+    /// back to (`hive report`). Written before Claude starts, like `forked_from`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports_to: Option<String>,
+    /// The branch it was spawned off — what its report counts commits against. The
+    /// repo's default branch would also count whatever the manager's branch carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_base: Option<String>,
+    /// When it last ran `hive report` (RFC3339). Unset on a spawned conversation
+    /// that has gone idle is "idle but unreported" — a Stop hook can't mean finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_at: Option<String>,
     /// Where this conversation's WORK stands on the board (`/board`), set by hand.
     /// Distinct from `status`, which is what the Claude process is doing right now:
     /// an idle conversation may be done, blocked on someone else, or not started.
@@ -249,6 +261,14 @@ pub struct ConversationOverlay {
     /// any other move so a stale reason never follows the card around.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_note: Option<String>,
+    /// Fields this build doesn't know, carried through a load-modify-save untouched.
+    /// A long-running OLDER hive (the autostarted web server rewrites this file to
+    /// cache parents) otherwise erases whatever a newer one wrote: measured, a
+    /// `reports_to` written by `hive spawn` was gone before the child could report.
+    /// This protects every field added from here on; a server older than this line
+    /// still has to be restarted once.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ConversationOverlay {
@@ -1627,5 +1647,34 @@ mod tests {
         reg.apply_frozen(&fs);
 
         assert!(!reg.conversations["live1"].is_frozen());
+    }
+
+    #[test]
+    fn a_field_this_build_does_not_know_survives_a_rewrite() {
+        // What a NEWER hive wrote, read and saved back by this one.
+        let text = r#"{"conversations":{"a":{"pinned":true,"from_the_future":"keep me"}}}"#;
+        let mut sc: ConversationSidecar = serde_json::from_str(text).unwrap();
+        sc.conversations.get_mut("a").unwrap().note = "edited".into();
+        let out = serde_json::to_string(&sc).unwrap();
+        assert!(out.contains(r#""from_the_future":"keep me""#), "{out}");
+        // …and an overlay holding ONLY such a field is not an empty record to drop.
+        let only: ConversationOverlay = serde_json::from_str(r#"{"from_the_future":1}"#).unwrap();
+        assert_ne!(only, ConversationOverlay::default());
+    }
+
+    #[test]
+    fn the_manager_link_round_trips_and_is_absent_when_unset() {
+        let o = ConversationOverlay {
+            reports_to: Some("mgr".into()),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&o).unwrap();
+        assert!(text.contains(r#""reports_to":"mgr""#));
+        assert_eq!(
+            serde_json::from_str::<ConversationOverlay>(&text).unwrap(),
+            o
+        );
+        let plain = serde_json::to_string(&ConversationOverlay::default()).unwrap();
+        assert!(!plain.contains("reports_to") && !plain.contains("reported_at"));
     }
 }

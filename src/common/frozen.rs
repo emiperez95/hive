@@ -356,6 +356,8 @@ pub fn thaw_window(key: &str) -> Result<String> {
         ) {
             crate::common::debug::debug_log(&format!("thaw: board stage not reset: {e}"));
         }
+        // Reports that arrived while it was frozen are announced once Claude is up.
+        crate::common::reports::deliver_after_reopen(sid);
     }
     Ok(session_name)
 }

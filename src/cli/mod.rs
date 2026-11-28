@@ -10,6 +10,7 @@ pub mod project;
 pub mod session;
 pub mod setup;
 pub mod sidebar;
+pub mod spawn;
 pub mod stage;
 pub mod stats;
 pub mod task;
@@ -175,6 +176,69 @@ pub enum Command {
         /// What the fork should do — sent as its first message
         #[arg(trailing_var_arg = true)]
         directive: Vec<String>,
+    },
+    /// Hand a piece of work to a FRESH conversation in a new worktree that reports
+    /// back to this one when done (`/hive:spawn`). Unlike a fork it carries no history:
+    /// the brief is all it knows.
+    Spawn {
+        /// Registered project to create the worktree in
+        project: String,
+        /// Branch (and worktree) to create
+        branch: String,
+        /// Base branch (default: the manager's checked-out branch when it is in the
+        /// same project, else the project's default)
+        #[arg(long)]
+        base: Option<String>,
+        /// The manager the work reports to (default: the Claude conversation running this)
+        #[arg(long, value_name = "ID")]
+        from: Option<String>,
+        /// Switch the tmux client to the new conversation (default: stay)
+        #[arg(long)]
+        switch: bool,
+        /// The brief — the new conversation's first message (`-` reads stdin)
+        #[arg(trailing_var_arg = true)]
+        brief: Vec<String>,
+    },
+    /// Report finished work back to the manager that spawned this conversation. hive
+    /// attaches the branch, commits ahead and whether the tree is clean.
+    Report {
+        /// Reporting conversation (default: the Claude conversation running this command)
+        #[arg(long)]
+        id: Option<String>,
+        /// What was done, how it was verified, what the manager must know (`-` reads stdin)
+        #[arg(trailing_var_arg = true)]
+        summary: Vec<String>,
+    },
+    /// Read the reports spawned conversations sent to this one
+    Inbox {
+        /// Manager conversation (default: the Claude conversation running this command)
+        #[arg(long)]
+        id: Option<String>,
+        /// Show every report, not only the unread ones
+        #[arg(long)]
+        all: bool,
+        /// Don't mark them read
+        #[arg(long)]
+        peek: bool,
+    },
+    /// List the conversations this one spawned and where each stands — including the
+    /// ones that went idle without reporting
+    Children {
+        /// Manager conversation (default: the Claude conversation running this command)
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Type a pointer to unannounced reports into a manager's pane once that is safe
+    /// (started by `hive report` and on thaw)
+    #[command(hide = true)]
+    Deliver {
+        manager: String,
+        /// Treat a manager with no window as "not up yet" for this many seconds
+        #[arg(long, default_value = "0")]
+        appear: u64,
+        /// Give up after this many seconds (default 12h)
+        #[arg(long)]
+        timeout: Option<u64>,
     },
     /// Move a conversation on the board (`/board`): now, waiting, later or done.
     /// Waiting and later freeze its window, done closes it — at the end of the turn

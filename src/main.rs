@@ -58,6 +58,31 @@ fn main() -> Result<()> {
             switch,
             directive: (!directive.is_empty()).then(|| directive.join(" ")),
         }),
+        Some(Command::Spawn {
+            project,
+            branch,
+            base,
+            from,
+            switch,
+            brief,
+        }) => cli::spawn::run_spawn(cli::spawn::SpawnArgs {
+            project,
+            branch,
+            base,
+            from,
+            switch,
+            brief: (!brief.is_empty()).then(|| brief.join(" ")),
+        }),
+        Some(Command::Report { id, summary }) => {
+            cli::spawn::run_report(id, (!summary.is_empty()).then(|| summary.join(" ")))
+        }
+        Some(Command::Inbox { id, all, peek }) => cli::spawn::run_inbox(id, all, peek),
+        Some(Command::Children { id }) => cli::spawn::run_children(id),
+        Some(Command::Deliver {
+            manager,
+            appear,
+            timeout,
+        }) => cli::spawn::run_deliver(&manager, appear, timeout),
         Some(Command::Stage {
             stage,
             id,

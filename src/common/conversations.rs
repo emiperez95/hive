@@ -682,6 +682,8 @@ pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -
         return Err(anyhow!("failed to create session '{target}'"));
     }
 
+    // Reports that arrived while it had no window are announced once Claude is up.
+    crate::common::reports::deliver_after_reopen(c.id.as_str());
     Ok(target)
 }
 

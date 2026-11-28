@@ -540,3 +540,63 @@ fn project_add_persists_auth_profile() {
 
     std::fs::remove_dir_all(&home).ok();
 }
+
+#[test]
+fn spawn_report_inbox_children_help_list_their_flags() {
+    for (cmd, flags) in [
+        ("spawn", &["--base", "--from", "--switch"][..]),
+        ("report", &["--id"][..]),
+        ("inbox", &["--id", "--all", "--peek"][..]),
+        ("children", &["--id"][..]),
+    ] {
+        let output = hive_cmd().args([cmd, "--help"]).output().unwrap();
+        assert!(output.status.success(), "{cmd} --help failed");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for flag in flags {
+            assert!(stdout.contains(flag), "Missing {cmd} flag '{flag}'");
+        }
+    }
+}
+
+#[test]
+fn spawn_and_report_outside_a_conversation_say_how_to_name_one() {
+    for (args, hint) in [
+        (&["spawn", "hive", "x", "--", "do it"][..], "--from"),
+        (&["report", "--", "done"][..], "--id"),
+        (&["inbox"][..], "--id"),
+        (&["children"][..], "--id"),
+    ] {
+        let output = hive_cmd()
+            .args(args)
+            .env_remove("CLAUDE_PID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?} should fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(hint), "{args:?}: unhelpful error: {stderr}");
+    }
+}
+
+#[test]
+fn a_conversation_nobody_spawned_cannot_report() {
+    let home = std::env::temp_dir().join(format!("hive-report-test-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let output = hive_cmd()
+        .args([
+            "report",
+            "--id",
+            "38139292-442c-47ff-8169-51a81aae73fa",
+            "--",
+            "done",
+        ])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("hive spawn"), "unhelpful error: {stderr}");
+    // …and nothing was filed anywhere.
+    assert!(!home.join(".hive/cache/inbox").exists());
+    std::fs::remove_dir_all(&home).ok();
+}

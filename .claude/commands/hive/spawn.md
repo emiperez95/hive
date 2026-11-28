@@ -1,0 +1,49 @@
+---
+description: Hand a piece of work to a fresh conversation in a new worktree — it reports back here when done, so you can review and merge
+argument-hint: "<project> <branch> [--base <branch>] [--switch] <what the work is>"
+allowed-tools: Bash(hive spawn:*), Bash(hive children:*), Bash(hive inbox:*)
+---
+
+Delegate work with `hive spawn`. It creates a worktree, starts a NEW conversation there
+and makes it report back to this one. You are the manager: you write the brief, it does
+the work, you get told when it is done.
+
+Arguments: `$ARGUMENTS`
+
+## What to run
+
+```bash
+hive spawn <project> <branch> [--base <branch>] [--switch] - <<'BRIEF'
+<the brief>
+BRIEF
+```
+
+- `<project>` is a registered hive project key (`hive project list`); `<branch>` is the
+  branch and worktree to create. If the arguments name neither, use this checkout's
+  project and pick a short branch name for the work.
+- The base defaults to the branch checked out here (same project), so the work merges
+  back into it. `--switch` moves the tmux client to the new conversation.
+- `-` reads the brief from stdin: use the heredoc, quoted (`<<'BRIEF'`), so nothing in
+  it is expanded. A one-line brief may go after `--` instead.
+
+## Writing the brief
+
+The new conversation is NOT a fork: it has none of this conversation's history. The
+brief is everything it knows. Put in it:
+
+- the goal, and what done looks like (how to verify it);
+- the files, docs and decisions already made here that it needs — by path, not "as discussed";
+- what it must not touch, and whether to push (default: commit only, no merge, no push).
+
+hive appends the instruction to run `hive report` when finished; don't write that yourself.
+
+## After
+
+- Reply with the command's output in a few lines and carry on with your own work, or stop.
+  Do NOT do the delegated work here.
+- When the child finishes, a line starting `[hive report]` arrives as a message. Run
+  `hive inbox` to read the report (branch, commits ahead, clean or not, its summary),
+  review the branch, and merge if that was the plan.
+- `hive children` lists what you spawned and where each stands — including a child that
+  went idle without reporting. If the inbox says NOT CLEAN, the work isn't all committed.
+- For a copy of THIS conversation's context instead, use `/hive:fork`.
