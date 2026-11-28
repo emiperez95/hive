@@ -1347,6 +1347,8 @@ into explicitly.
 | POST | `/api/todo-dispatch` | `{session, text, mode: send\|new\|worktree, window?, branch?}` |
 | GET | `/api/job?id=N` | A worktree dispatch's progress: `running` / `ok` (+ session) / `error` |
 | GET | `/api/conv-stats?id=X` | Token spend for ONE conversation (per model, main vs subagent) + cost when priced |
+| GET | `/api/conv-work?id=X` | ONE conversation's background tasks still running (live only), the Artifacts it published (one row each, newest version) and the links written in its messages |
+| GET | `/api/project-artifacts?project=K` | Artifacts across a project's conversations, grouped by checkout / worktree. Answers from its own thread |
 | POST | `/api/switch` | Move the attached tmux client: `{"session","window_index"}` |
 | POST | `/api/toggle-mute` | Toggle global mute (`muted-global`) |
 | POST | `/api/toggle-project-mute` | Toggle a project's mute: `{"key": "..."}` |
@@ -1373,6 +1375,23 @@ into explicitly.
   conversation, or a new worktree. The page passes `switch: false` to `/api/todo-dispatch`: a phone
   has no tmux client, and moving the one on the desk is a surprise.
 - **Info sheet**: spend, git state, board column, notes, done todos (reopen), fork, close window.
+
+- **Links open**: bare `http(s)` URLs and markdown links become anchors in a new tab
+  (`linkOpenTag`); anything else, `javascript:` included, stays text. A `localhost` /
+  `127.0.0.1` link is pointed at the host the page was loaded from, since on a phone
+  "localhost" is the phone.
+- **Artifact cards**: an `Artifact` tool call shows what it published and `created` /
+  `version N`, with an Open button to its claude.ai page. The link of a NEW artifact exists
+  only in the call's result, so `extract_conversation_messages` pairs the two by tool-use id.
+- **Info sheet: Running in background / Artifacts / Links** (`common/conv_work.rs`, read on
+  demand from the whole transcript, cached on its mtime). A section with nothing in it is not
+  drawn. Links come from message TEXT only: tool input and output would list every URL a
+  `curl` or a search touched. A publish counts only when its result carries the artifact's
+  link, so a refused one adds nothing. The Projects tab has an **Artifacts** button per project.
+- **Background work is named**: an idle conversation with something still running reads
+  Shell / Agent / Workflow instead of one "Workflow" label, with what it is on the row's
+  second line. The kind is read from the summary's prefix (`bgTask` ↔
+  `jsonl::background_tasks_summary`), so the two change together.
 
 > **Gotcha: the history entry is the state.** Every entry is `list`, `detail` or
 > `overlay {base, open}` and `popstate` renders the one it lands on (`openOverlay` / `closeOverlay`).

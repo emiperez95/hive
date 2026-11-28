@@ -5,6 +5,8 @@ pub mod chrome;
 // Claude's own per-process session registry — the first-party status source.
 pub mod claude_sessions;
 pub mod config;
+// What a conversation published and linked to (artifacts, URLs), read on demand.
+pub mod conv_work;
 // Shared gather: builds the ConversationRegistry for both the TUI and the web.
 pub mod conversations;
 pub mod debug;

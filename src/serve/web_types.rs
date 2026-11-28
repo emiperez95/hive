@@ -289,6 +289,9 @@ pub struct ToolSummary {
     /// `Workflow` launches only: the script's `meta`, so the card can show the plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<WorkflowMetaView>,
+    /// `Artifact` calls only: the claude.ai page, so the card can open it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// A workflow's declared `meta` — name and the phases it will run.
@@ -412,6 +415,7 @@ impl From<jsonl::ToolSummary> for ToolSummary {
             summary: t.summary,
             detail: t.detail,
             workflow: t.workflow.map(Into::into),
+            url: t.url,
         }
     }
 }

@@ -13,7 +13,9 @@ use crate::common::projects::{connect_project, ProjectRegistry};
 use crate::common::tmux::sh_quote;
 use crate::common::tmux::{get_current_tmux_session_names, kill_tmux_session, send_text_to_pane};
 use crate::serve::server::{build_conversation_views, gather_active_views};
-use crate::serve::web_types::{ConversationMessage, ConversationView, SessionView};
+use crate::serve::web_types::{
+    ConversationMessage, ConversationView, RunningTaskView, SessionView,
+};
 
 use anyhow::Result;
 use serde::Deserialize;
@@ -1129,6 +1131,71 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
                 let _ = request.respond(Response::from_string(json).with_header(header));
             }
 
+            // What one conversation has going and has left behind: background tasks
+            // still running (live conversations only — an unmatched launch in a dead
+            // one would read as running forever), the Artifacts it published, and the
+            // links written in its messages. A whole-transcript read, so on demand.
+            (Method::Get, url) if path == "/api/conv-work" => {
+                let json = match query_param(url, "id") {
+                    Some(id) => {
+                        match crate::common::jsonl::find_jsonl_by_session_id_anywhere(&id) {
+                            Some(transcript) => {
+                                let live_cwd = shared_active.lock().ok().and_then(|active| {
+                                    active
+                                        .iter()
+                                        .flat_map(|s| &s.windows)
+                                        .find(|w| w.session_id.as_deref() == Some(id.as_str()))
+                                        .and_then(|w| w.cwd.clone())
+                                });
+                                let running: Vec<RunningTaskView> = live_cwd
+                                    .map(|cwd| {
+                                        crate::common::jsonl::get_running_tasks_for(&cwd, Some(&id))
+                                            .into_iter()
+                                            .map(Into::into)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let work = crate::common::conv_work::for_transcript(&transcript);
+                                serde_json::json!({
+                                    "id": id,
+                                    "running": running,
+                                    "artifacts": work.artifacts,
+                                    "links": work.links,
+                                })
+                                .to_string()
+                            }
+                            None => {
+                                r#"{"error":"no transcript for that conversation"}"#.to_string()
+                            }
+                        }
+                    }
+                    None => r#"{"error":"missing id"}"#.to_string(),
+                };
+                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                let _ = request.respond(Response::from_string(json).with_header(header));
+            }
+
+            // Every Artifact the conversations of one project published, grouped by
+            // where they ran (the checkout, then each worktree). Answers from its own
+            // thread: the first call reads every transcript of the project.
+            (Method::Get, url) if path == "/api/project-artifacts" => {
+                let project = query_param(url, "project").unwrap_or_default();
+                let convs: Vec<ConversationView> = shared_conversations
+                    .lock()
+                    .map(|c| {
+                        c.iter()
+                            .filter(|c| c.project_key.as_deref() == Some(project.as_str()))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                std::thread::spawn(move || {
+                    let json = project_artifacts_json(&project, &convs);
+                    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                    let _ = request.respond(Response::from_string(json).with_header(header));
+                });
+            }
+
             // Move the attached tmux client to a conversation's window.
             //
             // Resolves a concrete client rather than using a bare `switch-client`: this
@@ -1806,6 +1873,73 @@ pub fn run_web_server(port: u16, dev: bool, tts_host: Option<String>) -> Result<
 
 /// Percent-decoding for URL query parameters (handles multi-byte UTF-8).
 /// Extract and URL-decode a query-string parameter from a request URL.
+/// `/api/project-artifacts`: one row per Artifact (the newest publish wins when two
+/// conversations published to the same one), grouped by the conversation's parent —
+/// the project's own checkout first, then worktrees by name.
+fn project_artifacts_json(project: &str, convs: &[ConversationView]) -> String {
+    use std::collections::BTreeMap;
+    let mut rows: Vec<(String, serde_json::Value, String)> = Vec::new();
+    let mut conversations = 0;
+    for c in convs {
+        let Some(transcript) = crate::common::jsonl::find_jsonl_by_session_id_anywhere(&c.id)
+        else {
+            continue;
+        };
+        let work = crate::common::conv_work::for_transcript(&transcript);
+        if !work.artifacts.is_empty() {
+            conversations += 1;
+        }
+        let place = c
+            .parent
+            .as_deref()
+            .and_then(|p| p.strip_prefix(project))
+            .and_then(|p| p.strip_prefix('/'))
+            .unwrap_or("")
+            .to_string();
+        for a in work.artifacts {
+            let row = serde_json::json!({
+                "url": a.url,
+                "title": a.title,
+                "version": a.version,
+                "updated_at": a.updated_at,
+                "conversation": c.title.clone().unwrap_or_else(|| c.short_id.clone()),
+                "conversation_id": c.id,
+            });
+            match rows.iter_mut().find(|(url, _, _)| *url == a.url) {
+                Some(existing) => {
+                    if existing.1["updated_at"].as_str().unwrap_or("") < a.updated_at.as_str() {
+                        *existing = (a.url, row, place.clone());
+                    }
+                }
+                None => rows.push((a.url, row, place.clone())),
+            }
+        }
+    }
+    rows.sort_by(|a, b| {
+        b.1["updated_at"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(a.1["updated_at"].as_str().unwrap_or(""))
+    });
+    let total = rows.len();
+    // "" (the checkout) sorts first.
+    let mut groups: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+    for (_, row, place) in rows {
+        groups.entry(place).or_default().push(row);
+    }
+    let groups: Vec<serde_json::Value> = groups
+        .into_iter()
+        .map(|(branch, items)| serde_json::json!({ "branch": branch, "items": items }))
+        .collect();
+    serde_json::json!({
+        "project": project,
+        "total": total,
+        "conversations": conversations,
+        "groups": groups,
+    })
+    .to_string()
+}
+
 fn query_param(url: &str, key: &str) -> Option<String> {
     url.split('?').nth(1).and_then(|qs| {
         qs.split('&').find_map(|param| {

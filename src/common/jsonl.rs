@@ -730,6 +730,11 @@ pub struct ToolSummary {
     /// Set for `Workflow` launches: the script's `meta` block, so the card can name the
     /// workflow and list its phases instead of showing 30KB of escaped JavaScript.
     pub workflow: Option<WorkflowMeta>,
+    /// A page this call points at — today only an `Artifact` call's claude.ai link,
+    /// from its input or (for a create, which has none yet) from its result.
+    pub url: Option<String>,
+    /// The `tool_use` block id, kept only to pair the call with its result.
+    pub id: Option<String>,
 }
 
 /// A workflow's `export const meta = {…}`, read from the launch's script source.
@@ -955,6 +960,12 @@ fn extract_tools_from_content(content: &serde_json::Value) -> Vec<ToolSummary> {
                     input_str(input, "script").unwrap_or("").to_string(),
                 )
             }
+            "Artifact" => (
+                artifact_summary(input),
+                input
+                    .map(|i| serde_json::to_string_pretty(i).unwrap_or_default())
+                    .unwrap_or_default(),
+            ),
             _ => {
                 // Generic: show first string field from input as summary
                 let summary = input
@@ -972,15 +983,88 @@ fn extract_tools_from_content(content: &serde_json::Value) -> Vec<ToolSummary> {
         };
 
         let workflow = (name == "Workflow").then(|| workflow_meta_from_input(input));
+        let url = (name == "Artifact")
+            .then(|| input_str(input, "url").and_then(artifact_url))
+            .flatten();
         tools.push(ToolSummary {
             name,
             summary,
             detail,
             workflow,
+            url,
+            id: block.get("id").and_then(|v| v.as_str()).map(String::from),
         });
     }
 
     tools
+}
+
+/// The `https://claude.ai/artifact/<id>` link in `text`, if there is one. Only this
+/// shape is ever handed to the page as a link: the text is a tool's input or result,
+/// and the page turns what it gets into an anchor.
+fn artifact_url(text: &str) -> Option<String> {
+    const PREFIX: &str = "https://claude.ai/artifact/";
+    let rest = &text[text.find(PREFIX)? + PREFIX.len()..];
+    let id: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    (!id.is_empty()).then(|| format!("{PREFIX}{id}"))
+}
+
+/// What an `Artifact` call is doing, from its input: `Publish · <title or file>` for
+/// the default action, `Asset · <file>` for an upload, else the action's name.
+fn artifact_summary(input: Option<&serde_json::Value>) -> String {
+    let action = input_str(input, "action").unwrap_or("publish");
+    let file = input_str(input, "file_path").map(|p| p.rsplit('/').next().unwrap_or(p));
+    if action != "publish" {
+        return action.to_string();
+    }
+    let asset = input
+        .and_then(|i| i.get("asset"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let what = input_str(input, "title").or(file).unwrap_or("");
+    let verb = if asset { "Asset" } else { "Publish" };
+    if what.is_empty() {
+        verb.to_string()
+    } else {
+        format!("{verb} · {}", truncate_str(what, 60))
+    }
+}
+
+/// What a publish's result says happened: the artifact's link and `created` /
+/// `version N`. The result is the only place a NEW artifact's link appears.
+pub fn artifact_outcome(result: &str) -> (Option<String>, Option<String>) {
+    let url = result
+        .find("Artifact at ")
+        .and_then(|i| artifact_url(&result[i..]));
+    let version = result.find("(Version ").and_then(|i| {
+        let n: String = result[i + "(Version ".len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        (!n.is_empty()).then(|| format!("version {n}"))
+    });
+    let outcome = if result.starts_with("Created a new Artifact") {
+        Some("created".to_string())
+    } else {
+        version
+    };
+    (url, outcome)
+}
+
+/// Plain text of a `tool_result` block's `content` (a string, or text blocks).
+pub fn tool_result_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 /// Truncate a string to approximately `max` bytes, appending "..." if truncated.
@@ -1005,7 +1089,10 @@ pub fn extract_conversation_messages(
     lines: &[String],
     max_messages: usize,
 ) -> Vec<ConversationMessage> {
-    let mut messages = Vec::new();
+    let mut messages: Vec<ConversationMessage> = Vec::new();
+    // Artifact publishes waiting on their result: tool_use id → (message, tool).
+    let mut artifact_calls: std::collections::HashMap<String, (usize, usize)> =
+        std::collections::HashMap::new();
 
     for line in lines {
         let entry: JsonlEntry = match serde_json::from_str(line) {
@@ -1021,6 +1108,35 @@ pub fn extract_conversation_messages(
             Some(c) => c,
             None => continue,
         };
+
+        // A publish's result names the link (the only place a new artifact's appears)
+        // and the version; fold both back into the call's card.
+        if entry.entry_type == "user" && !artifact_calls.is_empty() {
+            for block in content.as_array().map(Vec::as_slice).unwrap_or_default() {
+                if block.get("type").and_then(|t| t.as_str()) != Some("tool_result") {
+                    continue;
+                }
+                let Some((mi, ti)) = block
+                    .get("tool_use_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|id| artifact_calls.remove(id))
+                else {
+                    continue;
+                };
+                let body = block
+                    .get("content")
+                    .map(tool_result_text)
+                    .unwrap_or_default();
+                let (url, outcome) = artifact_outcome(&body);
+                let tool = &mut messages[mi].tools[ti];
+                if tool.url.is_none() {
+                    tool.url = url;
+                }
+                if let Some(outcome) = outcome {
+                    tool.summary = format!("{} · {outcome}", tool.summary);
+                }
+            }
+        }
 
         let mut text = extract_text_from_content(&content).unwrap_or_default();
         let tools = if entry.entry_type == "assistant" {
@@ -1043,6 +1159,14 @@ pub fn extract_conversation_messages(
         // Skip entries with nothing to show
         if text.is_empty() && tools.is_empty() && task.is_none() {
             continue;
+        }
+
+        for (ti, tool) in tools.iter().enumerate() {
+            if tool.name == "Artifact" && tool.summary.starts_with("Publish") {
+                if let Some(id) = &tool.id {
+                    artifact_calls.insert(id.clone(), (messages.len(), ti));
+                }
+            }
         }
 
         messages.push(ConversationMessage {
@@ -1439,6 +1563,8 @@ pub fn detect_active_background_tasks(entries: &[JsonlEntry]) -> Vec<BackgroundT
 }
 
 /// One-line summary of in-flight background tasks (for status display).
+/// The web page reads the prefix (`bg: ` / `agent: ` / `workflow: `, `N workflows`) to
+/// label the row Shell / Agent / Workflow — `bgTask` in `web.html`. Change them together.
 pub fn background_tasks_summary(tasks: &[BackgroundTask]) -> String {
     match tasks {
         [] => String::new(),
@@ -1633,6 +1759,44 @@ mod tests {
 
     fn parse_entry(json: &str) -> JsonlEntry {
         serde_json::from_str(json).expect("Failed to parse test JSON")
+    }
+
+    #[test]
+    fn artifact_publish_card_takes_link_and_version_from_its_result() {
+        let lines: Vec<String> = [
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Artifact","input":{"type_url":"https://claude.ai/artifact/TYPE1","title":"screens"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Created a new Artifact at https://claude.ai/artifact/NEW1 (version 17-a) from the Artifact type https://claude.ai/artifact/TYPE1"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Artifact","input":{"url":"https://claude.ai/artifact/NEW1","file_path":"/tmp/x/page.html"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"Updated the Artifact at https://claude.ai/artifact/NEW1 (Version 8, version id 1-c) with /tmp/x/page.html"}]}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t3","name":"Artifact","input":{"action":"read","url":"https://claude.ai/artifact/NEW1"}}]}}"#,
+        ]
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+        let msgs = extract_conversation_messages(&lines, 50);
+        let tools: Vec<&ToolSummary> = msgs.iter().flat_map(|m| &m.tools).collect();
+        // A create has no link in its input: it comes from the result, never the type's.
+        assert_eq!(tools[0].summary, "Publish · screens · created");
+        assert_eq!(
+            tools[0].url.as_deref(),
+            Some("https://claude.ai/artifact/NEW1")
+        );
+        assert_eq!(tools[1].summary, "Publish · page.html · version 8");
+        assert_eq!(
+            tools[1].url.as_deref(),
+            Some("https://claude.ai/artifact/NEW1")
+        );
+        assert_eq!(tools[2].summary, "read");
+    }
+
+    #[test]
+    fn artifact_url_accepts_only_the_claude_ai_shape() {
+        assert_eq!(artifact_url("javascript:alert(1)"), None);
+        assert_eq!(artifact_url("https://evil.example/artifact/x"), None);
+        assert_eq!(
+            artifact_url("at https://claude.ai/artifact/Ab9\"><script>").as_deref(),
+            Some("https://claude.ai/artifact/Ab9")
+        );
     }
 
     #[test]

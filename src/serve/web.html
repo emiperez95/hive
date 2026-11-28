@@ -600,7 +600,9 @@
 
   .chat-msg a {
     color: var(--primary);
-    text-decoration: none;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    overflow-wrap: anywhere;
   }
 
   .chat-msg blockquote {
@@ -713,6 +715,29 @@
     color: var(--on-surface-variant);
     font-size: 12px;
     margin-top: 1px;
+  }
+
+  .tool-card .tool-open, .open-btn {
+    flex-shrink: 0;
+    min-height: 36px;
+    display: flex;
+    align-items: center;
+    padding: 0 14px;
+    border-radius: 9999px;
+    background: var(--primary);
+    color: var(--on-primary, #fff);
+    font-size: 12px;
+    font-weight: 700;
+    text-decoration: none;
+  }
+
+  .conv-row .conv-detail {
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--on-surface-variant);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .tool-card .tool-chevron {
@@ -1970,6 +1995,15 @@
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
   .chip { padding: 3px 10px; border-radius: 9999px; background: var(--primary-fixed); color: var(--on-primary-fixed); font-size: 11px; font-weight: 700; }
   .chip.branch { background: var(--surface-container); color: var(--on-surface); font-family: 'SF Mono', 'Menlo', monospace; }
+  .work-row { display: flex; align-items: center; gap: 10px; min-height: 52px; color: var(--on-surface); text-decoration: none; }
+  .work-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .work-title { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .work-title.mono { font-family: 'SF Mono', 'Menlo', monospace; font-size: 12px; }
+  .work-title .path { font-weight: 400; color: var(--on-surface-variant); }
+  .work-sub { font-size: 12px; color: var(--on-surface-variant); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .work-kind { flex: none; width: 78px; box-sizing: border-box; text-align: center; padding: 3px 8px; border-radius: 6px; background: var(--surface-container); color: var(--on-surface-variant); font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
+  .work-ext { flex: none; font-size: 18px; color: var(--primary); }
+  .work-more { min-height: 44px; }
   .todo-done-item .todo-text { color: var(--on-surface-variant); text-decoration: line-through; }
   .info-actions { display: flex; gap: 8px; }
   .info-actions .freeze-btn { margin-bottom: 0; }
@@ -2336,6 +2370,22 @@ function renderMarkdown(src) {
   return html;
 }
 
+// The `<a …>` for a link in a message, or '' when it isn't one we open. `url` is
+// already HTML-escaped. Only http(s) and same-page paths: the text comes from a
+// transcript, and a `javascript:` address must never become an href.
+const LOOPBACK = ['localhost', '127.0.0.1', '[::1]', '0.0.0.0'];
+function linkOpenTag(url) {
+  const raw = url.replace(/&amp;/g, '&');
+  let u;
+  try { u = new URL(raw, location.href); } catch (e) { return ''; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+  if (!/^(https?:\/\/|\/|#)/i.test(raw)) return '';
+  // Claude prints `localhost:3000` for a server on the Mac. Read from a phone that
+  // is the phone itself, so point it at the host this page was loaded from.
+  if (LOOPBACK.includes(u.hostname) && !LOOPBACK.includes(location.hostname)) u.hostname = location.hostname;
+  return `<a href="${esc(u.href)}" target="_blank" rel="noopener noreferrer">`;
+}
+
 function inlineMarkdown(text) {
   // Inline code (must come first to protect contents)
   const codes = [];
@@ -2347,6 +2397,29 @@ function inlineMarkdown(text) {
   // Escape HTML in remaining text
   text = esc(text);
 
+  // Links come out before bold/italic, which would eat the underscores in a URL.
+  // `[label](url)` keeps its label in the text so it is still formatted; a bare URL
+  // is its own label and is stored whole.
+  const links = [];
+  const hold = (html) => { links.push(html); return '\x00LK' + (links.length - 1) + '\x00'; };
+  text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
+    const open = linkOpenTag(url);
+    return open ? hold(open) + label + hold('</a>') : m;
+  });
+  text = text.replace(/https?:\/\/[^\s<>\x00]+/g, (m) => {
+    // Sentence punctuation after a URL is not part of it; neither is a quote or a
+    // `)` that closes a parenthesis opened before it.
+    let url = m, tail = '';
+    for (;;) {
+      const t = /(&quot;|&gt;|&#39;|[.,;:!?'"*_\]]|\))$/.exec(url);
+      if (!t) break;
+      if (t[1] === ')' && (url.match(/\(/g) || []).length >= (url.match(/\)/g) || []).length) break;
+      url = url.slice(0, -t[1].length); tail = t[1] + tail;
+    }
+    const open = linkOpenTag(url);
+    return open ? hold(open + url + '</a>') + tail : m;
+  });
+
   // Bold + italic
   text = text.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
   // Bold
@@ -2357,10 +2430,11 @@ function inlineMarkdown(text) {
   text = text.replace(/_(.+?)_/g, '<em>$1</em>');
   // Strikethrough
   text = text.replace(/~~(.+?)~~/g, '<del>$1</del>');
-  // Links
-  text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank">$1</a>');
   // Line breaks
   text = text.replace(/\n/g, '<br>');
+
+  // Restore links
+  text = text.replace(/\x00LK(\d+)\x00/g, (_, idx) => links[parseInt(idx)]);
 
   // Restore inline code
   text = text.replace(/\x00IC(\d+)\x00/g, (_, idx) => codes[parseInt(idx)]);
@@ -2377,6 +2451,7 @@ function toolIconName(name) {
   if (n === 'read') return 'menu_book';
   if (n === 'grep' || n === 'glob') return 'search';
   if (n === 'agent') return 'smart_toy';
+  if (n === 'artifact') return 'web';
   return 'build';
 }
 
@@ -2406,6 +2481,12 @@ function renderToolCards(tools) {
       ? `<div class="wf-phases">${t.workflow.phases.map(p => `<span class="wf-phase">${esc(p.title)}</span>`).join('')}</div>`
       : '';
     const title = t.workflow ? `Workflow · ${esc(t.workflow.name)}` : esc(t.name);
+    // An Artifact call carries its claude.ai page: Open goes there, the rest of the
+    // card still opens the detail.
+    const open = t.url ? linkOpenTag(esc(t.url)) : '';
+    const trail = open
+      ? `${open.replace('<a ', '<a class="tool-open" ')}Open</a>`
+      : '<span class="material-symbols-outlined tool-chevron">chevron_right</span>';
     return `<div class="tool-card" data-tool-id="${id}">
       <div class="tool-icon ${toolIconClass(t.name)}"><span class="material-symbols-outlined">${toolIconName(t.name)}</span></div>
       <div class="tool-info">
@@ -2413,7 +2494,7 @@ function renderToolCards(tools) {
         <div class="tool-summary">${esc(t.summary)}</div>
         ${phases}
       </div>
-      <span class="material-symbols-outlined tool-chevron">chevron_right</span>
+      ${trail}
     </div>`;
   }).join('');
 }
@@ -2662,7 +2743,7 @@ function renderModalContent(name, detail) {
 // Event delegation for tool card clicks
 document.addEventListener('click', (e) => {
   const card = e.target.closest('.tool-card');
-  if (!card) return;
+  if (!card || e.target.closest('a')) return;
   const id = card.getAttribute('data-tool-id');
   const info = toolDetailStore[id];
   if (!info) return;
@@ -2689,13 +2770,25 @@ function statusInfo(s) {
   if (typeof st === 'object') {
     if (st.NeedsPermission) return { label: 'Permission', cls: 'attention', color: 'var(--tertiary-container)', dotColor: 'var(--tertiary-container)', needsAction: true };
     if (st.EditApproval) return { label: 'Edit Approval', cls: 'attention', color: 'var(--tertiary)', dotColor: 'var(--tertiary)', needsAction: true };
-    if (st.RunningWorkflow) return { label: 'Workflow', cls: 'busy', color: 'var(--primary)', dotColor: 'var(--primary)', needsAction: false };
+    if (st.RunningWorkflow) return { label: bgTask(st.RunningWorkflow.summary).label, cls: 'busy', color: 'var(--primary)', dotColor: 'var(--primary)', needsAction: false };
     // Claude says a human is needed but not what for (`claude_sessions.rs`). Same
     // attention styling as the specific prompts — the whole point is that it must
     // not read as idle.
     if (st.NeedsInput) return { label: 'Needs You', cls: 'attention', color: 'var(--tertiary-container)', dotColor: 'var(--tertiary-container)', needsAction: true };
   }
   return { label: 'Busy', cls: 'busy', color: 'var(--error)', dotColor: 'var(--error)', needsAction: false };
+}
+
+// What is still running behind an idle conversation. The server sends one summary
+// string (`jsonl::background_tasks_summary`); its prefix says which kind it is.
+function bgTask(summary) {
+  const s = summary || '';
+  if (s.startsWith('bg: ')) return { label: 'Shell', detail: s.slice(4) };
+  if (s === 'background shell') return { label: 'Shell', detail: 'Background shell still running' };
+  if (s.startsWith('agent: ')) return { label: 'Agent', detail: s.slice(7) };
+  if (s.startsWith('workflow: ')) return { label: 'Workflow', detail: s.slice(10) };
+  if (/^\d+ workflows$/.test(s)) return { label: 'Workflow', detail: s + ' running' };
+  return { label: 'Background', detail: s ? s + ' running' : '' };
 }
 
 function statusDetail(s) {
@@ -2708,7 +2801,7 @@ function statusDetail(s) {
       return d;
     }
     if (st.EditApproval) return 'File: ' + st.EditApproval.filename;
-    if (st.RunningWorkflow) return st.RunningWorkflow.summary || '';
+    if (st.RunningWorkflow) return bgTask(st.RunningWorkflow.summary).detail;
     if (st.NeedsInput) return st.NeedsInput.reason || '';
   }
   return '';
@@ -4116,6 +4209,7 @@ function renderConvRow(s, w, place) {
   const { emoji } = extractEmoji(s.name);
   const sel = (s.name === selectedSession && w.pane_id === selectedWindow) ? ' selected' : '';
   const ping = w.unseen ? '<span class="ping-dot" role="img" aria-label="Unseen change"></span>' : '';
+  const detail = statusDetail(w);
   return `<div class="conv-row-wrap">
     <div class="session-item conv-row${sel}" onclick="selectWindow('${encodeURIComponent(s.name)}','${encodeURIComponent(w.pane_id)}')">
       <div class="emoji-box">${emoji || '\u{1F4BB}'}${ping}</div>
@@ -4128,6 +4222,7 @@ function renderConvRow(s, w, place) {
           </div>
         </div>
         <div class="meta"><span>${esc(place)}</span><span>${esc(rowAge(w))}</span></div>
+        ${detail ? `<div class="conv-detail">${esc(detail)}</div>` : ''}
       </div>
     </div>
   </div>`;
@@ -4238,7 +4333,10 @@ function renderProject(i) {
     h += pl.frozen.map(renderFrozenItem).join('');
   }
   if (!i.count) h += '<div class="proj-empty">No conversations</div>';
-  h += `<button class="freeze-btn" onclick="openNewConversation('${key}')"><span class="material-symbols-outlined" style="font-size:18px">add</span>New conversation</button>`;
+  h += `<div class="info-actions" style="margin-bottom:8px">
+    <button class="freeze-btn" onclick="openNewConversation('${key}')"><span class="material-symbols-outlined" style="font-size:18px">add</span>New conversation</button>
+    <button class="freeze-btn" onclick="openProjectArtifacts('${key}')"><span class="material-symbols-outlined" style="font-size:18px">web</span>Artifacts</button>
+  </div>`;
   return h + '</div>';
 }
 function toggleProject(k) {
@@ -4515,6 +4613,9 @@ function renderConvExtras() {
   h += `<div class="info-section"><label class="info-section-title" for="infoNotes" style="display:block">Notes</label>
     <textarea id="infoNotes" class="nc-input" rows="3" placeholder="Notes for this conversation" oninput="scheduleNotesSave()"></textarea>
     <div class="nc-hint" id="infoNotesState"></div></div>`;
+  // Running in background / Artifacts / Links: filled by `renderWork`, each one
+  // absent when it has nothing to show.
+  h += '<div id="infoWork"></div>';
   return h;
 }
 async function loadConvExtras() {
@@ -4526,6 +4627,10 @@ async function loadConvExtras() {
     // Only fill an untouched box: a late answer must not replace what is being typed.
     if (el && !el.dataset.dirty && infoConv() && infoConv().id === id) el.value = r.notes || '';
   }).catch(() => {});
+  showAllLinks = false;
+  fetch('/api/conv-work?id=' + encodeURIComponent(id)).then(r => r.json()).then(r => {
+    if (infoConv() && infoConv().id === id) { convWork = r; renderWork(); }
+  }).catch(() => {});
   try {
     const r = await (await fetch('/api/conv-stats?id=' + encodeURIComponent(id))).json();
     if (!infoConv() || infoConv().id !== id) return;
@@ -4535,6 +4640,90 @@ async function loadConvExtras() {
     const el = document.getElementById('infoSpend');
     if (el) el.innerHTML = '<div class="stat-note">Could not load.</div>';
   }
+}
+// --- What the conversation has going and left behind (`/api/conv-work`) ---
+let convWork = null, showAllLinks = false;
+const LINKS_SHOWN = 4;
+function artifactSub(a) {
+  const when = relativeTime(a.updated_at);
+  return a.version ? `Version ${a.version}${when ? ' · updated ' + when : ''}` : `Created${when ? ' ' + when : ''}`;
+}
+function artifactRow(a, from) {
+  const open = linkOpenTag(esc(a.url));
+  if (!open) return '';
+  return `<div class="work-row"><div class="work-main">
+      <span class="work-title">${esc(a.title)}</span>
+      ${from ? `<span class="work-sub">From: ${esc(from)}</span>` : ''}
+      <span class="work-sub">${esc(artifactSub(a))}</span>
+    </div>${open.replace('<a ', `<a class="open-btn" aria-label="Open ${esc(a.title)}" `)}Open</a></div>`;
+}
+function renderWork() {
+  const el = document.getElementById('infoWork');
+  if (!el || !convWork || convWork.error) return;
+  const title = (label, n) => `<div class="info-section-title">${label} · ${n}</div>`;
+  let h = '';
+  const running = convWork.running || [];
+  if (running.length) {
+    h += '<div class="info-section">' + title('Running in background', running.length);
+    h += running.map(t => {
+      const kind = { bash: 'Shell', agent: 'Agent', workflow: 'Workflow' }[t.kind] || 'Task';
+      const bits = [];
+      if (t.agents_started) bits.push(`${t.agents_done || 0} of ${t.agents_started} agents done`);
+      const when = relativeTime(t.started_at);
+      if (when) bits.push('started ' + when);
+      const sub = bits.join(' · ');
+      return `<div class="work-row"><span class="work-kind">${kind}</span><div class="work-main">
+        <span class="work-title mono">${esc(t.label || t.description || kind)}</span>
+        <span class="work-sub">${esc(sub.charAt(0).toUpperCase() + sub.slice(1))}</span></div></div>`;
+    }).join('');
+    h += '<div class="stat-note">Listed until Claude reports them finished. A server stays here until the conversation ends.</div></div>';
+  }
+  const arts = convWork.artifacts || [];
+  if (arts.length) {
+    h += '<div class="info-section">' + title('Artifacts', arts.length) + arts.map(a => artifactRow(a)).join('') + '</div>';
+  }
+  // A link to an artifact listed above (or to a spot inside it) is already there.
+  const links = (convWork.links || []).filter(l => !arts.some(a => l.url.split('#')[0] === a.url));
+  if (links.length) {
+    h += '<div class="info-section">' + title('Links', links.length);
+    h += (showAllLinks ? links : links.slice(0, LINKS_SHOWN)).map(l => {
+      const open = linkOpenTag(esc(l.url));
+      if (!open) return '';
+      let u; try { u = new URL(l.url); } catch (e) { return ''; }
+      const rest = (u.pathname === '/' ? '' : u.pathname) + u.search + u.hash;
+      const bits = [l.role === 'user' ? 'You' : 'Claude'];
+      const when = relativeTime(l.at);
+      if (when) bits.push(when);
+      if (LOOPBACK.includes(u.hostname) && !LOOPBACK.includes(location.hostname)) bits.push('opens on your Mac');
+      return `${open.replace('<a ', '<a class="work-row" ')}<div class="work-main">
+        <span class="work-title">${esc(u.host)}<span class="path">${esc(rest)}</span></span>
+        <span class="work-sub">${esc(bits.join(' · '))}</span></div>
+        <span class="material-symbols-outlined work-ext" aria-hidden="true">open_in_new</span></a>`;
+    }).join('');
+    if (links.length > LINKS_SHOWN) {
+      h += `<button class="link-btn work-more" onclick="showAllLinks=!showAllLinks;renderWork()">${showAllLinks ? 'Show fewer' : 'Show all ' + links.length}</button>`;
+    }
+    h += '</div>';
+  }
+  el.innerHTML = h;
+}
+// A project's artifacts, across its conversations (`/api/project-artifacts`).
+async function openProjectArtifacts(key) {
+  key = decodeURIComponent(key);
+  openSheet('Artifacts');
+  const el = document.getElementById('sheetContent');
+  el.innerHTML = '<div class="loading"><span class="dot-pulse">Reading conversations...</span></div>';
+  let r;
+  try { r = await (await fetch('/api/project-artifacts?project=' + encodeURIComponent(key))).json(); }
+  catch (e) { el.innerHTML = '<div class="stat-note">Could not load.</div>'; return; }
+  if (!r.total) { el.innerHTML = '<div class="stat-note">No conversation of this project has published an artifact.</div>'; return; }
+  let h = `<div class="stat-note">${esc(key)} · ${r.total} from ${r.conversations} conversation${r.conversations === 1 ? '' : 's'}</div>`;
+  for (const g of r.groups) {
+    h += `<div class="info-section"><div class="info-section-title">${g.branch ? 'Worktree ' + esc(g.branch) : 'Main checkout'} · ${g.items.length}</div>`;
+    h += g.items.map(a => artifactRow(a, a.conversation)).join('') + '</div>';
+  }
+  h += '<div class="stat-note">Opens in claude.ai, signed in to the account that published it. Renaming, sharing and deleting happen there.</div>';
+  el.innerHTML = h;
 }
 function renderSpend(r) {
   const el = document.getElementById('infoSpend');
