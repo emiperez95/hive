@@ -152,7 +152,12 @@ Two things follow for the build:
 
 Not in this plan. Listed so they are not designed out.
 
-- Start a new conversation in a project on the other machine from here.
+- **Start a project, or a new conversation in one, on the other machine from here.** Asked for
+  on 2026-11-28. Step 1 leaves room: a remote machine's project is already a group of its own
+  (`hive @pc`) with nothing project-level offered on it yet.
+- **One project, one place, and a way to move it.** The aim is that a project lives on one
+  machine at a time. No mechanism is defined (it depends on the project); what has to travel is
+  listed in [moving-a-project.md](moving-a-project.md).
 - Reopen that machine's conversations after it reboots.
 - Authentication on the dashboard API.
 - The inner tmux prefix (a key that passes the prefix to the remote tmux).
