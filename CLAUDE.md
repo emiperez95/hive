@@ -230,16 +230,20 @@ measured, and what it shapes:
   what keeps the window attributed to the fork: **`parse_resume_id` returns `--session-id`
   when `--fork-session` is present** — `--resume` there names the SOURCE, which is still live
   in its own window. Without a `--session-id` it returns None rather than the source.
-- **The orientation is one line.** It is typed by `send-keys`, where a newline is an Enter;
-  zsh happens to keep reading inside the quotes, but nothing should depend on that. A fork
+- **The orientation is one line.** It is normally read back from a file (next bullet), but
+  when that file can't be written it is typed by `send-keys`, where a newline is an Enter —
+  and both paths must carry the same text. A fork
   whose cwd differs is told its paths moved: the history is full of absolute paths into the
   old checkout, and uncommitted changes there did not come along.
 - **The prompt is read from a file, not typed.** Typed input is cut at about 1,024 bytes (keys
   sent before the new window's shell is reading sit in the tty's canonical buffer), and the
   orientation alone takes ~780 into a worktree — a directive past one sentence lost the whole
   command. So the fork's prompt goes to `~/.hive/cache/prompts/<fork id>.txt` and the typed
-  command ends in `"$(cat '<file>')"` (`tmux::cat_arg`); files older than a day are swept on
-  the next write. `tmux::prompt_arg` does the same for the other typed prompts (new
+  command ends in `"$(/bin/cat '<file>')"` (`tmux::cat_arg` — by path, since a typed `cat`
+  may be an alias). The file is the user's alone (dir 0700, file 0600: a directive can carry
+  anything); files older than a day are swept on the next write. If it can't be written the
+  prompt is typed as before — unless the command would pass 900 bytes, where `hive fork`
+  fails and says why rather than report a fork whose command was cut. `tmux::prompt_arg` does the same for the other typed prompts (new
   conversation, worktree startup) once they pass 256 bytes or hold a newline. Measured: a
   2,613-byte directive with `$(…)`, backticks and quotes arrived whole and unexpanded.
 - **The window is opened with `new-window -d -P -F '#{pane_id}'`** and the keys go to that
@@ -558,6 +562,7 @@ All hive data lives under `~/.hive/`. The janus-wt-portal agent is installed to 
 │   ├── skipped.txt            # skipped-from-cycling session names
 │   ├── restore.txt            # sessions to restore
 │   ├── muted-global           # global mute flag (empty file)
+│   ├── prompts/               # prompts a typed command reads back (fork, long first messages); swept after a day
 │   └── debug.log              # debug log (--debug)
 └── projects/                  # per-project config
     └── {project_key}/

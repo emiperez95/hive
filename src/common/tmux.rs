@@ -323,39 +323,66 @@ pub(crate) fn parse_clients(output: &str) -> Vec<ClientInfo> {
 /// A prompt longer than this goes through a file ([`prompt_arg`]) instead of being typed.
 const INLINE_PROMPT_MAX: usize = 256;
 
-/// Where a prompt too long to type is parked: `~/.hive/cache/prompts/<name>.txt`.
-pub fn prompt_file(name: &str) -> Option<std::path::PathBuf> {
-    crate::common::persistence::cache_dir().map(|d| d.join("prompts").join(format!("{name}.txt")))
+/// The longest command hive will knowingly type. Typed input is cut at about 1,024
+/// bytes; past this margin a command is refused or rerouted rather than sent to be cut.
+pub const TYPED_COMMAND_MAX: usize = 900;
+
+/// Where prompts that are read back by a typed command are parked:
+/// `~/.hive/cache/prompts/`.
+pub fn prompt_dir() -> Option<std::path::PathBuf> {
+    crate::common::persistence::cache_dir().map(|d| d.join("prompts"))
 }
 
-/// The shell word that reads a prompt back from `path`: `"$(cat '<path>')"`. Double
-/// quotes keep the file's text one argument, and the shell does not re-expand what a
-/// substitution produced — so the text needs no quoting of its own.
+/// The shell word that reads a prompt back from `path`: `"$(/bin/cat '<path>')"`.
+/// Double quotes keep the file's text one argument, and the shell does not re-expand
+/// what a substitution produced — so the text needs no quoting of its own. `/bin/cat`
+/// by path: the word is typed into an interactive shell, where a bare `cat` may be an
+/// alias (`bat`) that decorates its output. Command substitution drops trailing
+/// newlines; harmless for a prompt, but the round-trip is not byte-exact.
 pub fn cat_arg(path: &std::path::Path) -> String {
-    format!("\"$(cat {})\"", sh_quote(&path.to_string_lossy()))
+    format!("\"$(/bin/cat {})\"", sh_quote(&path.to_string_lossy()))
 }
 
-/// Write `prompt` to `path` (creating the directory) and sweep prompt files older than
-/// a day from beside it — each is read once, when the typed command runs.
+/// Write `prompt` to `path` — private to the user (dir 0700, file 0600), since a
+/// directive can carry anything — after sweeping prompt files older than a day from
+/// beside it. Each is read once, when the typed command runs; nothing can remove it
+/// at that moment, so the next write does.
 pub fn write_prompt_file(path: &std::path::Path, prompt: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    std::fs::create_dir_all(dir)?;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let old = e
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age.as_secs() > 86_400);
-            if old {
-                let _ = std::fs::remove_file(e.path());
-            }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    sweep_prompt_files(dir, std::time::Duration::from_secs(86_400));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(prompt.as_bytes())
+}
+
+/// Remove files in `dir` not modified for `max_age`.
+fn sweep_prompt_files(dir: &std::path::Path, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if old {
+            let _ = std::fs::remove_file(e.path());
         }
     }
-    std::fs::write(path, prompt)
 }
 
 /// A prompt as ONE shell word for a command that will be typed by `send-keys`.
@@ -363,10 +390,16 @@ pub fn write_prompt_file(path: &std::path::Path, prompt: &str) -> std::io::Resul
 /// Typed input is cut at about 1,024 bytes: keys sent to a window whose shell is not
 /// reading yet sit in the tty's canonical-mode buffer (macOS `MAX_CANON`). Measured in an
 /// isolated tmux server: a 3,000-byte quoted argument typed into a fresh window never
-/// ran, while `"$(cat file)"` delivered all 3,000 bytes. So a short prompt is quoted
-/// inline and a long (or multi-line) one is parked in a file the command reads back.
-/// If the file can't be written the prompt is typed after all — the old behaviour.
+/// ran, while `"$(cat file)"` delivered all 3,000 bytes. So a short single-line prompt
+/// is quoted inline; a long or multi-line one is parked in a file the command reads back.
+/// If the file can't be written the prompt is typed after all (the old behaviour), and
+/// the reason goes to the debug log.
 pub fn prompt_arg(prompt: &str) -> String {
+    prompt_arg_in(prompt_dir().as_deref(), prompt)
+}
+
+/// [`prompt_arg`] with the directory given, so the file-backed branch is testable.
+fn prompt_arg_in(dir: Option<&std::path::Path>, prompt: &str) -> String {
     if prompt.len() <= INLINE_PROMPT_MAX && !prompt.contains('\n') {
         return sh_quote(prompt);
     }
@@ -374,10 +407,19 @@ pub fn prompt_arg(prompt: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let name = format!("{}-{nanos}", std::process::id());
-    match prompt_file(&name) {
-        Some(path) if write_prompt_file(&path, prompt).is_ok() => cat_arg(&path),
-        _ => sh_quote(prompt),
+    let Some(path) = dir.map(|d| d.join(format!("{}-{nanos}.txt", std::process::id()))) else {
+        crate::common::debug::debug_log("prompt_arg: no cache dir, typing a long prompt inline");
+        return sh_quote(prompt);
+    };
+    match write_prompt_file(&path, prompt) {
+        Ok(()) => cat_arg(&path),
+        Err(e) => {
+            crate::common::debug::debug_log(&format!(
+                "prompt_arg: couldn't write {} ({e}), typing a long prompt inline",
+                path.display()
+            ));
+            sh_quote(prompt)
+        }
     }
 }
 
@@ -768,7 +810,7 @@ pub fn clean_claude_title(title: &str) -> String {
 mod tests {
     use super::{
         cat_arg, clean_claude_title, exact, exact_active_pane, exact_pane, exact_window,
-        parse_clients, pick_client, prompt_arg, sh_quote, write_prompt_file,
+        parse_clients, pick_client, prompt_arg_in, sh_quote, write_prompt_file, INLINE_PROMPT_MAX,
     };
 
     #[test]
@@ -915,22 +957,97 @@ mod tests {
         let long = format!("✳ {}", "a".repeat(100));
         assert_eq!(clean_claude_title(&long).chars().count(), 60);
     }
+    fn temp_prompt_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("hive-prompt-{tag}-{}", std::process::id()))
+    }
+
+    /// What a shell hands a command for `word`, as one argument.
+    fn through_sh(word: &str) -> String {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("printf '<%s>' {word}")])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
     #[test]
-    fn a_short_prompt_is_typed_inline() {
-        assert_eq!(prompt_arg("fix the bug"), "'fix the bug'");
+    fn a_short_prompt_is_typed_inline_and_a_long_or_multiline_one_is_read_from_a_file() {
+        let dir = temp_prompt_dir("arg");
+        assert_eq!(prompt_arg_in(Some(&dir), "fix the bug"), "'fix the bug'");
+        let edge = "x".repeat(INLINE_PROMPT_MAX);
+        assert_eq!(prompt_arg_in(Some(&dir), &edge), sh_quote(&edge));
+
+        let long = "y".repeat(INLINE_PROMPT_MAX + 1);
+        let word = prompt_arg_in(Some(&dir), &long);
+        assert!(
+            word.starts_with("\"$(/bin/cat '") && word.len() < 300,
+            "{word}"
+        );
+        assert_eq!(through_sh(&word), format!("<{long}>"));
+
+        let lines = "one\ntwo";
+        let word = prompt_arg_in(Some(&dir), lines);
+        assert!(word.starts_with("\"$(/bin/cat '"), "{word}");
+        assert_eq!(through_sh(&word), format!("<{lines}>"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_prompt_is_typed_after_all_when_there_is_nowhere_to_park_it() {
+        let long = "y".repeat(INLINE_PROMPT_MAX + 1);
+        assert_eq!(prompt_arg_in(None, &long), sh_quote(&long));
+        // A directory that can't be created: its parent is a file.
+        let dir = temp_prompt_dir("blocked");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        assert_eq!(
+            prompt_arg_in(Some(&dir.join("file").join("prompts")), &long),
+            sh_quote(&long)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn cat_arg_delivers_the_file_as_one_unexpanded_word() {
-        let dir = std::env::temp_dir().join(format!("hive-prompt-{}", std::process::id()));
+        let dir = temp_prompt_dir("cat");
         let path = dir.join("it's here.txt");
         let nasty = "don't run $(echo pwned) or `x`\n\"two\" lines  $HOME";
         write_prompt_file(&path, nasty).unwrap();
-        let out = std::process::Command::new("sh")
-            .args(["-c", &format!("printf '<%s>' {}", cat_arg(&path))])
-            .output()
-            .unwrap();
+        assert_eq!(through_sh(&cat_arg(&path)), format!("<{nasty}>"));
+        // Trailing newlines are the one thing a substitution does not give back.
+        write_prompt_file(&path, "text\n\n").unwrap();
+        assert_eq!(through_sh(&cat_arg(&path)), "<text>");
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("<{nasty}>"));
+    }
+
+    #[test]
+    fn prompt_files_are_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_prompt_dir("mode").join("prompts");
+        let path = dir.join("p.txt");
+        write_prompt_file(&path, "secret").unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn the_sweep_removes_day_old_prompts_and_keeps_a_fresh_one() {
+        let dir = temp_prompt_dir("sweep");
+        let (old, fresh) = (dir.join("old.txt"), dir.join("fresh.txt"));
+        write_prompt_file(&old, "old").unwrap();
+        write_prompt_file(&fresh, "another fork's, not read yet").unwrap();
+        let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(172_800);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+        write_prompt_file(&dir.join("new.txt"), "new").unwrap();
+        assert!(!old.exists());
+        assert!(fresh.exists() && dir.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

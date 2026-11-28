@@ -187,9 +187,11 @@ pub fn run_wt_new(
         } else if let Some(ref cmd) = config.startup_command {
             let base_cmd = cmd.replace("claude -c", "claude");
             let full_cmd = match prompt {
-                // Single-quoted, not `{:?}`: Rust's debug quoting is DOUBLE quotes,
-                // inside which the shell still expands `$(…)` and backticks — so a
-                // prompt from a todo could run a command on the way in.
+                // One shell word via `prompt_arg`: single-quoted when short, else read
+                // back from a file by `"$(/bin/cat …)"` — the shell does not re-expand
+                // what a substitution produced, so neither form runs a `$(…)` or
+                // backtick from a todo's text. Never `{:?}`: Rust's debug quoting puts
+                // the TEXT in double quotes, where the shell does expand them.
                 Some(p) => format!("{} {}", base_cmd, crate::common::tmux::prompt_arg(p)),
                 None => base_cmd,
             };

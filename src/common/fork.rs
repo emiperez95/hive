@@ -31,7 +31,7 @@ use anyhow::{anyhow, Result};
 use crate::common::projects::{ensure_tmux_session, ProjectRegistry};
 use crate::common::registry::{resolve_parent, ConversationSidecar};
 use crate::common::tmux::{
-    cat_arg, exact, exact_active_pane, prompt_file, sh_quote, write_prompt_file,
+    cat_arg, exact, exact_active_pane, prompt_dir, sh_quote, write_prompt_file, TYPED_COMMAND_MAX,
 };
 use crate::common::worktree::WorktreeState;
 
@@ -172,9 +172,11 @@ pub struct ForkPlan {
     pub new_id: String,
     /// The command typed into the target pane.
     pub command: String,
-    /// The fork's first message. The command reads it back from `prompt_file` when
-    /// there is one, and carries it inline otherwise.
+    /// The fork's first message.
     pub prompt: String,
+    /// How `command` carries it: `Some` — it reads this file back, which must hold
+    /// `prompt` before the command is typed ([`fork`] writes it); `None` — inline.
+    pub prompt_file: Option<PathBuf>,
     /// Copy the source transcript here first: the target runs under another profile,
     /// and `--resume` only searches its own.
     pub copy_to: Option<PathBuf>,
@@ -218,6 +220,7 @@ pub fn plan(
         new_id: new_id.to_string(),
         command,
         prompt,
+        prompt_file: prompt_file.map(Path::to_path_buf),
         copy_to,
     }
 }
@@ -251,9 +254,10 @@ pub fn orientation(
              the old checkout are not here."
         ));
     }
-    // One line, directive included: the command is typed into a shell by `send-keys`,
-    // where every newline is an Enter — inside the quotes zsh just keeps reading
-    // (`quote>`), but nothing should depend on that.
+    // One line, directive included. The prompt is normally read back from a file, where
+    // a newline would be safe — but when that file can't be written it is typed by
+    // `send-keys`, where every newline is an Enter, and the two paths must carry the
+    // same text.
     let directive = directive
         .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|d| !d.is_empty());
@@ -285,13 +289,25 @@ pub fn fork(
     mid_turn: bool,
 ) -> Result<Forked> {
     let new_id = new_uuid()?;
-    let file = prompt_file(&new_id);
+    let file = prompt_dir().map(|d| d.join(format!("{new_id}.txt")));
     let mut p = plan(src, dst, &new_id, directive, mid_turn, file.as_deref());
-    if let Some(f) = &file {
-        if write_prompt_file(f, &p.prompt).is_err() {
-            // No file to read back: type the prompt, as before.
-            p = plan(src, dst, &new_id, directive, mid_turn, None);
+    let unwritten = match &p.prompt_file {
+        Some(f) => write_prompt_file(f, &p.prompt)
+            .err()
+            .map(|e| format!("couldn't write the fork's prompt to {}: {e}", f.display())),
+        None => Some("no hive cache directory to hold the fork's prompt".to_string()),
+    };
+    if let Some(why) = unwritten {
+        // No file to read back, so the prompt would have to be typed — and a typed
+        // command past the limit is cut and never runs, while this reports a fork.
+        p = plan(src, dst, &new_id, directive, mid_turn, None);
+        if p.command.len() > TYPED_COMMAND_MAX {
+            return Err(anyhow!(
+                "{why}, and the command is too long to type ({} bytes)",
+                p.command.len()
+            ));
         }
+        eprintln!("hive fork: {why}; typing it instead");
     }
 
     if let Some(to) = &p.copy_to {
@@ -475,6 +491,7 @@ mod tests {
         );
         let quoted = p.command.splitn(7, ' ').nth(6).unwrap();
         assert!(quoted.starts_with('\'') && quoted.ends_with('\''));
+        assert_eq!(p.prompt_file, None);
     }
 
     #[test]
@@ -489,11 +506,24 @@ mod tests {
             true,
             Some(&file),
         );
-        assert!(p.prompt.len() > 10_000);
+        // The whole orientation goes to the file, not just the directive…
+        assert_eq!(
+            p.prompt,
+            orientation(
+                SRC,
+                "/p/hive",
+                "/wt/hive/a-long-branch-name",
+                Some(&long),
+                true
+            )
+        );
+        assert_eq!(p.prompt_file.as_deref(), Some(file.as_path()));
+        // …and none of it is typed.
         assert!(p.command.len() < 300, "typed: {} bytes", p.command.len());
+        assert!(!p.command.contains("word word"));
         assert!(p
             .command
-            .ends_with(&format!("\"$(cat '{}')\"", file.display())));
+            .ends_with(&format!("\"$(/bin/cat '{}')\"", file.display())));
         assert_eq!(
             crate::common::process::parse_resume_id(&p.command).as_deref(),
             Some(NEW)

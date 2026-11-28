@@ -507,7 +507,15 @@ pub fn start_in_session(session: &str, prompt: Option<&str>) -> Result<String> {
             return Err(anyhow!("failed to create session '{session}'"));
         }
     }
-    Ok(format!("Started task in {session} — {startup}"))
+    // Not `startup`: a long prompt is in there as a `$(cat …)` of a cache file.
+    Ok(match prompt {
+        Some(p) => {
+            let head: String = p.chars().take(60).collect();
+            let more = if p.chars().count() > 60 { "…" } else { "" };
+            format!("Started task in {session} — claude '{head}{more}'")
+        }
+        None => format!("Started task in {session} — claude"),
+    })
 }
 
 // ── Recovery frame ──────────────────────────────────────────────────────────
