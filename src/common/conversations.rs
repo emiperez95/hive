@@ -464,7 +464,7 @@ pub fn start_conversation(
 /// `claude` window (with `prompt` as its first message, when there is one).
 pub fn start_in_session(session: &str, prompt: Option<&str>) -> Result<String> {
     let startup = match prompt {
-        Some(p) => format!("claude {}", crate::common::tmux::sh_quote(p)),
+        Some(p) => format!("claude {}", crate::common::tmux::prompt_arg(p)),
         None => "claude".to_string(),
     };
     let target = resolve_session_target(session);

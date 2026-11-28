@@ -234,6 +234,14 @@ measured, and what it shapes:
   zsh happens to keep reading inside the quotes, but nothing should depend on that. A fork
   whose cwd differs is told its paths moved: the history is full of absolute paths into the
   old checkout, and uncommitted changes there did not come along.
+- **The prompt is read from a file, not typed.** Typed input is cut at about 1,024 bytes (keys
+  sent before the new window's shell is reading sit in the tty's canonical buffer), and the
+  orientation alone takes ~780 into a worktree — a directive past one sentence lost the whole
+  command. So the fork's prompt goes to `~/.hive/cache/prompts/<fork id>.txt` and the typed
+  command ends in `"$(cat '<file>')"` (`tmux::cat_arg`); files older than a day are swept on
+  the next write. `tmux::prompt_arg` does the same for the other typed prompts (new
+  conversation, worktree startup) once they pass 256 bytes or hold a newline. Measured: a
+  2,613-byte directive with `$(…)`, backticks and quotes arrived whole and unexpanded.
 - **The window is opened with `new-window -d -P -F '#{pane_id}'`** and the keys go to that
   pane id, never to "the session's current window" — the source usually sits in the very
   session being forked into. `--wt` instead types into the fresh session's own shell

@@ -30,7 +30,9 @@ use anyhow::{anyhow, Result};
 
 use crate::common::projects::{ensure_tmux_session, ProjectRegistry};
 use crate::common::registry::{resolve_parent, ConversationSidecar};
-use crate::common::tmux::{exact, exact_active_pane, sh_quote};
+use crate::common::tmux::{
+    cat_arg, exact, exact_active_pane, prompt_file, sh_quote, write_prompt_file,
+};
 use crate::common::worktree::WorktreeState;
 
 /// The conversation being forked, as found on disk.
@@ -170,6 +172,9 @@ pub struct ForkPlan {
     pub new_id: String,
     /// The command typed into the target pane.
     pub command: String,
+    /// The fork's first message. The command reads it back from `prompt_file` when
+    /// there is one, and carries it inline otherwise.
+    pub prompt: String,
     /// Copy the source transcript here first: the target runs under another profile,
     /// and `--resume` only searches its own.
     pub copy_to: Option<PathBuf>,
@@ -183,13 +188,20 @@ pub fn plan(
     new_id: &str,
     directive: Option<&str>,
     mid_turn: bool,
+    prompt_file: Option<&Path>,
 ) -> ForkPlan {
     let prompt = orientation(&src.id, &src.cwd, &dst.cwd, directive, mid_turn);
     let command = format!(
         "claude --resume {} --fork-session --session-id {} {}",
         src.id,
         new_id,
-        sh_quote(&prompt)
+        // Never typed when it can be read from a file: typed input is cut at about
+        // 1,024 bytes, and the orientation alone takes ~780 of them into a worktree,
+        // so a directive past a sentence used to lose the whole command.
+        match prompt_file {
+            Some(f) => cat_arg(f),
+            None => sh_quote(&prompt),
+        }
     );
     let copy_to = match (src.profile_dir(), dst.profile_dir()) {
         (Some(from), Some(to)) if from != to => {
@@ -205,6 +217,7 @@ pub fn plan(
     ForkPlan {
         new_id: new_id.to_string(),
         command,
+        prompt,
         copy_to,
     }
 }
@@ -272,7 +285,14 @@ pub fn fork(
     mid_turn: bool,
 ) -> Result<Forked> {
     let new_id = new_uuid()?;
-    let p = plan(src, dst, &new_id, directive, mid_turn);
+    let file = prompt_file(&new_id);
+    let mut p = plan(src, dst, &new_id, directive, mid_turn, file.as_deref());
+    if let Some(f) = &file {
+        if write_prompt_file(f, &p.prompt).is_err() {
+            // No file to read back: type the prompt, as before.
+            p = plan(src, dst, &new_id, directive, mid_turn, None);
+        }
+    }
 
     if let Some(to) = &p.copy_to {
         if !to.exists() {
@@ -400,6 +420,7 @@ mod tests {
             NEW,
             None,
             false,
+            None,
         );
         assert!(p.command.starts_with(&format!(
             "claude --resume {SRC} --fork-session --session-id {NEW} '"
@@ -419,6 +440,7 @@ mod tests {
             NEW,
             None,
             false,
+            None,
         );
         assert_eq!(p.copy_to, None);
     }
@@ -431,6 +453,7 @@ mod tests {
             NEW,
             None,
             false,
+            None,
         );
         assert_eq!(
             p.copy_to,
@@ -448,9 +471,33 @@ mod tests {
             NEW,
             Some("don't run $(rm -rf ~) or `x`"),
             true,
+            None,
         );
         let quoted = p.command.splitn(7, ' ').nth(6).unwrap();
         assert!(quoted.starts_with('\'') && quoted.ends_with('\''));
+    }
+
+    #[test]
+    fn a_prompt_file_keeps_the_typed_command_short_whatever_the_directive() {
+        let long = "word ".repeat(2000);
+        let file = PathBuf::from(format!("/h/.hive/cache/prompts/{NEW}.txt"));
+        let p = plan(
+            &src(".claude"),
+            &dst("/wt/hive/a-long-branch-name", None),
+            NEW,
+            Some(&long),
+            true,
+            Some(&file),
+        );
+        assert!(p.prompt.len() > 10_000);
+        assert!(p.command.len() < 300, "typed: {} bytes", p.command.len());
+        assert!(p
+            .command
+            .ends_with(&format!("\"$(cat '{}')\"", file.display())));
+        assert_eq!(
+            crate::common::process::parse_resume_id(&p.command).as_deref(),
+            Some(NEW)
+        );
     }
 
     #[test]

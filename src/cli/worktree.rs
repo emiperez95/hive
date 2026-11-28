@@ -190,7 +190,7 @@ pub fn run_wt_new(
                 // Single-quoted, not `{:?}`: Rust's debug quoting is DOUBLE quotes,
                 // inside which the shell still expands `$(…)` and backticks — so a
                 // prompt from a todo could run a command on the way in.
-                Some(p) => format!("{} {}", base_cmd, crate::common::tmux::sh_quote(p)),
+                Some(p) => format!("{} {}", base_cmd, crate::common::tmux::prompt_arg(p)),
                 None => base_cmd,
             };
             let _ = std::process::Command::new("tmux")

@@ -320,6 +320,67 @@ pub(crate) fn parse_clients(output: &str) -> Vec<ClientInfo> {
         .collect()
 }
 
+/// A prompt longer than this goes through a file ([`prompt_arg`]) instead of being typed.
+const INLINE_PROMPT_MAX: usize = 256;
+
+/// Where a prompt too long to type is parked: `~/.hive/cache/prompts/<name>.txt`.
+pub fn prompt_file(name: &str) -> Option<std::path::PathBuf> {
+    crate::common::persistence::cache_dir().map(|d| d.join("prompts").join(format!("{name}.txt")))
+}
+
+/// The shell word that reads a prompt back from `path`: `"$(cat '<path>')"`. Double
+/// quotes keep the file's text one argument, and the shell does not re-expand what a
+/// substitution produced — so the text needs no quoting of its own.
+pub fn cat_arg(path: &std::path::Path) -> String {
+    format!("\"$(cat {})\"", sh_quote(&path.to_string_lossy()))
+}
+
+/// Write `prompt` to `path` (creating the directory) and sweep prompt files older than
+/// a day from beside it — each is read once, when the typed command runs.
+pub fn write_prompt_file(path: &std::path::Path, prompt: &str) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    std::fs::create_dir_all(dir)?;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > 86_400);
+            if old {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    std::fs::write(path, prompt)
+}
+
+/// A prompt as ONE shell word for a command that will be typed by `send-keys`.
+///
+/// Typed input is cut at about 1,024 bytes: keys sent to a window whose shell is not
+/// reading yet sit in the tty's canonical-mode buffer (macOS `MAX_CANON`). Measured in an
+/// isolated tmux server: a 3,000-byte quoted argument typed into a fresh window never
+/// ran, while `"$(cat file)"` delivered all 3,000 bytes. So a short prompt is quoted
+/// inline and a long (or multi-line) one is parked in a file the command reads back.
+/// If the file can't be written the prompt is typed after all — the old behaviour.
+pub fn prompt_arg(prompt: &str) -> String {
+    if prompt.len() <= INLINE_PROMPT_MAX && !prompt.contains('\n') {
+        return sh_quote(prompt);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = format!("{}-{nanos}", std::process::id());
+    match prompt_file(&name) {
+        Some(path) if write_prompt_file(&path, prompt).is_ok() => cat_arg(&path),
+        _ => sh_quote(prompt),
+    }
+}
+
 /// POSIX single-quote a string so it survives being typed onto a shell command line
 /// (via `send-keys`, or as a session's startup command): wrap in `'…'` and rewrite
 /// each embedded `'` as `'\''`. Todos and prompts are free text — `$(…)`, backticks
@@ -706,8 +767,8 @@ pub fn clean_claude_title(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        clean_claude_title, exact, exact_active_pane, exact_pane, exact_window, parse_clients,
-        pick_client, sh_quote,
+        cat_arg, clean_claude_title, exact, exact_active_pane, exact_pane, exact_window,
+        parse_clients, pick_client, prompt_arg, sh_quote, write_prompt_file,
     };
 
     #[test]
@@ -853,5 +914,23 @@ mod tests {
     fn caps_length() {
         let long = format!("✳ {}", "a".repeat(100));
         assert_eq!(clean_claude_title(&long).chars().count(), 60);
+    }
+    #[test]
+    fn a_short_prompt_is_typed_inline() {
+        assert_eq!(prompt_arg("fix the bug"), "'fix the bug'");
+    }
+
+    #[test]
+    fn cat_arg_delivers_the_file_as_one_unexpanded_word() {
+        let dir = std::env::temp_dir().join(format!("hive-prompt-{}", std::process::id()));
+        let path = dir.join("it's here.txt");
+        let nasty = "don't run $(echo pwned) or `x`\n\"two\" lines  $HOME";
+        write_prompt_file(&path, nasty).unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("printf '<%s>' {}", cat_arg(&path))])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("<{nasty}>"));
     }
 }
