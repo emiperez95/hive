@@ -18,6 +18,10 @@ const BUNDLED_COMMANDS: &[(&str, &str)] = &[
         include_str!("../../.claude/commands/hive/fork.md"),
     ),
     (
+        "spawn.md",
+        include_str!("../../.claude/commands/hive/spawn.md"),
+    ),
+    (
         "stage.md",
         include_str!("../../.claude/commands/hive/stage.md"),
     ),

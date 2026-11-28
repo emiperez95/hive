@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 590 tests (558 unit + 32 CLI smoke)
+cargo test                # 614 tests (579 unit + 35 CLI smoke)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 994 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 558 unit + 32 smoke.
+> `cargo test` prints 1032 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 579 unit + 35 smoke.
 
 ## The TUI (conversation-first)
 
@@ -84,6 +84,10 @@ hive wt new <project> <branch> --no-switch  # …and stay where you are
 hive fork [-- <directive>]                  # split the conversation running this in two: fork in a new window beside it
 hive fork --wt <branch> [-- <directive>]    # …into a NEW worktree branched off the source's checked-out branch
 hive fork --to <project|project/branch>     # …into a registered project / worktree   (--switch: land in the fork)
+hive spawn <project> <branch> -- <brief>    # hand work to a FRESH conversation in a new worktree; it reports back to the one running this
+hive report -- <summary>                    # (the spawned conversation) tell the manager it's done — adds branch, commits ahead, clean/dirty
+hive inbox [--all] [--peek]                 # (the manager) read the reports sent to it
+hive children                               # (the manager) what it spawned and where each stands, incl. idle-but-unreported
 hive stage <now|waiting|later|done> [-- reason]  # move the conversation running this on the board (waiting/later freeze it, done closes it)
 hive freeze [-- note]                       # freeze the conversation running this — once its turn ends
 hive close                                  # close the conversation running this — once its turn ends (all three take --id / --now)
@@ -253,6 +257,91 @@ measured, and what it shapes:
   (`hive wt new --no-startup`), so there's no empty window beside it.
 - **Default is to stay** (`--switch` opts in): splitting means the original carries on where
   you are. The TUI's `F` does land in the fork — there the TUI was going to exit anyway.
+
+## Manager and children — `hive spawn` / `report` / `inbox` / `children` (`/hive:spawn`)
+
+A **manager** conversation hands a piece of work to a FRESH conversation in a new worktree
+and is told when it is done, so it can review and merge. Not a fork: the child gets no
+history, only the brief (`/hive:fork` stays the way to carry context). `common/reports.rs`
+holds the model, `cli/spawn.rs` the commands.
+
+```
+hive spawn <project> <branch> [--base b] [--from <manager>] [--switch] -- <brief>   # `-` = brief on stdin
+hive report -- <summary>     # run by the child when finished (or `BLOCKED: …`)
+hive inbox [--all] [--peek]  # run by the manager; marks read
+hive children                # working / blocked / idle — NOT reported / reported / frozen / closed
+```
+
+- **Spawn** = `run_wt_new` (no startup, no switch) + `claude --session-id <minted> "$(/bin/cat
+  prompts/<id>.txt)"` typed into the new session's shell. Measured: `--session-id` is honoured
+  without `--fork-session` (transcript and `sessions/<pid>.json` both carry it), so the link —
+  `reports_to` in the child's overlay, beside `forked_from` — is written before Claude starts.
+  `parse_resume_id` returns `--session-id` for such an argv; whichever of `--resume` /
+  `--session-id` comes FIRST decides, since a brief's text may mention either.
+- **Base** defaults to the manager's checked-out branch when it is in the same project (the
+  work merges back there), else the project's default — resolved in `run_spawn`, so the name
+  recorded is the name `wt new` was given. The overlay's `spawn` (`SpawnInfo`: `cwd`, `base`,
+  `start`) keeps the worktree, that name and the commit it started at. The report counts
+  commits **from the start commit**: against the repo default it would also count whatever
+  the manager's branch carries, and `wt new` may start from the remote's tip, not local base.
+- **Git facts are read, or absent — never guessed.** `GitFacts::probe` runs its own
+  `git status` (the health probe reads a FAILED one as zero changes, which prints as "clean",
+  the word a manager merges on) and the report takes the worktree from `spawn.cwd`, never
+  from the caller's directory when `--id` names someone else.
+- **Every id is resolved and validated** (`resolve_id`): `--from`, `report --id`, `inbox --id`,
+  `children --id` all take a prefix and only ever yield a full conversation id — it becomes
+  an overlay key and the inbox's file name (`Inbox::of` refuses anything else).
+- **The startup command is reused only when it is a fresh interactive `claude`**: `-c` /
+  `--continue` are dropped, and one carrying `--resume`, `--session-id`, `--fork-session` or
+  `--print` is replaced by plain `claude`. The whole command is checked against
+  `TYPED_COMMAND_MAX`. A failure after the worktree exists names it and how to delete it.
+- **The brief keeps its line breaks** (it is read from a file). `reports::brief` wraps it:
+  who started you, where you are, commit-don't-merge, and *run `hive report` once when
+  finished*. The project's startup command is kept only when it is a `claude` invocation.
+- **A Stop hook cannot mean "finished"** — it fires at every turn end — so nothing hooks it.
+  "Idle, no `reported_at`" is derived by `hive children`, the one place it is shown.
+- **`hive report` files first, nudges second.** The report (summary + branch / ahead / dirty
+  read by hive, not claimed by the child) is appended to `~/.hive/cache/inbox/<manager>.jsonl`
+  — one `O_APPEND` write, so two children can report at once. Progress is two counters in
+  `<manager>.state.json` (`notified`, `read`), moved only by the manager's side — each side
+  raises its OWN counter, from a fresh read, under a lock (`update_state`). Then a
+  detached `hive deliver <manager>` (`run-shell -b` inside tmux) types ONE pointer line:
+  `[hive report] … Run hive inbox …`. Losing the pointer loses nothing.
+
+What was measured about typing into a manager (isolated tmux server, Claude Code 2.1.332)
+and the rule each fact gives `reports::gate`:
+
+| Manager | Typed line | Rule |
+|---|---|---|
+| mid-turn (`busy`) | queued, delivered at the next tool boundary; the turn carries on | **send** — waiting for turn end would hold a report for a whole turn for nothing |
+| open prompt (`waiting`) | the Enter approved a pending Write; the text was lost | **hold** while `blocks_human()`, polling (2s, then 15s, up to 12h) |
+| no session record yet | a loading Claude reads as idle from its transcript | **hold** until `sessions/<pid>.json` exists |
+| frozen / closed | — | **stop**; `thaw_window` and `reopen_conversation` start `deliver --appear 120` when the inbox has something unannounced |
+
+> **Gotcha — typed is not submitted, and pressed is not announced.** Typed the moment a prompt
+> closed, the pointer reached the input box and the Enter did not send it. `announce` waits a
+> beat before Enter and takes the transcript as the receipt (a submitted line is there at
+> once, as a user message or a `queue-operation`): no `[hive report]` in the bytes appended
+> since → Enter again, never into a prompt that opened meanwhile. It returns what happened
+> (`Announced`), and **only `Submitted` moves `notified`** — the first version marked the
+> report announced on every path, so a pointer left unsent was never retried. A pointer left
+> typed is entered on the next pass, not typed twice; a waiter that never sees a receipt
+> gives up after 4 passes and marks nothing.
+
+> **Gotcha — an OLDER running hive erases a newer one's overlay fields.** The autostarted
+> web server rewrites `conversations.json` (cached parents) through its own struct; a
+> `reports_to` written by `hive spawn` was gone before the child could report.
+> `ConversationOverlay.extra` (`#[serde(flatten)]`) now carries unknown fields through, which
+> protects every field added from here on — but a server older than that line must be
+> restarted once (`tmux respawn-pane -k -t '=__hive_web:'`).
+
+Known gaps: a line typed while the human has a half-written draft in the manager's input is
+appended to it (not guarded — detecting a draft means scraping the pane); a prompt can open
+in the milliseconds between the status check and the keys. One waiter per manager is an
+`flock` on `<manager>.lock`, a file that is never removed — the kernel frees it with its
+holder (a pid in a `create_new` file was empty until written, so it read as abandoned). The
+`reports_to` write itself is still the unlocked load-modify-save every overlay field uses. Not shown in the TUI or
+the web yet — `hive children` is the only view of the link.
 
 ## Acting on yourself — `hive stage` / `freeze` / `close` (`/hive:stage`, `/hive:freeze`, `/hive:close`)
 
@@ -440,6 +529,7 @@ src/
 │   ├── sidebar/            terminal sidebar for a Ghostty split: api (HTTP client) · model (pure rows/views) ·
 │   │                         render (draw + click map) · editor (notes text editor) · mod (state, input)
 │   ├── fork.rs             run_fork(): `hive fork` — source from $CLAUDE_PID, target beside / --wt / --to
+│   ├── spawn.rs            `hive spawn` / `report` / `inbox` / `children` / (hidden) `deliver` — manager ⇄ child
 │   ├── open.rs             run_open(): `hive open` — focus the tab that has the URL, else a new one; `--dedupe` for the publish hook
 │   ├── hook.rs             run_hook(): parse stdin JSON, update state, notify (honors muted projects)
 │   ├── setup.rs            run_setup(), run_uninstall(), is_hive_hook_command()
@@ -456,6 +546,7 @@ src/
 │   │                         ConversationRegistry::from_shadow(), resolve_parent(), sidecar/overlay
 │   ├── instances.rs        ★ per-WINDOW Claude detection (a session may host many); HookIndex pane→id resolve
 │   ├── fork.rs             split a conversation: ForkSource/ForkTarget, plan (pure), launch, forked_from
+│   ├── reports.rs          manager ⇄ child: Report, the per-manager Inbox, the delivery gate, the child's brief
 │   ├── frozen.rs           freeze/thaw one Claude window (FrozenState/FrozenEntry, frozen.json)
 │   ├── activity.rs         append-only activity log + open-windows snapshot; compute_stats()
 │   ├── machine.rs          machine sleep/wake intervals from `pmset -g log` (macOS), for accurate usage time
@@ -493,7 +584,7 @@ src/
 │   ├── web.html            embedded mobile-first SPA (HTML/CSS/JS)
 │   └── web_types.rs        SessionView, ProcessView, ConversationMessage, ToolSummary (web JSON)
 └── tests/
-    └── cli_smoke.rs        32 integration tests: CLI arg parsing, read-only commands, todo roundtrip
+    └── cli_smoke.rs        35 integration tests: CLI arg parsing, read-only commands, todo roundtrip
 ```
 
 (The classic session-first TUI lived in `src/tui/` — removed in the cutover; see git history
@@ -564,6 +655,7 @@ All hive data lives under `~/.hive/`. The janus-wt-portal agent is installed to 
 │   ├── skipped.txt            # skipped-from-cycling session names
 │   ├── restore.txt            # sessions to restore
 │   ├── muted-global           # global mute flag (empty file)
+│   ├── inbox/                 # reports from spawned conversations: <manager id>.jsonl (+ .state.json, .lock)
 │   ├── prompts/               # prompts a typed command reads back (fork, long first messages); swept after a day
 │   └── debug.log              # debug log (--debug)
 └── projects/                  # per-project config
@@ -2078,13 +2170,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-590 distinct tests. Run with `cargo test`.
+614 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 994 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 404 · bin 558 (the superset — adds cli/daemon/serve)
-> · smoke 32.
+> `cargo test` prints 1032 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 418 · bin 579 (the superset — adds cli/daemon/serve)
+> · smoke 35.
 
-**Unit tests (558)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (579)** — in-module `#[cfg(test)]` blocks:
 - `cli/sidebar/`: `model` (attention follows the server rank across sessions, Live groups by
   session in server order, Skipped/Frozen fold and nest project → worktree, Projects view puts
   busy projects first and never hides an archived one with conversations, held-for vs
@@ -2206,7 +2298,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   blocked-vs-working split, closed convs contributing no status/resources, auth-profile
   defaulting, payload-free status labels)
 
-**Integration tests (32)** — `tests/cli_smoke.rs`, run the actual binary:
+**Integration tests (35)** — `tests/cli_smoke.rs`, run the actual binary:
 - `--version`, `--help`, all subcommand help pages
 - Read-only commands exit 0 (project list, wt list, todo list, conversations)
 - Invalid args exit non-zero
@@ -2215,6 +2307,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 - `--auth-profile` persists to `projects.toml`, and is absent from the TOML when the flag is omitted
 - `wt new --help` still lists `--no-switch`
 - `fork --help` lists `--wt` / `--to` / `--id` / `--switch`; `fork` outside a conversation fails pointing at `--id`
+- `spawn` / `report` / `inbox` / `children` help lists their flags; outside a conversation they point at `--from` / `--id`; a conversation nobody spawned can't report, and files nothing
 - `stage` / `freeze` / `close` help lists their flags; outside a conversation they point at `--id`; `stage` rejects an unknown stage before touching anything
 - `task set --help` lists `--append` / `--body`; `task set` with nothing to set fails, and `--body` excludes `--append`
 - `wt prune --dry-run` over an empty registry is a no-op (isolated `$HOME`)

@@ -1,0 +1,711 @@
+//! Manager ⇄ child: a conversation spawns work into a worktree (`hive spawn`) and is
+//! told when it is done (`hive report`), so it can merge from there.
+//!
+//! The link is `reports_to` in the child's overlay, written before the child starts
+//! (hive mints its id — measured: `claude --session-id <uuid> '<prompt>'` is honoured
+//! without `--fork-session`). A report travels in two steps, in this order:
+//!
+//! 1. **The inbox** — appended to `~/.hive/cache/inbox/<manager id>.jsonl`. It is the
+//!    record: it survives a manager that is frozen, closed or rebooted away.
+//! 2. **A pointer** — one line typed into the manager's pane telling it to run
+//!    `hive inbox`. It is only a nudge; losing it loses nothing.
+//!
+//! What was measured about typing into a manager (isolated tmux server, Claude Code
+//! 2.1.332), and what each fact shapes:
+//!
+//! - **Mid-turn (`busy`) is safe.** Claude Code queues the line and delivers it at the
+//!   next tool boundary; the turn carries on. So delivery does NOT wait for the turn
+//!   to end — that would hold a report for a whole long turn for no gain.
+//! - **An open prompt (`waiting`) is destructive.** The Enter answered a pending
+//!   permission prompt with its default (the write was approved) and the text was
+//!   lost. So the pointer is never typed while the manager [`blocks_human`], nor
+//!   while its status is unreadable.
+//! - **A half-typed draft gets the pointer appended** and submitted with it. Not
+//!   guarded: detecting a draft means scraping the pane. The `[hive report]` prefix
+//!   keeps the damage legible.
+//!
+//! [`blocks_human`]: crate::ipc::messages::SessionStatus::blocks_human
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::common::registry::{ConversationStatus, SpawnInfo};
+use crate::common::tmux::sh_quote;
+
+/// One report, as the child filed it. The git facts are read by hive at report time,
+/// not claimed by the child.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    /// The reporting (child) conversation.
+    pub child: String,
+    /// RFC3339.
+    pub at: String,
+    pub summary: String,
+    /// The child's project / worktree key (`hive/feature-x`), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub cwd: String,
+    /// What git has checked out there; `None` when the tree couldn't be probed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitFacts>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitFacts {
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub dirty: usize,
+    pub untracked: usize,
+}
+
+impl GitFacts {
+    /// The state of the tree at `cwd`, or `None` when it can't be read — never a
+    /// guess. `spawn`: what `hive spawn` recorded; commits are counted from its start
+    /// commit when that still resolves, since "ahead of the repo's default branch"
+    /// would also count whatever the manager's own branch carries.
+    pub fn probe(cwd: &str, spawn: Option<&SpawnInfo>) -> Option<Self> {
+        let h = crate::common::worktree_health::health_for_cwd(cwd)?;
+        // Asked again here rather than taken from the health probe, which reads a
+        // FAILED `git status` as zero changes — and zero prints as "clean", the one
+        // word a manager merges on.
+        let status = git_out(cwd, &["status", "--porcelain"])?;
+        let (dirty, untracked) = crate::common::worktree_health::parse_status_counts(&status);
+        let mut g = GitFacts {
+            branch: h.branch,
+            base: h.base,
+            ahead: h.ahead,
+            behind: h.behind,
+            dirty,
+            untracked,
+        };
+        let count = |range: String| -> Option<usize> {
+            git_out(cwd, &["rev-list", "--count", &range])?
+                .trim()
+                .parse()
+                .ok()
+        };
+        if let Some(sp) = spawn {
+            if let Some(ahead) = sp.start.as_ref().and_then(|s| count(format!("{s}..HEAD"))) {
+                g.ahead = ahead;
+                g.behind = sp
+                    .base
+                    .as_ref()
+                    .and_then(|b| count(format!("HEAD..{b}")))
+                    .unwrap_or(0);
+                g.base = sp.base.clone().or(g.base);
+            }
+        }
+        Some(g)
+    }
+
+    /// `branch fix-x · 3 commits ahead of origin/main · clean`
+    pub fn line(&self) -> String {
+        let mut s = format!("branch {}", self.branch);
+        match &self.base {
+            Some(base) => {
+                s.push_str(&format!(
+                    " · {} commit{} ahead of {base}",
+                    self.ahead,
+                    if self.ahead == 1 { "" } else { "s" }
+                ));
+                if self.behind > 0 {
+                    s.push_str(&format!(", {} behind", self.behind));
+                }
+            }
+            None => s.push_str(" · no base branch to compare with"),
+        }
+        match (self.dirty, self.untracked) {
+            (0, 0) => s.push_str(" · clean"),
+            (d, u) => {
+                // Said loudly: a manager that merges the branch gets none of this.
+                s.push_str(" · NOT CLEAN:");
+                if d > 0 {
+                    s.push_str(&format!(" {d} uncommitted"));
+                }
+                if u > 0 {
+                    s.push_str(&format!(" {u} untracked"));
+                }
+            }
+        }
+        s
+    }
+}
+
+/// stdout of a read-only `git` in `dir`; `None` when it fails.
+fn git_out(dir: &str, args: &[&str]) -> Option<String> {
+    let o = crate::common::gitcmd::read_only(dir, args).output().ok()?;
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// How far the manager has got through its inbox, as counts of leading reports.
+/// The inbox itself is append-only — two children reporting at once each make one
+/// `O_APPEND` write — and only the manager's side (deliver, `hive inbox`) moves these.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxState {
+    /// Reports a typed pointer has already announced.
+    #[serde(default)]
+    pub notified: usize,
+    /// Reports `hive inbox` has printed.
+    #[serde(default)]
+    pub read: usize,
+}
+
+/// A manager's inbox on disk.
+pub struct Inbox {
+    dir: PathBuf,
+    manager: String,
+}
+
+impl Inbox {
+    /// The inbox of conversation `manager`. Refuses anything that isn't a conversation
+    /// id: the id is the file name, and it arrives from a command line (`--from`) and
+    /// from an overlay other processes write.
+    pub fn of(manager: &str) -> Result<Self> {
+        if !crate::common::process::is_uuidish(manager) {
+            return Err(anyhow!("'{manager}' is not a conversation id"));
+        }
+        let dir =
+            crate::common::persistence::cache_dir().ok_or_else(|| anyhow!("no hive cache dir"))?;
+        Ok(Self::at(&dir.join("inbox"), manager))
+    }
+
+    pub fn at(dir: &Path, manager: &str) -> Self {
+        Inbox {
+            dir: dir.to_path_buf(),
+            manager: manager.to_string(),
+        }
+    }
+
+    fn file(&self) -> PathBuf {
+        self.dir.join(format!("{}.jsonl", self.manager))
+    }
+    fn state_file(&self) -> PathBuf {
+        self.dir.join(format!("{}.state.json", self.manager))
+    }
+    fn lock_file(&self) -> PathBuf {
+        self.dir.join(format!("{}.lock", self.manager))
+    }
+
+    /// Append one report as one line in one write. Private to the user: a summary can
+    /// say anything.
+    pub fn append(&self, r: &Report) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.dir)?;
+        let mut line = serde_json::to_string(r)?;
+        line.push('\n');
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(self.file())?;
+        f.write_all(line.as_bytes())?;
+        Ok(())
+    }
+
+    /// Every complete line, oldest first; `None` for one that doesn't parse.
+    ///
+    /// Callers index this with [`InboxState`]'s counters, which count LINES: slice
+    /// first (`all[from..]`), flatten after. Dropping the `None`s before slicing would
+    /// shift every report behind a bad line by one.
+    pub fn load(&self) -> Vec<Option<Report>> {
+        let Ok(text) = std::fs::read_to_string(self.file()) else {
+            return Vec::new();
+        };
+        // Only complete lines: one caught mid-append is read whole next time.
+        let complete = match text.rfind('\n') {
+            Some(i) => &text[..i],
+            None => return Vec::new(),
+        };
+        complete
+            .lines()
+            .map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    pub fn state(&self) -> InboxState {
+        std::fs::read_to_string(self.state_file())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    /// Move the counters: reload, apply `f`, save — all under a lock of its own.
+    /// `hive inbox` and a delivery waiter both write this file, each caring about ONE
+    /// counter; saving a snapshot taken earlier would roll the other's back. Callers
+    /// only ever raise a counter (`max`), so two updates commute.
+    pub fn update_state(&self, f: impl FnOnce(&mut InboxState)) -> Result<InboxState> {
+        std::fs::create_dir_all(&self.dir)?;
+        let _guard = flock(&self.dir.join(format!("{}.state.lock", self.manager)), true)
+            .ok_or_else(|| anyhow!("couldn't lock the inbox state of {}", self.manager))?;
+        let mut s = self.state();
+        f(&mut s);
+        // The temp name is ours alone: two writers must not rename each other's file.
+        let tmp = self
+            .state_file()
+            .with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string(&s)?)?;
+        std::fs::rename(tmp, self.state_file())?;
+        Ok(s)
+    }
+
+    /// Reports no pointer has announced and `hive inbox` hasn't shown either.
+    pub fn unannounced(&self) -> usize {
+        unannounced(self.load().len(), self.state())
+    }
+
+    /// Become the one waiter delivering to this manager. Two children that report
+    /// together each start a waiter; without this both type a pointer. An advisory
+    /// lock (`flock`) on a file that is never removed: the kernel releases it when its
+    /// holder exits, however it exits. A pid written into a `create_new` file could not
+    /// do this — the file exists before the pid is in it, so a second waiter read it
+    /// as abandoned, and two takeovers could unlink each other's lock.
+    pub fn try_lock(&self) -> Option<InboxLock> {
+        std::fs::create_dir_all(&self.dir).ok()?;
+        flock(&self.lock_file(), false).map(|file| InboxLock { _file: file })
+    }
+}
+
+/// An exclusive `flock` on `path` (created if missing), held until the returned file
+/// is dropped. `wait`: block for it; otherwise `None` when someone else holds it.
+fn flock(path: &Path, wait: bool) -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .ok()?;
+    let op = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
+    // SAFETY: `file` is an open descriptor we own for the whole call.
+    (unsafe { libc::flock(file.as_raw_fd(), op) } == 0).then_some(file)
+}
+
+/// Held while a waiter delivers; released when dropped, or when the process dies.
+pub struct InboxLock {
+    _file: std::fs::File,
+}
+
+/// How many of `total` reports still want a pointer. Reading the inbox counts as
+/// being told: a pointer for something already read is noise.
+pub fn unannounced(total: usize, s: InboxState) -> usize {
+    total.saturating_sub(s.notified.max(s.read))
+}
+
+/// What a waiter should do about a manager right now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// Type the pointer.
+    Send,
+    /// A prompt is open, or we can't tell: try again later.
+    Hold,
+    /// No window to type into (frozen / closed). The inbox keeps the reports; they
+    /// are delivered when it is thawed or resumed.
+    Gone,
+}
+
+/// The delivery rule. `live`: the manager has a tmux pane. `busy` sends — measured, a
+/// line typed mid-turn is queued, not lost. A blocking status holds: the Enter would
+/// answer the prompt. So does NO status: it is what a window reads as in the seconds
+/// before Claude is up, and an unknown state is not a safe one to type into.
+pub fn gate(live: bool, status: Option<&ConversationStatus>) -> Gate {
+    match (live, status) {
+        (false, _) => Gate::Gone,
+        (true, None) => Gate::Hold,
+        (true, Some(s)) if s.status.blocks_human() => Gate::Hold,
+        (true, Some(_)) => Gate::Send,
+    }
+}
+
+/// The line typed into the manager. One line, no newline (every newline typed by
+/// `send-keys` is an Enter), and short: it only has to make the manager look.
+pub fn pointer(new: &[&Report]) -> String {
+    let what = match new {
+        [one] => format!(
+            "a spawned conversation ({}) reported back",
+            one.parent.as_deref().unwrap_or(short(&one.child))
+        ),
+        many => format!("{} spawned conversations reported back", many.len()),
+    };
+    format!(
+        "[hive report] {what}. Run `hive inbox` to read it, then carry on from there \
+         (review and merge if that was the plan)."
+    )
+}
+
+/// What the child is told, appended to its brief. A Stop hook can't stand in for this:
+/// it fires at every turn end, finished or not.
+pub fn brief(manager: &str, cwd: &str, branch: &str, task: &str) -> String {
+    format!(
+        "[hive spawn] You were started by manager conversation {m} to do one piece of work, \
+         in your own worktree: {cwd} (branch {branch}). Nothing from the manager's \
+         conversation came with you except this brief.\n\n\
+         Your brief:\n{task}\n\n\
+         When the work is finished: commit it on this branch (do not merge or push \
+         unless the brief says so), then run this ONCE and end your turn:\n\n    \
+         hive report -- '<what you did, how you verified it, anything the manager must \
+         know before merging>'\n\n\
+         That command is the only way the manager learns you are done — going idle \
+         tells it nothing. If you are blocked and cannot finish, run it with a summary \
+         that starts with BLOCKED: and says what you need.",
+        m = short(manager),
+        task = task.trim(),
+    )
+}
+
+/// Start `hive <args>` so that it outlives the caller. Inside tmux it is handed to the
+/// server (`run-shell -b` survives the window, and the Bash tool, it came from);
+/// outside, it is a detached child. Output goes to `after-turn.log`.
+pub fn spawn_detached(args: &[&str]) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let log = crate::common::persistence::cache_dir()
+        .map(|d| d.join("after-turn.log"))
+        .ok_or_else(|| anyhow!("no cache dir"))?;
+    if std::env::var_os("TMUX").is_some() {
+        let rest: Vec<String> = args.iter().map(|a| sh_quote(a)).collect();
+        let cmd = format!(
+            "{{ date; {} {}; }} >> {} 2>&1",
+            sh_quote(&exe.to_string_lossy()),
+            rest.join(" "),
+            sh_quote(&log.to_string_lossy())
+        );
+        let ok = std::process::Command::new("tmux")
+            .args(["run-shell", "-b", &cmd])
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return Ok(());
+        }
+    }
+    let out = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&log)?;
+    std::process::Command::new(exe)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out)
+        .spawn()?;
+    Ok(())
+}
+
+/// A conversation was just thawed or resumed: if reports piled up while it had no
+/// window, start a waiter that types the pointer once its Claude is up. Costs one
+/// directory lookup when there is nothing pending — the common case.
+pub fn deliver_after_reopen(id: &str) {
+    let pending = Inbox::of(id).is_ok_and(|i| i.unannounced() > 0);
+    if pending {
+        // The window is back either way; a waiter that didn't start must not read as
+        // a failed thaw, but it must leave a trace — the reports stay unannounced.
+        if let Err(e) = spawn_detached(&["deliver", id, "--appear", "120"]) {
+            crate::common::debug::debug_log(&format!("deliver after reopen {id}: {e}"));
+        }
+    }
+}
+
+/// The 8-char form shown everywhere. Never panics on text that isn't an id (a byte
+/// slice would, on a multi-byte character).
+pub fn short(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::messages::SessionStatus;
+
+    fn report(child: &str) -> Report {
+        Report {
+            child: child.into(),
+            at: "2026-11-28T00:00:00Z".into(),
+            summary: "did it\nsecond line".into(),
+            parent: Some("hive/fix-x".into()),
+            cwd: "/wt/fix-x".into(),
+            git: Some(GitFacts {
+                branch: "fix-x".into(),
+                base: Some("origin/main".into()),
+                ahead: 3,
+                behind: 0,
+                dirty: 0,
+                untracked: 0,
+            }),
+        }
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hive-inbox-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn status(s: SessionStatus) -> ConversationStatus {
+        ConversationStatus {
+            needs_attention: s.blocks_human(),
+            status: s,
+        }
+    }
+
+    #[test]
+    fn a_report_round_trips_through_the_inbox_multi_line_summary_included() {
+        let dir = tmp("roundtrip");
+        let inbox = Inbox::at(&dir, "mgr");
+        assert!(inbox.load().is_empty());
+        inbox.append(&report("a")).unwrap();
+        inbox.append(&report("b")).unwrap();
+        let got = inbox.load();
+        assert_eq!(got, vec![Some(report("a")), Some(report("b"))]);
+    }
+
+    #[test]
+    fn a_line_caught_mid_append_is_not_counted_yet() {
+        let dir = tmp("midappend");
+        let inbox = Inbox::at(&dir, "mgr");
+        inbox.append(&report("a")).unwrap();
+        let mut text = std::fs::read_to_string(inbox.file()).unwrap();
+        text.push_str("{\"child\":\"b\",\"at\"");
+        std::fs::write(inbox.file(), text).unwrap();
+        assert_eq!(inbox.load().len(), 1);
+    }
+
+    #[test]
+    fn a_corrupt_line_keeps_its_place_so_the_counts_still_index_the_rest() {
+        let dir = tmp("corrupt");
+        let inbox = Inbox::at(&dir, "mgr");
+        inbox.append(&report("a")).unwrap();
+        let mut text = std::fs::read_to_string(inbox.file()).unwrap();
+        text.push_str("not json\n");
+        std::fs::write(inbox.file(), text).unwrap();
+        inbox.append(&report("c")).unwrap();
+        let got = inbox.load();
+        assert_eq!(got.len(), 3);
+        assert!(got[1].is_none());
+        assert_eq!(got[2], Some(report("c")));
+    }
+
+    #[test]
+    fn reading_the_inbox_counts_as_being_told() {
+        let s = |notified, read| InboxState { notified, read };
+        assert_eq!(unannounced(3, s(0, 0)), 3);
+        assert_eq!(unannounced(3, s(2, 0)), 1);
+        // Read by hand before any pointer was typed: nothing left to announce.
+        assert_eq!(unannounced(3, s(0, 3)), 0);
+        assert_eq!(unannounced(3, s(3, 1)), 0);
+        // A state ahead of a truncated inbox must not underflow.
+        assert_eq!(unannounced(1, s(5, 5)), 0);
+    }
+
+    #[test]
+    fn each_side_moves_its_own_counter_and_never_the_others_back() {
+        let dir = tmp("state");
+        let inbox = Inbox::at(&dir, "mgr");
+        assert_eq!(inbox.state(), InboxState::default());
+        inbox.append(&report("a")).unwrap();
+        assert_eq!(inbox.unannounced(), 1);
+        inbox
+            .update_state(|s| s.notified = s.notified.max(1))
+            .unwrap();
+        assert_eq!(inbox.unannounced(), 0);
+        // `hive inbox` working from an OLD snapshot (notified 0) must not undo that.
+        let got = inbox.update_state(|s| s.read = s.read.max(1)).unwrap();
+        assert_eq!(
+            got,
+            InboxState {
+                notified: 1,
+                read: 1
+            }
+        );
+        // …and a late update from a smaller count can't lower a counter.
+        inbox
+            .update_state(|s| s.notified = s.notified.max(3))
+            .unwrap();
+        let stale_total = 1;
+        inbox
+            .update_state(|s| s.notified = s.notified.max(stale_total))
+            .unwrap();
+        assert_eq!(inbox.state().notified, 3);
+    }
+
+    #[test]
+    fn the_pointer_is_never_typed_into_a_prompt_or_an_unknown_state() {
+        // Busy sends: measured, the line is queued until the next tool boundary.
+        assert_eq!(
+            gate(true, Some(&status(SessionStatus::Working))),
+            Gate::Send
+        );
+        assert_eq!(
+            gate(true, Some(&status(SessionStatus::Waiting))),
+            Gate::Send
+        );
+        // Measured: the Enter approved a pending Write and the text was lost.
+        assert_eq!(
+            gate(
+                true,
+                Some(&status(SessionStatus::NeedsInput { reason: None }))
+            ),
+            Gate::Hold
+        );
+        assert_eq!(
+            gate(true, Some(&status(SessionStatus::PlanReview))),
+            Gate::Hold
+        );
+        assert_eq!(gate(true, None), Gate::Hold);
+        // Frozen or closed: the inbox keeps it.
+        assert_eq!(gate(false, None), Gate::Gone);
+        assert_eq!(
+            gate(false, Some(&status(SessionStatus::Waiting))),
+            Gate::Gone
+        );
+    }
+
+    #[test]
+    fn only_one_waiter_holds_a_managers_lock_and_it_frees_itself() {
+        let dir = tmp("lock");
+        let inbox = Inbox::at(&dir, "mgr");
+        // A lock is released when the LAST copy of its descriptor closes, and a test
+        // running beside this one may be forking a `git` at that instant: the child
+        // holds a copy until its exec. Seen on CI. A real waiter just tries again on
+        // its next pass, so the test does too.
+        let free_soon = || {
+            (0..100).any(|_| {
+                let got = inbox.try_lock().is_some();
+                if !got {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                got
+            })
+        };
+        let held = inbox.try_lock().expect("first waiter gets it");
+        assert!(inbox.try_lock().is_none());
+        drop(held);
+        // Released with its holder — no stale file to judge, nothing to take over.
+        assert!(free_soon());
+        // A lock file left on disk by an earlier build (a pid in it) is just a file.
+        std::fs::write(inbox.lock_file(), "12345").unwrap();
+        assert!(free_soon());
+    }
+
+    #[test]
+    fn an_inbox_is_only_ever_named_by_a_conversation_id() {
+        assert!(Inbox::of("../../etc/passwd").is_err());
+        assert!(Inbox::of("17da22fd").is_err());
+        assert!(Inbox::of("").is_err());
+        // Not a char boundary at byte 8: must not panic.
+        assert_eq!(short("aééééé"), "aééééé");
+        assert_eq!(short("17da22fd-0e03-452b-954a-a438aea6b131"), "17da22fd");
+    }
+
+    #[test]
+    fn the_pointer_is_one_line_and_names_the_command() {
+        let a = report("aaaaaaaa-1");
+        let b = report("bbbbbbbb-2");
+        let one = pointer(&[&a]);
+        assert!(one.starts_with("[hive report] "));
+        assert!(one.contains("hive/fix-x") && one.contains("`hive inbox`"));
+        assert!(!one.contains('\n'));
+        let two = pointer(&[&a, &b]);
+        assert!(two.contains("2 spawned conversations") && !two.contains('\n'));
+    }
+
+    #[test]
+    fn the_brief_carries_the_task_and_how_to_report() {
+        let b = brief(
+            "0123456789abcdef",
+            "/wt/fix-x",
+            "fix-x",
+            "  Fix the thing.\n- step one\n",
+        );
+        assert!(b.contains("manager conversation 01234567 "));
+        // The task keeps its own line breaks: a real brief is structured.
+        assert!(b.contains("Fix the thing.\n- step one\n\nWhen the work is finished"));
+        assert!(b.contains("hive report -- '"));
+        assert!(b.contains("BLOCKED:"));
+    }
+
+    #[test]
+    fn commits_are_counted_from_where_the_child_started_and_an_unreadable_tree_is_not_clean() {
+        let dir = tmp("git");
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&d)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                ok.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&ok.stderr)
+            );
+            String::from_utf8_lossy(&ok.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "the manager's own work",
+        ]);
+        git(&["commit", "-q", "--allow-empty", "-m", "more of it"]);
+        git(&["checkout", "-q", "-b", "child"]);
+        let spawn = SpawnInfo {
+            cwd: d.clone(),
+            base: Some("main".into()),
+            start: Some(git(&["rev-parse", "HEAD"])),
+        };
+        git(&["commit", "-q", "--allow-empty", "-m", "the child's work"]);
+        std::fs::write(dir.join("left-behind.txt"), "x").unwrap();
+
+        let g = GitFacts::probe(&d, Some(&spawn)).expect("a readable tree");
+        // One commit — not the three a count against nothing-in-particular would give.
+        assert_eq!((g.ahead, g.behind), (1, 0));
+        assert_eq!(g.base.as_deref(), Some("main"));
+        assert_eq!((g.branch.as_str(), g.untracked), ("child", 1));
+
+        // Not a repository: no facts at all, rather than zeros that print as "clean".
+        let plain = tmp("nogit");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(GitFacts::probe(&plain.to_string_lossy(), Some(&spawn)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_facts_say_loudly_when_work_is_uncommitted() {
+        let mut g = report("a").git.unwrap();
+        assert_eq!(
+            g.line(),
+            "branch fix-x · 3 commits ahead of origin/main · clean"
+        );
+        g.ahead = 1;
+        g.behind = 2;
+        g.dirty = 4;
+        g.untracked = 1;
+        assert_eq!(
+            g.line(),
+            "branch fix-x · 1 commit ahead of origin/main, 2 behind · NOT CLEAN: 4 uncommitted 1 untracked"
+        );
+        g.base = None;
+        assert!(g.line().contains("no base branch"));
+    }
+}

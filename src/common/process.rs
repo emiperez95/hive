@@ -102,10 +102,18 @@ pub fn build_cmdline_map() -> HashMap<u32, String> {
 /// source — which is still live in its own window).
 pub fn parse_resume_id(cmd: &str) -> Option<String> {
     let toks: Vec<&str> = cmd.split_whitespace().collect();
+    // A fresh conversation started under a minted id (`hive spawn`) has no `--resume`
+    // at all: `--session-id` names it. Whichever of the two comes FIRST decides — the
+    // real flags precede the prompt, whose text may mention either.
+    let first = toks.iter().find_map(|t| {
+        ["--resume", "--session-id"]
+            .into_iter()
+            .find(|f| t == f || t.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+    });
     let flag = if toks.contains(&"--fork-session") {
         "--session-id"
     } else {
-        "--resume"
+        first.unwrap_or("--resume")
     };
     let eq = format!("{flag}=");
     for (i, t) in toks.iter().enumerate() {
@@ -144,7 +152,7 @@ pub fn parse_attach_id(cmd: &str) -> Option<String> {
 
 /// Canonical 8-4-4-4-12 hex UUID shape (a Claude session id), so a stray `--resume`
 /// argument can't be mistaken for one.
-fn is_uuidish(s: &str) -> bool {
+pub fn is_uuidish(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 36 {
         return false;

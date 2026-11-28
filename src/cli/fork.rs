@@ -129,7 +129,7 @@ fn new_worktree_target(src: &ForkSource, branch: &str, base: Option<&str>) -> Re
     Ok(dst)
 }
 
-fn current_branch(cwd: &str) -> Result<String> {
+pub(crate) fn current_branch(cwd: &str) -> Result<String> {
     let out = crate::common::gitcmd::read_only(cwd, &["branch", "--show-current"]).output()?;
     let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || b.is_empty() {

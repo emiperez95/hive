@@ -334,7 +334,7 @@ pub fn fork(
 
 /// Type `command` into the target: the fresh session's own shell, a new window of a
 /// live session, or a session (re)created for it.
-fn launch(dst: &ForkTarget, command: &str) -> Result<Option<String>> {
+pub(crate) fn launch(dst: &ForkTarget, command: &str) -> Result<Option<String>> {
     let target = exact(&dst.session);
     let alive = Command::new("tmux")
         .args(["has-session", "-t", &target])
@@ -380,7 +380,7 @@ fn launch(dst: &ForkTarget, command: &str) -> Result<Option<String>> {
 }
 
 /// A random (v4) UUID from the OS — the one place hive mints a conversation id.
-fn new_uuid() -> Result<String> {
+pub(crate) fn new_uuid() -> Result<String> {
     use std::io::Read;
     let mut b = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
