@@ -26,6 +26,7 @@ use crate::common::activity::OpenWindowsState;
 use crate::common::chrome::{
     focus_all_matched_tabs, get_chrome_tabs, match_tabs_to_ports, ChromeTab,
 };
+use crate::common::conv_work::ConvWork;
 use crate::common::conversations::{
     gather_conversations, gather_conversations_stats, reopen_conversation,
 };
@@ -1542,6 +1543,49 @@ struct ConvResources {
     chrome: Vec<(ChromeTab, u16)>,
     commits: Vec<String>,
     preview: Vec<jsonl::ConversationMessage>,
+    /// The Artifacts the conversation published and the links written in it.
+    work: ConvWork,
+}
+
+/// How many links the detail lists; a long conversation can hold hundreds.
+const DETAIL_LINKS: usize = 10;
+
+/// The pages `Tab` walks in the conversation detail, in drawn order: every
+/// Artifact, then the newest links.
+fn detail_pages(work: &ConvWork) -> Vec<&str> {
+    work.artifacts
+        .iter()
+        .map(|a| a.url.as_str())
+        .chain(
+            detail_links(work)
+                .into_iter()
+                .take(DETAIL_LINKS)
+                .map(|l| l.url.as_str()),
+        )
+        .collect()
+}
+
+/// The links worth a row: a link to an Artifact listed above only repeats it.
+fn detail_links(work: &ConvWork) -> Vec<&crate::common::conv_work::LinkRef> {
+    use crate::common::chrome::match_key;
+    let listed: HashSet<String> = work.artifacts.iter().map(|a| match_key(&a.url)).collect();
+    work.links
+        .iter()
+        .filter(|l| !listed.contains(&match_key(&l.url)))
+        .collect()
+}
+
+/// Where `Tab` goes from `sel` among `n` pages: none → first → … → last → none.
+fn next_page(sel: Option<usize>, n: usize, back: bool) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    match (sel, back) {
+        (None, false) => Some(0),
+        (None, true) => Some(n - 1),
+        (Some(i), false) => (i + 1 < n).then_some(i + 1),
+        (Some(i), true) => i.checked_sub(1),
+    }
 }
 
 /// The resource load is `Loading` until the worker thread swaps in `Ready`.
@@ -1565,9 +1609,24 @@ struct ConvDetailState {
     /// True after `d` is pressed, waiting for a digit to delete that todo.
     del_armed: bool,
     input: String,
+    /// The Artifact or link `Tab` has selected; Enter opens it instead of switching.
+    page_sel: Option<usize>,
+    /// What the last open did, shown in the footer.
+    page_msg: Option<String>,
 }
 
 impl ConvDetailState {
+    /// The pages of the loaded detail (empty while it is loading).
+    fn pages(&self) -> Vec<String> {
+        match &*self.res.lock().unwrap() {
+            ResourceState::Ready(r) => detail_pages(&r.work)
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            ResourceState::Loading => Vec::new(),
+        }
+    }
+
     /// The tmux session this conversation runs in (todos are keyed by it).
     fn session(&self) -> Option<&str> {
         self.conv
@@ -1659,6 +1718,8 @@ fn spawn_conv_detail(c: &Conversation) -> ConvDetailState {
         editing_note: false,
         del_armed: false,
         input: String::new(),
+        page_sel: None,
+        page_msg: None,
     }
 }
 
@@ -1692,6 +1753,9 @@ fn gather_conv_resources(conv: &Conversation) -> ConvResources {
         chrome,
         commits,
         preview,
+        work: jsonl::find_jsonl_by_session_id_anywhere(conv.id.as_str())
+            .map(|p| crate::common::conv_work::for_transcript(&p))
+            .unwrap_or_default(),
     }
 }
 
@@ -2219,8 +2283,46 @@ fn conversations_loop(
             }
 
             match key.code {
+                // Esc first lets go of a selected page; the next one leaves.
+                KeyCode::Esc if conv_detail.as_ref().unwrap().page_sel.is_some() => {
+                    let cd = conv_detail.as_mut().unwrap();
+                    cd.page_sel = None;
+                    cd.page_msg = None;
+                }
                 KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('q') => {
                     conv_detail = None
+                }
+                // `Tab` walks the Artifacts and links; past the last one it lets go.
+                KeyCode::Tab | KeyCode::BackTab => {
+                    let cd = conv_detail.as_mut().unwrap();
+                    let n = cd.pages().len();
+                    cd.page_sel = next_page(cd.page_sel, n, key.code == KeyCode::BackTab);
+                    cd.page_msg = None;
+                }
+                // Enter on a selected page opens it — in the tab that already has
+                // it when there is one, else in the Chrome profile of the
+                // conversation's own auth profile (not this popup's).
+                KeyCode::Enter if conv_detail.as_ref().unwrap().page_sel.is_some() => {
+                    let cd = conv_detail.as_mut().unwrap();
+                    let url = cd.page_sel.and_then(|i| cd.pages().get(i).cloned());
+                    if let Some(url) = url {
+                        let profile = crate::common::chrome::chrome_profile(
+                            cd.conv.auth_config_dir.as_deref(),
+                            std::env::var("CHROME_PROFILE").ok().as_deref(),
+                        );
+                        use crate::common::chrome::Opened;
+                        cd.page_msg =
+                            Some(match crate::common::chrome::open_or_focus(&url, &profile) {
+                                Opened::Focused { reloaded: true } => {
+                                    "focused the open tab, reloaded".to_string()
+                                }
+                                Opened::Focused { reloaded: false } => {
+                                    "focused the open tab".to_string()
+                                }
+                                Opened::New { profile } => format!("opened in {profile}"),
+                                Opened::Failed => "could not open it".to_string(),
+                            });
+                    }
                 }
                 KeyCode::Enter => {
                     let c = conv_detail.as_ref().unwrap().conv.clone();
@@ -4863,6 +4965,7 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &ConvDetailState, flags: &Fl
     lines.push(Line::raw(""));
 
     // Async resources (or a placeholder while the worker runs).
+    let mut sel_line = None;
     match &*cd.res.lock().unwrap() {
         ResourceState::Loading => lines.push(Line::from(Span::styled(
             "  ⋯ loading resources…",
@@ -4870,13 +4973,21 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &ConvDetailState, flags: &Fl
                 .fg(Color::DarkGray)
                 .add_modifier(Modifier::DIM),
         ))),
-        ResourceState::Ready(r) => render_conv_resources(&mut lines, r),
+        ResourceState::Ready(r) => {
+            sel_line = render_conv_resources(&mut lines, r, cd.page_sel);
+        }
     }
 
-    // Scroll for overflow.
+    // Scroll for overflow. A selected page is always brought on screen: `Tab`
+    // may land on one below the fold.
     let h = chunks[1].height as usize;
     let max_off = lines.len().saturating_sub(h);
-    let off = cd.scroll.min(max_off);
+    let mut off = cd.scroll.min(max_off);
+    if let Some(line) = sel_line {
+        if line < off || line >= off + h {
+            off = line.saturating_sub(h / 2).min(max_off);
+        }
+    }
     let view: Vec<Line> = lines.into_iter().skip(off).take(h).collect();
     frame.render_widget(Paragraph::new(view), chunks[1]);
 
@@ -4900,9 +5011,23 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &ConvDetailState, flags: &Fl
             " delete which todo? press 1-9 · any other key cancels",
             Style::default().fg(Color::Red),
         ))
+    } else if cd.page_sel.is_some() {
+        Line::from(vec![
+            Span::styled(
+                " Enter open in browser · Tab next · Esc back to the conversation",
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                cd.page_msg
+                    .as_deref()
+                    .map(|m| format!("   {m}"))
+                    .unwrap_or_default(),
+                Style::default().fg(Color::Green),
+            ),
+        ])
     } else {
         Line::from(Span::styled(
-            " Enter switch · v★ m ! s · z freeze · P pin · f fork · M ring · e note · a/1-9/d todo · o chrome · Del close · Esc back",
+            " Enter switch · Tab pages · v★ m ! s · z freeze · P pin · f fork · M ring · e note · a/1-9/d todo · o chrome · Del close · Esc back",
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -4910,8 +5035,13 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &ConvDetailState, flags: &Fl
 }
 
 /// Append the gathered resource sections (CPU/mem, processes, ports, commits,
-/// transcript tail) to the detail body.
-fn render_conv_resources(lines: &mut Vec<Line<'static>>, r: &ConvResources) {
+/// transcript tail) to the detail body. Returns the line of the selected page.
+fn render_conv_resources(
+    lines: &mut Vec<Line<'static>>,
+    r: &ConvResources,
+    page_sel: Option<usize>,
+) -> Option<usize> {
+    let mut sel_line = None;
     let section = |label: String| -> Line<'static> {
         Line::from(Span::styled(
             format!("  {label}"),
@@ -4986,6 +5116,58 @@ fn render_conv_resources(lines: &mut Vec<Line<'static>>, r: &ConvResources) {
         }
     }
 
+    // Pages: what the conversation published and linked. `Tab` selects, Enter opens.
+    let mut page = 0usize;
+    let mut page_row = |lines: &mut Vec<Line<'static>>, lead: String, tail: String| {
+        let on = page_sel == Some(page);
+        if on {
+            sel_line = Some(lines.len());
+        }
+        let style = |s: Style| {
+            if on {
+                s.add_modifier(Modifier::REVERSED)
+            } else {
+                s
+            }
+        };
+        lines.push(Line::from(vec![
+            Span::raw(if on { "  ▸ " } else { "    " }),
+            Span::styled(lead, style(Style::default().fg(Color::Cyan))),
+            Span::styled(tail, Style::default().add_modifier(Modifier::DIM)),
+        ]));
+        page += 1;
+    };
+    if !r.work.artifacts.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(section(format!("Artifacts ({})", r.work.artifacts.len())));
+        for a in &r.work.artifacts {
+            let version = a.version.map(|v| format!(" · v{v}")).unwrap_or_default();
+            page_row(
+                lines,
+                ellipsize(&a.title, 44),
+                format!("{version} · {}  {}", relative_time(&a.updated_at), a.url),
+            );
+        }
+    }
+    let links = detail_links(&r.work);
+    if !links.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(section(format!("Links ({})", links.len())));
+        for l in links.iter().take(DETAIL_LINKS) {
+            page_row(
+                lines,
+                ellipsize(&l.url, 78),
+                format!("  {} · {}", l.role, relative_time(&l.at)),
+            );
+        }
+        if links.len() > DETAIL_LINKS {
+            lines.push(Line::from(Span::styled(
+                format!("    … {} older", links.len() - DETAIL_LINKS),
+                Style::default().add_modifier(Modifier::DIM),
+            )));
+        }
+    }
+
     if !r.commits.is_empty() {
         lines.push(Line::raw(""));
         lines.push(section(format!("Commits ({})", r.commits.len())));
@@ -5020,6 +5202,7 @@ fn render_conv_resources(lines: &mut Vec<Line<'static>>, r: &ConvResources) {
             ]));
         }
     }
+    sel_line
 }
 
 /// Full-screen y/n prompt shown before closing (killing) a live conversation.
@@ -7455,5 +7638,49 @@ mod tests {
         assert!(text(&with).contains("superseded by X"));
         let without = mk_archived("c", Lifecycle::Closed, None, None, None);
         assert!(text(&without).contains("no reason given"));
+    }
+
+    #[test]
+    fn tab_walks_the_pages_and_lets_go_past_either_end() {
+        assert_eq!(next_page(None, 0, false), None);
+        assert_eq!(next_page(None, 3, false), Some(0));
+        assert_eq!(next_page(Some(0), 3, false), Some(1));
+        assert_eq!(next_page(Some(2), 3, false), None);
+        assert_eq!(next_page(None, 3, true), Some(2));
+        assert_eq!(next_page(Some(0), 3, true), None);
+    }
+
+    #[test]
+    fn detail_pages_are_artifacts_then_the_newest_links() {
+        use crate::common::conv_work::{ArtifactRef, LinkRef};
+        let work = ConvWork {
+            artifacts: vec![ArtifactRef {
+                url: "https://claude.ai/artifact/a".into(),
+                title: "A".into(),
+                version: Some(2),
+                updated_at: String::new(),
+            }],
+            links: (0..DETAIL_LINKS + 3)
+                .map(|i| LinkRef {
+                    url: format!("https://example.com/{i}"),
+                    role: "assistant".into(),
+                    at: String::new(),
+                })
+                .collect(),
+        };
+        let mut work = work;
+        // A link to the Artifact already listed is not a second page.
+        work.links.insert(
+            0,
+            LinkRef {
+                url: "https://claude.ai/artifact/a?sk=k".into(),
+                role: "assistant".into(),
+                at: String::new(),
+            },
+        );
+        let pages = detail_pages(&work);
+        assert_eq!(pages.len(), 1 + DETAIL_LINKS);
+        assert_eq!(pages[0], "https://claude.ai/artifact/a");
+        assert_eq!(pages[1], "https://example.com/0");
     }
 }

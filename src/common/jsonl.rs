@@ -1036,9 +1036,22 @@ fn artifact_summary(input: Option<&serde_json::Value>) -> String {
 /// What a publish's result says happened: the artifact's link and `created` /
 /// `version N`. The result is the only place a NEW artifact's link appears.
 pub fn artifact_outcome(result: &str) -> (Option<String>, Option<String>) {
-    let url = result
-        .find("Artifact at ")
-        .and_then(|i| artifact_url(&result[i..]));
+    // Three wordings, all measured: `Created a new Artifact at <url>`, `Updated the
+    // Artifact at <url>` (an Artifact made from a type) and `Published <file> at <url>`
+    // (a plain page — the common case, and the one this used to miss). Anything else
+    // that mentions a link, a refusal included, published nothing.
+    let url = if result.starts_with("Published ") {
+        result.find(" at https://").and_then(|i| {
+            let rest = &result[i + " at ".len()..];
+            rest.starts_with("https://claude.ai/artifact/")
+                .then(|| artifact_url(rest))
+                .flatten()
+        })
+    } else {
+        result
+            .find("Artifact at ")
+            .and_then(|i| artifact_url(&result[i..]))
+    };
     let version = result.find("(Version ").and_then(|i| {
         let n: String = result[i + "(Version ".len()..]
             .chars()
@@ -1787,6 +1800,30 @@ mod tests {
             Some("https://claude.ai/artifact/NEW1")
         );
         assert_eq!(tools[2].summary, "read");
+    }
+
+    #[test]
+    fn a_plain_page_publish_is_recognised() {
+        let (url, outcome) = artifact_outcome(
+            "Published /tmp/p.html at https://claude.ai/artifact/BDj8uw3U1a (Version 2, version id 1-a) Icon: \"flask\".",
+        );
+        assert_eq!(
+            url.as_deref(),
+            Some("https://claude.ai/artifact/BDj8uw3U1a")
+        );
+        assert_eq!(outcome.as_deref(), Some("version 2"));
+        // A file named after a link is not the artifact's link.
+        assert_eq!(
+            artifact_outcome("Published /tmp/x at https://evil.example/artifact/a").0,
+            None
+        );
+        assert_eq!(
+            artifact_outcome(
+                "Refused: the live version at https://claude.ai/artifact/abc is newer"
+            )
+            .0,
+            None
+        );
     }
 
     #[test]

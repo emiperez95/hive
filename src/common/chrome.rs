@@ -182,6 +182,279 @@ pub fn focus_all_matched_tabs(_matched: &[(ChromeTab, u16)]) -> bool {
     false
 }
 
+// ── Tab reuse: open a URL in the tab that already has it ────────────────────
+//
+// Chrome is the only record of what is open. Nothing here is stored: a list kept
+// by hive goes stale the moment a tab is closed by hand.
+
+/// One open tab, addressed by Chrome's own ids. Window and tab INDICES change with
+/// z-order and with every tab opened to the left, so they cannot name a tab across
+/// two calls; the ids can.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenTab {
+    pub window_id: u64,
+    pub tab_id: u64,
+    pub url: String,
+}
+
+/// The id of a claude.ai Artifact, from any form of its link
+/// (`claude.ai/artifact/<id>`, `claude.ai/code/artifact/<uuid>`).
+pub fn artifact_id(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let path = rest.strip_prefix("claude.ai/")?;
+    let path = path.strip_prefix("code/").unwrap_or(path);
+    let id = path.strip_prefix("artifact/")?;
+    let id = &id[..id.find(['/', '?', '#']).unwrap_or(id.len())];
+    (!id.is_empty()).then_some(id)
+}
+
+/// What two URLs must share to be "the same page".
+///
+/// An Artifact is its id: an open tab carries `?sk=<key>` and `#<view>` that the
+/// published link never has (measured: 4 of 6 open artifact tabs). Anything else
+/// keeps its query, which usually selects the page, and loses only the fragment
+/// and a trailing slash.
+pub fn match_key(url: &str) -> String {
+    if let Some(id) = artifact_id(url) {
+        return format!("artifact:{id}");
+    }
+    let url = url.trim();
+    let no_frag = &url[..url.find('#').unwrap_or(url.len())];
+    let (path, query) = match no_frag.find('?') {
+        Some(i) => (&no_frag[..i], &no_frag[i..]),
+        None => (no_frag, ""),
+    };
+    let query = if query == "?" { "" } else { query };
+    format!("{}{}", path.trim_end_matches('/'), query)
+}
+
+/// The tabs showing `url`, oldest first (Chrome's tab ids only grow).
+pub fn tabs_matching(tabs: &[OpenTab], url: &str) -> Vec<OpenTab> {
+    let key = match_key(url);
+    let mut hits: Vec<OpenTab> = tabs
+        .iter()
+        .filter(|t| match_key(&t.url) == key)
+        .cloned()
+        .collect();
+    hits.sort_by_key(|t| t.tab_id);
+    hits
+}
+
+/// The Chrome profile directory for a Claude config dir: the work identity has
+/// its own profile, everything else is the personal one. `CHROME_PROFILE` wins.
+pub fn chrome_profile(config_dir: Option<&str>, override_profile: Option<&str>) -> String {
+    if let Some(p) = override_profile.filter(|p| !p.is_empty()) {
+        return p.to_string();
+    }
+    match config_dir.map(|d| d.trim_end_matches('/')) {
+        Some(d) if d.ends_with("/.claude-work") => "Profile 2".to_string(),
+        _ => "Default".to_string(),
+    }
+}
+
+fn parse_open_tabs(output: &str) -> Vec<OpenTab> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            Some(OpenTab {
+                window_id: parts.next()?.trim().parse().ok()?,
+                tab_id: parts.next()?.trim().parse().ok()?,
+                url: parts.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn jxa(script: &str) -> Option<String> {
+    let out = std::process::Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", script])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// Every tab in every window of every Chrome profile. Empty when Chrome is not
+/// running — asking `Application('Google Chrome')` directly would launch it.
+#[cfg(target_os = "macos")]
+pub fn all_tabs() -> Vec<OpenTab> {
+    // One Apple event per window (`tabs.url()`), not one per tab: 87 tabs in 0.17s.
+    let script = r#"
+var se = Application('System Events');
+if (!se.processes.whose({name: 'Google Chrome'}).length) { ''; }
+else {
+    var chrome = Application('Google Chrome');
+    var wins = chrome.windows();
+    var lines = [];
+    for (var w = 0; w < wins.length; w++) {
+        var wid = wins[w].id();
+        var ids = wins[w].tabs.id();
+        var urls = wins[w].tabs.url();
+        for (var t = 0; t < ids.length; t++) { lines.push(wid + '\t' + ids[t] + '\t' + urls[t]); }
+    }
+    lines.join('\n');
+}
+"#;
+    jxa(script).map(|s| parse_open_tabs(&s)).unwrap_or_default()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn all_tabs() -> Vec<OpenTab> {
+    Vec::new()
+}
+
+/// Select a tab, raise ITS window only (see `focus_all_matched_tabs`) and
+/// optionally reload it. The tab is looked up by id at call time, so one that
+/// moved or closed since it was listed is a clean `false`.
+#[cfg(target_os = "macos")]
+pub fn focus_tab(tab: &OpenTab, reload: bool) -> bool {
+    let script = format!(
+        r#"
+var chrome = Application('Google Chrome');
+var wins = chrome.windows();
+var r = 'miss';
+for (var w = 0; w < wins.length; w++) {{
+    var i = wins[w].tabs.id().map(String).indexOf('{tab}');
+    if (i < 0) continue;
+    wins[w].activeTabIndex = i + 1;
+    if ({reload}) wins[w].tabs[i].reload();
+    var proc = Application('System Events').processes.byName('Google Chrome');
+    proc.windows[w].actions.byName('AXRaise').perform();
+    proc.frontmost = true;
+    r = 'ok';
+    break;
+}}
+r;
+"#,
+        tab = tab.tab_id,
+        reload = reload,
+    );
+    jxa(&script).as_deref() == Some("ok")
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn focus_tab(_tab: &OpenTab, _reload: bool) -> bool {
+    false
+}
+
+/// Close tabs by id. Returns how many were closed.
+#[cfg(target_os = "macos")]
+pub fn close_tabs(tabs: &[OpenTab]) -> usize {
+    if tabs.is_empty() {
+        return 0;
+    }
+    let ids: Vec<String> = tabs.iter().map(|t| format!("'{}'", t.tab_id)).collect();
+    let script = format!(
+        r#"
+var chrome = Application('Google Chrome');
+var want = [{ids}];
+var wins = chrome.windows();
+var n = 0;
+for (var w = 0; w < wins.length; w++) {{
+    var ids = wins[w].tabs.id().map(String);
+    for (var i = ids.length - 1; i >= 0; i--) {{
+        if (want.indexOf(ids[i]) >= 0) {{ wins[w].tabs[i].close(); n++; }}
+    }}
+}}
+n;
+"#,
+        ids = ids.join(","),
+    );
+    jxa(&script).and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn close_tabs(_tabs: &[OpenTab]) -> usize {
+    0
+}
+
+/// Open `url` in a new tab of the given Chrome profile.
+pub fn open_new_tab(url: &str, profile: &str) -> bool {
+    let mut cmd = new_tab_command(url, profile);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// The command `open_new_tab` runs (also what `hive open --dry-run` prints).
+pub fn new_tab_command(url: &str, profile: &str) -> std::process::Command {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        cmd.args(["-na", "Google Chrome", "--args"])
+            .arg(format!("--profile-directory={profile}"))
+            .arg(url);
+        cmd
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = profile;
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(url);
+        cmd
+    }
+}
+
+/// What `open_or_focus` did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Opened {
+    /// An existing tab was focused (and reloaded, for an Artifact).
+    Focused {
+        reloaded: bool,
+    },
+    /// No tab had it: a new one was opened in this profile.
+    New {
+        profile: String,
+    },
+    Failed,
+}
+
+/// Focus the tab that already shows `url`, else open it in `profile`.
+/// An Artifact tab is reloaded: its link is stable across republishes, so the
+/// tab found may be showing an older version.
+pub fn open_or_focus(url: &str, profile: &str) -> Opened {
+    let reload = artifact_id(url).is_some();
+    // Oldest first: the tab the user has had longest is the one they placed.
+    for tab in tabs_matching(&all_tabs(), url) {
+        if focus_tab(&tab, reload) {
+            return Opened::Focused { reloaded: reload };
+        }
+    }
+    if open_new_tab(url, profile) {
+        Opened::New {
+            profile: profile.to_string(),
+        }
+    } else {
+        Opened::Failed
+    }
+}
+
+/// After something else opened `url`: when more than one tab now shows it, keep
+/// the oldest, close the rest, and focus + reload the one kept. Returns how many
+/// were closed. Never closes the only tab showing a page.
+///
+/// `wait` polls for the duplicate: the hook that calls this fires around the
+/// moment Claude opens its tab, and the tab may not exist yet.
+pub fn collapse_duplicates(url: &str, wait: std::time::Duration) -> usize {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let hits = tabs_matching(&all_tabs(), url);
+        if hits.len() > 1 {
+            let closed = close_tabs(&hits[1..]);
+            focus_tab(&hits[0], artifact_id(url).is_some());
+            return closed;
+        }
+        if std::time::Instant::now() >= deadline {
+            return 0;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +545,117 @@ mod tests {
         }];
         let matched = match_tabs_to_ports(&tabs, &ports);
         assert!(matched.is_empty());
+    }
+    #[test]
+    fn artifact_id_from_every_link_form() {
+        let id = Some("BDj8uw3U1akfzgF8RnwjQa");
+        assert_eq!(
+            artifact_id("https://claude.ai/artifact/BDj8uw3U1akfzgF8RnwjQa"),
+            id
+        );
+        assert_eq!(
+            artifact_id("https://claude.ai/artifact/BDj8uw3U1akfzgF8RnwjQa?sk=PqW34#play-15dd"),
+            id
+        );
+        assert_eq!(
+            artifact_id("https://claude.ai/artifact/BDj8uw3U1akfzgF8RnwjQa/"),
+            id
+        );
+        assert_eq!(
+            artifact_id("https://claude.ai/code/artifact/0a1b2c3d-0000-4000-8000-000000000000"),
+            Some("0a1b2c3d-0000-4000-8000-000000000000")
+        );
+        assert_eq!(artifact_id("https://claude.ai/artifact/"), None);
+        assert_eq!(artifact_id("https://claude.ai/chat/abc"), None);
+        // Another site with the same path is not an Artifact.
+        assert_eq!(
+            artifact_id("https://example.com/claude.ai/artifact/x"),
+            None
+        );
+        assert_eq!(artifact_id("https://notclaude.ai/artifact/x"), None);
+    }
+
+    #[test]
+    fn an_artifact_matches_whatever_its_query_and_fragment() {
+        let bare = match_key("https://claude.ai/artifact/abc");
+        assert_eq!(
+            bare,
+            match_key("https://claude.ai/artifact/abc?sk=key#play-1")
+        );
+        assert_eq!(bare, match_key("https://claude.ai/artifact/abc/"));
+        assert_ne!(bare, match_key("https://claude.ai/artifact/abd"));
+    }
+
+    #[test]
+    fn other_urls_keep_their_query_and_lose_fragment_and_slash() {
+        assert_eq!(
+            match_key("https://github.com/a/b/pull/6/#discussion"),
+            match_key("https://github.com/a/b/pull/6")
+        );
+        assert_eq!(match_key("http://localhost:3000/"), "http://localhost:3000");
+        // The query usually IS the page.
+        assert_ne!(
+            match_key("https://example.com/search?q=a"),
+            match_key("https://example.com/search?q=b")
+        );
+        assert_eq!(
+            match_key("https://example.com/search/?q=a#top"),
+            match_key("https://example.com/search?q=a")
+        );
+        assert_eq!(match_key("https://example.com/x?"), "https://example.com/x");
+    }
+
+    #[test]
+    fn matching_tabs_come_oldest_first() {
+        let tab = |tab_id, url: &str| OpenTab {
+            window_id: 1,
+            tab_id,
+            url: url.to_string(),
+        };
+        let tabs = vec![
+            tab(30, "https://claude.ai/artifact/abc?sk=k"),
+            tab(10, "https://claude.ai/artifact/abc"),
+            tab(20, "https://claude.ai/artifact/other"),
+        ];
+        let hits = tabs_matching(&tabs, "https://claude.ai/artifact/abc");
+        assert_eq!(hits.iter().map(|t| t.tab_id).collect::<Vec<_>>(), [10, 30]);
+        assert!(tabs_matching(&tabs, "https://claude.ai/artifact/none").is_empty());
+    }
+
+    #[test]
+    fn open_tabs_parse_and_skip_malformed_lines() {
+        let tabs =
+            parse_open_tabs("93991393\t93994925\thttps://a.b/c\tx\nbad line\n\n7\t8\tabout:blank");
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].window_id, 93991393);
+        assert_eq!(tabs[0].tab_id, 93994925);
+        // A tab in the URL itself stays part of the URL.
+        assert_eq!(tabs[0].url, "https://a.b/c\tx");
+    }
+
+    #[test]
+    fn profile_follows_the_claude_config_dir() {
+        assert_eq!(chrome_profile(None, None), "Default");
+        assert_eq!(chrome_profile(Some("/Users/x/.claude"), None), "Default");
+        assert_eq!(
+            chrome_profile(Some("/Users/x/.claude-local"), None),
+            "Default"
+        );
+        assert_eq!(
+            chrome_profile(Some("/Users/x/.claude-work"), None),
+            "Profile 2"
+        );
+        assert_eq!(
+            chrome_profile(Some("/Users/x/.claude-work/"), None),
+            "Profile 2"
+        );
+        assert_eq!(
+            chrome_profile(Some("/Users/x/.claude-work"), Some("Profile 3")),
+            "Profile 3"
+        );
+        assert_eq!(
+            chrome_profile(Some("/Users/x/.claude-work"), Some("")),
+            "Profile 2"
+        );
     }
 }

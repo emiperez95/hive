@@ -57,6 +57,7 @@ hive --picker           # conversations, start in Browse + search
 hive --filter <q>       # conversations, start in Browse + search pre-filled with <q>
 hive conversations      # explicit; --list for a static listing (also used when piped)
 hive stats [--days N]   # usage summary from the activity log (default 7 days)
+hive open <url>…        # focus the Chrome tab that already has the URL (reloading an Artifact), else open it
 hive start              # auto-attach to first available session (or fall through to picker)
 hive start --sidebar    # …in Ghostty, first open the terminal sidebar as a split of this tab
 hive sidebar            # the sidebar as a terminal UI (see Terminal sidebar)
@@ -734,6 +735,7 @@ the cwd's shared-prefix remainder just restates the project).
 |---|---|
 | `1-9` | switch to the Nth switch target (conversation **or** window) |
 | `f` | hint-jump — 2-char home-row labels on every conversation (Vimium-style) |
+| `Tab` then `Enter` | conversation detail: select an Artifact or link, open it in the browser (see **Tab reuse**) |
 | `Enter` | conversation → switch/resume · worktree → open its session · window → switch · header → project detail |
 | `→`/`l` | drill into detail · `←`/`h`/`Esc` back |
 | `/` | Browse + search (types immediately) — projects, worktrees, conversations |
@@ -1247,6 +1249,54 @@ Uses **JXA (JavaScript for Automation)** instead of AppleScript because Chrome's
 - **`O` key** (detail view): Focus all Chrome windows/tabs matching the session's ports. Uses `AXRaise` via System Events to bring only matched windows to front (other Chrome windows may still appear behind due to macOS limitations)
 - **`Enter` on a port** (detail view): Focus the matching Chrome tab, or open `localhost:PORT` if no tab exists
 - Chrome tabs are fetched **on-demand** (not every refresh cycle) to avoid spawning `osascript` every second
+
+## Tab reuse — `hive open <url>`
+
+Opening a page that is already open focuses its tab instead of making another. Built for
+Artifacts, whose link is stable across republishes, so "open it again" used to mean one more
+tab per publish. `hive open <url>…` (`cli/open.rs`, `common/chrome.rs`):
+
+- **A tab already shows it** → select it, raise only its window, and reload it when it is an
+  Artifact (the tab may hold an older version). With several, the oldest wins.
+- **None does** → a new tab in the Chrome profile matching `CLAUDE_CONFIG_DIR`
+  (`~/.claude-work` → `Profile 2`, else `Default`; `CHROME_PROFILE` overrides) — the rule
+  `~/.local/bin/open-url` had, which is now a wrapper over this. `--dry-run` prints the choice.
+
+**Chrome is the only record.** Nothing is stored about what hive opened: a list of our own goes
+stale the moment a tab is closed by hand. One listing of every tab costs 0.17s for 87 tabs
+(`all_tabs`: one Apple event per window via `tabs.url()`, not one per tab).
+
+**Matching** (`match_key`): an Artifact is its id, whatever follows — measured, 4 of 6 open
+Artifact tabs carried `?sk=<key>` and two a `#play-…` view that the published link never has.
+Any other URL keeps its query (it usually *is* the page) and loses the fragment and a trailing
+slash. `…/artifact/<id>/` answers 200 without redirecting, so the slash is ours to normalise.
+
+**Tabs are addressed by Chrome's ids**, never by index: window order is z-order (focusing a
+window renumbers them all) and a tab index shifts with every tab opened to its left. Ids come
+back from JXA as strings. A higher tab id is a newer tab, which is how "oldest" is decided.
+
+**Claude opens a tab itself** on a session's first publish of an Artifact (measured: one new
+tab at the bare link, its window raised; a second publish from the same session opens
+nothing). That open doesn't go through hive, so the `PostToolUse` hook handles it after the
+fact: on an `Artifact` publish whose result carries the link (`published_artifact_url` — the
+hook receives the tool's structured result, `{"url": …, "seq": 3, …}`, not the text the model
+reads) it
+spawns a detached `hive open --dedupe <url>`, which polls up to 8s for a second tab on that
+Artifact, closes all but the oldest, and focuses + reloads the one kept
+(`collapse_duplicates`). It never closes the only tab showing a page, and a first publish with
+no tab open is left exactly as Claude made it. Detached because the tab can take seconds to
+appear and a hook must not (the hook itself returns in ~20ms).
+
+> **Gotcha — a plain page publish says `Published <file> at <url>`**, not `… Artifact at
+> <url>` (that wording is for Artifacts made from a type). `jsonl::artifact_outcome` only knew
+> the second, so the web's Artifact cards and `conv_work` missed every ordinary publish —
+> found because the hook, fed a real result, did nothing.
+
+**In the TUI**: the conversation detail lists `Artifacts (n)` and `Links (n)` (newest 10; a
+link that only repeats a listed Artifact is dropped) from `conv_work`, loaded on the detail's
+worker thread. `Tab` / `Shift+Tab` walk them, `Enter` opens the selected one through the same
+path, `Esc` lets go of the selection first. The profile for a new tab is the CONVERSATION's
+auth profile, not the popup's environment.
 
 ## Web Dashboard (`hive web`)
 
