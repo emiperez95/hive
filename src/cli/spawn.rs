@@ -33,7 +33,7 @@ pub fn run_spawn(args: SpawnArgs) -> Result<()> {
     // Resolved like every other id argument: the 8-char form is what hive prints, and
     // a prefix stored as `reports_to` would be a link nothing can follow.
     let manager = resolve_id(args.from.clone(), "--from")?;
-    let task = text_arg(args.brief)?
+    let task = text_arg(args.brief.clone())?
         .ok_or_else(|| anyhow!("no brief — say what the work is after `--` (or `-` for stdin)"))?;
     let projects = ProjectRegistry::load();
     let config = projects.projects.get(&args.project).ok_or_else(|| {
@@ -71,32 +71,32 @@ pub fn run_spawn(args: SpawnArgs) -> Result<()> {
         false, // auto-approve
         true,  // no startup command
     )?;
-    let key = WorktreeState::make_key(&args.project, &args.branch);
-    let mut dst = ForkTarget::registered(&key)?;
-    dst.session = session;
-    dst.fresh_session = true;
-
+    // The worktree exists from here on. Whatever fails next, say what was left and how
+    // to remove it — a half-made spawn is otherwise a worktree nobody knows to delete.
     let id = new_uuid()?;
-    let prompt = reports::brief(&manager, &dst.cwd, &args.branch, &task);
-    let command = spawn_command(startup.as_deref(), &id, &park_prompt(&id, &prompt)?);
-
-    // Before launch, like `forked_from`: the id is ours, so the link exists from the
-    // child's first moment — a report can never arrive from an unknown child.
-    let start = crate::common::gitcmd::read_only(&dst.cwd, &["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
-    ConversationSidecar::edit(&id, |o| {
-        o.reports_to = Some(manager.clone());
-        o.spawn = Some(SpawnInfo {
-            cwd: dst.cwd.clone(),
-            base: Some(base.clone()),
-            start,
-        });
-    })?;
-    launch(&dst, &command)?;
+    let started = start_child(
+        &args,
+        &manager,
+        &base,
+        &session,
+        startup.as_deref(),
+        &id,
+        &task,
+    );
+    let dst = match started {
+        Ok(dst) => dst,
+        Err(e) => {
+            let _ = ConversationSidecar::edit(&id, |o| {
+                o.reports_to = None;
+                o.spawn = None;
+            });
+            return Err(e.context(format!(
+                "the worktree and its session '{session}' were created, but no conversation \
+                 was started in it — remove it with `hive wt delete {} {}`",
+                args.project, args.branch
+            )));
+        }
+    };
 
     println!("Spawned {} → reports to {}", short(&id), short(&manager));
     println!("  running in '{}'", dst.session);
@@ -108,46 +108,104 @@ pub fn run_spawn(args: SpawnArgs) -> Result<()> {
     Ok(())
 }
 
+/// Everything after the worktree exists: park the brief, record the link, type the
+/// command into the new session's shell.
+fn start_child(
+    args: &SpawnArgs,
+    manager: &str,
+    base: &str,
+    session: &str,
+    startup: Option<&str>,
+    id: &str,
+    task: &str,
+) -> Result<ForkTarget> {
+    let key = WorktreeState::make_key(&args.project, &args.branch);
+    let mut dst = ForkTarget::registered(&key)?;
+    dst.session = session.to_string();
+    dst.fresh_session = true;
+
+    let prompt = reports::brief(manager, &dst.cwd, &args.branch, task);
+    let command = spawn_command(startup, id, &park_prompt(id, &prompt));
+    // Measured on the command itself — startup flags, id and all — not on the prompt
+    // plus a guess: past the limit the line is cut and nothing runs.
+    if command.len() > TYPED_COMMAND_MAX {
+        bail!(
+            "the command to start the conversation is {} bytes, more than can be typed \
+             ({TYPED_COMMAND_MAX}) — the brief could not be parked in a prompt file",
+            command.len()
+        );
+    }
+
+    let start = crate::common::gitcmd::read_only(&dst.cwd, &["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    // Before launch, like `forked_from`: the id is ours, so the link exists from the
+    // child's first moment — a report can never arrive from an unknown child.
+    ConversationSidecar::edit(id, |o| {
+        o.reports_to = Some(manager.to_string());
+        o.spawn = Some(SpawnInfo {
+            cwd: dst.cwd.clone(),
+            base: Some(base.to_string()),
+            start,
+        });
+    })?;
+    launch(&dst, &command)?;
+    Ok(dst)
+}
+
 /// The prompt as one shell word: read back from `prompts/<id>.txt` (typed input is cut
 /// at about 1,024 bytes, and the brief's footer alone is most of that). If the file
-/// can't be written the prompt is typed on one line — or refused when even that would
-/// be cut, rather than report a child whose command never ran.
-fn park_prompt(id: &str, prompt: &str) -> Result<String> {
+/// can't be written the prompt is quoted inline on one line; the caller checks the
+/// whole command against the typing limit either way.
+fn park_prompt(id: &str, prompt: &str) -> String {
     let why = match prompt_dir().map(|d| d.join(format!("{id}.txt"))) {
         Some(f) => match write_prompt_file(&f, prompt) {
-            Ok(()) => return Ok(cat_arg(&f)),
+            Ok(()) => return cat_arg(&f),
             Err(e) => format!("couldn't write the brief to {}: {e}", f.display()),
         },
         None => "no hive cache directory to hold the brief".to_string(),
     };
-    // Typed by `send-keys`, where a newline is an Enter.
-    let one_line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    let word = sh_quote(&one_line);
-    if word.len() + 64 > TYPED_COMMAND_MAX {
-        bail!(
-            "{why}, and the brief is too long to type ({} bytes)",
-            word.len()
-        );
-    }
     eprintln!("hive spawn: {why}; typing it instead");
-    Ok(word)
+    // Typed by `send-keys`, where a newline is an Enter.
+    sh_quote(&prompt.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+/// Flags that would make the startup command something other than a fresh,
+/// interactive conversation under OUR id: another conversation's identity, or a
+/// one-shot print run.
+const NOT_A_FRESH_CONVERSATION: &[&str] = &[
+    "-r",
+    "--resume",
+    "--session-id",
+    "--fork-session",
+    "-p",
+    "--print",
+];
+
 /// The command typed into the new worktree's shell. The project's startup command is
-/// kept when it is a `claude` invocation (its flags are how that project runs Claude);
-/// anything else — an editor, a server — is not what a spawned conversation is.
+/// kept when it is a `claude` invocation (its flags are how that project runs Claude),
+/// minus `-c` / `--continue` — there is nothing to continue. One that names another
+/// conversation or runs non-interactively is not kept at all, and neither is anything
+/// that isn't `claude` (an editor, a server): a spawned conversation is plain `claude`.
 fn spawn_command(startup: Option<&str>, id: &str, prompt_word: &str) -> String {
-    let claude = startup
-        .map(|s| s.replace("claude -c", "claude"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.split_whitespace().next() == Some("claude"))
-        // `--resume` / `--continue` would make it someone else's conversation.
-        .filter(|s| {
-            !["--resume", "--continue", " -r "]
-                .iter()
-                .any(|f| s.contains(f))
-        })
-        .unwrap_or_else(|| "claude".to_string());
+    let toks: Vec<&str> = startup.unwrap_or("").split_whitespace().collect();
+    let flag_of = |t: &str| t.split('=').next().unwrap_or(t).to_string();
+    let usable = toks.first() == Some(&"claude")
+        && !toks
+            .iter()
+            .any(|t| NOT_A_FRESH_CONVERSATION.contains(&flag_of(t).as_str()));
+    let claude = if usable {
+        toks.iter()
+            .filter(|t| !["-c", "--continue"].contains(*t))
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        "claude".to_string()
+    };
     format!("{claude} --session-id {id} {prompt_word}")
 }
 
@@ -196,7 +254,11 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
     };
     let inbox = Inbox::of(&manager)?;
     inbox.append(&report)?;
-    ConversationSidecar::edit(&child, |o| o.reported_at = Some(report.at.clone()))?;
+    // The report is filed; failing here would tell the child it wasn't, and it would
+    // report twice. `hive children` just shows it as unreported until the next one.
+    if let Err(e) = ConversationSidecar::edit(&child, |o| o.reported_at = Some(report.at.clone())) {
+        eprintln!("hive report: filed, but couldn't record it on this conversation ({e})");
+    }
 
     println!("Reported to manager {}.", short(&manager));
     match &report.git {
@@ -455,37 +517,58 @@ fn render(r: &Report) -> String {
     s
 }
 
-/// Where a spawned conversation stands, for `hive children`. A Stop hook can't say
-/// "finished" (it fires at every turn end), so the one state worth a name is the gap:
-/// idle with no report.
-fn child_state(conv: Option<&Conversation>, reported_at: Option<&str>) -> String {
+/// What `hive children` needs to know about one child, lifted out of the registry so
+/// the wording below is testable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildRun {
+    /// No transcript hive can see.
+    Gone,
+    Frozen,
+    Closed,
+    /// In a window, waiting on a human decision.
+    Blocked,
+    /// In a window, turn ended.
+    Idle,
+    /// In a window, mid-turn or with background work running.
+    Working,
+}
+
+fn child_run(conv: Option<&Conversation>) -> ChildRun {
     use crate::ipc::messages::SessionStatus;
-    let reported = reported_at.map(|at| {
-        format!(
-            "reported {}",
-            crate::common::frozen::relative_time(at).trim()
-        )
-    });
     let Some(c) = conv else {
-        return reported.unwrap_or_else(|| "gone — never reported".into());
+        return ChildRun::Gone;
     };
     if c.placement.is_none() {
-        let how = if c.is_frozen() { "frozen" } else { "closed" };
-        return match reported {
-            Some(r) => format!("{r} · {how}"),
-            None => format!("{how} — NOT reported"),
+        return if c.is_frozen() {
+            ChildRun::Frozen
+        } else {
+            ChildRun::Closed
         };
     }
     match c.status.as_ref().map(|s| &s.status) {
-        Some(s) if s.blocks_human() => "blocked — needs a human".into(),
-        Some(SessionStatus::Waiting) | None => match reported {
-            Some(r) => format!("{r} · idle"),
-            None => "idle — NOT reported".into(),
-        },
-        Some(_) => match reported {
-            Some(r) => format!("working (last {r})"),
-            None => "working".into(),
-        },
+        Some(s) if s.blocks_human() => ChildRun::Blocked,
+        Some(SessionStatus::Waiting) | None => ChildRun::Idle,
+        Some(_) => ChildRun::Working,
+    }
+}
+
+/// Where a spawned conversation stands, for `hive children`. A Stop hook can't say
+/// "finished" (it fires at every turn end), so the one state worth a name is the gap:
+/// not working, and no report. `reported`: how long ago, when it has.
+fn child_state(run: ChildRun, reported: Option<&str>) -> String {
+    let said = reported.map(|ago| format!("reported {ago}"));
+    match (run, said) {
+        (ChildRun::Blocked, _) => "blocked — needs a human".into(),
+        (ChildRun::Working, Some(r)) => format!("working (last {r})"),
+        (ChildRun::Working, None) => "working".into(),
+        (ChildRun::Gone, Some(r)) => r,
+        (ChildRun::Gone, None) => "gone — never reported".into(),
+        (ChildRun::Idle, Some(r)) => format!("{r} · idle"),
+        (ChildRun::Frozen, Some(r)) => format!("{r} · frozen"),
+        (ChildRun::Closed, Some(r)) => format!("{r} · closed"),
+        (ChildRun::Idle, None) => "idle — NOT reported".into(),
+        (ChildRun::Frozen, None) => "frozen — NOT reported".into(),
+        (ChildRun::Closed, None) => "closed — NOT reported".into(),
     }
 }
 
@@ -513,7 +596,13 @@ pub fn run_children(id: Option<String>) -> Result<()> {
             "{}  {:<28}  {}",
             short(id),
             place,
-            child_state(conv, o.reported_at.as_deref())
+            child_state(
+                child_run(conv),
+                o.reported_at
+                    .as_deref()
+                    .map(|at| crate::common::frozen::relative_time(at).trim().to_string())
+                    .as_deref()
+            )
         );
     }
     let unread = Inbox::of(&manager).map_or(0, |i| i.load().len().saturating_sub(i.state().read));
@@ -592,9 +681,29 @@ mod tests {
             with("claude -c --permission-mode auto"),
             format!("claude --permission-mode auto --session-id {ID} 'x'")
         );
+        // `-c` is dropped wherever it sits, long form too.
+        assert_eq!(
+            with("claude --permission-mode auto -c"),
+            format!("claude --permission-mode auto --session-id {ID} 'x'")
+        );
+        assert!(with("claude --continue").starts_with("claude --session-id"));
         assert!(with("nvim .").starts_with("claude --session-id"));
-        // A startup that resumes something would not be a fresh conversation.
-        assert!(with("claude --resume abc").starts_with("claude --session-id"));
+    }
+
+    #[test]
+    fn a_startup_that_is_another_conversation_or_a_print_run_is_not_reused() {
+        for bad in [
+            "claude --resume abc",
+            "claude --resume=abc",
+            "claude --model x -r",
+            "claude --session-id 41ba8d5c-93d7-4545-9b49-784a401ec8d6",
+            "claude --fork-session",
+            "claude -p",
+            "claude --print --model x",
+        ] {
+            let cmd = spawn_command(Some(bad), ID, "'x'");
+            assert_eq!(cmd, format!("claude --session-id {ID} 'x'"), "{bad}");
+        }
     }
 
     #[test]
@@ -626,8 +735,34 @@ mod tests {
     }
 
     #[test]
-    fn a_child_with_no_window_and_no_report_is_called_out() {
-        assert_eq!(child_state(None, None), "gone — never reported");
-        assert!(child_state(None, Some("2026-01-01T00:00:00Z")).starts_with("reported "));
+    fn a_child_that_stopped_without_reporting_is_called_out_in_every_resting_state() {
+        use ChildRun::*;
+        for (run, word) in [(Idle, "idle"), (Frozen, "frozen"), (Closed, "closed")] {
+            assert_eq!(child_state(run, None), format!("{word} — NOT reported"));
+            assert_eq!(
+                child_state(run, Some("2m ago")),
+                format!("reported 2m ago · {word}")
+            );
+        }
+        assert_eq!(child_state(Gone, None), "gone — never reported");
+        assert_eq!(child_state(Gone, Some("1d ago")), "reported 1d ago");
+    }
+
+    #[test]
+    fn a_child_still_at_it_is_not_accused_of_anything() {
+        use ChildRun::*;
+        assert_eq!(child_state(Working, None), "working");
+        // It reported and was sent back in: the old report must not read as "done".
+        assert_eq!(
+            child_state(Working, Some("5m ago")),
+            "working (last reported 5m ago)"
+        );
+        // Blocked wins over everything: it is the one state that needs someone.
+        assert_eq!(child_state(Blocked, None), "blocked — needs a human");
+        assert_eq!(
+            child_state(Blocked, Some("5m ago")),
+            "blocked — needs a human"
+        );
+        assert_eq!(child_run(None), Gone);
     }
 }

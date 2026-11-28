@@ -213,9 +213,11 @@ impl Inbox {
         Ok(())
     }
 
-    /// Every report, oldest first. A line that doesn't parse is skipped, but still
-    /// COUNTED by position — see [`Inbox::load`]'s caller contract: the state's counts
-    /// index complete lines, so a bad line must not shift the ones after it.
+    /// Every complete line, oldest first; `None` for one that doesn't parse.
+    ///
+    /// Callers index this with [`InboxState`]'s counters, which count LINES: slice
+    /// first (`all[from..]`), flatten after. Dropping the `None`s before slicing would
+    /// shift every report behind a bad line by one.
     pub fn load(&self) -> Vec<Option<Report>> {
         let Ok(text) = std::fs::read_to_string(self.file()) else {
             return Vec::new();
@@ -404,7 +406,11 @@ pub fn spawn_detached(args: &[&str]) -> Result<()> {
 pub fn deliver_after_reopen(id: &str) {
     let pending = Inbox::of(id).is_ok_and(|i| i.unannounced() > 0);
     if pending {
-        let _ = spawn_detached(&["deliver", id, "--appear", "120"]);
+        // The window is back either way; a waiter that didn't start must not read as
+        // a failed thaw, but it must leave a trace — the reports stay unannounced.
+        if let Err(e) = spawn_detached(&["deliver", id, "--appear", "120"]) {
+            crate::common::debug::debug_log(&format!("deliver after reopen {id}: {e}"));
+        }
     }
 }
 

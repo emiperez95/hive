@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 599 tests (564 unit + 35 CLI smoke)
+cargo test                # 603 tests (568 unit + 35 CLI smoke)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1007 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 564 unit + 35 smoke.
+> `cargo test` prints 1013 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 568 unit + 35 smoke.
 
 ## The TUI (conversation-first)
 
@@ -278,9 +278,22 @@ hive children                # working / blocked / idle — NOT reported / repor
   `parse_resume_id` returns `--session-id` for such an argv; whichever of `--resume` /
   `--session-id` comes FIRST decides, since a brief's text may mention either.
 - **Base** defaults to the manager's checked-out branch when it is in the same project (the
-  work merges back there), else the project's default. It is kept as `spawn_base`, and the
-  report counts commits against it — against the repo default it would also count whatever
-  the manager's branch carries.
+  work merges back there), else the project's default — resolved in `run_spawn`, so the name
+  recorded is the name `wt new` was given. The overlay's `spawn` (`SpawnInfo`: `cwd`, `base`,
+  `start`) keeps the worktree, that name and the commit it started at. The report counts
+  commits **from the start commit**: against the repo default it would also count whatever
+  the manager's branch carries, and `wt new` may start from the remote's tip, not local base.
+- **Git facts are read, or absent — never guessed.** `GitFacts::probe` runs its own
+  `git status` (the health probe reads a FAILED one as zero changes, which prints as "clean",
+  the word a manager merges on) and the report takes the worktree from `spawn.cwd`, never
+  from the caller's directory when `--id` names someone else.
+- **Every id is resolved and validated** (`resolve_id`): `--from`, `report --id`, `inbox --id`,
+  `children --id` all take a prefix and only ever yield a full conversation id — it becomes
+  an overlay key and the inbox's file name (`Inbox::of` refuses anything else).
+- **The startup command is reused only when it is a fresh interactive `claude`**: `-c` /
+  `--continue` are dropped, and one carrying `--resume`, `--session-id`, `--fork-session` or
+  `--print` is replaced by plain `claude`. The whole command is checked against
+  `TYPED_COMMAND_MAX`. A failure after the worktree exists names it and how to delete it.
 - **The brief keeps its line breaks** (it is read from a file). `reports::brief` wraps it:
   who started you, where you are, commit-don't-merge, and *run `hive report` once when
   finished*. The project's startup command is kept only when it is a `claude` invocation.
@@ -289,7 +302,8 @@ hive children                # working / blocked / idle — NOT reported / repor
 - **`hive report` files first, nudges second.** The report (summary + branch / ahead / dirty
   read by hive, not claimed by the child) is appended to `~/.hive/cache/inbox/<manager>.jsonl`
   — one `O_APPEND` write, so two children can report at once. Progress is two counters in
-  `<manager>.state.json` (`notified`, `read`), moved only by the manager's side. Then a
+  `<manager>.state.json` (`notified`, `read`), moved only by the manager's side — each side
+  raises its OWN counter, from a fresh read, under a lock (`update_state`). Then a
   detached `hive deliver <manager>` (`run-shell -b` inside tmux) types ONE pointer line:
   `[hive report] … Run hive inbox …`. Losing the pointer loses nothing.
 
@@ -303,11 +317,15 @@ and the rule each fact gives `reports::gate`:
 | no session record yet | a loading Claude reads as idle from its transcript | **hold** until `sessions/<pid>.json` exists |
 | frozen / closed | — | **stop**; `thaw_window` and `reopen_conversation` start `deliver --appear 120` when the inbox has something unannounced |
 
-> **Gotcha — typed is not submitted.** Typed the moment a prompt closed, the pointer reached
-> the input box and the Enter did not send it. `announce` now waits a beat before Enter and
-> takes the transcript as the receipt (a submitted line is there at once, as a user message
-> or a `queue-operation`): no `[hive report]` in the bytes appended since → Enter again, up
-> to 4 times, never into a prompt that opened meanwhile.
+> **Gotcha — typed is not submitted, and pressed is not announced.** Typed the moment a prompt
+> closed, the pointer reached the input box and the Enter did not send it. `announce` waits a
+> beat before Enter and takes the transcript as the receipt (a submitted line is there at
+> once, as a user message or a `queue-operation`): no `[hive report]` in the bytes appended
+> since → Enter again, never into a prompt that opened meanwhile. It returns what happened
+> (`Announced`), and **only `Submitted` moves `notified`** — the first version marked the
+> report announced on every path, so a pointer left unsent was never retried. A pointer left
+> typed is entered on the next pass, not typed twice; a waiter that never sees a receipt
+> gives up after 4 passes and marks nothing.
 
 > **Gotcha — an OLDER running hive erases a newer one's overlay fields.** The autostarted
 > web server rewrites `conversations.json` (cached parents) through its own struct; a
@@ -318,8 +336,10 @@ and the rule each fact gives `reports::gate`:
 
 Known gaps: a line typed while the human has a half-written draft in the manager's input is
 appended to it (not guarded — detecting a draft means scraping the pane); a prompt can open
-in the milliseconds between the status check and the keys; one waiter per manager is
-enforced by a pid lock file, taken over when its holder is dead. Not shown in the TUI or
+in the milliseconds between the status check and the keys. One waiter per manager is an
+`flock` on `<manager>.lock`, a file that is never removed — the kernel frees it with its
+holder (a pid in a `create_new` file was empty until written, so it read as abandoned). The
+`reports_to` write itself is still the unlocked load-modify-save every overlay field uses. Not shown in the TUI or
 the web yet — `hive children` is the only view of the link.
 
 ## Acting on yourself — `hive stage` / `freeze` / `close` (`/hive:stage`, `/hive:freeze`, `/hive:close`)
@@ -2088,13 +2108,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-599 distinct tests. Run with `cargo test`.
+603 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1007 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 408 · bin 564 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1013 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 410 · bin 568 (the superset — adds cli/daemon/serve)
 > · smoke 35.
 
-**Unit tests (564)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (568)** — in-module `#[cfg(test)]` blocks:
 - `cli/sidebar/`: `model` (attention follows the server rank across sessions, Live groups by
   session in server order, Skipped/Frozen fold and nest project → worktree, Projects view puts
   busy projects first and never hides an archived one with conversations, held-for vs
