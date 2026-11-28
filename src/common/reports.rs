@@ -217,11 +217,23 @@ impl Inbox {
             .unwrap_or_default()
     }
 
-    pub fn save_state(&self, s: InboxState) -> Result<()> {
-        let tmp = self.state_file().with_extension("json.tmp");
+    /// Move the counters: reload, apply `f`, save — all under a lock of its own.
+    /// `hive inbox` and a delivery waiter both write this file, each caring about ONE
+    /// counter; saving a snapshot taken earlier would roll the other's back. Callers
+    /// only ever raise a counter (`max`), so two updates commute.
+    pub fn update_state(&self, f: impl FnOnce(&mut InboxState)) -> Result<InboxState> {
+        std::fs::create_dir_all(&self.dir)?;
+        let _guard = flock(&self.dir.join(format!("{}.state.lock", self.manager)), true)
+            .ok_or_else(|| anyhow!("couldn't lock the inbox state of {}", self.manager))?;
+        let mut s = self.state();
+        f(&mut s);
+        // The temp name is ours alone: two writers must not rename each other's file.
+        let tmp = self
+            .state_file()
+            .with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, serde_json::to_string(&s)?)?;
         std::fs::rename(tmp, self.state_file())?;
-        Ok(())
+        Ok(s)
     }
 
     /// Reports no pointer has announced and `hive inbox` hasn't shown either.
@@ -230,47 +242,35 @@ impl Inbox {
     }
 
     /// Become the one waiter delivering to this manager. Two children that report
-    /// together each start a waiter; without this both type a pointer. A lock whose
-    /// holder is no longer running is taken over.
+    /// together each start a waiter; without this both type a pointer. An advisory
+    /// lock (`flock`) on a file that is never removed: the kernel releases it when its
+    /// holder exits, however it exits. A pid written into a `create_new` file could not
+    /// do this — the file exists before the pid is in it, so a second waiter read it
+    /// as abandoned, and two takeovers could unlink each other's lock.
     pub fn try_lock(&self) -> Option<InboxLock> {
-        use std::io::Write;
-        let path = self.lock_file();
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut f) => {
-                    let _ = write!(f, "{}", std::process::id());
-                    return Some(InboxLock { path });
-                }
-                Err(_) => {
-                    let holder = std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|t| t.trim().parse::<i32>().ok());
-                    // SAFETY: signal 0 only asks whether the pid exists.
-                    let alive = holder.is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0);
-                    if alive {
-                        return None;
-                    }
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
-        None
+        std::fs::create_dir_all(&self.dir).ok()?;
+        flock(&self.lock_file(), false).map(|file| InboxLock { _file: file })
     }
 }
 
-/// Held while a waiter delivers; released on drop.
+/// An exclusive `flock` on `path` (created if missing), held until the returned file
+/// is dropped. `wait`: block for it; otherwise `None` when someone else holds it.
+fn flock(path: &Path, wait: bool) -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .ok()?;
+    let op = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
+    // SAFETY: `file` is an open descriptor we own for the whole call.
+    (unsafe { libc::flock(file.as_raw_fd(), op) } == 0).then_some(file)
+}
+
+/// Held while a waiter delivers; released when dropped, or when the process dies.
 pub struct InboxLock {
-    path: PathBuf,
-}
-
-impl Drop for InboxLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+    _file: std::fs::File,
 }
 
 /// How many of `total` reports still want a pointer. Reading the inbox counts as
@@ -477,19 +477,34 @@ mod tests {
     }
 
     #[test]
-    fn state_survives_a_save_and_defaults_when_missing() {
+    fn each_side_moves_its_own_counter_and_never_the_others_back() {
         let dir = tmp("state");
         let inbox = Inbox::at(&dir, "mgr");
         assert_eq!(inbox.state(), InboxState::default());
         inbox.append(&report("a")).unwrap();
         assert_eq!(inbox.unannounced(), 1);
         inbox
-            .save_state(InboxState {
-                notified: 1,
-                read: 0,
-            })
+            .update_state(|s| s.notified = s.notified.max(1))
             .unwrap();
         assert_eq!(inbox.unannounced(), 0);
+        // `hive inbox` working from an OLD snapshot (notified 0) must not undo that.
+        let got = inbox.update_state(|s| s.read = s.read.max(1)).unwrap();
+        assert_eq!(
+            got,
+            InboxState {
+                notified: 1,
+                read: 1
+            }
+        );
+        // …and a late update from a smaller count can't lower a counter.
+        inbox
+            .update_state(|s| s.notified = s.notified.max(3))
+            .unwrap();
+        let stale_total = 1;
+        inbox
+            .update_state(|s| s.notified = s.notified.max(stale_total))
+            .unwrap();
+        assert_eq!(inbox.state().notified, 3);
     }
 
     #[test]
@@ -525,15 +540,16 @@ mod tests {
     }
 
     #[test]
-    fn only_one_waiter_holds_a_managers_lock_and_a_dead_holders_is_taken_over() {
+    fn only_one_waiter_holds_a_managers_lock_and_it_frees_itself() {
         let dir = tmp("lock");
-        std::fs::create_dir_all(&dir).unwrap();
         let inbox = Inbox::at(&dir, "mgr");
         let held = inbox.try_lock().expect("first waiter gets it");
         assert!(inbox.try_lock().is_none());
         drop(held);
-        // A waiter that died without releasing: pid 0x7fffffff is not running.
-        std::fs::write(inbox.lock_file(), i32::MAX.to_string()).unwrap();
+        // Released with its holder — no stale file to judge, nothing to take over.
+        assert!(inbox.try_lock().is_some());
+        // A lock file left on disk by an earlier build (a pid in it) is just a file.
+        std::fs::write(inbox.lock_file(), "12345").unwrap();
         assert!(inbox.try_lock().is_some());
     }
 

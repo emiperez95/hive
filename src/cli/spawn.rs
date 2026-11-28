@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, Result};
 use crate::common::fork::{launch, new_uuid, ForkSource, ForkTarget};
 use crate::common::projects::ProjectRegistry;
 use crate::common::registry::{resolve_parent, Conversation, ConversationSidecar};
-use crate::common::reports::{self, short, Gate, GitFacts, Inbox, InboxState, Report};
+use crate::common::reports::{self, short, Gate, GitFacts, Inbox, Report};
 use crate::common::tmux::{
     cat_arg, exact_window, prompt_dir, sh_quote, write_prompt_file, TYPED_COMMAND_MAX,
 };
@@ -199,6 +199,10 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
     let timeout = Duration::from_secs(timeout_secs.unwrap_or(DELIVER_TIMEOUT_SECS));
     let appear = Duration::from_secs(appear_secs);
     let start = Instant::now();
+    // The pointer is sitting in the manager's input box, typed by us and not yet
+    // submitted: the next pass presses Enter instead of typing it a second time.
+    let mut typed = false;
+    let mut tries = 0;
     loop {
         if inbox.unannounced() == 0 {
             println!("deliver {}: nothing unannounced", short(manager));
@@ -226,20 +230,51 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
                         .pane_id
                         .clone()
                         .unwrap_or_else(|| exact_window(&p.session_name, &p.window_index));
-                    if !new.is_empty() {
-                        announce(manager, &target, &reports::pointer(&new))?;
+                    let outcome = if new.is_empty() {
+                        // Only unreadable lines: nothing to say, but they are accounted for.
+                        Announced::Submitted
+                    } else {
+                        announce(manager, &target, &reports::pointer(&new), typed)?
+                    };
+                    match outcome {
+                        // The ONLY path that moves the cursor: a report is "announced"
+                        // when the manager's transcript holds the pointer, not when we
+                        // pressed keys.
+                        Announced::Submitted => {
+                            let n = all.len();
+                            inbox.update_state(|s| s.notified = s.notified.max(n))?;
+                            typed = false;
+                            tries = 0;
+                            println!(
+                                "deliver {}: announced {} report(s) in {target} after {:.0}s",
+                                short(manager),
+                                new.len(),
+                                start.elapsed().as_secs_f32()
+                            );
+                            continue;
+                        }
+                        Announced::PromptOpened => {
+                            typed = true;
+                            println!(
+                                "deliver {}: a prompt opened in {target}; holding",
+                                short(manager)
+                            );
+                        }
+                        Announced::NoReceipt => {
+                            tries += 1;
+                            // After an Enter-only pass found nothing, the text is not
+                            // there any more (a dialog can clear the box): type it again.
+                            typed = !typed;
+                            if tries >= MAX_ANNOUNCE_TRIES {
+                                bail!(
+                                    "deliver {}: typed into {target} {tries} times and the \
+                                     transcript never showed it — the reports stay unannounced \
+                                     in its inbox",
+                                    short(manager)
+                                );
+                            }
+                        }
                     }
-                    inbox.save_state(InboxState {
-                        notified: all.len(),
-                        ..state
-                    })?;
-                    println!(
-                        "deliver {}: announced {} report(s) in {target} after {:.0}s",
-                        short(manager),
-                        new.len(),
-                        start.elapsed().as_secs_f32()
-                    );
-                    continue;
                 }
                 (Gate::Gone, _) if start.elapsed() >= appear => {
                     println!(
@@ -273,15 +308,33 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
 /// manager's transcript to know the line was submitted.
 const POINTER_MARK: &str = "[hive report]";
 
+/// Passes that end with no receipt before a waiter gives up (the reports stay
+/// unannounced; the next report, thaw or resume starts a new waiter).
+const MAX_ANNOUNCE_TRIES: u32 = 4;
+
+/// What became of one attempt to put the pointer in front of the manager.
+#[derive(Debug, PartialEq, Eq)]
+enum Announced {
+    /// The manager's transcript holds the pointer.
+    Submitted,
+    /// A prompt opened before Enter could be pressed: the text is typed, unsent.
+    PromptOpened,
+    /// Typed and entered, and the transcript shows nothing.
+    NoReceipt,
+}
+
 /// Type the pointer and make sure it was SUBMITTED. Measured: typed the moment a
 /// prompt closed, the text reached the input box and the Enter did not submit it — the
 /// pointer sat there unsent. A submitted line is in the transcript at once (as a user
 /// message, or a `queue-operation` when mid-turn), so that is the receipt: no receipt,
 /// press Enter again — unless a prompt has opened meanwhile, where Enter is an answer.
-fn announce(manager: &str, target: &str, text: &str) -> Result<()> {
-    let transcript = crate::common::jsonl::find_jsonl_by_session_id_anywhere(manager);
-    let len = |p: &std::path::PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-    let before = transcript.as_ref().map(len).unwrap_or(0);
+/// `already_typed`: an earlier pass left the text in the box; only Enter is needed.
+fn announce(manager: &str, target: &str, text: &str, already_typed: bool) -> Result<Announced> {
+    // No transcript, no receipt to look for — and typing blind is how a report gets
+    // marked delivered when it wasn't.
+    let transcript = crate::common::jsonl::find_jsonl_by_session_id_anywhere(manager)
+        .ok_or_else(|| anyhow!("no transcript for {manager}: can't confirm a delivery"))?;
+    let before = std::fs::metadata(&transcript).map(|m| m.len()).unwrap_or(0);
     let key = |args: &[&str]| {
         std::process::Command::new("tmux")
             .arg("send-keys")
@@ -292,35 +345,27 @@ fn announce(manager: &str, target: &str, text: &str) -> Result<()> {
     };
     // `-l`: nothing in the text is read as a key name. Enter is its own key, after a
     // beat — sent on the heels of the text it can be taken as part of a paste.
-    if !key(&["-l", text]) {
+    if !already_typed && !key(&["-l", text]) {
         bail!("couldn't type into {target}");
     }
-    let Some(transcript) = transcript else {
-        std::thread::sleep(Duration::from_millis(200));
-        key(&["Enter"]);
-        return Ok(());
-    };
-    for attempt in 0..4 {
+    for _ in 0..3 {
         std::thread::sleep(Duration::from_millis(200));
         let blocked = crate::common::claude_sessions::load_all().iter().any(|s| {
             s.session_id.as_deref() == Some(manager)
                 && s.status == Some(crate::common::claude_sessions::ClaudeSessionStatus::Waiting)
         });
         if blocked {
-            println!("deliver: a prompt opened in {target}; the pointer stays typed, unsent");
-            return Ok(());
+            return Ok(Announced::PromptOpened);
         }
-        key(&["Enter"]);
+        if !key(&["Enter"]) {
+            bail!("couldn't press Enter in {target}");
+        }
         std::thread::sleep(Duration::from_millis(1500));
         if grew_with(&transcript, before, POINTER_MARK) {
-            if attempt > 0 {
-                println!("deliver: submitted on Enter #{}", attempt + 1);
-            }
-            return Ok(());
+            return Ok(Announced::Submitted);
         }
     }
-    println!("deliver: typed into {target} but saw no receipt in the transcript");
-    Ok(())
+    Ok(Announced::NoReceipt)
 }
 
 /// Does what was appended to `path` after byte `from` contain `needle`?
@@ -360,10 +405,8 @@ pub fn run_inbox(id: Option<String>, all: bool, peek: bool) -> Result<()> {
         println!("{}", render(r));
     }
     if !peek && state.read < reports.len() {
-        inbox.save_state(InboxState {
-            read: reports.len(),
-            ..state
-        })?;
+        let n = reports.len();
+        inbox.update_state(|s| s.read = s.read.max(n))?;
     }
     Ok(())
 }
