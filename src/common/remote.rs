@@ -280,7 +280,23 @@ pub fn open_window(
             .into_iter()
             .find(|(_, s, i)| *s == listed && i == window_index)
         {
-            return Ok((REMOTE_SESSION.to_string(), idx));
+            // Reuse it only if it was opened the way this build opens one. A window left
+            // by an earlier build is attached to the session itself, and two of those show
+            // the same conversation: replace it. Only the local window goes.
+            let target = crate::common::tmux::exact_window(REMOTE_SESSION, &idx);
+            let started = tmux(&[
+                "display-message",
+                "-p",
+                "-t",
+                &target,
+                "#{pane_start_command}",
+            ])
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+            if is_current_attach(&started) {
+                return Ok((REMOTE_SESSION.to_string(), idx));
+            }
+            let _ = tmux(&["kill-window", "-t", &target]);
         }
         tmux(&[
             "new-window",
@@ -323,6 +339,12 @@ pub fn open_window(
     let _ = tmux(&["set-option", "-w", "-t", &target, "automatic-rename", "off"]);
     let _ = tmux(&["set-option", "-w", "-t", &target, "allow-rename", "off"]);
     Ok((REMOTE_SESSION.to_string(), idx))
+}
+
+/// Whether a window's start command is an attach as this build makes one: through a view
+/// session of its own (see `attach_script`).
+fn is_current_attach(start_command: &str) -> bool {
+    start_command.contains(crate::common::config::VIEW_SESSION_PREFIX)
 }
 
 /// Close the local attach window for a remote conversation, if one is open: the way out of
@@ -641,6 +663,14 @@ mod tests {
         // The old binary is gone (or unknown): fall back to the one on PATH.
         assert_eq!(run("/nonexistent/tmux"), "new: new-session -t =s -s __hive_view_0_PID ; set-option destroy-unattached on ; set-option status off ; select-window -t :0\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_window_left_by_an_earlier_build_is_not_reused() {
+        assert!(is_current_attach(&window_command(&remote(), "s", "0")));
+        // What the previous build ran: attached to the session itself.
+        assert!(!is_current_attach("exec tmux attach-session -t =s:0"));
+        assert!(!is_current_attach(""));
     }
 
     #[test]
