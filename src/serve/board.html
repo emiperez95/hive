@@ -319,7 +319,7 @@ const isBusy = c => c.status === 'Working' || !!(c.status && c.status.RunningWor
 // refuses too): say where it runs instead of acting.
 function elsewhere(c) {
   if (!c.host) return false;
-  toast(`${c.title || c.short_id} runs on ${c.host} — read-only from here`);
+  toast(`${c.title || c.short_id} runs on ${c.host} — click opens it; this is done there`);
   return true;
 }
 
@@ -431,7 +431,10 @@ board.addEventListener('click', async e => {
   if (!el) return;
   const c = cards.find(c => c.id === el.dataset.id);
   if (!c) return;
-  if (elsewhere(c)) return;
+  // A card on another machine: a click still opens it (a window attached over ssh) when
+  // it is running there. Nothing else acts on it from here.
+  if (c.host && !(c.kind === 'live' || c.kind === 'skipped') ) { elsewhere(c); return; }
+  if (c.host && c.unreachable) { toast(`${c.host} is not answering`); return; }
   if (e.target.closest('[data-thaw]')) { thawCard(c); return; }
   if (e.target.closest('[data-resume]')) { moveCard(c, 'now'); return; }
   if (!c.placement) {

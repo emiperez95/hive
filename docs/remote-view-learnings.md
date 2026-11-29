@@ -77,6 +77,10 @@ run in a window of the hidden session.
   pane in the local tmux → the terminal. The default `external` drops it in the local tmux.
   Set it on every attach, on both sides, only when the value is still the default. Locally also
   set `get-clipboard off`, so a pane can write the clipboard but not read it.
+- **A tmux client must match its server.** Found 2026-11-29: `brew upgrade` moved the home
+  server's tmux to 3.8 under a server that had run 3.5a for four days. Every attach answered
+  `open terminal failed: not a terminal`; listing commands kept working. The attach now runs
+  the binary the running server was started from (`FIND_SERVER_TMUX` in `remote.rs`).
 - **Nested tmux prefix.** The inner tmux needs a way to get the prefix. It was documented (an
   `F12` toggle in the server's `tmux.conf`) and never built or tested.
 - **Port forwards** (`-L port:localhost:port`) are in the attach command on the branch. They

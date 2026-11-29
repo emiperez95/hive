@@ -32,6 +32,8 @@ pub mod prune;
 // Read-only shadow model (Increment 0); wired into views in a later increment.
 #[allow(dead_code)]
 pub mod registry;
+// The remote view, step 2: a local window attached over ssh to a conversation elsewhere.
+pub mod remote;
 // Manager ⇄ child: `hive spawn` / `hive report` — the inbox and the delivery rule.
 pub mod reports;
 // The terminal emulator around tmux (Ghostty): panes, the sidebar split.

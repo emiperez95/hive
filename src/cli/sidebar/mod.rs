@@ -903,17 +903,26 @@ impl App {
     /// Move the tmux client, then give the keyboard back to the work split.
     fn switch_to(&mut self, session: &str, window: Option<&str>) {
         // A row that lives on another machine names a session that does not exist here
-        // (`"<session> @<host>"`). There is nothing to switch to yet: say where it runs.
+        // (`"<session> @<host>"`): open, or find, the window attached to it over ssh, and
+        // move the client there.
         if let Some(host) = self
             .convs
             .iter()
             .find(|c| c.session == session)
             .and_then(|c| c.host.clone())
         {
-            self.flash = Some((
-                format!("runs on {host} — can't be opened from here yet"),
-                Instant::now(),
-            ));
+            match crate::common::remote::open_window(&host, session, window.unwrap_or("0")) {
+                Ok((local, idx)) => {
+                    let clients = tmux::list_clients();
+                    if let Some(c) = tmux::pick_client(&clients) {
+                        tmux::switch_client_to(&c.tty, &local, Some(&idx));
+                    }
+                    // The marker follows the ROW, not the hidden session behind it.
+                    self.focus.session = Some(session.to_string());
+                    self.focus.window_index = window.map(str::to_string);
+                }
+                Err(e) => self.flash = Some((e.to_string(), Instant::now())),
+            }
             terminal::focus_work_split();
             return;
         }

@@ -108,9 +108,22 @@ fn ambient_json(gen: u64) -> String {
         .collect();
     muted_projects.sort();
     let client = crate::common::tmux::pick_client(&clients);
+    // A client sitting in an attach window is ON that remote conversation: report the row
+    // the lists draw for it, not the hidden session that holds the ssh window.
+    let at = client.map(|c| {
+        if c.session == crate::common::config::REMOTE_SESSION {
+            crate::common::remote::shown_position(
+                &c.session,
+                &c.window_index,
+                &crate::common::remote::attach_windows(),
+            )
+        } else {
+            (c.session.clone(), c.window_index.clone())
+        }
+    });
     serde_json::json!({
-        "session": client.map(|c| c.session.clone()),
-        "window_index": client.map(|c| c.window_index.clone()),
+        "session": at.as_ref().map(|a| a.0.clone()),
+        "window_index": at.as_ref().map(|a| a.1.clone()),
         "tty": client.map(|c| c.tty.clone()),
         "global_mute": muted,
         "muted_projects": muted_projects,
@@ -421,7 +434,11 @@ pub fn run_web_server(
                 remote_refusal(&named, &active, &convs)
             };
             if let Some((what, host)) = refused {
-                let json = if path == "/api/messages" {
+                let json = if path == "/api/switch" {
+                    // The one thing a remote row can be asked for: "switch to it" opens,
+                    // or finds, the window attached to it over ssh and moves the client.
+                    open_remote_json(prebody.as_deref().unwrap_or(""))
+                } else if path == "/api/messages" {
                     // The phone's chat view expects a list. Its transcript is on the
                     // other machine, so the one entry says so.
                     serde_json::json!([{
@@ -431,14 +448,15 @@ pub fn run_web_server(
                              is read and answered on that machine."
                         ),
                     }])
+                    .to_string()
                 } else {
                     serde_json::json!({
                         "ok": false,
                         "error": format!("{what} runs on {host}, not here"),
                         "host": host,
                     })
-                }
-                .to_string();
+                    .to_string()
+                };
                 let header = Header::from_bytes("Content-Type", "application/json").unwrap();
                 let _ = request.respond(Response::from_string(json).with_header(header));
                 continue;
@@ -2037,6 +2055,43 @@ fn read_body(request: &mut tiny_http::Request, prebody: &mut Option<String>) -> 
     let mut body = String::new();
     let _ = request.as_reader().read_to_string(&mut body);
     body
+}
+
+/// `/api/switch` for a session on another machine: open (or find) its attach window, then
+/// move the attached client there. The window is opened even when no client is attached —
+/// the answer then says so, and the next switch finds it.
+fn open_remote_json(body: &str) -> String {
+    let answer = (|| -> anyhow::Result<serde_json::Value> {
+        let req: serde_json::Value = serde_json::from_str(body)?;
+        let listed = req
+            .get("session")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| anyhow::anyhow!("no session named"))?;
+        let host = listed
+            .rsplit_once(" @")
+            .map(|(_, h)| h)
+            .ok_or_else(|| anyhow::anyhow!("'{listed}' is not a session on another machine"))?;
+        let index = req
+            .get("window_index")
+            .and_then(|w| {
+                w.as_str()
+                    .map(str::to_string)
+                    .or_else(|| w.as_u64().map(|n| n.to_string()))
+            })
+            .unwrap_or_else(|| "0".to_string());
+        let (local, idx) = crate::common::remote::open_window(host, listed, &index)?;
+        let clients = crate::common::tmux::list_clients();
+        let Some(client) = crate::common::tmux::pick_client(&clients) else {
+            return Ok(serde_json::json!({
+                "ok": false, "opened": true, "error": "no attached tmux client",
+            }));
+        };
+        let ok = crate::common::tmux::switch_client_to(&client.tty, &local, Some(&idx));
+        Ok(serde_json::json!({ "ok": ok, "opened": true, "client": client.tty }))
+    })();
+    answer
+        .unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": e.to_string() }))
+        .to_string()
 }
 
 /// Endpoints that may name a remote session and act only on this machine's own

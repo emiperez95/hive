@@ -1,7 +1,8 @@
 # Remote view — product document
 
-Written 2026-11-26. Status: **step 1 ("See") is built** (branch `remote-view`, 2026-11-28; see
-"Remote view" in `CLAUDE.md` for what the code does). Steps 2–5 are not started.
+Written 2026-11-26. Status: **steps 1 ("See") and 2 ("Open") are built**, with the sidebar
+click and the "you are here" marker from step 3 (branch `remote-view`; see "Remote view" in
+`CLAUDE.md`). The rest of step 3, and steps 4–5, are not started.
 What the earlier attempt found out is in [remote-view-learnings.md](remote-view-learnings.md);
 section numbers below (L1, L3, …) point into it.
 

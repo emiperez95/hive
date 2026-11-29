@@ -1,0 +1,651 @@
+//! The remote view, step 2 ("Open"): a local tmux window attached to a conversation that
+//! runs on another machine.
+//!
+//! The window runs `ssh -t <target> "<PATH prefix>; tmux attach-session -t '=<session>:<index>'"`
+//! in the hidden session [`REMOTE_SESSION`] (`__hive_remote`), and is named
+//! `"<session> @<host>:<index>"`. That one name is how a second open finds the window that is
+//! already there, and how a client sitting in it is mapped back to the row it shows
+//! ([`attached_target`]).
+//!
+//! `HIVE_SSH` overrides the ssh program: the tests stand a second `$HOME` in for a second
+//! machine with it, without an sshd.
+//!
+//! Everything that reaches a shell here came from another machine or from a config file:
+//! the session name is quoted twice (once for the remote shell, once for the local one), the
+//! window index must be digits, and the host must be a configured remote.
+
+use anyhow::{anyhow, bail, Result};
+use std::process::Command;
+
+use crate::common::config::{HiveConfig, RemoteConfig, REMOTE_SESSION};
+use crate::common::registry::{bare_session_name, remote_session_name, Conversation};
+use crate::common::tmux::{exact, sh_quote};
+
+pub fn ssh_program() -> String {
+    std::env::var("HIVE_SSH").unwrap_or_else(|_| "ssh".to_string())
+}
+
+pub fn find_remote(name: &str) -> Result<RemoteConfig> {
+    HiveConfig::load()
+        .remote(name)
+        .cloned()
+        .ok_or_else(|| anyhow!("no remote named '{name}' (see `hive remote list`)"))
+}
+
+/// Where a macOS remote keeps the tools hive needs. A command sent over ssh runs in a
+/// non-login, non-interactive shell whose PATH lacks Homebrew (`tmux`) and `~/.local/bin`
+/// (`hive`, `claude`): `ssh -t host tmux attach` answers "command not found" on a machine
+/// where `tmux` works at its own prompt. `$PATH` and `$HOME` are expanded by the REMOTE
+/// shell, so the string must reach it unexpanded.
+pub const REMOTE_PATH: &str =
+    "PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH";
+
+/// The local window's name for a remote conversation's window: `🛰 Argus @mini:2` — the
+/// session as every listing names it, plus the window's index there (unique and stable,
+/// which its name is not).
+pub fn attach_window_name(listed_session: &str, window_index: &str) -> String {
+    format!("{listed_session}:{window_index}")
+}
+
+/// The inverse of [`attach_window_name`]: `"🛰 Argus @mini:2"` → (`"🛰 Argus @mini"`, `"2"`).
+/// `None` for a window that is not an attach window.
+pub fn attached_target(window_name: &str) -> Option<(String, String)> {
+    let (session, index) = window_name.rsplit_once(':')?;
+    (session.contains(" @") && is_index(index)).then(|| (session.to_string(), index.to_string()))
+}
+
+fn is_index(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 6 && s.chars().all(|c| c.is_ascii_digit())
+}
+
+/// The attach windows open on this machine: (local window index, listed session name,
+/// remote window index). No network — it is what `__hive_remote` holds right now.
+pub fn attach_windows() -> Vec<(String, String, String)> {
+    let out = Command::new("tmux")
+        .args([
+            "list-windows",
+            "-t",
+            &exact(REMOTE_SESSION),
+            "-F",
+            "#{window_index}\t#{window_name}",
+        ])
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    parse_attach_windows(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_attach_windows(listing: &str) -> Vec<(String, String, String)> {
+    listing
+        .lines()
+        .filter_map(|l| {
+            let (idx, name) = l.split_once('\t')?;
+            let (session, remote_idx) = attached_target(name)?;
+            Some((idx.to_string(), session, remote_idx))
+        })
+        .collect()
+}
+
+/// Where a tmux client really is, for everything that marks "you are here": a client in an
+/// attach window is ON that remote conversation, so it is reported as the row the lists
+/// draw (`"<session> @<host>"`, the window's index there), not as the hidden session that
+/// holds the ssh window. Any other position is returned as it is.
+pub fn shown_position(
+    session: &str,
+    window_index: &str,
+    attach_windows: &[(String, String, String)],
+) -> (String, String) {
+    if session == REMOTE_SESSION {
+        if let Some((_, listed, remote_idx)) = attach_windows
+            .iter()
+            .find(|(idx, _, _)| idx == window_index)
+        {
+            return (listed.clone(), remote_idx.clone());
+        }
+    }
+    (session.to_string(), window_index.to_string())
+}
+
+/// The tmux default for `set-clipboard`: tmux sets the terminal's clipboard for its own
+/// copies but drops a clipboard escape written by a program inside a pane.
+const CLIPBOARD_DEFAULT: &str = "external";
+
+/// Whether hive should switch `set-clipboard` to `on`. Only from the default: an explicit
+/// `off` is someone's decision and stays.
+fn should_allow_clipboard(current: &str) -> bool {
+    current.trim() == CLIPBOARD_DEFAULT
+}
+
+/// Let text copied in a remote conversation reach this machine's clipboard.
+///
+/// The copy runs on the remote: Claude there writes its own tmux's buffer, that tmux sends
+/// the terminal clipboard escape (OSC 52) to its client, and its client is the ssh pane in
+/// THIS tmux. With the default `external` this tmux drops it, and the text stays on the
+/// other machine's clipboard. `get-clipboard off` (tmux ≥ 3.6, ignored where unknown) keeps
+/// it one way: a program in a pane may set the clipboard, never read it.
+fn allow_remote_clipboard() {
+    let tmux = |args: &[&str]| Command::new("tmux").args(args).output();
+    let current = tmux(&["show", "-sv", "set-clipboard"])
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    if should_allow_clipboard(&current) {
+        let _ = tmux(&["set", "-s", "get-clipboard", "off"]);
+        let _ = tmux(&["set", "-s", "set-clipboard", "on"]);
+    }
+}
+
+/// What the REMOTE shell runs: tmux, found via [`REMOTE_PATH`], attached to the exact
+/// window (`=`, so a longer session name is never prefix-matched). First it makes the same
+/// `set-clipboard` change there as [`allow_remote_clipboard`] makes here — the copy has to
+/// cross both servers, and a reboot of the remote resets its half.
+fn attach_shell(session: &str, window_index: &str) -> String {
+    format!("{REMOTE_PATH}; {}", attach_script(session, window_index))
+}
+
+/// Find the tmux binary the RUNNING server was started from, into `$t` (default `tmux`).
+///
+/// A tmux client must match its server. Homebrew upgraded tmux on the home server under a
+/// server that had been up for days: `tmux -V` said 3.8, the server was 3.5a, and every
+/// attach — a brand new session included — answered `open terminal failed: not a
+/// terminal`, while `list-windows` and `display-message` went on working, so nothing else
+/// noticed. The old binary was still in the Cellar. So ask the server for its pid (that
+/// much works across versions) and use the executable that process is running, when it is
+/// still on disk: `/proc` on Linux, `lsof` on macOS (`ps` only shows the PATH symlink,
+/// which now points at the new version).
+const FIND_SERVER_TMUX: &str = "t=tmux; p=$(tmux display-message -p '#{pid}' 2>/dev/null); \
+     if [ -n \"$p\" ]; then b=$(readlink \"/proc/$p/exe\" 2>/dev/null); \
+     [ -n \"$b\" ] || b=$(lsof -a -p \"$p\" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1); \
+     [ -x \"$b\" ] && t=$b; fi";
+
+/// [`attach_shell`] without the PATH prefix (apart so a test can run it against a fake
+/// `tmux`: the prefix puts Homebrew's first).
+fn attach_script(session: &str, window_index: &str) -> String {
+    format!(
+        "{FIND_SERVER_TMUX}; \
+         [ \"$(\"$t\" show -sv set-clipboard 2>/dev/null)\" = {CLIPBOARD_DEFAULT} ] \
+         && \"$t\" set -s set-clipboard on; exec \"$t\" attach-session -t {}",
+        sh_quote(&format!("={session}:{window_index}"))
+    )
+}
+
+/// The ssh invocation, as words for the local shell:
+/// `ssh -t -o … <target> '<what the remote shell runs>'`.
+///
+/// - `BatchMode=yes`: it fails, never prompts. A prompt inside a window nobody is looking
+///   at is a hang.
+/// - Keepalives: a connection that died silently (sleep, a network change) otherwise
+///   leaves the window frozen forever, since nothing is sent and so nothing fails. With
+///   them ssh exits after about 45 s of silence.
+pub fn attach_command(r: &RemoteConfig, session: &str, window_index: &str) -> String {
+    let mut parts = vec![sh_quote(&ssh_program()), "-t".to_string()];
+    for opt in [
+        "BatchMode=yes",
+        "ServerAliveInterval=15",
+        "ServerAliveCountMax=3",
+    ] {
+        parts.push("-o".to_string());
+        parts.push(opt.to_string());
+    }
+    parts.push(sh_quote(&r.ssh));
+    parts.push(sh_quote(&attach_shell(session, window_index)));
+    parts.join(" ")
+}
+
+/// What the local WINDOW runs: the attach, and — only when ssh fails — the reason, held on
+/// screen until a key. A window that just vanished would look like a click that did
+/// nothing. A clean exit (the remote window closed, a detach) closes the window.
+fn window_command(r: &RemoteConfig, session: &str, window_index: &str) -> String {
+    format!(
+        "{} || {{ echo; echo {}; echo 'Press Enter to close this window.'; read -r _; }}",
+        attach_command(r, session, window_index),
+        sh_quote(&format!(
+            "hive: could not attach to '{session}' window {window_index} on {}. Is it \
+             reachable, and is that window still open there? (\"not a terminal\" above \
+             means tmux was upgraded there under a running server whose old version is \
+             gone: restart tmux there.)",
+            r.name
+        ))
+    )
+}
+
+/// Open — or find — the local window attached to a running remote conversation.
+/// Returns `(local session, local window index)` to switch a client to.
+pub fn open_conversation(c: &Conversation) -> Result<(String, String)> {
+    let host = c
+        .host
+        .as_deref()
+        .ok_or_else(|| anyhow!("not a remote conversation"))?;
+    let p = c
+        .placement
+        .as_ref()
+        .filter(|_| c.lifecycle.is_actionable_here())
+        .ok_or_else(|| anyhow!("it is not running on {host}: there is no window to attach to"))?;
+    open_window(host, &p.session_name, &p.window_index)
+}
+
+/// [`open_conversation`] for a caller that holds only names (the sidebar and the dashboard
+/// see rows, not the registry). `listed_session` is the name every listing uses,
+/// `"<session> @<host>"`; a second call finds the same window.
+pub fn open_window(
+    host: &str,
+    listed_session: &str,
+    window_index: &str,
+) -> Result<(String, String)> {
+    let r = find_remote(host)?;
+    if r.ssh.trim().is_empty() {
+        bail!(
+            "remote '{host}' has no ssh target — add one: \
+             hive remote remove {host} && hive remote add {host} --ssh user@host --api …"
+        );
+    }
+    if !is_index(window_index) {
+        bail!("'{window_index}' is not a window index");
+    }
+    // What the row is listed as must be what this machine would name that host's session.
+    let session = bare_session_name(listed_session, host);
+    let listed = remote_session_name(session, host);
+    if session.is_empty() || listed != listed_session {
+        bail!("'{listed_session}' is not a session on {host}");
+    }
+    let name = attach_window_name(&listed, window_index);
+    let cmd = window_command(&r, session, window_index);
+    // Every time: either tmux server may have restarted since the last open.
+    allow_remote_clipboard();
+
+    let tmux = |args: &[&str]| Command::new("tmux").args(args).output();
+    let session_alive = tmux(&["has-session", "-t", &exact(REMOTE_SESSION)])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    let created = if session_alive {
+        // Every time, not only at creation: a session made by an older build has no
+        // override yet, and a theme change is picked up on the next open.
+        name_status_after_window(REMOTE_SESSION);
+        if let Some((idx, _, _)) = attach_windows()
+            .into_iter()
+            .find(|(_, s, i)| *s == listed && i == window_index)
+        {
+            return Ok((REMOTE_SESSION.to_string(), idx));
+        }
+        tmux(&[
+            "new-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{window_index}",
+            "-t",
+            &format!("{}:", exact(REMOTE_SESSION)),
+            "-n",
+            &name,
+            &cmd,
+        ])?
+    } else {
+        let out = tmux(&[
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{window_index}",
+            "-s",
+            REMOTE_SESSION,
+            "-n",
+            &name,
+            &cmd,
+        ])?;
+        name_status_after_window(REMOTE_SESSION);
+        out
+    };
+    if !created.status.success() {
+        bail!(
+            "could not open a window for it: {}",
+            String::from_utf8_lossy(&created.stderr).trim()
+        );
+    }
+    let idx = String::from_utf8_lossy(&created.stdout).trim().to_string();
+    // tmux would otherwise rename the window after the running program (`ssh`), and the
+    // name is the only record of what the window shows.
+    let target = crate::common::tmux::exact_window(REMOTE_SESSION, &idx);
+    let _ = tmux(&["set-option", "-w", "-t", &target, "automatic-rename", "off"]);
+    let _ = tmux(&["set-option", "-w", "-t", &target, "allow-rename", "off"]);
+    Ok((REMOTE_SESSION.to_string(), idx))
+}
+
+/// Close the local attach window for a remote conversation, if one is open: the way out of
+/// a hung connection. Only the window on THIS machine goes; the conversation and its tmux
+/// window on the other machine are untouched. Returns whether there was one.
+pub fn close_window(listed_session: &str, window_index: &str) -> bool {
+    let mut closed = false;
+    for (idx, session, remote_idx) in attach_windows() {
+        if session == listed_session && remote_idx == window_index {
+            let target = crate::common::tmux::exact_window(REMOTE_SESSION, &idx);
+            closed |= Command::new("tmux")
+                .args(["kill-window", "-t", &target])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+    }
+    closed
+}
+
+/// `#S` → `#W`, and the long form. `None` when the value names no session.
+fn session_name_to_window_name(value: &str) -> Option<String> {
+    let out = value
+        .replace("#{session_name}", "#{window_name}")
+        .replace("#S", "#W");
+    (out != value).then_some(out)
+}
+
+/// Make the status line of the hidden attach session show the WINDOW's name wherever the
+/// user's theme shows the session's: the session is `__hive_remote`, an implementation
+/// detail, while each window is named after the conversation it is attached to.
+///
+/// Themes reach `#S` through their own options (catppuccin: `@catppuccin_session_text`),
+/// so every scalar global option naming the session gets a session-level override — the
+/// user's config is read, never written. Best effort: a failure leaves the plain name.
+fn name_status_after_window(session: &str) {
+    let tmux = |args: &[&str]| {
+        Command::new("tmux")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let Some(listing) = tmux(&["show-options", "-g"]) else {
+        return;
+    };
+    for line in listing.lines() {
+        let Some((name, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        // Arrays (`status-format[2]`) iterate sessions themselves; the terminal title is
+        // not the status line.
+        let wanted = name == "status-left" || name == "status-right" || name.starts_with('@');
+        if !wanted || !(rest.contains("#S") || rest.contains("#{session_name}")) {
+            continue;
+        }
+        // `-v` gives the value unquoted; the listing above escapes it.
+        let Some(value) = tmux(&["show-options", "-gv", name]) else {
+            continue;
+        };
+        if let Some(new) = session_name_to_window_name(value.trim_end_matches('\n')) {
+            // `=name:` — set-option takes a window-form target and rejects a bare `=name`.
+            let target = format!("{}:", exact(session));
+            let _ = tmux(&["set-option", "-t", &target, name, &new]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote() -> RemoteConfig {
+        RemoteConfig {
+            name: "mini".into(),
+            ssh: "me@mini.local".into(),
+            api: None,
+            hive_path: None,
+        }
+    }
+
+    #[test]
+    fn a_status_format_naming_the_session_names_the_window_instead() {
+        assert_eq!(session_name_to_window_name(" #S").as_deref(), Some(" #W"));
+        assert_eq!(
+            session_name_to_window_name("[#{session_name}]").as_deref(),
+            Some("[#{window_name}]")
+        );
+        assert_eq!(session_name_to_window_name("%H:%M #W"), None);
+    }
+
+    #[test]
+    fn the_attach_command_never_prompts_keeps_alive_and_targets_the_exact_window() {
+        let c = attach_command(&remote(), "📊 Avateen", "3");
+        assert!(c.contains("'me@mini.local'"));
+        assert!(
+            c.contains("-o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3"),
+            "{c}"
+        );
+        // `=` keeps tmux from prefix-matching a longer session name on the remote.
+        assert!(c.contains("=📊 Avateen:3"), "{c}");
+        assert!(!c.contains("-L"), "no port forwards in this version");
+    }
+
+    #[test]
+    fn the_attach_command_survives_a_hostile_session_name() {
+        let c = attach_command(&remote(), "it's $(touch /tmp/x) `id`; rm", "1");
+        // Through a real shell: the whole thing must come back as inert words.
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "set -- {}; echo $#; printf '%s' \"${{10}}\"",
+                c.replace("'ssh'", "'echo'")
+            ))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (count, last) = text.split_once('\n').unwrap();
+        // ssh, -t, three `-o <option>` pairs, the target, the remote command.
+        assert_eq!(count, "10");
+        // And the remote command, run by the REMOTE shell, still holds the name as one
+        // inert word: its tmux target, not something to execute.
+        let seen = std::process::Command::new("sh")
+            .arg("-c")
+            // Keep only the last command, with `printf` in place of the attach.
+            .arg(format!(
+                "printf '%s' {}",
+                last.rsplit_once("attach-session -t ").unwrap().1
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&seen.stdout),
+            "=it's $(touch /tmp/x) `id`; rm:1"
+        );
+    }
+
+    #[test]
+    fn an_attach_window_name_reads_back_as_the_listed_session_and_window() {
+        let name = attach_window_name("🌳 [cs] CSD-1 @mini", "3");
+        assert_eq!(name, "🌳 [cs] CSD-1 @mini:3");
+        assert_eq!(
+            attached_target(&name),
+            Some(("🌳 [cs] CSD-1 @mini".to_string(), "3".to_string()))
+        );
+        // A window someone else put there is not an attach window.
+        assert_eq!(attached_target("zsh"), None);
+        assert_eq!(attached_target("notes:1"), None);
+        assert_eq!(attached_target("x @mini:abc"), None);
+        assert_eq!(attached_target("x @mini:"), None);
+    }
+
+    #[test]
+    fn a_client_in_an_attach_window_is_on_the_remote_row() {
+        let open = parse_attach_windows("0\t🛰 Argus @mini:2\n1\tzsh\n2\t🗂️ Secretary @mini:0\n");
+        assert_eq!(open.len(), 2, "a stray window is not an attach window");
+        assert_eq!(
+            shown_position(REMOTE_SESSION, "2", &open),
+            ("🗂️ Secretary @mini".to_string(), "0".to_string())
+        );
+        // A stray window of the hidden session, and any other session, are as they are.
+        assert_eq!(
+            shown_position(REMOTE_SESSION, "1", &open),
+            (REMOTE_SESSION.to_string(), "1".to_string())
+        );
+        assert_eq!(
+            shown_position("🐝 hive", "2", &open),
+            ("🐝 hive".to_string(), "2".to_string())
+        );
+    }
+
+    /// The reason for `REMOTE_PATH`: on a macOS remote `tmux` lives in Homebrew, which a
+    /// non-interactive ssh shell does not have on PATH. Run the prefix the way the remote
+    /// shell receives it, from a bare PATH, and ask where a tool resolves.
+    #[test]
+    fn the_remote_path_prefix_reaches_tools_a_bare_path_misses() {
+        let home = std::env::temp_dir().join(format!("hive-remote-path-{}", std::process::id()));
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("only-in-local-bin"), "#!/bin/sh\n").unwrap();
+        std::process::Command::new("chmod")
+            .arg("+x")
+            .arg(bin.join("only-in-local-bin"))
+            .output()
+            .unwrap();
+        let resolve = |prefix: &str| {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{prefix} command -v only-in-local-bin"))
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(resolve(""), "", "a bare ssh PATH cannot see ~/.local/bin");
+        assert_eq!(
+            resolve(&format!("{REMOTE_PATH};")),
+            bin.join("only-in-local-bin").to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn what_the_remote_receives_is_path_prefixed_and_exact() {
+        let c = attach_shell("🛰 Argus", "2");
+        assert!(c.starts_with("PATH="), "{c}");
+        assert!(
+            c.ends_with("exec \"$t\" attach-session -t '=🛰 Argus:2'"),
+            "{c}"
+        );
+    }
+
+    #[test]
+    fn a_failed_attach_stays_on_screen_and_a_clean_exit_does_not() {
+        let c = window_command(&remote(), "🛰 Argus", "2");
+        let run = |ssh: &str| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(c.replace("'ssh'", ssh))
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let failed = String::from_utf8_lossy(&run("false").stdout).to_string();
+        assert!(
+            failed.contains("could not attach to '🛰 Argus' window 2 on mini"),
+            "{failed}"
+        );
+        assert_eq!(String::from_utf8_lossy(&run("true").stdout), "");
+    }
+
+    /// The attach uses the binary the running server was started from, not whatever `tmux`
+    /// on PATH has become since (a `brew upgrade` under a long-lived server).
+    #[test]
+    fn the_attach_runs_the_servers_own_tmux_when_path_has_moved_on() {
+        let dir = std::env::temp_dir().join(format!("hive-attach-ver-{}", std::process::id()));
+        let (new, old) = (dir.join("new"), dir.join("old"));
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        let script = |who: &str| {
+            format!(
+                "#!/bin/sh\ncase \"$1\" in display-message) echo 4242;; show) ;; \
+                 *) echo \"{who}: $*\" >> '{}';; esac\n",
+                dir.join("calls").display()
+            )
+        };
+        use std::os::unix::fs::PermissionsExt;
+        for (d, who) in [(&new, "new"), (&old, "old")] {
+            std::fs::write(d.join("tmux"), script(who)).unwrap();
+            std::fs::set_permissions(d.join("tmux"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        // `lsof` stands in for "the server process runs the OLD binary" (or nothing).
+        let run = |server_binary: &str| {
+            let _ = std::fs::remove_file(dir.join("calls"));
+            std::fs::write(
+                new.join("lsof"),
+                format!("#!/bin/sh\necho p4242\necho n{server_binary}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(new.join("lsof"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let ok = Command::new("sh")
+                .arg("-c")
+                .arg(attach_script("s", "0"))
+                .env("PATH", format!("{}:/usr/bin:/bin", new.display()))
+                .env_remove("TMUX")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            std::fs::read_to_string(dir.join("calls")).unwrap_or_default()
+        };
+        assert_eq!(
+            run(old.join("tmux").to_str().unwrap()),
+            "old: attach-session -t =s:0\n"
+        );
+        // The old binary is gone (or unknown): fall back to the one on PATH.
+        assert_eq!(run("/nonexistent/tmux"), "new: attach-session -t =s:0\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_is_opened_only_from_the_tmux_default() {
+        assert!(should_allow_clipboard("external\n"));
+        assert!(!should_allow_clipboard("on"));
+        // An explicit `off` is a decision; an unreadable value is not a reason to write.
+        assert!(!should_allow_clipboard("off"));
+        assert!(!should_allow_clipboard(""));
+    }
+
+    /// The remote half runs through a real shell with a fake `tmux` on PATH: the option is
+    /// switched only from the default, and the attach still runs either way.
+    #[test]
+    fn the_remote_attach_sets_the_clipboard_option_only_from_the_default() {
+        let dir = std::env::temp_dir().join(format!("hive-attach-clip-{}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("tmux");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\ncase \"$1\" in show) echo \"$CLIP\";; display-message) ;; \
+             *) echo \"$*\" >> \"$HOME/calls\";; esac\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = |clip: &str| {
+            let _ = std::fs::remove_file(dir.join("calls"));
+            let ok = Command::new("sh")
+                .arg("-c")
+                .arg(attach_script("🛰 Argus", "2"))
+                .env("HOME", &dir)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env_remove("TMUX")
+                .env("CLIP", clip)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            std::fs::read_to_string(dir.join("calls")).unwrap_or_default()
+        };
+        assert_eq!(
+            run("external"),
+            "set -s set-clipboard on\nattach-session -t =🛰 Argus:2\n"
+        );
+        assert_eq!(run("off"), "attach-session -t =🛰 Argus:2\n");
+        assert_eq!(run("on"), "attach-session -t =🛰 Argus:2\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_is_opened_must_be_a_session_of_that_host_and_a_numeric_window() {
+        // No config is read for these: they fail on the names alone, or on the remote not
+        // being configured — never by building a command.
+        assert!(open_window("no-such-remote-xyz", "s @no-such-remote-xyz", "0").is_err());
+        assert!(!is_index("0; rm -rf ~") && !is_index("") && is_index("12"));
+    }
+}

@@ -113,6 +113,8 @@ enum Action {
     SwitchSession(String),
     /// Switch to a specific non-Claude tmux window (session name, window index).
     SwitchWindow(String, String),
+    /// Open the window attached over ssh to a conversation running on another machine.
+    OpenRemote(Box<Conversation>),
 }
 
 /// Which list the TUI is showing.
@@ -678,33 +680,38 @@ fn unskip_session(name: &str) {
 // function that acts (`freeze_target_of`, `close_conversation`, `fork_beside`, the
 // shared `reopen_conversation`) refuses on its own as well.
 
-/// What `Enter` on a remote row answers: where the conversation runs.
+/// What `Enter` answers on a remote row that cannot be opened: one that is not running on
+/// its machine (resuming it from here is not built yet), or whose machine is silent.
 fn where_it_runs(c: &Conversation) -> String {
     let host = c.host.as_deref().unwrap_or("another machine");
     let id = short_id(c.id.as_str());
-    let state = if c.host_unreachable {
-        format!("last seen on {host}, which is not answering")
+    if c.host_unreachable {
+        format!("{id} was last seen on {host}, which is not answering")
     } else if c.lifecycle.is_actionable_here() {
-        match c.placement.as_ref() {
-            Some(p) => format!(
-                "runs on {host} in '{}' window {}",
-                crate::common::registry::bare_session_name(&p.session_name, host),
-                p.window_index
-            ),
-            None => format!("runs on {host}"),
-        }
+        format!("{id} runs on {host}")
     } else if c.is_frozen() {
-        format!("is frozen on {host}")
+        format!("{id} is frozen on {host} — thaw it there, then open it from here")
     } else {
-        format!("is closed on {host}")
-    };
-    format!("{id} {state} — it can't be opened from here yet")
+        format!("{id} is closed on {host} — resume it there, then open it from here")
+    }
+}
+
+/// `c` on a remote row: drop the local attach window (a hung ssh connection has no other
+/// way out) so the open that follows makes a fresh one. Only the window on THIS machine
+/// goes. `None` when the row has nothing to attach to.
+fn reconnect(c: &Conversation) -> Option<Action> {
+    let p = c.placement.as_ref()?;
+    if !c.is_remote() || !c.lifecycle.is_actionable_here() || c.host_unreachable {
+        return None;
+    }
+    crate::common::remote::close_window(&p.session_name, &p.window_index);
+    Some(Action::OpenRemote(Box::new(c.clone())))
 }
 
 /// What any other key on a remote row answers.
 fn remote_read_only(c: &Conversation) -> String {
     format!(
-        "{} lives on {} — read-only from here",
+        "{} lives on {} — Enter opens it; this is done there",
         short_id(c.id.as_str()),
         c.host.as_deref().unwrap_or("another machine")
     )
@@ -2020,9 +2027,19 @@ fn run_conversations_tui(opts: &ConvOptions) -> Result<()> {
 
     match action? {
         Action::Quit => {}
-        // (A remote row never gets here — `open_conv!` answers it in the footer — and
-        // its placement names no session on this machine.)
+        // (A remote row never gets here — `open_conv!` sends it to `OpenRemote` — and its
+        // placement names no session on this machine.)
         Action::Switch(c) if c.is_remote() => println!("{}", where_it_runs(&c)),
+        Action::OpenRemote(c) => {
+            let (session, window) = crate::common::remote::open_conversation(&c)?;
+            // Same landing as any window: switch inside tmux, attach from a bare terminal.
+            select_window(&session, &window);
+            if std::env::var_os("TMUX").is_some() {
+                switch_to_session(&session);
+            } else {
+                attach_or_switch(&session);
+            }
+        }
         Action::Switch(c) => {
             if let Some(p) = &c.placement {
                 unskip_session(&p.session_name);
@@ -2275,11 +2292,16 @@ fn conversations_loop(
 
     let mut showing_help = false;
 
-    // Every "open this conversation" goes through here. A remote row is not opened: the
-    // footer says where it runs, on whichever screen is showing.
+    // Every "open this conversation" goes through here. A remote row that is running opens
+    // its attach window. One that is not running there, or whose machine is silent, cannot
+    // be opened from here: the footer says where it is, on whichever screen is showing.
     macro_rules! open_conv {
         ($c:expr) => {{
             let c: Conversation = ($c).clone();
+            // Running on a machine that answers: open the window attached to it.
+            if c.is_remote() && c.lifecycle.is_actionable_here() && !c.host_unreachable {
+                return Ok(Action::OpenRemote(Box::new(c)));
+            }
             if c.is_remote() {
                 let msg = (where_it_runs(&c), Instant::now());
                 if let Some(cd) = conv_detail.as_mut() {
@@ -2443,6 +2465,11 @@ fn conversations_loop(
             }
 
             // A remote row is read-only: keys that would act on it say so instead.
+            if key.code == KeyCode::Char('c') {
+                if let Some(a) = reconnect(&conv_detail.as_ref().unwrap().conv) {
+                    return Ok(a);
+                }
+            }
             {
                 let cd = conv_detail.as_mut().unwrap();
                 if cd.conv.is_remote() && !remote_allows(key.code) {
@@ -3563,6 +3590,11 @@ fn conversations_loop(
 
         // A remote row is read-only: keys that would act on it say so instead.
         // (`f` is hint-jump in this list — it moves, it does not fork — so it stays.)
+        if let (KeyCode::Char('c'), Some(Row::Conv { ci, .. })) = (key.code, rows.get(sel)) {
+            if let Some(a) = reconnect(&convs[*ci]) {
+                return Ok(a);
+            }
+        }
         if let Some(Row::Conv { ci, .. }) = rows.get(sel) {
             if convs[*ci].is_remote() && !remote_allows(key.code) && key.code != KeyCode::Char('f')
             {
@@ -5279,7 +5311,7 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &mut ConvDetailState, flags:
     } else {
         Line::from(Span::styled(
             if cd.conv.is_remote() {
-                " Lives on another machine: read-only from here · Enter where it runs · Esc back"
+                " Lives on another machine · Enter opens it over ssh · c reconnect · the rest is done there · Esc back"
             } else {
                 " Enter switch · Tab pages · v★ m ! s · z freeze · P pin · f fork · M ring · e note · a/1-9/d todo · o chrome · Del close · Esc back"
             },
@@ -8133,17 +8165,20 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_remote_row_says_where_it_runs() {
+    fn a_remote_row_that_is_not_running_says_where_it_is() {
         let reg = with_remote_rows();
-        assert_eq!(
-            where_it_runs(&reg.conversations["r-live"]),
-            "r-live runs on mini in '🐝 hive' window 3 — it can't be opened from here yet"
-        );
         assert!(where_it_runs(&reg.conversations["r-frozen"]).contains("is frozen on mini"));
         assert!(where_it_runs(&reg.conversations["r-closed"]).contains("is closed on mini"));
         let mut silent = reg.conversations["r-live"].clone();
         silent.host_unreachable = true;
         assert!(where_it_runs(&silent).contains("last seen on mini, which is not answering"));
+        // Only a row that is running there has a window to attach to.
+        let open = crate::common::remote::open_conversation;
+        let err = open(&reg.conversations["r-closed"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not running on mini"), "{err}");
+        assert!(open(&reg.conversations["local-live"]).is_err());
     }
 
     #[test]

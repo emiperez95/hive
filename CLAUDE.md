@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 669 tests (631 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 681 tests (643 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1114 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 631 unit + 35 smoke + 3 remote-view.
+> `cargo test` prints 1138 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 643 unit + 35 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -547,6 +547,7 @@ src/
 │   └── update.rs           run_update(): self-update from GitHub
 ├── common/
 │   ├── types.rs            TmuxSession/Window/Pane, ProcessInfo, ClaudeStatus (ClaudeStatus shared with serve/)
+│   ├── remote.rs           the remote view's attach window: ssh + `tmux attach` in the hidden `__hive_remote` session
 │   ├── registry.rs         ★ conversation model: Conversation, ConversationId, Lifecycle, TmuxPlacement,
 │   │                         ConversationRegistry::from_shadow(), resolve_parent(), sidecar/overlay
 │   ├── instances.rs        ★ per-WINDOW Claude detection (a session may host many); HookIndex pane→id resolve
@@ -1118,19 +1119,20 @@ autostart and the TUI closed, a window closed in that gap stays in the frame and
 offered. Relatedly, two hive instances watching *different* tmux servers will fight over the
 file, each reconciling it to its own server's windows.
 
-## Remote view — another machine's conversations, listed here (`hive remote`, step 1 "See")
+## Remote view — another machine's conversations, listed and opened here (`hive remote`)
 
 Run hive on a second machine that stays on (a home server), and its conversations appear in
 this machine's TUI, sidebar, board and phone dashboard — and this machine's in that one's, when
 each registers the other. The plan and its build order are in `docs/remote-view-product.md`;
 what an earlier attempt (branch `remote-boxes`, PR #5) found out is in
-`docs/remote-view-learnings.md`. **Only step 1 is built: rows are listed and read-only.**
-Opening one (an ssh attach window), the keys, acting on one and resuming one are steps 2–5.
+`docs/remote-view-learnings.md`. **Steps 1 and 2 are built: rows are listed, and a running
+one is opened in a window attached to it over ssh.** Everything else about a remote row is
+still refused here: acting on one (send, freeze, thaw, resume) is step 4.
 
 ```toml
 [[remotes]]                       # `hive remote add <name> --ssh … --api …` appends this
 name = "homeserver"               # letters, digits, - and _ : it becomes a file and a session name
-ssh  = "me@10.0.0.9"              # recorded for step 2; not used to list
+ssh  = "me@10.0.0.9"              # what the attach window connects to; not used to list
 api  = "http://10.0.0.9:8375"     # that machine's `hive web`. Without one it lists nothing
 
 [web]
@@ -1195,7 +1197,7 @@ session that does not exist, instead of at the local one of the same name.
 
 | Action | Where it is refused |
 |---|---|
-| Any dashboard request naming a remote session, id or frozen key | **one gate** in `serve/web.rs`, before the handlers (`remote_refusal`): `{"error": "'🐝 hive' runs on pc, not here"}`. Covers send, freeze, thaw, discard, resume, fork, stage, close-window, kill-session, switch, connect, todos, todo-dispatch, conv-notes, and the reads that would look on THIS disk (session-info, conv-stats, conv-work). `/api/messages` answers with one entry saying where it runs. Only `/api/toggle-flag` and `/api/web-event` may name a remote session: skip / favorite are this machine's preferences |
+| Any dashboard request naming a remote session, id or frozen key | **one gate** in `serve/web.rs`, before the handlers (`remote_refusal`): `{"error": "'🐝 hive' runs on pc, not here"}`. `/api/switch` is the exception: it opens the attach window. Covers send, freeze, thaw, discard, resume, fork, stage, close-window, kill-session, connect, todos, todo-dispatch, conv-notes, and the reads that would look on THIS disk (session-info, conv-stats, conv-work). `/api/messages` answers with one entry saying where it runs. Only `/api/toggle-flag` and `/api/web-event` may name a remote session: skip / favorite are this machine's preferences |
 | freeze | `freeze_target_of` → `None`; `freeze_window` refuses a session that is not on this tmux server **before** writing the entry (it used to record first and kill second) |
 | close window / kill | `close_conversation`; `cli/stage.rs::placement` |
 | resume, thaw | `reopen_conversation`, `target_session` |
@@ -1210,10 +1212,10 @@ session that does not exist, instead of at the local one of the same name.
 
 **In the TUI a remote row takes only the keys in `remote_allows`** — an allowlist, so a key
 added later is refused until someone decides otherwise: the cursor, `Enter`, `→`, and `s` / `v` /
-`m` (flags kept under the listed name). Each screen asks it before its key match (the list, the
+`m` (flags kept under the listed name). `c` reconnects. Each screen asks it before its key match (the list, the
 project detail, the conversation detail, Browse's `Del`), and answers in the footer:
 `abc12345 lives on pc — read-only from here`. `Enter` and the digits go through one macro,
-`open_conv!`, which for a remote row says where it runs instead of returning an `Action`.
+`open_conv!`: a remote row that is running becomes `Action::OpenRemote`, any other says where it is.
 A remote machine's project (`"hive @pc"`) opens a detail with `remote: Some(host)`: no `n`, `r`,
 `w`, `a` there.
 
@@ -1234,6 +1236,54 @@ Not in this step, and how each stands:
   and a tap answers "runs on pc, not here"). The sidebar's set-aside section is step 4.
 - **`hive setup` does not write a LaunchAgent** for `hive web` on the server. What that machine
   needs is in the product document ("What the other machine needs"); the file is still made by hand.
+
+### Opening one — the attach window (`common/remote.rs`, step 2 "Open")
+
+`Enter` in the TUI (and the digits, and hint-jump), a click on a sidebar row, a click on a
+board card and `POST /api/switch` all open a remote conversation that is **running** on a
+machine that answers. All of them end in `remote::open_window`:
+
+```
+tmux window "<session> @<host>:<index>"   in the hidden session __hive_remote
+  └ ssh -t -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 <target>
+      "PATH=…; <find the server's own tmux>; exec "$t" attach-session -t '=<session>:<index>'"
+```
+
+- **Find or create, by window name.** The name is the only record of what a window shows: a
+  second open finds it (`attach_windows`), and `/api/ambient` maps a client sitting in it back
+  to the row the lists draw (`shown_position`), so the sidebar's "you are here" follows.
+  `automatic-rename` and `allow-rename` are switched off on the window, or tmux would name it
+  after the running program.
+- **Never prompts, never hangs.** `BatchMode=yes`; keepalives end a connection that died
+  silently after about 45 s. When the attach fails the window says why and waits for Enter —
+  a window that just vanished reads as a click that did nothing. `c` on a remote row
+  (list or detail) drops the local window and opens a fresh one.
+- **Quoted twice**: the session name comes from another machine and reaches two shells. The
+  window index must be digits, the host a configured remote with an ssh target, and the
+  listed name must be what this machine would call that host's session.
+- **The status line names the conversation**, not `__hive_remote`: every global option that
+  shows `#S` gets a session-level override showing `#W` (`name_status_after_window`). The
+  user's config is read, never written.
+- **Copying text** needs `set-clipboard on` in both tmux servers; each side is switched only
+  from the default `external`, and locally `get-clipboard off` keeps it one way.
+- **Not running there** (frozen, closed) or **a silent machine**: nothing to attach to. The
+  footer says so; resuming one from here is step 4.
+
+> **Gotcha — a tmux client must match its server, and `brew upgrade` breaks that silently.**
+> Homebrew upgraded tmux on the home server to 3.8 under a server that had been running
+> 3.5a for four days. Every attach, a brand-new session included, answered `open terminal
+> failed: not a terminal`; `list-windows`, `display-message` and `new-session -d` kept
+> working, so hive's listing showed nothing wrong. The attach therefore asks the server for
+> its pid and runs the executable that process was started from (`/proc/<pid>/exe`, or `lsof`
+> on macOS — `ps` only shows the PATH symlink, which already points at the new version),
+> falling back to `tmux` on PATH. When the old version is gone from disk, only restarting
+> tmux there fixes it, and the window's message says so.
+
+> **Gotcha — an attach needs a real terminal at both ends.** Checking one from a script with
+> its output redirected fails with the same `not a terminal`, for the ordinary reason.
+
+Still not built: `Ctrl+g` and `Ctrl+n/p` do not visit remote rows, `prefix + d` from an attach
+window does not open that conversation's detail, and pings stay off for remote rows.
 
 ### The server's own dashboard
 
@@ -2340,13 +2390,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-669 distinct tests. Run with `cargo test`.
+681 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1114 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 445 · bin 631 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1138 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 457 · bin 643 (the superset — adds cli/daemon/serve)
 > · smoke 35 · remote-view 3.
 
-**Unit tests (631)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (643)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -2502,7 +2552,9 @@ entry for the other. A fake `claude` writes its own `sessions/<pid>.json`. It ch
 running, frozen and closed conversations are listed on A (and A's on B); every action on one is
 refused from A, over HTTP and from the command line, with both machines' windows and files
 unchanged afterwards; B stopped → its rows stay, marked, and survive a restart of A from the
-snapshot; B back → the mark goes; `hive remote remove` → rows and snapshot go. Plus the
+snapshot; B back → the mark goes; `hive remote remove` → rows and snapshot go. Opening goes
+through `HIVE_SSH`, a fake that runs the command under B's home: A gets one window named
+`"<session> @b:<index>"`, B's tmux gets a client, and a second open finds the same window. Plus the
 `remote add/list/remove` roundtrip and `--bind 127.0.0.1` not answering on the LAN address.
 **It needs tmux**: skipped with a message where tmux is missing, a failure when `$CI` is set (the
 workflow installs it on both runners).

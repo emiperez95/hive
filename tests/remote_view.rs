@@ -99,6 +99,8 @@ impl Home {
             .env("SHELL", "/bin/sh")
             .env("TMUX_TMPDIR", &self.tmux)
             .env("HIVE_NO_NOTIFY", "1")
+            // Stands in for ssh: runs what it is given "on B" (see the test).
+            .env("HIVE_SSH", self.home.with_file_name("bin").join("fake-ssh"))
             // Session names carry an emoji; without a UTF-8 locale tmux prints it as `_`.
             .env(
                 "LC_ALL",
@@ -309,6 +311,25 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
     )
     .unwrap();
     Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+    // The fake ssh: its last argument is what the remote shell would run. Run it under
+    // B's home and B's tmux server, and without `$TMUX` — a real ssh carries none across.
+    let fake_ssh = bin.join("fake-ssh");
+    std::fs::write(
+        &fake_ssh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nfor a; do last=$a; done\n\
+             exec env -u TMUX HOME='{home}' TMUX_TMPDIR='{tmux}' sh -c \"$last\"\n",
+            log = root.join("ssh-args").display(),
+            home = root.join("b").display(),
+            tmux = root.join("tb").display(),
+        ),
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(&fake_ssh)
+        .status()
+        .unwrap();
     let path = format!(
         "{}:{}",
         bin.display(),
@@ -495,10 +516,6 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
         "/api/send",
         serde_json::json!({"session": listed, "text": "hello", "window": window["pane_id"]}),
     );
-    refused(
-        "/api/switch",
-        serde_json::json!({"session": listed, "window_index": "0"}),
-    );
     refused("/api/connect", serde_json::json!({"session_name": listed}));
     refused(
         "/api/conv-notes",
@@ -593,6 +610,79 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+
+    // ── 3b. The one thing a remote row can be asked for: open it ──
+    // "Switch to" B's running conversation opens a window on A attached to it over (fake)
+    // ssh. A has no tmux client in this test, so nothing is switched; the window is there.
+    let opened = post(
+        pa,
+        "/api/switch",
+        serde_json::json!({"session": listed, "window_index": window["window_index"]}),
+    );
+    assert_eq!(opened["opened"], true, "{opened}");
+    let attach_name = format!("{listed}:{}", window["window_index"].as_str().unwrap());
+    let attach_windows = |h: &Home| -> Vec<String> {
+        h.tmux(&[
+            "list-windows",
+            "-t",
+            "=__hive_remote",
+            "-F",
+            "#{window_name}",
+        ])
+        .lines()
+        .map(str::to_string)
+        .collect()
+    };
+    assert_eq!(attach_windows(&a), vec![attach_name.clone()]);
+    // It reached B: B's tmux has a client on that session, and it came from A's window.
+    wait_for("B has a client attached to its session", || {
+        b.tmux(&["list-clients", "-F", "#{session_name}"])
+            .lines()
+            .any(|s| s == SESSION)
+            .then_some(())
+    });
+    let args = std::fs::read_to_string(root.join("ssh-args")).unwrap();
+    assert!(
+        args.contains("-t -o BatchMode=yes -o ServerAliveInterval=15"),
+        "{args}"
+    );
+    assert!(
+        args.contains("x@b") && args.contains("attach-session -t"),
+        "{args}"
+    );
+    // A second open finds the same window, and the name survives tmux's auto-rename.
+    let again = post(
+        pa,
+        "/api/switch",
+        serde_json::json!({"session": listed, "window_index": window["window_index"]}),
+    );
+    assert_eq!(again["opened"], true, "{again}");
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(attach_windows(&a), vec![attach_name.clone()]);
+    // The hidden session is plumbing: no list on A shows it, and B's windows are as before.
+    let active = get_json(pa, "/api/active");
+    assert!(session(&active, "__hive_remote").is_none());
+    assert_eq!(b.windows(), b_before.0);
+    assert_eq!(
+        a.windows().len(),
+        a_before.len() + 1,
+        "A's own window, plus the attach one"
+    );
+    // Something that is not a window index is not opened.
+    let bogus = post(
+        pa,
+        "/api/switch",
+        serde_json::json!({"session": listed, "window_index": "0; touch /tmp/x"}),
+    );
+    assert!(
+        bogus["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a window index"),
+        "{bogus}"
+    );
+    // Still nothing else can be done to it.
+    refused("/api/kill-session", serde_json::json!({"session": listed}));
 
     // ── 4. B stops answering: its rows stay, marked ──
     b.stop_web();
