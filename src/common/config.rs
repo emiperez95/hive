@@ -20,9 +20,14 @@ pub const WEB_SESSION: &str = "__hive_web";
 /// lives elsewhere has exactly one row, `"<session> @<host>"`.
 pub const REMOTE_SESSION: &str = "__hive_remote";
 
+/// Prefix of the short-lived sessions another machine's attach windows create HERE: one
+/// per attach, grouped with the session being looked at (`common::remote`). They hold no
+/// windows of their own and go when the viewer disconnects.
+pub const VIEW_SESSION_PREFIX: &str = "__hive_view_";
+
 /// Sessions that are hive's own plumbing, never a place work happens.
 pub fn is_hidden_session(name: &str) -> bool {
-    name == WEB_SESSION || name == REMOTE_SESSION
+    name == WEB_SESSION || name == REMOTE_SESSION || name.starts_with(VIEW_SESSION_PREFIX)
 }
 
 fn default_web_port() -> u16 {
@@ -421,6 +426,7 @@ hive_path = "/Users/me/.local/bin/hive-boxes"
     #[test]
     fn hive_plumbing_sessions_are_hidden() {
         assert!(is_hidden_session(WEB_SESSION) && is_hidden_session(REMOTE_SESSION));
+        assert!(is_hidden_session("__hive_view_2_4242"));
         assert!(!is_hidden_session("🐝 hive"));
     }
 

@@ -216,6 +216,8 @@ impl Home {
             "#{session_name}:#{window_index}",
         ])
         .lines()
+        // A view session shows the same windows again; it is not a window of its own.
+        .filter(|l| !l.starts_with("__hive_view_"))
         .map(str::to_string)
         .collect()
     }
@@ -240,6 +242,24 @@ impl Drop for Home {
             .stderr(Stdio::null())
             .status();
     }
+}
+
+/// The local index of the attach window named `name`.
+fn other_local_index(h: &Home, name: &str) -> String {
+    h.tmux(&[
+        "list-windows",
+        "-t",
+        "=__hive_remote",
+        "-F",
+        "#{window_index}|#{window_name}",
+    ])
+    .lines()
+    .find_map(|l| {
+        l.split_once('|')
+            .filter(|(_, n)| *n == name)
+            .map(|(i, _)| i.to_string())
+    })
+    .unwrap_or_else(|| panic!("no attach window named {name}"))
 }
 
 struct RemoveDir(PathBuf);
@@ -341,6 +361,15 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
 
     // ── B: one running, one frozen, one closed, one closed long ago ──
     b.run_claude(SESSION, B_LIVE, &work);
+    // A second, plain window in the same session: two views of one session must be able
+    // to show different windows.
+    b.tmux(&[
+        "new-window",
+        "-d",
+        "-t",
+        &format!("={SESSION}:"),
+        "sleep 600",
+    ]);
     b.transcript(B_FROZEN, &work);
     b.transcript(B_CLOSED, &work);
     let old = b.transcript(B_OLD, &work);
@@ -634,12 +663,57 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
         .collect()
     };
     assert_eq!(attach_windows(&a), vec![attach_name.clone()]);
-    // It reached B: B's tmux has a client on that session, and it came from A's window.
-    wait_for("B has a client attached to its session", || {
-        b.tmux(&["list-clients", "-F", "#{session_name}"])
+    // It reached B: B's tmux has a client viewing that session's window, through a view
+    // session of its own (grouped with the real one), and it came from A's window.
+    let views = |b: &Home| -> Vec<String> {
+        let mut v: Vec<String> = b
+            .tmux(&[
+                "list-clients",
+                "-F",
+                "#{session_group}|#{window_index}|#{session_name}",
+            ])
             .lines()
-            .any(|s| s == SESSION)
-            .then_some(())
+            .map(str::to_string)
+            .collect();
+        v.sort();
+        v
+    };
+    let first = wait_for("B has a client viewing its session", || {
+        views(&b).into_iter().next()
+    });
+    let w0 = window["window_index"].as_str().unwrap().to_string();
+    assert!(
+        first.starts_with(&format!("{SESSION}|{w0}|__hive_view_{w0}_")),
+        "{first}"
+    );
+    // The other window of the same session, opened beside it: each view keeps its own
+    // window. (Attached to the session itself, both would show whichever came last.)
+    let w1 = (w0.parse::<u32>().unwrap() + 1).to_string();
+    let other = post(
+        pa,
+        "/api/switch",
+        serde_json::json!({"session": listed, "window_index": w1}),
+    );
+    assert_eq!(other["opened"], true, "{other}");
+    wait_for("two views, on two different windows", || {
+        let v = views(&b);
+        let shown: Vec<&str> = v.iter().filter_map(|l| l.split('|').nth(1)).collect();
+        (shown == [w0.as_str(), w1.as_str()]).then_some(())
+    });
+    // B's own lists do not show the view sessions, and its conversation is still filed
+    // under its real session.
+    let on_b = get_json(pb, "/api/active");
+    assert!(on_b
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| !s["name"].as_str().unwrap().starts_with("__hive_view_")));
+    assert_eq!(window_ids(session(&on_b, SESSION).unwrap()), [B_LIVE]);
+    // Closing the second local window ends its view on B.
+    let second = other_local_index(&a, &format!("{listed}:{w1}"));
+    a.tmux(&["kill-window", "-t", &format!("=__hive_remote:{second}")]);
+    wait_for("the closed view is gone from B", || {
+        (views(&b).len() == 1).then_some(())
     });
     let args = std::fs::read_to_string(root.join("ssh-args")).unwrap();
     assert!(
@@ -647,7 +721,7 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
         "{args}"
     );
     assert!(
-        args.contains("x@b") && args.contains("attach-session -t"),
+        args.contains("x@b") && args.contains("new-session -t"),
         "{args}"
     );
     // A second open finds the same window, and the name survives tmux's auto-rename.

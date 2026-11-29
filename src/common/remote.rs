@@ -158,12 +158,28 @@ const FIND_SERVER_TMUX: &str = "t=tmux; p=$(tmux display-message -p '#{pid}' 2>/
 
 /// [`attach_shell`] without the PATH prefix (apart so a test can run it against a fake
 /// `tmux`: the prefix puts Homebrew's first).
+///
+/// **Each attach gets its own view of the session**: a new session GROUPED with it
+/// (`new-session -t`), which shares its windows and has a current window of its own. A
+/// plain `attach-session -t session:window` does not do that: every client attached to one
+/// session shows that session's current window, so two conversations of one session opened
+/// side by side both showed whichever was selected last.
+///
+/// The view session is named `__hive_view_<index>_<pid>` (hidden from hive's listings on
+/// that machine, see `config::VIEW_SESSION_PREFIX`), is destroyed when its client goes
+/// (`destroy-unattached`), and has no status line of its own: this machine's status line
+/// already names the conversation, and the other one's would name the view.
 fn attach_script(session: &str, window_index: &str) -> String {
     format!(
         "{FIND_SERVER_TMUX}; \
          [ \"$(\"$t\" show -sv set-clipboard 2>/dev/null)\" = {CLIPBOARD_DEFAULT} ] \
-         && \"$t\" set -s set-clipboard on; exec \"$t\" attach-session -t {}",
-        sh_quote(&format!("={session}:{window_index}"))
+         && \"$t\" set -s set-clipboard on; \
+         exec \"$t\" new-session -t {group} -s \"{prefix}{window_index}_$$\" \\; \
+         set-option destroy-unattached on \\; set-option status off \\; \
+         select-window -t {window}",
+        group = sh_quote(&format!("={session}")),
+        prefix = crate::common::config::VIEW_SESSION_PREFIX,
+        window = sh_quote(&format!(":{window_index}")),
     )
 }
 
@@ -380,6 +396,31 @@ fn name_status_after_window(session: &str) {
 mod tests {
     use super::*;
 
+    /// The view session's name ends in the remote shell's pid: `…_2_4711 ;` → `…_2_PID ;`.
+    fn without_pid(calls: &str) -> String {
+        let mut out = String::new();
+        let mut rest = calls;
+        while let Some(i) = rest.find("__hive_view_") {
+            let (head, tail) = rest.split_at(i + "__hive_view_".len());
+            out.push_str(head);
+            // "<index>_<pid>": keep the index, replace the pid.
+            let idx_end = tail.find('_').map(|j| j + 1).unwrap_or(0);
+            out.push_str(&tail[..idx_end]);
+            let pid_len = tail[idx_end..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .count();
+            out.push_str("PID");
+            rest = &tail[idx_end + pid_len..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// What a fake `tmux` is handed for window 2 of `🛰 Argus`, the shell's pid replaced.
+    const VIEW: &str = "new-session -t =🛰 Argus -s __hive_view_2_PID ; \
+        set-option destroy-unattached on ; set-option status off ; select-window -t :2";
+
     fn remote() -> RemoteConfig {
         RemoteConfig {
             name: "mini".into(),
@@ -408,7 +449,11 @@ mod tests {
             "{c}"
         );
         // `=` keeps tmux from prefix-matching a longer session name on the remote.
-        assert!(c.contains("=📊 Avateen:3"), "{c}");
+        assert!(
+            c.contains("new-session -t") && c.contains("=📊 Avateen"),
+            "{c}"
+        );
+        assert!(c.contains("__hive_view_3_$$"), "{c}");
         assert!(!c.contains("-L"), "no port forwards in this version");
     }
 
@@ -436,13 +481,18 @@ mod tests {
             // Keep only the last command, with `printf` in place of the attach.
             .arg(format!(
                 "printf '%s' {}",
-                last.rsplit_once("attach-session -t ").unwrap().1
+                last.rsplit_once("new-session -t ")
+                    .unwrap()
+                    .1
+                    .split_once(" -s ")
+                    .unwrap()
+                    .0
             ))
             .output()
             .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&seen.stdout),
-            "=it's $(touch /tmp/x) `id`; rm:1"
+            "=it's $(touch /tmp/x) `id`; rm"
         );
     }
 
@@ -517,7 +567,8 @@ mod tests {
         let c = attach_shell("🛰 Argus", "2");
         assert!(c.starts_with("PATH="), "{c}");
         assert!(
-            c.ends_with("exec \"$t\" attach-session -t '=🛰 Argus:2'"),
+            c.contains("exec \"$t\" new-session -t '=🛰 Argus' -s \"__hive_view_2_$$\"")
+                && c.ends_with("select-window -t ':2'"),
             "{c}"
         );
     }
@@ -581,14 +632,14 @@ mod tests {
                 .unwrap()
                 .success();
             assert!(ok);
-            std::fs::read_to_string(dir.join("calls")).unwrap_or_default()
+            without_pid(&std::fs::read_to_string(dir.join("calls")).unwrap_or_default())
         };
         assert_eq!(
             run(old.join("tmux").to_str().unwrap()),
-            "old: attach-session -t =s:0\n"
+            "old: new-session -t =s -s __hive_view_0_PID ; set-option destroy-unattached on ; set-option status off ; select-window -t :0\n"
         );
         // The old binary is gone (or unknown): fall back to the one on PATH.
-        assert_eq!(run("/nonexistent/tmux"), "new: attach-session -t =s:0\n");
+        assert_eq!(run("/nonexistent/tmux"), "new: new-session -t =s -s __hive_view_0_PID ; set-option destroy-unattached on ; set-option status off ; select-window -t :0\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -630,14 +681,14 @@ mod tests {
                 .unwrap()
                 .success();
             assert!(ok);
-            std::fs::read_to_string(dir.join("calls")).unwrap_or_default()
+            without_pid(&std::fs::read_to_string(dir.join("calls")).unwrap_or_default())
         };
         assert_eq!(
             run("external"),
-            "set -s set-clipboard on\nattach-session -t =🛰 Argus:2\n"
+            format!("set -s set-clipboard on\n{VIEW}\n")
         );
-        assert_eq!(run("off"), "attach-session -t =🛰 Argus:2\n");
-        assert_eq!(run("on"), "attach-session -t =🛰 Argus:2\n");
+        assert_eq!(run("off"), format!("{VIEW}\n"));
+        assert_eq!(run("on"), format!("{VIEW}\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
