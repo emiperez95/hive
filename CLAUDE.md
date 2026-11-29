@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 688 tests (650 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 689 tests (651 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1146 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 650 unit + 35 smoke + 3 remote-view.
+> `cargo test` prints 1147 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 651 unit + 35 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -2437,13 +2437,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-688 distinct tests. Run with `cargo test`.
+689 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1146 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 458 · bin 650 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1147 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 458 · bin 651 (the superset — adds cli/daemon/serve)
 > · smoke 35 · remote-view 3.
 
-**Unit tests (650)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (651)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
