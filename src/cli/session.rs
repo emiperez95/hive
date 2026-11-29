@@ -9,6 +9,49 @@ use crate::common::tmux::{
     get_current_tmux_window, get_other_client_sessions, select_window, switch_to_session,
 };
 
+/// The dashboard's own list (`/api/active`), when one is running on this machine: one
+/// localhost request, no other machine contacted on a keypress. It is what the sidebar
+/// draws, remote rows included, already ranked — so a key that reads it visits what is on
+/// screen. `None` when the dashboard is down; the keys then fall back to what tmux has.
+fn dashboard_active() -> Option<Vec<crate::serve::web_types::SessionView>> {
+    let port = crate::common::config::HiveConfig::load().web.port;
+    let body =
+        crate::common::federation::http_get(&format!("127.0.0.1:{port}"), "/api/active").ok()?;
+    serde_json::from_str(&body).ok()
+}
+
+/// Where the keypress came from, as the lists name it: a pane of an attach window is ON
+/// the remote row it shows (`"<session> @<host>"`, that machine's window index).
+fn shown(session: Option<String>, window: Option<String>) -> (Option<String>, Option<String>) {
+    match (session, window) {
+        (Some(s), Some(w)) if s == crate::common::config::REMOTE_SESSION => {
+            let (s, w) = crate::common::remote::shown_position(
+                &s,
+                &w,
+                &crate::common::remote::attach_windows(),
+            );
+            (Some(s), Some(w))
+        }
+        other => other,
+    }
+}
+
+/// Go to a window: a local one by switching, a remote one by opening (or finding) the
+/// window attached to it and switching to that.
+fn go_to(session: &str, window: Option<&str>, host: Option<&str>) {
+    let (session, window) = match host {
+        Some(h) => match crate::common::remote::open_window(h, session, window.unwrap_or("0")) {
+            Ok((s, w)) => (s, Some(w)),
+            Err(_) => return,
+        },
+        None => (session.to_string(), window.map(str::to_string)),
+    };
+    switch_to_session(&session);
+    if let Some(w) = window {
+        select_window(&session, &w);
+    }
+}
+
 /// Resolve the session that owns `pane` — the pane that triggered the keybind,
 /// passed as `#{pane_id}`. Falls back to the attached client's current session
 /// when no pane is given (e.g. `hive cycle-next` run by hand). See
@@ -68,10 +111,28 @@ fn sidebar_order(mut sessions: Vec<String>, projects: &ProjectRegistry) -> Vec<S
 pub fn run_cycle(forward: bool, pane: Option<&str>) -> Result<()> {
     let skipped = load_skipped_sessions();
     let other_clients = get_other_client_sessions();
-    let current = current_session(pane);
-    cycle_among(forward, current, |name| {
+    let (current, _) = shown(current_session(pane), current_window(pane));
+    // Sessions on other machines, from the dashboard: listed name → (host, first window).
+    let remote: std::collections::HashMap<String, (String, String)> = dashboard_active()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !s.unreachable)
+        .filter_map(|s| {
+            let host = s.host.clone()?;
+            let first = s.windows.first()?.window_index.clone();
+            Some((s.name, (host, first)))
+        })
+        .collect();
+    let target = cycle_among(forward, current, remote.keys().cloned().collect(), |name| {
         !skipped.contains(name) && !other_clients.contains(name)
-    })
+    });
+    if let Some(name) = target {
+        match remote.get(&name) {
+            Some((host, window)) => go_to(&name, Some(window), Some(host)),
+            None => go_to(&name, None, None),
+        }
+    }
+    Ok(())
 }
 
 /// Jump to the next non-busy Claude *window*. The unit is the window, not the
@@ -92,10 +153,19 @@ pub fn run_cycle_free(pane: Option<&str>) -> Result<()> {
     // Reuse the dashboard's per-window status resolution (the conversation
     // registry) so "busy" stays consistent across the app. Heavier than a plain
     // cycle (full process scan), but it's a one-shot keypress.
-    let mut sys = System::new_all();
-    sys.refresh_all();
-    let reg = crate::common::conversations::gather_conversations_stats(&mut sys);
-    let mut session_data = crate::serve::server::gather_active_views(&reg, &sys);
+    // The dashboard's list first: it is the very list the panel draws, remote rows and
+    // held-for times included. Without a dashboard, compute the local one here.
+    let from_dashboard = dashboard_active();
+    let on_dashboard = from_dashboard.is_some();
+    let mut session_data = match from_dashboard {
+        Some(views) => views,
+        None => {
+            let mut sys = System::new_all();
+            sys.refresh_all();
+            let reg = crate::common::conversations::gather_conversations_stats(&mut sys);
+            crate::serve::server::gather_active_views(&reg, &sys)
+        }
+    };
     // `gather_active_views` leaves `attention_rank` unset — the ranking is a separate
     // pass because it does I/O (the git probe) and needs a clock. The web data thread
     // runs it every tick; a one-shot keypress has to run it itself, or every rank is
@@ -106,16 +176,18 @@ pub fn run_cycle_free(pane: Option<&str>) -> Result<()> {
     // the blocked and working tiers (longest-held first), which falls back to
     // session/window; the tiers themselves — the part that decides where you land —
     // match the panel exactly.
-    let mut ages = crate::serve::server::StateAges::default();
-    crate::serve::server::annotate_attention(
-        &mut session_data,
-        &mut ages,
-        &mut |cwd| {
-            crate::common::worktree_health::health_for_cwd(cwd)
-                .is_some_and(|h| h.has_unreviewed_work())
-        },
-        std::time::Instant::now(),
-    );
+    if !on_dashboard {
+        let mut ages = crate::serve::server::StateAges::default();
+        crate::serve::server::annotate_attention(
+            &mut session_data,
+            &mut ages,
+            &mut |cwd| {
+                crate::common::worktree_health::health_for_cwd(cwd)
+                    .is_some_and(|h| h.has_unreviewed_work())
+            },
+            std::time::Instant::now(),
+        );
+    }
 
     // Flatten to one entry per Claude window, in the SIDEBAR'S order — by attention
     // rank, not tmux order. `Ctrl+g` and the attention panel are two views of one
@@ -126,8 +198,14 @@ pub fn run_cycle_free(pane: Option<&str>) -> Result<()> {
     // before leaving it. That was a consequence of tmux ordering, never the goal:
     // priority doesn't stop at a session boundary.
     let mut windows: Vec<(String, String, bool, u32)> = Vec::new(); // (session, window, free, rank)
+    let mut hosts: std::collections::HashMap<String, String> = Default::default();
     for sv in &session_data {
-        let session_blocked = skipped.contains(&sv.name) || other_clients.contains(&sv.name);
+        if let Some(h) = &sv.host {
+            hosts.insert(sv.name.clone(), h.clone());
+        }
+        // A machine that is not answering has nothing to attach to.
+        let session_blocked =
+            skipped.contains(&sv.name) || other_clients.contains(&sv.name) || sv.unreachable;
         for w in &sv.windows {
             let Some((s, win, _pane)) = w.pane.clone() else {
                 continue;
@@ -150,8 +228,7 @@ pub fn run_cycle_free(pane: Option<&str>) -> Result<()> {
     // Locate the current window, then scan forward (wrapping) for the next free
     // one. Starting at current+1 means a free current window is only revisited
     // last — so the keypress always moves if anywhere else is free.
-    let cur_session = current_session(pane);
-    let cur_window = current_window(pane);
+    let (cur_session, cur_window) = shown(current_session(pane), current_window(pane));
     let cur_idx = match (&cur_session, &cur_window) {
         (Some(s), Some(w)) => windows.iter().position(|(ws, ww, _, _)| ws == s && ww == w),
         _ => None,
@@ -166,8 +243,7 @@ pub fn run_cycle_free(pane: Option<&str>) -> Result<()> {
     if let Some((s, w, _, _)) = target {
         // Avoid a no-op switch when the only free window is the current one.
         if Some(s) != cur_session.as_ref() || Some(w) != cur_window.as_ref() {
-            switch_to_session(s);
-            select_window(s, w);
+            go_to(s, Some(w), hosts.get(s).map(String::as_str));
         }
     }
     Ok(())
@@ -181,14 +257,18 @@ pub fn run_cycle_free(pane: Option<&str>) -> Result<()> {
 fn cycle_among(
     forward: bool,
     current: Option<String>,
+    // Sessions that are not on this tmux server (the ones on other machines).
+    extra: Vec<String>,
     eligible: impl Fn(&String) -> bool,
-) -> Result<()> {
-    let all_sessions = sidebar_order(get_current_tmux_session_names(), &ProjectRegistry::load());
+) -> Option<String> {
+    let mut names = get_current_tmux_session_names();
+    names.extend(extra);
+    let all_sessions = sidebar_order(names, &ProjectRegistry::load());
 
     let filtered: Vec<&String> = all_sessions.iter().filter(|name| eligible(name)).collect();
 
     if filtered.is_empty() {
-        return Ok(());
+        return None;
     }
 
     let current_idx = current
@@ -198,7 +278,7 @@ fn cycle_among(
     let target = match current_idx {
         Some(idx) => {
             if filtered.len() <= 1 {
-                return Ok(());
+                return None;
             }
             if forward {
                 filtered[(idx + 1) % filtered.len()]
@@ -229,18 +309,14 @@ fn cycle_among(
                             break;
                         }
                     }
-                    match target {
-                        Some(t) => t,
-                        None => return Ok(()),
-                    }
+                    target?
                 }
                 None => filtered[0],
             }
         }
     };
 
-    switch_to_session(target);
-    Ok(())
+    Some(target.clone())
 }
 
 /// Cycle to next/prev tmux window within the current session. `pane` is the

@@ -359,6 +359,16 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
     let mut a = Home::new(&root, "a", &path);
     let mut b = Home::new(&root, "b", &path);
 
+    // B knows the directory as a project (whose session is the one named below): a closed
+    // conversation is resumed into its project's session, and has to have one.
+    std::fs::write(
+        b.home.join(".hive/projects.toml"),
+        format!(
+            "[projects.work]\nemoji = \"🐝\"\nproject_root = \"{}\"\n",
+            work.display()
+        ),
+    )
+    .unwrap();
     // ── B: one running, one frozen, one closed, one closed long ago ──
     b.run_claude(SESSION, B_LIVE, &work);
     // A second, plain window in the same session: two views of one session must be able
@@ -423,7 +433,6 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
     });
     let theirs = session(&active, &listed).unwrap();
     assert_eq!(theirs["host"], "b");
-    assert!(theirs["pane"].is_null(), "nothing here to type into");
     assert!(theirs["unreachable"].is_null(), "B answers");
     let mine = session(&active, SESSION).unwrap();
     assert!(
@@ -505,18 +514,15 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
         assert_ne!(v["ok"], true, "{path}");
     };
     let window = theirs["windows"][0].clone();
-    refused(
-        "/api/freeze",
-        serde_json::json!({"session": listed, "window_index": window["window_index"],
-            "window_name": window["window_name"], "cwd": work, "session_id": B_LIVE,
-            "note": "from a"}),
-    );
-    // The same freeze, lying about the session: A's own session of that name, B's id.
+    // A freeze that names A's OWN session of that name and, beside it, B's id: refused,
+    // not sent to B either.
     refused(
         "/api/freeze",
         serde_json::json!({"session": SESSION, "window_index": "0", "window_name": "w",
             "cwd": work, "session_id": B_LIVE, "note": "from a"}),
     );
+    // Another machine's windows are not ours to destroy, and nothing project-level here
+    // applies to its conversations.
     refused("/api/kill-session", serde_json::json!({"session": listed}));
     refused("/api/close-window", serde_json::json!({"id": B_LIVE}));
     refused("/api/fork", serde_json::json!({"id": B_LIVE}));
@@ -530,29 +536,10 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
         "/api/stage",
         serde_json::json!({"id": B_FROZEN, "stage": "now"}),
     );
-    refused("/api/resume", serde_json::json!({"id": B_CLOSED}));
-    refused("/api/thaw", serde_json::json!({"key": B_FROZEN}));
-    refused(
-        "/api/thaw",
-        serde_json::json!({"key": B_FROZEN, "host": "b"}),
-    );
-    refused("/api/discard-frozen", serde_json::json!({"key": B_FROZEN}));
-    refused(
-        "/api/send",
-        serde_json::json!({"session": listed, "text": "hello"}),
-    );
-    refused(
-        "/api/send",
-        serde_json::json!({"session": listed, "text": "hello", "window": window["pane_id"]}),
-    );
     refused("/api/connect", serde_json::json!({"session_name": listed}));
     refused(
         "/api/conv-notes",
         serde_json::json!({"id": B_LIVE, "notes": "x"}),
-    );
-    refused(
-        "/api/todos",
-        serde_json::json!({"session": listed, "action": "add", "text": "x"}),
     );
     refused(
         "/api/todo-dispatch",
@@ -563,7 +550,6 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
         format!("/api/conv-stats?id={B_LIVE}"),
         format!("/api/conv-work?id={B_LIVE}"),
         format!("/api/conv-notes?id={B_LIVE}"),
-        "/api/session-info?session=%F0%9F%90%9D%20work%20%40b".to_string(),
     ] {
         let v = get_json(pa, &path);
         assert!(
@@ -571,11 +557,9 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
             "{path}: {v}"
         );
     }
+    // What B itself answers is passed on: its conversation's messages, as B reads them.
     let chat = get_json(pa, "/api/messages?session=%F0%9F%90%9D%20work%20%40b");
-    assert!(
-        chat[0]["text"].as_str().unwrap().contains("runs on **b**"),
-        "{chat}"
-    );
+    assert_eq!(chat[0]["text"], "hi", "{chat}");
 
     // The command line on A: a one-shot never sees a remote row, and says where it is.
     for args in [
@@ -781,7 +765,6 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
     assert!(session(&active, SESSION).unwrap()["windows"][0]["attention_rank"].is_number());
     // Still refused: a silent machine's rows are no more local than before.
     refused("/api/kill-session", serde_json::json!({"session": listed}));
-    refused("/api/resume", serde_json::json!({"id": B_CLOSED}));
 
     // The last answer is on disk, so a hive that starts while B is down still has them.
     let snapshot = a.cache("remote-b.json");
@@ -804,6 +787,71 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
         let s = session(&v, &listed)?;
         (s["unreachable"].is_null() && window_ids(s) == [B_LIVE]).then_some(())
     });
+
+    // ── 5b. What CAN be done to B's conversations from A, done by B ──
+    // Send: the text lands in B's pane (the fake Claude does not read it; the pane shows it).
+    let sent = post(
+        pa,
+        "/api/send",
+        serde_json::json!({"session": listed, "text": "hello-from-a", "window": window["pane_id"]}),
+    );
+    assert!(sent["error"].is_null(), "{sent}");
+    wait_for("the text reaches B's pane", || {
+        b.tmux(&["capture-pane", "-p", "-t", &format!("={SESSION}:{w0}")])
+            .contains("hello-from-a")
+            .then_some(())
+    });
+    assert!(!a
+        .tmux(&["capture-pane", "-p", "-t", &format!("={SESSION}:0")])
+        .contains("hello-from-a"));
+    // Thaw the one frozen on B, resume the one closed on B: both run on B, not on A.
+    let thawed = post(pa, "/api/thaw", serde_json::json!({"key": B_FROZEN}));
+    assert!(thawed["error"].is_null(), "{thawed}");
+    // (The set-aside list shows a closed one beside the frozen ones, and thaws by id.)
+    let resumed = post(pa, "/api/thaw", serde_json::json!({"key": B_CLOSED}));
+    assert!(resumed["error"].is_null(), "{resumed}");
+    wait_for("both run on B and are listed as running on A", || {
+        let v = get_json(pa, "/api/conversations");
+        let live = |id: &str| {
+            conversation(&v, id).is_some_and(|c| c["lifecycle"] == "live" && c["host"] == "b")
+        };
+        (live(B_FROZEN) && live(B_CLOSED)).then_some(())
+    });
+    assert!(!b.cache("frozen.json").contains(B_FROZEN), "thawed there");
+    assert_eq!(
+        a.windows().len(),
+        2,
+        "nothing was started on A: its own window and the attach one"
+    );
+    // Freeze B's first conversation from A: B freezes it and keeps the entry.
+    let frozen = post(
+        pa,
+        "/api/freeze",
+        serde_json::json!({"session": listed, "window_index": window["window_index"],
+            "window_name": window["window_name"], "cwd": work, "session_id": B_LIVE,
+            "note": "parked from a"}),
+    );
+    assert!(frozen["error"].is_null(), "{frozen}");
+    wait_for("B froze it, and A lists it as frozen there", || {
+        let v = get_json(pa, "/api/conversations");
+        let row = conversation(&v, B_LIVE)?;
+        (row["frozen"] == true && row["host"] == "b" && row["frozen_note"] == "parked from a")
+            .then_some(())
+    });
+    assert!(b.cache("frozen.json").contains(B_LIVE));
+    assert!(
+        !a.cache("frozen.json").contains("bbbbbbbb"),
+        "A keeps no entry for it"
+    );
+    // It is in A's set-aside list, as B's.
+    let aside = get_json(pa, "/api/frozen");
+    let row = aside
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == B_LIVE)
+        .unwrap_or_else(|| panic!("not set aside on A: {aside}"));
+    assert_eq!(row["host"], "b");
 
     // ── 6. Removed: its rows and its snapshot go, without a restart ──
     let (ok, out) = a.hive(&["remote", "remove", "b"]);

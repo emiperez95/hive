@@ -330,6 +330,8 @@ pub fn run_web_server(
         // Which windows pinged and nobody has looked at yet. Same observer, same
         // reason: it needs to see transitions, and this is the thread that does.
         let mut pings = crate::serve::server::UnseenPings::default();
+        // Remote conversations that start waiting on a human ring HERE.
+        let mut remote_notifier = crate::serve::server::RemoteNotifier::default();
 
         loop {
             // Gather the conversation registry ONCE, then project it into the Active view
@@ -357,9 +359,23 @@ pub fn run_web_server(
                 crate::common::tmux::list_clients()
                     .into_iter()
                     .filter(|c| !c.control)
-                    .map(|c| (c.session, c.window_index))
+                    .map(|c| {
+                        // A client in an attach window is on the remote row it shows.
+                        if c.session == crate::common::config::REMOTE_SESSION {
+                            crate::common::remote::shown_position(
+                                &c.session,
+                                &c.window_index,
+                                &crate::common::remote::attach_windows(),
+                            )
+                        } else {
+                            (c.session, c.window_index)
+                        }
+                    })
                     .collect();
             crate::serve::server::mark_pings(&mut active, &mut pings, &focused);
+            for alert in remote_notifier.observe(&active) {
+                crate::serve::server::deliver_remote_alert(&alert, &reg);
+            }
             let conversations = build_conversation_views(&reg);
             // Taken from the FULL registry, not `conversations` — that view drops archived
             // entries, which the backlog counts must still see.
@@ -423,21 +439,64 @@ pub fn run_web_server(
                     .filter_map(|k| query_param(&url, k))
                     .collect()
             };
-            let refused = if named.is_empty() {
-                None
+            // `by_session`: the SESSION named is the remote one. An endpoint keyed by a
+            // session is forwarded only then — a request naming a local session and,
+            // somewhere else in it, a remote id is refused, not sent anywhere.
+            let (refused, by_session) = if named.is_empty() {
+                (None, false)
             } else {
                 let active = shared_active.lock().map(|d| d.clone()).unwrap_or_default();
                 let convs = shared_conversations
                     .lock()
                     .map(|d| d.clone())
                     .unwrap_or_default();
-                remote_refusal(&named, &active, &convs)
+                (
+                    remote_refusal(&named, &active, &convs),
+                    names_remote_session(&named, &active),
+                )
             };
             if let Some((what, host)) = refused {
                 let json = if path == "/api/switch" {
-                    // The one thing a remote row can be asked for: "switch to it" opens,
-                    // or finds, the window attached to it over ssh and moves the client.
+                    // "Switch to it" opens, or finds, the window attached to it over ssh
+                    // and moves the client.
                     open_remote_json(prebody.as_deref().unwrap_or(""))
+                } else if method == Method::Post
+                    && PROXIED_POSTS.contains(&path)
+                    && (by_session || !SESSION_KEYED.contains(&path))
+                {
+                    // Done by the machine that runs it, through its own API. The host is
+                    // the row's own — never a field of the request.
+                    let frozen_there = |id: &str| {
+                        shared_conversations
+                            .lock()
+                            .map(|c| c.iter().any(|c| c.id == id && c.frozen))
+                            .unwrap_or(false)
+                    };
+                    let (path, body) = for_the_remote(
+                        path,
+                        prebody.as_deref().unwrap_or(""),
+                        &host,
+                        &frozen_there,
+                    );
+                    match crate::common::federation::proxy_post(&host, path, &body) {
+                        Ok(v) => v.to_string(),
+                        Err(e) => {
+                            serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()
+                        }
+                    }
+                } else if method == Method::Get && PROXIED_GETS.contains(&path) && by_session {
+                    crate::common::federation::proxy_get(&host, &query_for_the_remote(&url, &host))
+                        .unwrap_or_else(|e| {
+                            if path == "/api/messages" {
+                                serde_json::json!([{
+                                    "role": "assistant",
+                                    "text": format!("Could not read it from **{host}**: {e}"),
+                                }])
+                                .to_string()
+                            } else {
+                                serde_json::json!({ "error": e.to_string() }).to_string()
+                            }
+                        })
                 } else if path == "/api/messages" {
                     // The phone's chat view expects a list. Its transcript is on the
                     // other machine, so the one entry says so.
@@ -1813,6 +1872,11 @@ pub fn run_web_server(
                         })
                     })
                     .collect();
+                // Plus what is set aside on OTHER machines: frozen or closed there.
+                let mut list = list;
+                if let Ok(convs) = shared_conversations.lock() {
+                    list.extend(crate::serve::server::elsewhere_rows(&convs));
+                }
                 let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
                 let header = Header::from_bytes("Content-Type", "application/json").unwrap();
                 let _ = request.respond(Response::from_string(json).with_header(header));
@@ -1844,6 +1908,7 @@ pub fn run_web_server(
                         window_name,
                         cwd,
                         claude_session_id,
+                        host: None,
                     };
                     match freeze_window(&target, note) {
                         Ok(_) => Some(r#"{"ok":true}"#.to_string()),
@@ -2055,6 +2120,93 @@ fn read_body(request: &mut tiny_http::Request, prebody: &mut Option<String>) -> 
     let mut body = String::new();
     let _ = request.as_reader().read_to_string(&mut body);
     body
+}
+
+/// What a remote row CAN be asked for, done by its own machine through its own API.
+/// Deliberately not here: `kill-session` and `close-window` (another machine's windows are
+/// not ours to destroy), `fork`, `stage`, `connect`, `todo-dispatch` and the notes.
+const PROXIED_POSTS: &[&str] = &[
+    "/api/send",
+    "/api/freeze",
+    "/api/thaw",
+    "/api/discard-frozen",
+    "/api/resume",
+    "/api/todos",
+];
+
+/// The proxied endpoints that say what they act on by SESSION name (the others, by
+/// conversation id).
+const SESSION_KEYED: &[&str] = &["/api/send", "/api/freeze", "/api/todos"];
+
+/// Whether any of `named` is the listed name of a session on another machine.
+fn names_remote_session(named: &[String], active: &[SessionView]) -> bool {
+    active
+        .iter()
+        .any(|s| s.host.is_some() && named.contains(&s.name))
+}
+
+/// Reads that are answered by the machine the conversation is on.
+const PROXIED_GETS: &[&str] = &["/api/messages", "/api/session-info", "/api/todos"];
+
+/// The listed pane id of a remote window (`"%7@pc"`) as its own machine knows it (`"%7"`).
+fn bare_pane<'a>(pane: &'a str, host: &str) -> &'a str {
+    pane.strip_suffix(&format!("@{host}")).unwrap_or(pane)
+}
+
+/// A request body about a remote row, rewritten to name things as `host` does: the bare
+/// session name, its own pane id. A `thaw` of a conversation that is merely closed there
+/// (the lists show it beside the frozen ones) becomes a `resume`. A `host` field in the
+/// request is dropped: the row decided where this goes, the request does not.
+fn for_the_remote<'p>(
+    path: &'p str,
+    body: &str,
+    host: &str,
+    frozen_there: &dyn Fn(&str) -> bool,
+) -> (&'p str, serde_json::Value) {
+    let mut req: serde_json::Value =
+        serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({}));
+    let Some(o) = req.as_object_mut() else {
+        return (path, serde_json::json!({}));
+    };
+    o.remove("host");
+    for key in ["session", "session_name"] {
+        if let Some(v) = o.get(key).and_then(|v| v.as_str()).map(str::to_string) {
+            let bare = crate::common::registry::bare_session_name(&v, host).to_string();
+            o.insert(key.to_string(), bare.into());
+        }
+    }
+    if let Some(v) = o.get("window").and_then(|v| v.as_str()).map(str::to_string) {
+        o.insert("window".to_string(), bare_pane(&v, host).into());
+    }
+    if path == "/api/thaw" {
+        let key = o.get("key").and_then(|v| v.as_str()).map(str::to_string);
+        if let Some(key) = key.filter(|k| !frozen_there(k)) {
+            return ("/api/resume", serde_json::json!({ "id": key }));
+        }
+    }
+    (path, req)
+}
+
+/// The same for a GET: the path and query, with `session` and `window` as `host` names them.
+fn query_for_the_remote(url: &str, host: &str) -> String {
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let enc = crate::common::federation::enc;
+    let parts: Vec<String> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.split_once('=') {
+            Some(("session", v)) => format!(
+                "session={}",
+                enc(crate::common::registry::bare_session_name(
+                    &urldecode(v),
+                    host
+                ))
+            ),
+            Some(("window", v)) => format!("window={}", enc(bare_pane(&urldecode(v), host))),
+            _ => p.to_string(),
+        })
+        .collect();
+    format!("{path}?{}", parts.join("&"))
 }
 
 /// `/api/switch` for a session on another machine: open (or find) its attach window, then
@@ -2315,6 +2467,70 @@ mod tests {
         assert_eq!(refused(r#"{"session":""}"#), None);
         // A `host` field routes nothing and excuses nothing.
         assert_eq!(refused(r#"{"session":"🐝 hive","host":"mini"}"#), None);
+    }
+
+    #[test]
+    fn a_proxied_request_names_things_as_the_other_machine_does() {
+        let frozen = |id: &str| id == "frozen-id";
+        let (path, body) = for_the_remote(
+            "/api/send",
+            r#"{"session":"🐝 hive @mini","text":"hi","window":"%7@mini","host":"elsewhere"}"#,
+            "mini",
+            &frozen,
+        );
+        assert_eq!(path, "/api/send");
+        assert_eq!(
+            body,
+            serde_json::json!({"session": "🐝 hive", "text": "hi", "window": "%7"})
+        );
+        // Thaw of a frozen one stays a thaw; of a merely closed one it is a resume.
+        let (path, body) = for_the_remote("/api/thaw", r#"{"key":"frozen-id"}"#, "mini", &frozen);
+        assert_eq!(
+            (path, body),
+            ("/api/thaw", serde_json::json!({"key": "frozen-id"}))
+        );
+        let (path, body) = for_the_remote("/api/thaw", r#"{"key":"closed-id"}"#, "mini", &frozen);
+        assert_eq!(
+            (path, body),
+            ("/api/resume", serde_json::json!({"id": "closed-id"}))
+        );
+        assert_eq!(
+            query_for_the_remote(
+                "/api/messages?session=%F0%9F%90%9D%20hive%20%40mini&window=%257%40mini",
+                "mini"
+            ),
+            "/api/messages?session=%F0%9F%90%9D%20hive&window=%257"
+        );
+    }
+
+    #[test]
+    fn a_session_keyed_action_is_forwarded_only_when_the_session_is_the_remote_one() {
+        let (active, _) = remote_fixtures();
+        let named = |body: &str| body_targets(body);
+        assert!(names_remote_session(
+            &named(r#"{"session":"🐝 hive @mini","text":"hi"}"#),
+            &active
+        ));
+        // A local session with a remote id beside it: refused by the gate, never sent on.
+        assert!(!names_remote_session(
+            &named(r#"{"session":"🐝 hive","session_id":"remote-id"}"#),
+            &active
+        ));
+        for p in SESSION_KEYED {
+            assert!(PROXIED_POSTS.contains(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn destroying_another_machines_windows_is_never_forwarded() {
+        for path in [
+            "/api/kill-session",
+            "/api/close-window",
+            "/api/fork",
+            "/api/stage",
+        ] {
+            assert!(!PROXIED_POSTS.contains(&path), "{path}");
+        }
     }
 
     #[test]

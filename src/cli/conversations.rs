@@ -115,6 +115,9 @@ enum Action {
     SwitchWindow(String, String),
     /// Open the window attached over ssh to a conversation running on another machine.
     OpenRemote(Box<Conversation>),
+    /// Resume (or thaw) a conversation that is not running on its machine, there, then
+    /// open it.
+    ResumeRemote(Box<Conversation>),
 }
 
 /// Which list the TUI is showing.
@@ -751,6 +754,8 @@ fn remote_allows(code: KeyCode) -> bool {
                     | 's'
                     | 'v'
                     | 'm'
+                    | 'z'
+                    | 'Z'
                     | '1'..='9'
             )
     )
@@ -764,15 +769,21 @@ fn bare_group_key(key: &str) -> &str {
     }
 }
 
-/// Build a freeze target from a live conversation (its window placement + id).
-/// `None` for a remote row: its window is on another machine.
+/// Build a freeze target from a live conversation (its window placement + id). For a
+/// remote row it names the session as that machine does, and carries the host: the freeze
+/// is then done there (`freeze_window`), never on a window of this machine.
 fn freeze_target_of(c: &Conversation) -> Option<FreezeTarget> {
-    if c.is_remote() {
+    let p = c.placement.as_ref()?;
+    if c.host_unreachable {
         return None;
     }
-    let p = c.placement.as_ref()?;
+    let session_name = match &c.host {
+        Some(h) => crate::common::registry::bare_session_name(&p.session_name, h).to_string(),
+        None => p.session_name.clone(),
+    };
     Some(FreezeTarget {
-        session_name: p.session_name.clone(),
+        host: c.host.clone(),
+        session_name,
         window_index: p.window_index.clone(),
         window_name: p.window_name.clone(),
         cwd: c.cwd.clone(),
@@ -1769,6 +1780,23 @@ impl ConvDetailState {
 /// can't be read or doesn't line up — e.g. a popup reporting its own window.
 fn current_window_conv(reg: &ConversationRegistry) -> Option<Conversation> {
     let session = get_current_tmux_session()?;
+    // In an attach window the conversation on screen is the remote row it shows.
+    if session == crate::common::config::REMOTE_SESSION {
+        let (listed, index) = crate::common::remote::shown_position(
+            &session,
+            &get_current_tmux_window()?,
+            &crate::common::remote::attach_windows(),
+        );
+        return reg
+            .conversations
+            .values()
+            .find(|c| {
+                c.placement
+                    .as_ref()
+                    .is_some_and(|p| p.session_name == listed && p.window_index == index)
+            })
+            .cloned();
+    }
     let in_session: Vec<&Conversation> = reg
         .conversations
         .values()
@@ -2030,6 +2058,41 @@ fn run_conversations_tui(opts: &ConvOptions) -> Result<()> {
         // (A remote row never gets here — `open_conv!` sends it to `OpenRemote` — and its
         // placement names no session on this machine.)
         Action::Switch(c) if c.is_remote() => println!("{}", where_it_runs(&c)),
+        Action::ResumeRemote(c) => {
+            let host = c.host.clone().unwrap_or_default();
+            let id = c.id.as_str().to_string();
+            let (path, body) = if c.is_frozen() {
+                ("/api/thaw", serde_json::json!({ "key": id }))
+            } else {
+                ("/api/resume", serde_json::json!({ "id": id }))
+            };
+            println!("Resuming {} on {host}…", short_id(&id));
+            crate::common::federation::proxy_post(&host, path, &body)?;
+            // Claude takes a moment to come up there; its window is what we attach to.
+            let mut running = None;
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(500));
+                running = crate::common::federation::fetch_one(&host, &id)
+                    .filter(|c| c.lifecycle.is_actionable_here() && c.placement.is_some());
+                if running.is_some() {
+                    break;
+                }
+            }
+            let Some(c) = running else {
+                return Err(anyhow!(
+                    "{} was asked to resume on {host}, but is not running there yet — open it \
+                     from the list in a moment",
+                    short_id(&id)
+                ));
+            };
+            let (session, window) = crate::common::remote::open_conversation(&c)?;
+            select_window(&session, &window);
+            if std::env::var_os("TMUX").is_some() {
+                switch_to_session(&session);
+            } else {
+                attach_or_switch(&session);
+            }
+        }
         Action::OpenRemote(c) => {
             let (session, window) = crate::common::remote::open_conversation(&c)?;
             // Same landing as any window: switch inside tmux, attach from a bare terminal.
@@ -2301,6 +2364,10 @@ fn conversations_loop(
             // Running on a machine that answers: open the window attached to it.
             if c.is_remote() && c.lifecycle.is_actionable_here() && !c.host_unreachable {
                 return Ok(Action::OpenRemote(Box::new(c)));
+            }
+            // Frozen or closed there, and its machine answers: resume it there, then open.
+            if c.is_remote() && !c.host_unreachable {
+                return Ok(Action::ResumeRemote(Box::new(c)));
             }
             if c.is_remote() {
                 let msg = (where_it_runs(&c), Instant::now());
@@ -8183,10 +8250,11 @@ mod tests {
 
     #[test]
     fn no_key_that_acts_on_a_conversation_is_taken_for_a_remote_row() {
-        // Freeze, close/discard, fork, pin, note, ring-override, archive, auto-approve,
-        // todos, chrome, new conversation / worktree, delete worktree.
+        // Close/discard, fork, pin, note, ring-override, archive, auto-approve, todos,
+        // chrome, new conversation / worktree, delete worktree. (Freeze is allowed: it is
+        // done by the machine that runs the conversation.)
         for c in [
-            'z', 'Z', 'f', 'F', 'P', 'e', 'M', 'A', 'a', '!', 'd', 'o', 'n', 'w', 'x', 'p',
+            'f', 'F', 'P', 'e', 'M', 'A', 'a', '!', 'd', 'o', 'n', 'w', 'x', 'p',
         ] {
             assert!(!remote_allows(KeyCode::Char(c)), "{c}");
         }
@@ -8211,11 +8279,19 @@ mod tests {
     fn the_functions_that_act_refuse_a_remote_row_on_their_own() {
         let reg = with_remote_rows();
         let live = &reg.conversations["r-live"];
+        // A freeze of a remote row is done by its machine: the target says which, and
+        // names the session as that machine does — never a session of this one.
+        let t = freeze_target_of(live).unwrap();
+        assert_eq!(t.host.as_deref(), Some("mini"));
+        assert_eq!(t.session_name, "🐝 hive");
+        let local = freeze_target_of(&reg.conversations["local-live"]).unwrap();
+        assert_eq!(local.host, None);
+        let mut silent = live.clone();
+        silent.host_unreachable = true;
         assert!(
-            freeze_target_of(live).is_none(),
-            "nothing to hand to freeze_window"
+            freeze_target_of(&silent).is_none(),
+            "nothing can be asked of it"
         );
-        assert!(freeze_target_of(&reg.conversations["local-live"]).is_some());
         let err = close_conversation(live).unwrap_err().to_string();
         assert!(err.contains("runs on mini, not here"), "{err}");
         let err = fork_beside(live).unwrap_err().to_string();

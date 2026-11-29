@@ -81,6 +81,9 @@ run in a window of the hidden session.
   server's tmux to 3.8 under a server that had run 3.5a for four days. Every attach answered
   `open terminal failed: not a terminal`; listing commands kept working. The attach now runs
   the binary the running server was started from (`FIND_SERVER_TMUX` in `remote.rs`).
+- **Two clients on one tmux session show the same window.** Found 2026-11-29 with two
+  conversations in one session: both attach windows showed whichever was selected last.
+  Each attach now makes a session grouped with the real one (`new-session -t`).
 - **Nested tmux prefix.** The inner tmux needs a way to get the prefix. It was documented (an
   `F12` toggle in the server's `tmux.conf`) and never built or tested.
 - **Port forwards** (`-L port:localhost:port`) are in the attach command on the branch. They

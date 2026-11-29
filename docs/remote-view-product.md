@@ -1,8 +1,9 @@
 # Remote view — product document
 
-Written 2026-11-26. Status: **steps 1 ("See") and 2 ("Open") are built**, with the sidebar
-click and the "you are here" marker from step 3 (branch `remote-view`; see "Remote view" in
-`CLAUDE.md`). The rest of step 3, and steps 4–5, are not started.
+Written 2026-11-26. Status: **steps 1 to 4 are built** (see, open, the keys, act), on branch
+`remote-view`; see "Remote view" in `CLAUDE.md`. Of step 5, the phone's lists and its send
+work through the same gate; the remote conversation detail and the notes and stats proxies
+are not built.
 What the earlier attempt found out is in [remote-view-learnings.md](remote-view-learnings.md);
 section numbers below (L1, L3, …) point into it.
 

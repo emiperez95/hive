@@ -110,15 +110,33 @@ pub fn split_api(api: &str) -> Option<(String, u16)> {
 /// One bounded `GET` (HTTP/1.0, so the body is never chunked and the server closes).
 /// Anything but a 200 is an error: read as an empty list it would remove every row.
 pub fn http_get(api: &str, path: &str) -> Result<String> {
+    http_request(api, "GET", path, None)
+}
+
+/// An action takes longer than a poll (a resume creates a session there), and it is not
+/// on the 1 s tick.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// One bounded request to another machine's dashboard.
+pub fn http_request(api: &str, method: &str, path: &str, body: Option<&str>) -> Result<String> {
     let (host, port) = split_api(api).ok_or_else(|| anyhow!("bad api url '{api}'"))?;
     let addr = (host.as_str(), port)
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| anyhow!("cannot resolve {host}"))?;
     let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
+    let poll = method == "GET" && path == "/api/registry";
+    stream.set_read_timeout(Some(if poll { READ_TIMEOUT } else { ACTION_TIMEOUT }))?;
     stream.set_write_timeout(Some(READ_TIMEOUT))?;
-    stream.write_all(format!("GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n").as_bytes())?;
+    let req = match body {
+        Some(body) => format!(
+            "{method} {path} HTTP/1.0\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+        None => format!("{method} {path} HTTP/1.0\r\nHost: {host}\r\n\r\n"),
+    };
+    stream.write_all(req.as_bytes())?;
     let mut buf = Vec::new();
     stream.take(MAX_BODY).read_to_end(&mut buf)?;
     let text = String::from_utf8_lossy(&buf);
@@ -130,6 +148,55 @@ pub fn http_get(api: &str, path: &str) -> Result<String> {
         bail!("{host} answered {code}");
     }
     Ok(body.to_string())
+}
+
+/// `host`'s dashboard, when it is a configured remote that has one.
+pub fn api_of(host: &str) -> Result<String> {
+    HiveConfig::load_quiet()
+        .unwrap_or_default()
+        .remote(host)
+        .and_then(|r| r.api.clone())
+        .ok_or_else(|| anyhow!("remote '{host}' has no dashboard address"))
+}
+
+/// Have `host` do something to one of ITS OWN conversations, through the same API its own
+/// dashboard and phone page use: there is nothing new to implement on that side. The body
+/// must already name things as that machine does (bare session name, its own pane id).
+/// An `{"error": …}` answer is an error here too.
+pub fn proxy_post(host: &str, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+    let text = http_request(&api_of(host)?, "POST", path, Some(&body.to_string()))?;
+    let v: serde_json::Value = serde_json::from_str(&text)?;
+    if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+        bail!("{host}: {e}");
+    }
+    Ok(v)
+}
+
+/// A read from `host`'s dashboard, returned as it came.
+pub fn proxy_get(host: &str, path: &str) -> Result<String> {
+    http_get(&api_of(host)?, path)
+}
+
+/// Percent-encode a query value (session names carry spaces, emoji and brackets).
+pub fn enc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Ask `host` once, now, and return its row for `id` — for a caller that just changed
+/// something there and cannot wait for the next poll to see it.
+pub fn fetch_one(host: &str, id: &str) -> Option<Conversation> {
+    let rows = fetch_registry(&api_of(host).ok()?).ok()?;
+    let mut reg = ConversationRegistry::default();
+    reg.merge_remote(host, rows, false, i64::MAX / 1_000_000, chrono::Utc::now());
+    reg.conversations.remove(id)
 }
 
 /// A registry answer → its rows. The two machines may run different builds, so a row is

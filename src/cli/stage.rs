@@ -205,6 +205,8 @@ fn freeze_subject(s: &Subject, note: &str, now: bool) -> Result<()> {
         window_name: p.window_name.clone(),
         cwd: s.conv.cwd.clone(),
         claude_session_id: Some(id.to_string()),
+        // `hive freeze` acts on a conversation of this machine (see `placement`).
+        host: None,
     };
     freeze_window(&target, note)?;
     println!("Froze {} — thaw it from the board or the TUI", short(id));
