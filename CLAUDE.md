@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 689 tests (651 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 691 tests (653 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1147 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 651 unit + 35 smoke + 3 remote-view.
+> `cargo test` prints 1151 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 653 unit + 35 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -1140,6 +1140,7 @@ api  = "http://10.0.0.9:8375"     # that machine's `hive web`. Without one it li
 [web]
 bind = "0.0.0.0"                  # default. `hive web --bind` wins over it
 export_closed_days = 14           # how long a CLOSED conversation stays in what this machine reports
+attach_idle_minutes = 30          # close an attach window nobody has looked at for this long (0 = never)
 ```
 
 ```
@@ -1256,10 +1257,22 @@ tmux window "<session> @<host>:<index>"   in the hidden session __hive_remote
   to the row the lists draw (`shown_position`), so the sidebar's "you are here" follows.
   `automatic-rename` and `allow-rename` are switched off on the window, or tmux would name it
   after the running program.
-- **Never prompts, never hangs.** `BatchMode=yes`; keepalives end a connection that died
-  silently after about 45 s. When the attach fails the window says why and waits for Enter —
-  a window that just vanished reads as a click that did nothing. `c` on a remote row
-  (list or detail) drops the local window and opens a fresh one.
+- **Never prompts, never hangs.** `BatchMode=yes`, `ConnectTimeout=8`; keepalives end a
+  connection that died silently after about 45 s. `c` on a remote row (list or detail) drops
+  the local window and opens a fresh one.
+- **A lost connection reconnects by itself** (`window_command` is a loop). ssh's own exit
+  status, 255, means the connection failed: it is retried up to 5 times in a row with a
+  growing wait, and a connection that lasted 20 s starts the count again. Any other failure
+  is the other machine saying no (no such window) and is not retried. When the window gives
+  up it sets `@hive_down` on itself, says why and waits for Enter — a window that just
+  vanished reads as a click that did nothing.
+- **A window that gave up is never reused.** `open_window` replaces one marked `@hive_down`,
+  so the next click reconnects.
+- **Idle windows are closed by the web data thread** (`remote::AttachIdle`): one that gave
+  up, as soon as no client shows it; a working one after `[web] attach_idle_minutes` (30;
+  `0` = never) without being on a client's screen. "Not used" is "not looked at", never "no
+  output" — a long job prints all the time. The window a client is in is never closed. Only
+  the local window goes; the next open takes about a second.
 - **Quoted twice**: the session name comes from another machine and reaches two shells. The
   window index must be digits, the host a configured remote with an ssh target, and the
   listed name must be what this machine would call that host's session.
@@ -1289,6 +1302,13 @@ tmux window "<session> @<host>:<index>"   in the hidden session __hive_remote
 > on macOS — `ps` only shows the PATH symlink, which already points at the new version),
 > falling back to `tmux` on PATH. When the old version is gone from disk, only restarting
 > tmux there fixes it, and the window's message says so.
+
+> **Gotcha — a dropped connection leaves the pane in the remote tmux's terminal modes.**
+> Found 2026-12-01: a network change ended three of four attach windows at once (`Read from
+> remote host …: Can't assign requested address`). The remote tmux never got to send its
+> exit sequence, so mouse reporting stayed on and each pane filled with `^[[<35;…M` on every
+> pointer move, under a message nobody had seen; every click on the row then landed on that
+> dead window. The loop now resets the modes (`RESET_TERMINAL`) before it prints anything.
 
 > **Gotcha — an attach needs a real terminal at both ends.** Checking one from a script with
 > its output redirected fails with the same `not a terminal`, for the ordinary reason.
@@ -2437,13 +2457,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-689 distinct tests. Run with `cargo test`.
+691 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1147 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 458 · bin 651 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1151 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 460 · bin 653 (the superset — adds cli/daemon/serve)
 > · smoke 35 · remote-view 3.
 
-**Unit tests (651)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (653)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen

@@ -257,6 +257,8 @@ pub fn run_web_server(
         .unwrap_or_else(|| "0.0.0.0".to_string());
     let lan = bind_is_exposed(&host);
     let export_closed_days = i64::from(config.web.export_closed_days);
+    let attach_idle_limit = (config.web.attach_idle_minutes > 0)
+        .then(|| Duration::from_secs(u64::from(config.web.attach_idle_minutes) * 60));
     let bind_addr = format!("{host}:{port}");
     let server = Server::http(&bind_addr)
         .map_err(|e| anyhow::anyhow!("Failed to bind {}: {}", bind_addr, e))?;
@@ -332,6 +334,7 @@ pub fn run_web_server(
         let mut pings = crate::serve::server::UnseenPings::default();
         // Remote conversations that start waiting on a human ring HERE.
         let mut remote_notifier = crate::serve::server::RemoteNotifier::default();
+        let mut attach_idle = crate::common::remote::AttachIdle::default();
 
         loop {
             // Gather the conversation registry ONCE, then project it into the Active view
@@ -355,23 +358,31 @@ pub fn run_web_server(
             );
             // Where every person-driven client is right now: landing on a window is
             // what "looked at it" means, however you got there.
-            let focused: std::collections::HashSet<(String, String)> =
-                crate::common::tmux::list_clients()
-                    .into_iter()
-                    .filter(|c| !c.control)
-                    .map(|c| {
-                        // A client in an attach window is on the remote row it shows.
-                        if c.session == crate::common::config::REMOTE_SESSION {
-                            crate::common::remote::shown_position(
-                                &c.session,
-                                &c.window_index,
-                                &crate::common::remote::attach_windows(),
-                            )
-                        } else {
-                            (c.session, c.window_index)
-                        }
-                    })
-                    .collect();
+            let clients = crate::common::tmux::list_clients();
+            // Attach windows nobody has looked at for a while, and ones whose connection
+            // is gone for good, are closed here: this is the one process always running.
+            let shown: std::collections::HashSet<String> = clients
+                .iter()
+                .filter(|c| c.session == crate::common::config::REMOTE_SESSION)
+                .map(|c| c.window_index.clone())
+                .collect();
+            crate::common::remote::close_idle_windows(&mut attach_idle, &shown, attach_idle_limit);
+            let focused: std::collections::HashSet<(String, String)> = clients
+                .into_iter()
+                .filter(|c| !c.control)
+                .map(|c| {
+                    // A client in an attach window is on the remote row it shows.
+                    if c.session == crate::common::config::REMOTE_SESSION {
+                        crate::common::remote::shown_position(
+                            &c.session,
+                            &c.window_index,
+                            &crate::common::remote::attach_windows(),
+                        )
+                    } else {
+                        (c.session, c.window_index)
+                    }
+                })
+                .collect();
             crate::serve::server::mark_pings(&mut active, &mut pings, &focused);
             for alert in remote_notifier.observe(&active) {
                 crate::serve::server::deliver_remote_alert(&alert, &reg);

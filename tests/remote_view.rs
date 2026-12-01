@@ -701,7 +701,7 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
     });
     let args = std::fs::read_to_string(root.join("ssh-args")).unwrap();
     assert!(
-        args.contains("-t -o BatchMode=yes -o ServerAliveInterval=15"),
+        args.contains("-t -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15"),
         "{args}"
     );
     assert!(

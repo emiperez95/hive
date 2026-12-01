@@ -59,10 +59,19 @@ pub struct WebConfig {
     /// always reported.
     #[serde(default = "default_export_closed_days")]
     pub export_closed_days: u32,
+    /// Close the local window attached to a remote conversation after this many minutes
+    /// without being on anyone's screen (see `remote::AttachIdle`). `0` = never. Only the
+    /// window on this machine goes; opening the conversation again reconnects.
+    #[serde(default = "default_attach_idle_minutes")]
+    pub attach_idle_minutes: u32,
 }
 
 fn default_export_closed_days() -> u32 {
     14
+}
+
+fn default_attach_idle_minutes() -> u32 {
+    30
 }
 
 impl Default for WebConfig {
@@ -73,6 +82,7 @@ impl Default for WebConfig {
             tts_host: None,
             bind: None,
             export_closed_days: default_export_closed_days(),
+            attach_idle_minutes: default_attach_idle_minutes(),
         }
     }
 }

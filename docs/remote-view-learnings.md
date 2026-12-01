@@ -84,6 +84,10 @@ run in a window of the hidden session.
 - **Two clients on one tmux session show the same window.** Found 2026-11-29 with two
   conversations in one session: both attach windows showed whichever was selected last.
   Each attach now makes a session grouped with the real one (`new-session -t`).
+- **Every open connection ends together.** Found 2026-12-01: a network change (sleep, a VPN
+  that reconnects) dropped three of four attach windows at once, and each stayed on a failure
+  message that the next click reused. The window now reconnects by itself, a window that gave
+  up is replaced on the next open, and the dashboard closes the ones nobody is looking at.
 - **Nested tmux prefix.** The inner tmux needs a way to get the prefix. It was documented (an
   `F12` toggle in the server's `tmux.conf`) and never built or tested.
 - **Port forwards** (`-L port:localhost:port`) are in the attach command on the branch. They

@@ -195,6 +195,7 @@ pub fn attach_command(r: &RemoteConfig, session: &str, window_index: &str) -> St
     let mut parts = vec![sh_quote(&ssh_program()), "-t".to_string()];
     for opt in [
         "BatchMode=yes",
+        "ConnectTimeout=8",
         "ServerAliveInterval=15",
         "ServerAliveCountMax=3",
     ] {
@@ -206,21 +207,161 @@ pub fn attach_command(r: &RemoteConfig, session: &str, window_index: &str) -> St
     parts.join(" ")
 }
 
-/// What the local WINDOW runs: the attach, and — only when ssh fails — the reason, held on
-/// screen until a key. A window that just vanished would look like a click that did
-/// nothing. A clean exit (the remote window closed, a detach) closes the window.
+/// The window option the attach window sets on itself (to `1`) once it has given up: it
+/// then shows a message and no conversation. [`open_window`] replaces such a window
+/// instead of reusing it, and [`idle_windows`] closes it once nobody is looking at it.
+pub const DOWN_OPTION: &str = "@hive_down";
+
+/// How many times in a row a lost connection is retried before the window gives up.
+const RECONNECT_TRIES: u32 = 5;
+
+/// A connection that lasted this long was a working one: the retry count starts over.
+const STABLE_SECS: u32 = 20;
+
+/// Switch off what the remote tmux switched on in this pane. A connection that drops takes
+/// the remote tmux away without its exit sequence, so mouse reporting, focus events,
+/// bracketed paste and the alternate screen all stay on: the pane then fills with
+/// `^[[<35;…M` on every pointer move.
+const RESET_TERMINAL: &str = "printf '\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\
+     \\033[?1004l\\033[?2004l\\033[?1049l\\033[?25h'; stty sane 2>/dev/null";
+
+/// What the local WINDOW runs: the attach, in a loop.
+///
+/// - A clean exit (the remote window closed, a detach) closes the window.
+/// - **A lost connection (ssh's own exit status, 255) is reconnected**, up to
+///   [`RECONNECT_TRIES`] times in a row with a growing wait: a sleeping laptop, a network
+///   change or a VPN that reconnects all end every open connection at once, and each
+///   window used to stay on a failure message until someone pressed Enter in it.
+/// - Anything else is the remote side saying no (no such window, a tmux that cannot
+///   attach): not retried.
+/// - When it gives up it marks itself ([`DOWN_OPTION`]) and holds the reason on screen
+///   until a key. A window that just vanished would look like a click that did nothing.
 fn window_command(r: &RemoteConfig, session: &str, window_index: &str) -> String {
+    let refused = sh_quote(&format!(
+        "hive: could not attach to '{session}' window {window_index} on {}. Is that window \
+         still open there? (\"not a terminal\" above means tmux was upgraded there under a \
+         running server whose old version is gone: restart tmux there.)",
+        r.name
+    ));
+    let lost = sh_quote(&format!(
+        "hive: the connection to {} was lost and did not come back. Is it reachable (network, \
+         VPN)? Open the conversation again to reconnect.",
+        r.name
+    ));
+    let reconnecting = sh_quote(&format!(
+        "hive: connection to {} lost, reconnecting…",
+        r.name
+    ));
     format!(
-        "{} || {{ echo; echo {}; echo 'Press Enter to close this window.'; read -r _; }}",
-        attach_command(r, session, window_index),
-        sh_quote(&format!(
-            "hive: could not attach to '{session}' window {window_index} on {}. Is it \
-             reachable, and is that window still open there? (\"not a terminal\" above \
-             means tmux was upgraded there under a running server whose old version is \
-             gone: restart tmux there.)",
-            r.name
-        ))
+        "n=0; while :; do s=$(date +%s); {attach}; rc=$?; [ $rc -eq 0 ] && exit 0; \
+         {RESET_TERMINAL}; \
+         [ $rc -eq 255 ] || {{ m={refused}; break; }}; \
+         [ $(($(date +%s) - s)) -ge {STABLE_SECS} ] && n=0; n=$((n + 1)); \
+         [ $n -gt {RECONNECT_TRIES} ] && {{ m={lost}; break; }}; \
+         echo; echo {reconnecting}; sleep $((n * ${{HIVE_RETRY_WAIT:-2}})); done; \
+         tmux set-option -w -t \"$TMUX_PANE\" {DOWN_OPTION} 1 2>/dev/null; \
+         echo; echo \"$m\"; echo 'Press Enter to close this window.'; read -r _",
+        attach = attach_command(r, session, window_index),
     )
+}
+
+/// One window of the hidden attach session, as [`idle_windows`] needs it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttachWindow {
+    pub index: String,
+    pub name: String,
+    /// It gave up ([`DOWN_OPTION`]): it shows a message, not a conversation.
+    pub down: bool,
+}
+
+/// Every attach window open on this machine, with whether it has given up.
+pub fn attach_window_states() -> Vec<AttachWindow> {
+    let out = Command::new("tmux")
+        .args([
+            "list-windows",
+            "-t",
+            &exact(REMOTE_SESSION),
+            "-F",
+            &format!("#{{window_index}}\t#{{{DOWN_OPTION}}}\t#{{window_name}}"),
+        ])
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(3, '\t');
+            let (index, down, name) = (f.next()?, f.next()?, f.next()?);
+            attached_target(name)?;
+            Some(AttachWindow {
+                index: index.to_string(),
+                name: name.to_string(),
+                down: down == "1",
+            })
+        })
+        .collect()
+}
+
+/// When each attach window was last on a client's screen, as seen by one long-running
+/// observer (the web data thread). In memory: a restart starts every clock again, which
+/// only delays a close.
+#[derive(Default)]
+pub struct AttachIdle {
+    last_shown: std::collections::HashMap<(String, String), std::time::Instant>,
+}
+
+impl AttachIdle {
+    /// The windows to close now (their local indexes).
+    ///
+    /// - A window some client is showing is never closed, whatever its state or age.
+    /// - A window that gave up is closed as soon as nobody shows it: it holds no
+    ///   connection, and the next open makes a fresh one.
+    /// - A working one is closed after `limit` without being shown; `None` = never.
+    ///   "Not used" is "not looked at", never "no output": a long job prints all the time.
+    ///
+    /// Only the local window goes. The conversation keeps running on its machine.
+    pub fn observe(
+        &mut self,
+        windows: &[AttachWindow],
+        shown: &std::collections::HashSet<String>,
+        limit: Option<std::time::Duration>,
+        now: std::time::Instant,
+    ) -> Vec<String> {
+        self.last_shown.retain(|(index, name), _| {
+            windows.iter().any(|w| w.index == *index && w.name == *name)
+        });
+        let mut close = Vec::new();
+        for w in windows {
+            let key = (w.index.clone(), w.name.clone());
+            if shown.contains(&w.index) {
+                self.last_shown.insert(key, now);
+                continue;
+            }
+            let since = *self.last_shown.entry(key).or_insert(now);
+            if w.down || limit.is_some_and(|l| now.duration_since(since) >= l) {
+                close.push(w.index.clone());
+            }
+        }
+        close
+    }
+}
+
+/// Run by the web data thread every tick: close the attach windows [`AttachIdle::observe`]
+/// names. `shown` = the local indexes of the attach windows a client is in.
+pub fn close_idle_windows(
+    idle: &mut AttachIdle,
+    shown: &std::collections::HashSet<String>,
+    limit: Option<std::time::Duration>,
+) {
+    let windows = attach_window_states();
+    if windows.is_empty() {
+        return;
+    }
+    for index in idle.observe(&windows, shown, limit, std::time::Instant::now()) {
+        let target = crate::common::tmux::exact_window(REMOTE_SESSION, &index);
+        let _ = Command::new("tmux")
+            .args(["kill-window", "-t", &target])
+            .status();
+    }
 }
 
 /// Open — or find — the local window attached to a running remote conversation.
@@ -289,11 +430,13 @@ pub fn open_window(
                 "-p",
                 "-t",
                 &target,
-                "#{pane_start_command}",
+                &format!("#{{{DOWN_OPTION}}}\t#{{pane_start_command}}"),
             ])
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
-            if is_current_attach(&started) {
+            // A window that gave up shows a message, not the conversation: replace it too.
+            let (down, started) = started.split_once('\t').unwrap_or(("", &started));
+            if down != "1" && is_current_attach(started) {
                 return Ok((REMOTE_SESSION.to_string(), idx));
             }
             let _ = tmux(&["kill-window", "-t", &target]);
@@ -342,9 +485,11 @@ pub fn open_window(
 }
 
 /// Whether a window's start command is an attach as this build makes one: through a view
-/// session of its own (see `attach_script`).
+/// session of its own (see `attach_script`), in the loop that reconnects and marks itself
+/// when it gives up (see `window_command`).
 fn is_current_attach(start_command: &str) -> bool {
     start_command.contains(crate::common::config::VIEW_SESSION_PREFIX)
+        && start_command.contains(DOWN_OPTION)
 }
 
 /// Close the local attach window for a remote conversation, if one is open: the way out of
@@ -467,7 +612,10 @@ mod tests {
         let c = attach_command(&remote(), "📊 Avateen", "3");
         assert!(c.contains("'me@mini.local'"));
         assert!(
-            c.contains("-o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3"),
+            c.contains(
+                "-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 \
+                 -o ServerAliveCountMax=3"
+            ),
             "{c}"
         );
         // `=` keeps tmux from prefix-matching a longer session name on the remote.
@@ -486,7 +634,7 @@ mod tests {
         let out = std::process::Command::new("sh")
             .arg("-c")
             .arg(format!(
-                "set -- {}; echo $#; printf '%s' \"${{10}}\"",
+                "set -- {}; echo $#; printf '%s' \"${{12}}\"",
                 c.replace("'ssh'", "'echo'")
             ))
             .output()
@@ -494,8 +642,8 @@ mod tests {
         assert!(out.status.success());
         let text = String::from_utf8_lossy(&out.stdout);
         let (count, last) = text.split_once('\n').unwrap();
-        // ssh, -t, three `-o <option>` pairs, the target, the remote command.
-        assert_eq!(count, "10");
+        // ssh, -t, four `-o <option>` pairs, the target, the remote command.
+        assert_eq!(count, "12");
         // And the remote command, run by the REMOTE shell, still holds the name as one
         // inert word: its tmux target, not something to execute.
         let seen = std::process::Command::new("sh")
@@ -599,19 +747,102 @@ mod tests {
     fn a_failed_attach_stays_on_screen_and_a_clean_exit_does_not() {
         let c = window_command(&remote(), "🛰 Argus", "2");
         let run = |ssh: &str| {
-            std::process::Command::new("sh")
+            let out = std::process::Command::new("sh")
                 .arg("-c")
                 .arg(c.replace("'ssh'", ssh))
+                .env("HIVE_RETRY_WAIT", "0")
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
                 .stdin(std::process::Stdio::null())
                 .output()
-                .unwrap()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).to_string()
         };
-        let failed = String::from_utf8_lossy(&run("false").stdout).to_string();
+        // The remote side said no: shown at once, not retried.
+        let failed = run("false");
         assert!(
             failed.contains("could not attach to '🛰 Argus' window 2 on mini"),
             "{failed}"
         );
-        assert_eq!(String::from_utf8_lossy(&run("true").stdout), "");
+        assert!(!failed.contains("reconnecting"), "{failed}");
+        assert_eq!(run("true"), "");
+    }
+
+    #[test]
+    fn a_lost_connection_is_retried_then_given_up_on() {
+        let dir = std::env::temp_dir().join(format!("hive-attach-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let count = dir.join("count");
+        // Stands in for ssh: exits 255 (a connection error) until its Nth run, then 0.
+        let fake = |ok_on: u32| {
+            let _ = std::fs::remove_file(&count);
+            format!(
+                "sh -c 'echo x >> {c}; [ $(wc -l < {c}) -ge {ok_on} ] && exit 0; exit 255' --",
+                c = count.display()
+            )
+        };
+        let c = window_command(&remote(), "s", "0");
+        let run = |ssh: String| {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(c.replace("'ssh'", &ssh))
+                .env("HIVE_RETRY_WAIT", "0")
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let runs = || std::fs::read_to_string(&count).unwrap().lines().count();
+        // Back on the third try: the window carries on, with no failure message.
+        let back = run(fake(3));
+        assert_eq!(runs(), 3);
+        assert!(back.contains("reconnecting") && !back.contains("did not come back"));
+        // Never back: one first run plus the retries, then the reason.
+        let gone = run(fake(99));
+        assert_eq!(runs(), 1 + RECONNECT_TRIES as usize);
+        assert!(gone.contains("was lost and did not come back"), "{gone}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_attach_window_is_closed_when_down_or_long_unseen_never_while_shown() {
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+        let w = |index: &str, down: bool| AttachWindow {
+            index: index.to_string(),
+            name: format!("s @mini:{index}"),
+            down,
+        };
+        let shown = |i: &[&str]| i.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        let limit = Some(Duration::from_secs(1800));
+        let t0 = Instant::now();
+        let mut idle = AttachIdle::default();
+        let all = [w("1", false), w("2", false), w("3", true), w("4", true)];
+        // First sight starts the clock; a down one goes unless someone is reading it.
+        assert_eq!(idle.observe(&all, &shown(&["1", "4"]), limit, t0), ["3"]);
+        let all = [w("1", false), w("2", false), w("4", true)];
+        // Window 1 is looked at again late on; window 2 never is.
+        let t1 = t0 + Duration::from_secs(1700);
+        assert!(idle
+            .observe(&all, &shown(&["1", "4"]), limit, t1)
+            .is_empty());
+        let t2 = t0 + Duration::from_secs(1801);
+        assert_eq!(idle.observe(&all, &shown(&["4"]), limit, t2), ["2"]);
+        // Shown is never closed, however old; the down one goes once nobody shows it.
+        let t3 = t0 + Duration::from_secs(99_999);
+        assert!(idle
+            .observe(&[w("1", false)], &shown(&["1"]), limit, t3)
+            .is_empty());
+        assert_eq!(idle.observe(&[w("4", true)], &shown(&[]), limit, t3), ["4"]);
+        // Off: a working window is kept for ever, a down one still goes.
+        let mut off = AttachIdle::default();
+        let both = [w("1", false), w("3", true)];
+        assert!(off
+            .observe(&[w("1", false)], &shown(&[]), None, t0)
+            .is_empty());
+        assert_eq!(off.observe(&both, &shown(&[]), None, t3), ["3"]);
     }
 
     /// The attach uses the binary the running server was started from, not whatever `tmux`
