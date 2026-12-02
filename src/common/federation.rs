@@ -435,6 +435,31 @@ pub fn down_remotes() -> Vec<(String, Option<String>)> {
         .unwrap_or_default()
 }
 
+/// What is running on the machines that ARE answering: their names, and each running
+/// conversation's window as the lists name it (`"<session> @<host>"`, window index).
+/// A machine that is silent, or not polled yet, is in neither: nothing is known of it now.
+pub fn answering_windows() -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<(String, String)>,
+) {
+    let mut hosts = std::collections::HashSet::new();
+    let mut windows = std::collections::HashSet::new();
+    if let Ok(s) = shared().lock() {
+        for r in s.remotes.values().filter(|r| r.up == Some(true)) {
+            hosts.insert(r.name.clone());
+            for c in &r.conversations {
+                if let Some(p) = c.placement.as_ref().filter(|_| c.host.is_none()) {
+                    windows.insert((
+                        crate::common::registry::remote_session_name(&p.session_name, &r.name),
+                        p.window_index.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    (hosts, windows)
+}
+
 /// `"3m"`, `"2h"`, `"5d"` since an RFC3339 time; empty when it cannot be read.
 pub fn age_of(rfc3339: &str, now: chrono::DateTime<chrono::Utc>) -> String {
     let Ok(t) = chrono::DateTime::parse_from_rfc3339(rfc3339) else {

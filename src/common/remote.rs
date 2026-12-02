@@ -307,6 +307,28 @@ pub fn attach_window_states() -> Vec<AttachWindow> {
 #[derive(Default)]
 pub struct AttachIdle {
     last_shown: std::collections::HashMap<(String, String), std::time::Instant>,
+    gone_since: std::collections::HashMap<(String, String), std::time::Instant>,
+}
+
+/// How long a window's conversation must be missing from its machine's list before the
+/// window is closed: a conversation resumed a moment ago is opened before the next poll
+/// lists it.
+const GONE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether the conversation an attach window shows is no longer running: its machine is
+/// answering and does not list that window. A silent machine says nothing either way.
+pub fn target_gone(
+    window_name: &str,
+    answering: &std::collections::HashSet<String>,
+    running: &std::collections::HashSet<(String, String)>,
+) -> bool {
+    let Some((listed, index)) = attached_target(window_name) else {
+        return false;
+    };
+    let host_answers = answering
+        .iter()
+        .any(|h| listed.ends_with(&format!(" @{h}")));
+    host_answers && !running.contains(&(listed, index))
 }
 
 impl AttachIdle {
@@ -317,21 +339,37 @@ impl AttachIdle {
     ///   connection, and the next open makes a fresh one.
     /// - A working one is closed after `limit` without being shown; `None` = never.
     ///   "Not used" is "not looked at", never "no output": a long job prints all the time.
+    /// - One whose conversation is `gone` (closed or frozen on its machine) for
+    ///   [`GONE_GRACE`] is closed **even while shown**: its view session there shares the
+    ///   real session's windows, so once its own window goes it shows a DIFFERENT
+    ///   conversation under the old one's name.
     ///
     /// Only the local window goes. The conversation keeps running on its machine.
     pub fn observe(
         &mut self,
         windows: &[AttachWindow],
         shown: &std::collections::HashSet<String>,
+        gone: &dyn Fn(&str) -> bool,
         limit: Option<std::time::Duration>,
         now: std::time::Instant,
     ) -> Vec<String> {
-        self.last_shown.retain(|(index, name), _| {
+        let open = |index: &String, name: &String| {
             windows.iter().any(|w| w.index == *index && w.name == *name)
-        });
+        };
+        self.last_shown.retain(|(index, name), _| open(index, name));
+        self.gone_since.retain(|(index, name), _| open(index, name));
         let mut close = Vec::new();
         for w in windows {
             let key = (w.index.clone(), w.name.clone());
+            if gone(&w.name) {
+                let since = *self.gone_since.entry(key.clone()).or_insert(now);
+                if now.duration_since(since) >= GONE_GRACE {
+                    close.push(w.index.clone());
+                    continue;
+                }
+            } else {
+                self.gone_since.remove(&key);
+            }
             if shown.contains(&w.index) {
                 self.last_shown.insert(key, now);
                 continue;
@@ -356,7 +394,9 @@ pub fn close_idle_windows(
     if windows.is_empty() {
         return;
     }
-    for index in idle.observe(&windows, shown, limit, std::time::Instant::now()) {
+    let (answering, running) = crate::common::federation::answering_windows();
+    let gone = |name: &str| target_gone(name, &answering, &running);
+    for index in idle.observe(&windows, shown, &gone, limit, std::time::Instant::now()) {
         let target = crate::common::tmux::exact_window(REMOTE_SESSION, &index);
         let _ = Command::new("tmux")
             .args(["kill-window", "-t", &target])
@@ -821,28 +861,37 @@ mod tests {
         let mut idle = AttachIdle::default();
         let all = [w("1", false), w("2", false), w("3", true), w("4", true)];
         // First sight starts the clock; a down one goes unless someone is reading it.
-        assert_eq!(idle.observe(&all, &shown(&["1", "4"]), limit, t0), ["3"]);
+        assert_eq!(
+            idle.observe(&all, &shown(&["1", "4"]), &|_| false, limit, t0),
+            ["3"]
+        );
         let all = [w("1", false), w("2", false), w("4", true)];
         // Window 1 is looked at again late on; window 2 never is.
         let t1 = t0 + Duration::from_secs(1700);
         assert!(idle
-            .observe(&all, &shown(&["1", "4"]), limit, t1)
+            .observe(&all, &shown(&["1", "4"]), &|_| false, limit, t1)
             .is_empty());
         let t2 = t0 + Duration::from_secs(1801);
-        assert_eq!(idle.observe(&all, &shown(&["4"]), limit, t2), ["2"]);
+        assert_eq!(
+            idle.observe(&all, &shown(&["4"]), &|_| false, limit, t2),
+            ["2"]
+        );
         // Shown is never closed, however old; the down one goes once nobody shows it.
         let t3 = t0 + Duration::from_secs(99_999);
         assert!(idle
-            .observe(&[w("1", false)], &shown(&["1"]), limit, t3)
+            .observe(&[w("1", false)], &shown(&["1"]), &|_| false, limit, t3)
             .is_empty());
-        assert_eq!(idle.observe(&[w("4", true)], &shown(&[]), limit, t3), ["4"]);
+        assert_eq!(
+            idle.observe(&[w("4", true)], &shown(&[]), &|_| false, limit, t3),
+            ["4"]
+        );
         // Off: a working window is kept for ever, a down one still goes.
         let mut off = AttachIdle::default();
         let both = [w("1", false), w("3", true)];
         assert!(off
-            .observe(&[w("1", false)], &shown(&[]), None, t0)
+            .observe(&[w("1", false)], &shown(&[]), &|_| false, None, t0)
             .is_empty());
-        assert_eq!(off.observe(&both, &shown(&[]), None, t3), ["3"]);
+        assert_eq!(off.observe(&both, &shown(&[]), &|_| false, None, t3), ["3"]);
     }
 
     /// The attach uses the binary the running server was started from, not whatever `tmux`
@@ -959,5 +1008,41 @@ mod tests {
         // being configured — never by building a command.
         assert!(open_window("no-such-remote-xyz", "s @no-such-remote-xyz", "0").is_err());
         assert!(!is_index("0; rm -rf ~") && !is_index("") && is_index("12"));
+    }
+    #[test]
+    fn a_window_whose_conversation_ended_is_closed_even_while_shown() {
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+        let answering: HashSet<String> = ["mini".to_string()].into();
+        let running: HashSet<(String, String)> = [("s @mini".to_string(), "0".to_string())].into();
+        assert!(!target_gone("s @mini:0", &answering, &running));
+        assert!(target_gone("s @mini:2", &answering, &running));
+        // A silent machine (or one not polled yet) says nothing: the window stays.
+        assert!(!target_gone("s @mini:2", &HashSet::new(), &running));
+        assert!(!target_gone("s @other:2", &answering, &running));
+        assert!(!target_gone("not an attach window", &answering, &running));
+
+        let w = |index: &str| AttachWindow {
+            index: index.to_string(),
+            name: format!("s @mini:{index}"),
+            down: false,
+        };
+        let gone = |name: &str| target_gone(name, &answering, &running);
+        let shown: HashSet<String> = ["2".to_string()].into();
+        let all = [w("0"), w("2")];
+        let t0 = Instant::now();
+        let mut idle = AttachIdle::default();
+        // Not at once: a conversation resumed a moment ago is not listed yet.
+        assert!(idle.observe(&all, &shown, &gone, None, t0).is_empty());
+        let soon = t0 + Duration::from_secs(5);
+        assert!(idle.observe(&all, &shown, &gone, None, soon).is_empty());
+        // Listed again in between: the clock starts over.
+        assert!(idle
+            .observe(&all, &shown, &|_| false, None, soon)
+            .is_empty());
+        let later = t0 + Duration::from_secs(12);
+        assert!(idle.observe(&all, &shown, &gone, None, later).is_empty());
+        let done = later + GONE_GRACE;
+        assert_eq!(idle.observe(&all, &shown, &gone, None, done), ["2"]);
     }
 }

@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 691 tests (653 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 692 tests (654 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1151 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 653 unit + 35 smoke + 3 remote-view.
+> `cargo test` prints 1153 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 654 unit + 35 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -1273,6 +1273,11 @@ tmux window "<session> @<host>:<index>"   in the hidden session __hive_remote
   `0` = never) without being on a client's screen. "Not used" is "not looked at", never "no
   output" — a long job prints all the time. The window a client is in is never closed. Only
   the local window goes; the next open takes about a second.
+- **A window whose conversation ended there is closed, even while shown** (`target_gone`,
+  10 s after its machine stops listing it; a silent machine says nothing). The view session
+  shares the real session's windows, so when its own window goes it does not exit: it shows
+  ANOTHER conversation of that session under the old one's name. Found 2026-12-01 by closing
+  a conversation on the server.
 - **Quoted twice**: the session name comes from another machine and reaches two shells. The
   window index must be digits, the host a configured remote with an ssh target, and the
   listed name must be what this machine would call that host's session.
@@ -2457,13 +2462,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-691 distinct tests. Run with `cargo test`.
+692 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1151 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 460 · bin 653 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1153 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 461 · bin 654 (the superset — adds cli/daemon/serve)
 > · smoke 35 · remote-view 3.
 
-**Unit tests (653)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (654)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
