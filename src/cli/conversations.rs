@@ -720,6 +720,15 @@ fn remote_read_only(c: &Conversation) -> String {
     )
 }
 
+/// Whether no conversation is running on THIS machine: the state right after a reboot,
+/// which is what opens the recovery screen. Another machine's running conversations say
+/// nothing about whether this one just restarted.
+fn nothing_live_here(reg: &ConversationRegistry) -> bool {
+    !reg.conversations
+        .values()
+        .any(|c| c.lifecycle == Lifecycle::Live && !c.is_remote())
+}
+
 /// The keys a remote row still takes: the ones that only look or move the cursor, plus
 /// the flags that are this machine's own preferences, kept under the listed session name
 /// (`s` skip, `v` favorite, `m` mute). An allowlist, so a key added later is refused
@@ -2203,16 +2212,10 @@ fn conversations_loop(
     // recovery screen is what you opened hive FOR — so offer it without being asked. It only
     // ever offers: nothing reopens until you press Enter. During normal use it stays out of
     // the way behind `R`.
-    let mut recover: Option<RecoverState> = if reg
-        .conversations
-        .values()
-        // Live HERE: another machine's running conversations say nothing about whether
-        // this one just rebooted.
-        .any(|c| c.lifecycle == Lifecycle::Live && !c.is_remote())
-    {
-        None
-    } else {
+    let mut recover: Option<RecoverState> = if nothing_live_here(&reg) {
         build_recover(&reg)
+    } else {
+        None
     };
     let mut flags = Flags::load();
     let projects = ProjectRegistry::load();
@@ -3630,7 +3633,11 @@ fn conversations_loop(
                     freeze_note.clear();
                 }
                 KeyCode::Enter => {
-                    let _ = freeze_window(&target, &freeze_note);
+                    // A remote row is frozen by its own machine, over the network: say so
+                    // when that fails, or the list redraws as if it had worked.
+                    if let Err(e) = freeze_window(&target, &freeze_note) {
+                        notice = Some((format!("not frozen: {e}"), Instant::now()));
+                    }
                     freezing = None;
                     freeze_note.clear();
                     reg = gather_conversations_federated(&mut sys);
@@ -8364,14 +8371,13 @@ mod tests {
     fn another_machines_running_conversations_do_not_hide_the_recovery_screen() {
         // "Nothing is live HERE" is what decides it — see the loop's start-up.
         let reg = with_remote_rows();
-        let live_here = |r: &ConversationRegistry| {
-            r.conversations
-                .values()
-                .any(|c| c.lifecycle == Lifecycle::Live && !c.is_remote())
-        };
-        assert!(live_here(&reg));
+        assert!(!nothing_live_here(&reg));
         let mut only_remote = reg.clone();
         only_remote.conversations.remove("local-live");
-        assert!(!live_here(&only_remote));
+        assert!(only_remote
+            .conversations
+            .values()
+            .any(|c| c.is_remote() && c.lifecycle == Lifecycle::Live));
+        assert!(nothing_live_here(&only_remote));
     }
 }

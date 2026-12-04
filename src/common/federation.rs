@@ -117,16 +117,32 @@ pub fn http_get(api: &str, path: &str) -> Result<String> {
 /// on the 1 s tick.
 const ACTION_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// A read that must answer fast or not at all: a keypress waits on it (`Ctrl+g`).
+pub fn http_get_quick(api: &str, path: &str) -> Result<String> {
+    request(api, "GET", path, None, READ_TIMEOUT)
+}
+
 /// One bounded request to another machine's dashboard.
 pub fn http_request(api: &str, method: &str, path: &str, body: Option<&str>) -> Result<String> {
+    let poll = method == "GET" && path == "/api/registry";
+    let wait = if poll { READ_TIMEOUT } else { ACTION_TIMEOUT };
+    request(api, method, path, body, wait)
+}
+
+fn request(
+    api: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    read_timeout: Duration,
+) -> Result<String> {
     let (host, port) = split_api(api).ok_or_else(|| anyhow!("bad api url '{api}'"))?;
     let addr = (host.as_str(), port)
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| anyhow!("cannot resolve {host}"))?;
     let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    let poll = method == "GET" && path == "/api/registry";
-    stream.set_read_timeout(Some(if poll { READ_TIMEOUT } else { ACTION_TIMEOUT }))?;
+    stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(READ_TIMEOUT))?;
     let req = match body {
         Some(body) => format!(
@@ -145,7 +161,15 @@ pub fn http_request(api: &str, method: &str, path: &str, body: Option<&str>) -> 
         .ok_or_else(|| anyhow!("malformed response from {host}"))?;
     let code = head.split_whitespace().nth(1).unwrap_or("");
     if code != "200" {
-        bail!("{host} answered {code}");
+        // Its own reason, when it gave one (`{"error": "…"}`): "answered 400" alone tells
+        // the person nothing.
+        let reason = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
+        match reason {
+            Some(r) => bail!("{host} answered {code}: {r}"),
+            None => bail!("{host} answered {code}"),
+        }
     }
     Ok(body.to_string())
 }

@@ -16,7 +16,8 @@ use crate::common::tmux::{
 fn dashboard_active() -> Option<Vec<crate::serve::web_types::SessionView>> {
     let port = crate::common::config::HiveConfig::load().web.port;
     let body =
-        crate::common::federation::http_get(&format!("127.0.0.1:{port}"), "/api/active").ok()?;
+        crate::common::federation::http_get_quick(&format!("127.0.0.1:{port}"), "/api/active")
+            .ok()?;
     serde_json::from_str(&body).ok()
 }
 
@@ -42,7 +43,14 @@ fn go_to(session: &str, window: Option<&str>, host: Option<&str>) {
     let (session, window) = match host {
         Some(h) => match crate::common::remote::open_window(h, session, window.unwrap_or("0")) {
             Ok((s, w)) => (s, Some(w)),
-            Err(_) => return,
+            Err(e) => {
+                // Run from a key binding: the status line is the only place to say why
+                // nothing moved.
+                let _ = std::process::Command::new("tmux")
+                    .args(["display-message", &format!("hive: {e}")])
+                    .status();
+                return;
+            }
         },
         None => (session.to_string(), window.map(str::to_string)),
     };
