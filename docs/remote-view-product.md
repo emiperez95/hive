@@ -1,6 +1,9 @@
 # Remote view — product document
 
-Written 2026-11-26. Status: proposal, not started. To be built on a new branch from `main`.
+Written 2026-11-26. Status: **steps 1 to 4 are built** (see, open, the keys, act), on branch
+`remote-view`; see "Remote view" in `CLAUDE.md`. Of step 5, the phone's lists and its send
+work through the same gate; the remote conversation detail and the notes and stats proxies
+are not built.
 What the earlier attempt found out is in [remote-view-learnings.md](remote-view-learnings.md);
 section numbers below (L1, L3, …) point into it.
 
@@ -151,7 +154,12 @@ Two things follow for the build:
 
 Not in this plan. Listed so they are not designed out.
 
-- Start a new conversation in a project on the other machine from here.
+- **Start a project, or a new conversation in one, on the other machine from here.** Asked for
+  on 2026-11-28. Step 1 leaves room: a remote machine's project is already a group of its own
+  (`hive @pc`) with nothing project-level offered on it yet.
+- **One project, one place, and a way to move it.** The aim is that a project lives on one
+  machine at a time. No mechanism is defined (it depends on the project); what has to travel is
+  listed in [moving-a-project.md](moving-a-project.md).
 - Reopen that machine's conversations after it reboots.
 - Authentication on the dashboard API.
 - The inner tmux prefix (a key that passes the prefix to the remote tmux).

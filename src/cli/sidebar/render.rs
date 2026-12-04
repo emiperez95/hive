@@ -182,6 +182,12 @@ impl App {
         } else {
             format!("{} LIVE", live.len())
         };
+        // `@pc ✗`: a machine listed here is not answering; its rows are as last seen.
+        let title = self
+            .focus
+            .remotes_down
+            .iter()
+            .fold(title, |t, name| format!("{t} · @{name} ✗"));
 
         // Right to left: mute, projects, attention, archived. Archived is the
         // leftmost so it's the only one that moves when it appears — the view

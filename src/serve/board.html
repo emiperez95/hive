@@ -170,13 +170,15 @@ function cardHtml(c) {
   if (c.kind === 'frozen') tags.push('<span class="tag">💤 frozen</span>');
   if (c.kind === 'skipped') tags.push('<span class="tag">skipped</span>');
   if (c.auth_profile) tags.push(`<span class="tag">${esc(c.auth_profile)}</span>`);
+  // Lives on another machine: listed here, moved and opened there.
+  if (c.host) tags.push(`<span class="tag" title="${c.unreachable ? 'not answering — last state seen' : 'runs on ' + esc(c.host)}">@${esc(c.host)}${c.unreachable ? ' ✗' : ''}</span>`);
   // A card frozen from the Waiting dialog carries `Waiting: <reason>` as its freeze
   // note (`Blocked:` on older ones) — the same words as the reason line above it.
   const restates = n => c.stage === 'waiting' &&
     n.replace(/^(Waiting|Blocked):?\s*/i, '').trim() === (c.stage_note || '').trim();
   const note = [c.frozen_note, c.note].find(n => n && !restates(n));
   return `<div class="card ${c.kind === 'frozen' ? 'frozen' : ''}"
-      draggable="true" data-id="${esc(c.id)}" style="--stage:${stageVar(c.stage)}">
+      draggable="${c.host ? 'false' : 'true'}" data-id="${esc(c.id)}" style="--stage:${stageVar(c.stage)}">
     <div class="top">
       <span class="place" title="${esc(c.parent || '')}">${esc(placeLabel(c))}</span>
       <span class="rt ${c.unseen ? 'pulse' : ''}" style="--rt:var(${rt.v})"><i></i>${rt.label}</span>
@@ -187,8 +189,8 @@ function cardHtml(c) {
     <div class="foot">
       ${tags.join('')}
       <span class="mono">${esc(c.short_id)}</span>
-      ${c.kind === 'frozen' ? '<button class="thaw" data-thaw>Thaw</button>' : ''}
-      ${c.kind === 'closed' ? '<button class="thaw" data-resume>Resume</button>' : ''}
+      ${c.kind === 'frozen' && !c.host ? '<button class="thaw" data-thaw>Thaw</button>' : ''}
+      ${c.kind === 'closed' && !c.host ? '<button class="thaw" data-resume>Resume</button>' : ''}
       <span class="age" title="${c.stage_at ? 'in this column since ' + esc(c.stage_at) : ''}">${stageAge}</span>
     </div>
   </div>`;
@@ -313,7 +315,16 @@ async function setStage(id, stage, note) {
 // Moving a card is what acts on its window: Waiting and Later freeze it, Done closes it.
 const isBusy = c => c.status === 'Working' || !!(c.status && c.status.RunningWorkflow);
 
+// A card whose conversation lives on another machine is read-only here (the server
+// refuses too): say where it runs instead of acting.
+function elsewhere(c) {
+  if (!c.host) return false;
+  toast(`${c.title || c.short_id} runs on ${c.host} — click opens it; this is done there`);
+  return true;
+}
+
 async function moveCard(c, stage) {
+  if (elsewhere(c)) return;
   if ((c.stage ?? null) === stage) return;
   // A closed card has no window to park, and off Done it would leave the board.
   if (c.kind === 'closed' && stage !== 'now') { toast('Closed — move it to Now to resume it'); return; }
@@ -420,6 +431,10 @@ board.addEventListener('click', async e => {
   if (!el) return;
   const c = cards.find(c => c.id === el.dataset.id);
   if (!c) return;
+  // A card on another machine: a click still opens it (a window attached over ssh) when
+  // it is running there. Nothing else acts on it from here.
+  if (c.host && !(c.kind === 'live' || c.kind === 'skipped') ) { elsewhere(c); return; }
+  if (c.host && c.unreachable) { toast(`${c.host} is not answering`); return; }
   if (e.target.closest('[data-thaw]')) { thawCard(c); return; }
   if (e.target.closest('[data-resume]')) { moveCard(c, 'now'); return; }
   if (!c.placement) {
@@ -532,6 +547,7 @@ board.addEventListener('contextmenu', e => {
   const c = cards.find(c => c.id === el.dataset.id);
   if (!c) return;
   e.preventDefault();
+  if (elsewhere(c)) return;
   openMenu(c, e.clientX, e.clientY);
 });
 menu.el.addEventListener('click', async e => {

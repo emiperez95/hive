@@ -49,6 +49,13 @@ pub struct SessionView {
     /// Conversation messages for the dashboard (user + assistant)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<ConversationMessage>,
+    /// The machine this session runs on, when it is not this one (a `[[remotes]]` name).
+    /// `name` then reads `"<session> @<host>"`, so it cannot collide with a local session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// `host` is not answering: this is the last state that was seen of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreachable: bool,
     /// One entry per Claude instance running in this tmux session. When more than
     /// one window is present the web dashboard renders the session as an accordion
     /// so a specific window can be selected. Empty when no Claude is running.
@@ -59,6 +66,13 @@ pub struct SessionView {
 /// One Claude instance (tmux window/pane) within a session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowView {
+    /// The machine this window runs on (`None` = here); see `SessionView::host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The conversation's own title, for a window whose tmux name says nothing (a machine
+    /// with a stock tmux leaves it as the process name, `2.1.322`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// tmux global pane id (e.g. "%1") — the unique selector used by the web API.
     pub pane_id: String,
     /// tmux window index.
@@ -129,6 +143,13 @@ pub struct WindowView {
 pub struct ConversationView {
     /// Claude conversation UUID (the transcript basename) — the stable key.
     pub id: String,
+    /// The machine it lives on, when it is not this one. Nothing is done to such a row
+    /// here: a thaw or resume of it is forwarded to that machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// `host` is not answering: this is the last state that was seen of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreachable: bool,
     /// First 8 chars of the id ("—" for legacy composite `session#window` keys).
     pub short_id: String,
     /// User/AI conversation title, when the transcript carries one.
@@ -198,6 +219,11 @@ fn is_zero_u64(v: &u64) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoardCard {
     pub id: String,
+    /// The machine it lives on, when it is not this one. Such a card cannot be moved here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreachable: bool,
     pub short_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,

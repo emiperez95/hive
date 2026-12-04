@@ -143,27 +143,72 @@ pub struct Conversation {
     #[serde(default)]
     pub auth_config_dir: Option<String>,
     /// Runtime-only live resource sample (summed over the window's process tree);
-    /// 0 for closed conversations. Not persisted.
-    #[serde(skip)]
+    /// 0 for closed conversations. Not persisted, but sent to a machine listing ours.
+    #[serde(default)]
     pub cpu: f32,
-    #[serde(skip)]
+    #[serde(default)]
     pub mem_kb: u64,
     /// Runtime-only listening TCP ports for this live conversation's process tree;
-    /// empty for closed conversations. Not persisted.
-    #[serde(skip)]
+    /// empty for closed conversations. Not kept in this machine's own state, but sent to
+    /// a machine listing ours (and so in its snapshot of us), like `cpu` above.
+    #[serde(default)]
     pub ports: Vec<u16>,
     /// Runtime-only process ids of this live conversation's window tree; empty for
-    /// closed. Not persisted. Lets the web build the per-process breakdown.
-    #[serde(skip)]
+    /// closed. Not persisted. Lets the web build the per-process breakdown. Always empty
+    /// on a remote row: another machine's pids name unrelated processes here.
+    #[serde(default)]
     pub pids: Vec<u32>,
     /// Runtime-only: when Claude last changed this conversation's status (epoch ms),
     /// from its own `sessions/<pid>.json` `statusUpdatedAt`. `None` when Claude has no
     /// record for it. The only first-party answer to "working since when".
-    #[serde(skip)]
+    #[serde(default)]
     pub status_since_ms: Option<i64>,
+    /// The machine this conversation lives on, when it is not this one: the name of the
+    /// `[[remotes]]` entry that reported it. `None` = here. Set only by
+    /// [`ConversationRegistry::merge_remote`]; see [`Conversation::is_remote`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Runtime-only: `host` did not answer its last poll, so this row is the last state
+    /// that was seen of it. Never set on a local row.
+    #[serde(skip)]
+    pub host_unreachable: bool,
+}
+
+/// `"<session> @<host>"` — the name a remote machine's session goes by on this one.
+pub fn remote_session_name(session: &str, host: &str) -> String {
+    format!("{session} @{host}")
+}
+
+/// The inverse of [`remote_session_name`]: the session's own name on `host`.
+pub fn bare_session_name<'a>(listed: &'a str, host: &str) -> &'a str {
+    listed.strip_suffix(&format!(" @{host}")).unwrap_or(listed)
 }
 
 impl Conversation {
+    /// Lives on another machine. Such a row may be `Live` — it is running, there — and it
+    /// carries a placement, so every local action that would take either at face value
+    /// (kill-window, freeze, resume, fork, stage, the recovery frame, a git probe of its
+    /// cwd) must ask this first. As a second line of defence the placement of a remote row
+    /// names nothing that exists here (see [`ConversationRegistry::merge_remote`]).
+    pub fn is_remote(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// The session name this conversation goes by in every local flag set (favorite, mute,
+    /// skip, auto-approve) and in every listing. For a remote row that is
+    /// `"<session> @<host>"`, which is what its placement already holds.
+    pub fn flag_session(&self) -> Option<String> {
+        self.placement.as_ref().map(|p| p.session_name.clone())
+    }
+
+    /// `"abc12345 runs on pc, not here: <what> it there"` — the one sentence every refused
+    /// action on a remote row answers with. `None` for a local conversation.
+    pub fn remote_refusal(&self, what: &str) -> Option<String> {
+        let host = self.host.as_deref()?;
+        let short: String = self.id.as_str().chars().take(8).collect();
+        Some(format!("{short} runs on {host}, not here: {what} it there"))
+    }
+
     pub fn is_frozen(&self) -> bool {
         self.frozen.is_some()
     }
@@ -400,6 +445,84 @@ pub struct ConversationRegistry {
 }
 
 impl ConversationRegistry {
+    /// Fold another machine's conversations in as rows of `host`.
+    ///
+    /// - **Only that machine's own rows are taken.** One that already carries a `host` is a
+    ///   third machine's, passed on by a build that should not have: dropped. This, with
+    ///   the export never containing a remote row, is what lets two machines list each
+    ///   other without a row travelling in a circle.
+    /// - **Running and frozen rows always; closed ones while they are recent**
+    ///   (`closed_days` since the last activity). The reporting machine applies the same
+    ///   bound before sending; it is applied again here because an older build sends its
+    ///   whole registry.
+    /// - **A conversation running HERE wins over a claim for the same id**, and one frozen
+    ///   here wins over a remote that merely has it closed: the same transcript can be on
+    ///   two disks (a copied project). A plain closed local copy yields.
+    /// - **Nothing in the row names anything local.** The session becomes
+    ///   `"<session> @<host>"`, the pane id `"<pane>@<host>"`, the parent
+    ///   `"<project> @<host>[/<branch>]"`, and the pids are dropped. So flags, groups and
+    ///   lookups keyed by any of them cannot collide with a local session, pane or project
+    ///   of the same name, and a local tmux command aimed at such a placement finds
+    ///   nothing rather than the wrong window.
+    /// - `unreachable` marks every row taken as the last state seen of a silent machine.
+    pub fn merge_remote(
+        &mut self,
+        host: &str,
+        remote: Vec<Conversation>,
+        unreachable: bool,
+        closed_days: i64,
+        now: DateTime<Utc>,
+    ) {
+        for mut c in remote {
+            if c.host.is_some() || !is_plain_id(c.id.as_str()) {
+                continue;
+            }
+            let running = c.lifecycle.is_actionable_here() && c.placement.is_some();
+            if !running {
+                // "Live" with nowhere to run is not a state: list it as closed.
+                c.mark_closed();
+            }
+            if !running && !c.is_frozen() {
+                let recent = c
+                    .last_activity
+                    .as_deref()
+                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                    .is_some_and(|t| (now - t.with_timezone(&Utc)).num_days() <= closed_days);
+                if !recent {
+                    continue;
+                }
+            }
+            if let Some(local) = self.conversations.get(c.id.as_str()) {
+                if !local.is_remote()
+                    && (local.lifecycle.is_actionable_here() || (local.is_frozen() && !running))
+                {
+                    continue;
+                }
+            }
+            if let Some(p) = c.placement.as_mut() {
+                p.session_name = remote_session_name(&p.session_name, host);
+                p.pane_id = p
+                    .pane_id
+                    .take()
+                    .filter(|id| !id.is_empty())
+                    .map(|id| format!("{id}@{host}"));
+            }
+            // A row with no project still gets a group of its own: this machine's
+            // "(unassigned)" bucket is for this machine's strays.
+            c.parent = Some(match c.parent.take() {
+                Some(p) => match p.split_once('/') {
+                    Some((project, branch)) => format!("{project} @{host}/{branch}"),
+                    None => format!("{p} @{host}"),
+                },
+                None => format!("(unassigned) @{host}"),
+            });
+            c.pids.clear();
+            c.host = Some(host.to_string());
+            c.host_unreachable = unreachable;
+            self.conversations.insert(c.id.as_str().to_string(), c);
+        }
+    }
+
     pub fn from_shadow(
         hook: &crate::ipc::messages::HookState,
         disk_ids: &[String],
@@ -467,6 +590,8 @@ impl ConversationRegistry {
                     ports: Vec::new(),
                     pids: Vec::new(),
                     status_since_ms: None,
+                    host: None,
+                    host_unreachable: false,
                 },
             );
         }
@@ -526,6 +651,8 @@ impl ConversationRegistry {
                             ports: Vec::new(),
                             pids: Vec::new(),
                             status_since_ms: None,
+                            host: None,
+                            host_unreachable: false,
                         },
                     );
                 }
@@ -705,6 +832,13 @@ pub fn settle_parent(
     }
 }
 
+/// What another machine sends as a conversation id is data: it becomes a map key and is
+/// compared with local ids, and it is sent back in requests (thaw, resume). Claude's ids are
+/// UUIDs; a legacy composite key (`session#window`) is not one and is not taken.
+pub fn is_plain_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 /// Policy bounding which Closed sessions to surface (the on-disk set is unbounded).
 pub struct BoundingCfg {
     pub max_age_days: i64,
@@ -823,6 +957,8 @@ mod tests {
             ports: Vec::new(),
             pids: Vec::new(),
             status_since_ms: None,
+            host: None,
+            host_unreachable: false,
         }
     }
 
@@ -1259,6 +1395,8 @@ mod tests {
             ports: Vec::new(),
             pids: Vec::new(),
             status_since_ms: None,
+            host: None,
+            host_unreachable: false,
         }
     }
 
@@ -1693,5 +1831,227 @@ mod tests {
         );
         let plain = serde_json::to_string(&ConversationOverlay::default()).unwrap();
         assert!(!plain.contains("reports_to") && !plain.contains("reported_at"));
+    }
+
+    // ── The remote view: merging another machine's rows ──
+
+    fn wire_conv(id: &str, live: bool, session: &str, frozen: bool) -> Conversation {
+        let mut v = serde_json::json!({
+            "id": id, "cwd": "/p",
+            "lifecycle": if live { "Live" } else { "Closed" },
+            "last_activity": "2026-11-27T00:00:00Z",
+        });
+        if live {
+            v["placement"] = serde_json::json!({
+                "session_name": session, "window_index": "1", "window_name": "w",
+                "pane_id": "%4"
+            });
+        }
+        if frozen {
+            v["frozen"] = serde_json::json!({
+                "note": "parked", "pinned": true, "frozen_at": "2026-10-20T00:00:00Z"
+            });
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn merge_day() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-11-28T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn merged(host: &str, rows: Vec<Conversation>) -> ConversationRegistry {
+        let mut reg = ConversationRegistry::default();
+        reg.merge_remote(host, rows, false, 14, merge_day());
+        reg
+    }
+
+    #[test]
+    fn a_merged_row_names_its_host_and_nothing_on_this_machine() {
+        let mut c = wire_conv("r1", true, "📊 Avateen", false);
+        c.parent = Some("avateen/test-harness".into());
+        c.pids = vec![501, 502];
+        c.cpu = 12.5;
+        let reg = merged("mini", vec![c]);
+        let c = &reg.conversations["r1"];
+        assert_eq!(c.host.as_deref(), Some("mini"));
+        assert!(c.is_remote() && !c.host_unreachable);
+        assert!(c.lifecycle.is_actionable_here(), "it runs, there");
+        let p = c.placement.as_ref().unwrap();
+        // The session, the pane and the project are all named so that no local lookup,
+        // flag or tmux target can land on something of the same name here.
+        assert_eq!(p.session_name, "📊 Avateen @mini");
+        assert_eq!(c.flag_session().as_deref(), Some("📊 Avateen @mini"));
+        assert_eq!(p.pane_id.as_deref(), Some("%4@mini"));
+        assert_eq!(p.window_index, "1", "the window index is the remote's own");
+        assert_eq!(c.parent.as_deref(), Some("avateen @mini/test-harness"));
+        assert!(
+            c.pids.is_empty(),
+            "another machine's pids name our processes"
+        );
+        assert_eq!(c.cpu, 12.5, "what it reported is kept for display");
+        assert_eq!(bare_session_name(&p.session_name, "mini"), "📊 Avateen");
+    }
+
+    #[test]
+    fn running_frozen_and_recent_closed_rows_are_all_listed() {
+        let mut old = wire_conv("old", false, "", false);
+        old.last_activity = Some("2026-10-01T00:00:00Z".into());
+        let mut old_frozen = wire_conv("old-frozen", false, "", true);
+        old_frozen.last_activity = Some("2026-01-01T00:00:00Z".into());
+        let mut undated = wire_conv("undated", false, "", false);
+        undated.last_activity = None;
+        let reg = merged(
+            "mini",
+            vec![
+                wire_conv("live", true, "s", false),
+                wire_conv("parked", false, "", true),
+                wire_conv("closed", false, "", false),
+                old,
+                old_frozen,
+                undated,
+            ],
+        );
+        let mut ids: Vec<&str> = reg.conversations.keys().map(String::as_str).collect();
+        ids.sort();
+        // A reboot over there closes a conversation; it does not make it vanish here.
+        // Frozen ones are listed whatever their age. An older build sends its whole
+        // registry, so the 14 days are applied on arrival too.
+        assert_eq!(ids, vec!["closed", "live", "old-frozen", "parked"]);
+        assert!(reg.conversations.values().all(|c| c.host.is_some()));
+    }
+
+    #[test]
+    fn a_row_that_is_live_with_nowhere_to_run_is_listed_as_closed() {
+        let mut c = wire_conv("x", true, "s", false);
+        c.placement = None;
+        let reg = merged("mini", vec![c]);
+        assert!(!reg.conversations["x"].lifecycle.is_actionable_here());
+    }
+
+    #[test]
+    fn a_local_window_beats_a_remote_claim_but_a_stale_local_copy_does_not() {
+        let mut reg = ConversationRegistry::default();
+        for (id, live, frozen) in [
+            ("running-here", true, false),
+            ("copied", false, false),
+            ("frozen-here", false, true),
+            ("frozen-here-running-there", false, true),
+        ] {
+            reg.conversations
+                .insert(id.into(), wire_conv(id, live, "local", frozen));
+        }
+        reg.merge_remote(
+            "mini",
+            vec![
+                wire_conv("running-here", true, "remote", false),
+                wire_conv("copied", true, "remote", false),
+                wire_conv("frozen-here", false, "", false),
+                wire_conv("frozen-here-running-there", true, "remote", false),
+            ],
+            false,
+            14,
+            merge_day(),
+        );
+        let host = |id: &str| reg.conversations[id].host.clone();
+        assert_eq!(host("running-here"), None, "the process here wins");
+        assert_eq!(host("frozen-here"), None, "parked here beats closed there");
+        assert_eq!(host("copied").as_deref(), Some("mini"));
+        assert_eq!(
+            host("frozen-here-running-there").as_deref(),
+            Some("mini"),
+            "a running process is the stronger claim"
+        );
+    }
+
+    #[test]
+    fn a_third_machines_row_is_never_taken() {
+        let mut c = wire_conv("x", true, "s", false);
+        c.host = Some("other".into());
+        assert!(merged("mini", vec![c]).conversations.is_empty());
+    }
+
+    #[test]
+    fn an_id_that_is_not_a_plain_id_is_not_taken() {
+        for bad in [
+            "",
+            "a b",
+            "../../etc",
+            "s#1",
+            "x;rm",
+            "a/b",
+            &"a".repeat(65),
+        ] {
+            let c = wire_conv(bad, true, "s", false);
+            assert!(merged("mini", vec![c]).conversations.is_empty(), "{bad:?}");
+            assert!(!is_plain_id(bad));
+        }
+        assert!(is_plain_id("0b6f3c1e-1111-4222-8333-444455556666"));
+    }
+
+    #[test]
+    fn a_silent_machines_rows_are_kept_and_marked() {
+        let mut reg = ConversationRegistry::default();
+        reg.merge_remote(
+            "mini",
+            vec![wire_conv("x", true, "s", false)],
+            true,
+            14,
+            merge_day(),
+        );
+        let c = &reg.conversations["x"];
+        assert!(c.host_unreachable);
+        assert!(c.lifecycle.is_actionable_here(), "the last state seen");
+        // Runtime-only: it is never sent on, even by a build that sent the row.
+        assert!(!serde_json::to_string(c).unwrap().contains("unreachable"));
+    }
+
+    #[test]
+    fn every_refusal_names_the_machine() {
+        let reg = merged("mini", vec![wire_conv("abcdef0123", true, "s", false)]);
+        let c = &reg.conversations["abcdef0123"];
+        assert_eq!(
+            c.remote_refusal("freeze").as_deref(),
+            Some("abcdef01 runs on mini, not here: freeze it there")
+        );
+        assert_eq!(
+            wire_conv("l", true, "s", false).remote_refusal("freeze"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_remote_row_without_a_project_gets_a_group_of_its_own() {
+        let reg = merged("mini", vec![wire_conv("x", false, "", false)]);
+        assert_eq!(
+            reg.conversations["x"].parent.as_deref(),
+            Some("(unassigned) @mini"),
+            "never this machine's (unassigned) bucket"
+        );
+    }
+
+    /// An overlay written by the earlier build (`remote-boxes`): `location` on the one
+    /// conversation that was moved. The field is unknown here; the load must not fail, and
+    /// saving must not lose it (a build that knows it may read the file again).
+    #[test]
+    fn an_overlay_written_by_the_earlier_build_loads_and_keeps_its_fields() {
+        let text = r#"{"conversations": {
+            "0b6f3c1e-1111-4222-8333-444455556666": {
+                "note": "moved", "pinned": true, "location": "homeserver",
+                "parent": "argus", "stage": "blocked"
+            }}}"#;
+        let dir = std::env::temp_dir().join(format!("hive-old-overlay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("conversations.json");
+        std::fs::write(&path, text).unwrap();
+        let sidecar = ConversationSidecar::load_from(&path);
+        let o = &sidecar.conversations["0b6f3c1e-1111-4222-8333-444455556666"];
+        assert!(o.pinned && o.note == "moved");
+        assert_eq!(o.stage, Some(Stage::Waiting));
+        sidecar.save_to(&path).unwrap();
+        let again = std::fs::read_to_string(&path).unwrap();
+        assert!(again.contains(r#""location""#) && again.contains("homeserver"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -90,7 +90,11 @@ fn subject(id: Option<String>) -> Result<Subject> {
             match (hits.next(), hits.next()) {
                 (Some(c), None) => c.clone(),
                 (Some(_), Some(_)) => bail!("'{wanted}' matches several conversations"),
-                _ => bail!("no conversation '{wanted}' that hive can see"),
+                // A one-shot only sees this machine. Say so when the id is another's.
+                _ => match crate::common::federation::elsewhere_note(&wanted) {
+                    Some(note) => bail!("{note}: stage, freeze or close it there"),
+                    None => bail!("no conversation '{wanted}' that hive can see"),
+                },
             }
         }
     };
@@ -201,6 +205,8 @@ fn freeze_subject(s: &Subject, note: &str, now: bool) -> Result<()> {
         window_name: p.window_name.clone(),
         cwd: s.conv.cwd.clone(),
         claude_session_id: Some(id.to_string()),
+        // `hive freeze` acts on a conversation of this machine (see `placement`).
+        host: None,
     };
     freeze_window(&target, note)?;
     println!("Froze {} — thaw it from the board or the TUI", short(id));
@@ -208,6 +214,11 @@ fn freeze_subject(s: &Subject, note: &str, now: bool) -> Result<()> {
 }
 
 fn placement(c: &Conversation) -> Result<&crate::common::registry::TmuxPlacement> {
+    // A remote row's window is on another machine. (The gather above never returns one;
+    // this is the check that holds if that ever changes.)
+    if let Some(why) = c.remote_refusal("freeze or close") {
+        bail!(why);
+    }
     c.placement.as_ref().ok_or_else(|| {
         anyhow!(
             "{} isn't running in a tmux window here",

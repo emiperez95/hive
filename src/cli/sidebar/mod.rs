@@ -308,6 +308,11 @@ pub(crate) struct App {
     notes_width: usize,
     pane_max: u16,
     quit: bool,
+    /// The executable this process started from, by its write time, and whether a newer
+    /// one has since replaced it (see `run_sidebar`).
+    binary: Option<std::time::SystemTime>,
+    binary_checked: Instant,
+    upgraded: bool,
 }
 
 /// Open the sidebar as a split of the current Ghostty tab (if it has none).
@@ -397,7 +402,43 @@ pub fn run_sidebar(split: bool, fit: bool) -> Result<()> {
         crossterm::event::DisableMouseCapture
     );
     ratatui::restore();
+    // The binary was replaced while this one was running (an install or an update): become
+    // the new one, in the same split. Otherwise an open sidebar keeps running old code for
+    // days — it opened remote conversations the way a build two versions back did.
+    if app.upgraded {
+        use std::os::unix::process::CommandExt;
+        if let Ok(exe) = std::env::current_exe() {
+            let err = std::process::Command::new(exe).arg("sidebar").exec();
+            return Err(anyhow::anyhow!(
+                "could not restart the updated sidebar: {err}"
+            ));
+        }
+    }
     result
+}
+
+/// When this process's own executable was last written, if it can be told.
+fn binary_mtime() -> Option<std::time::SystemTime> {
+    std::fs::metadata(std::env::current_exe().ok()?)
+        .ok()?
+        .modified()
+        .ok()
+}
+
+/// Whether the executable on disk is a newer one than `started_with`, and has been still
+/// for a few seconds (an install writes it in place: a file caught half-written must not
+/// be run).
+fn binary_replaced(
+    started_with: Option<std::time::SystemTime>,
+    now_on_disk: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> bool {
+    match (started_with, now_on_disk) {
+        (Some(a), Some(b)) if b > a => now
+            .duration_since(b)
+            .is_ok_and(|still| still >= Duration::from_secs(3)),
+        _ => false,
+    }
 }
 
 /// Settle a freshly opened split at [`SIDEBAR_COLS`].
@@ -492,6 +533,9 @@ impl App {
             notes_width: 30,
             pane_max: 30,
             quit: false,
+            binary: binary_mtime(),
+            binary_checked: Instant::now(),
+            upgraded: false,
         }
     }
 
@@ -683,6 +727,13 @@ impl App {
     /// Timers: refetches on focus changes and TTLs, debounced note saves.
     /// Returns whether anything visible changed.
     fn tick(&mut self) -> bool {
+        if self.binary_checked.elapsed() >= Duration::from_secs(5) {
+            self.binary_checked = Instant::now();
+            if binary_replaced(self.binary, binary_mtime(), std::time::SystemTime::now()) {
+                self.upgraded = true;
+                self.quit = true;
+            }
+        }
         let mut changed = false;
         let stale = |at: Option<Instant>, ttl: u64| at.is_none_or(|t| t.elapsed().as_secs() >= ttl);
 
@@ -902,6 +953,30 @@ impl App {
 
     /// Move the tmux client, then give the keyboard back to the work split.
     fn switch_to(&mut self, session: &str, window: Option<&str>) {
+        // A row that lives on another machine names a session that does not exist here
+        // (`"<session> @<host>"`): open, or find, the window attached to it over ssh, and
+        // move the client there.
+        if let Some(host) = self
+            .convs
+            .iter()
+            .find(|c| c.session == session)
+            .and_then(|c| c.host.clone())
+        {
+            match crate::common::remote::open_window(&host, session, window.unwrap_or("0")) {
+                Ok((local, idx)) => {
+                    let clients = tmux::list_clients();
+                    if let Some(c) = tmux::pick_client(&clients) {
+                        tmux::switch_client_to(&c.tty, &local, Some(&idx));
+                    }
+                    // The marker follows the ROW, not the hidden session behind it.
+                    self.focus.session = Some(session.to_string());
+                    self.focus.window_index = window.map(str::to_string);
+                }
+                Err(e) => self.flash = Some((e.to_string(), Instant::now())),
+            }
+            terminal::focus_work_split();
+            return;
+        }
         let clients = tmux::list_clients();
         if let Some(c) = tmux::pick_client(&clients) {
             if tmux::switch_client_to(&c.tty, session, window) {
@@ -1683,5 +1758,26 @@ mod tests {
         assert_eq!(a.key_focus, KeyFocus::Todos);
         a.next_pane();
         assert_eq!(a.key_focus, KeyFocus::List);
+    }
+
+    #[test]
+    fn an_open_sidebar_restarts_only_for_a_newer_binary_that_has_settled() {
+        use std::time::{Duration, SystemTime};
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let later = |s: u64| t0 + Duration::from_secs(s);
+        assert!(
+            !binary_replaced(Some(t0), Some(t0), later(100)),
+            "same file"
+        );
+        assert!(binary_replaced(Some(t0), Some(later(10)), later(20)));
+        assert!(
+            !binary_replaced(Some(t0), Some(later(10)), later(11)),
+            "still being written"
+        );
+        assert!(!binary_replaced(None, Some(later(10)), later(20)));
+        assert!(
+            !binary_replaced(Some(t0), None, later(20)),
+            "gone: keep running"
+        );
     }
 }

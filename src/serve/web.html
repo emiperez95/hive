@@ -3268,15 +3268,24 @@ async function sendQuick(text) {
   if (!selectedSession) return;
   const s = sessions.find(x => x.name === selectedSession);
   if (!s || !s.pane) return;
+  // Returns null when it was sent, else why not. A conversation on another machine is
+  // sent through that machine, which can be unreachable or refuse.
   try {
     const body = { session: s.name, text: text };
     if (selectedWindow) body.window = selectedWindow;
-    await fetch('/api/send', {
+    const res = await fetch('/api/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
     });
-  } catch (e) { /* ignore */ }
+    let answer = null;
+    try { answer = await res.json(); } catch (e) { /* no body */ }
+    if (answer && answer.error) return String(answer.error);
+    if (!res.ok) return 'the dashboard answered ' + res.status;
+    return null;
+  } catch (e) {
+    return 'the dashboard did not answer';
+  }
 }
 
 async function sendMessage() {
@@ -3285,7 +3294,12 @@ async function sendMessage() {
   if (!text || !selectedSession) return;
   input.value = '';
   wasAtBottom = true;
-  await sendQuick(text);
+  const failed = await sendQuick(text);
+  if (failed) {
+    // Not delivered: give the text back (unless something new was typed meanwhile).
+    if (!input.value.trim()) input.value = text;
+    alert('Not sent: ' + failed);
+  }
 }
 
 // Launch a fresh `claude` in a session whose `claude -c` exited (no conversation).

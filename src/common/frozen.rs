@@ -173,13 +173,55 @@ pub struct FreezeTarget {
     pub window_name: String,
     pub cwd: String,
     pub claude_session_id: Option<String>,
+    /// Set when the window runs on another machine: the freeze is then done THERE, through
+    /// its own dashboard, and `session_name` is that machine's own name for the session.
+    pub host: Option<String>,
 }
 
 /// Freeze one Claude window: record its resume metadata, then kill just that tmux window.
 ///
 /// The parent session and its other windows are left running; if this was the session's last
 /// window, tmux destroys the (now empty) session on its own. Returns the new entry's key.
+///
+/// A target with a `host` is another machine's window: that machine is asked to do all of
+/// the above, nothing is recorded or killed here, and the conversation's id is returned.
 pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
+    // Another machine's window: it freezes it, and keeps the entry. Nothing is recorded
+    // or killed here.
+    if let Some(host) = &target.host {
+        crate::common::federation::proxy_post(
+            host,
+            "/api/freeze",
+            &serde_json::json!({
+                "session": target.session_name,
+                "window_index": target.window_index,
+                "window_name": target.window_name,
+                "cwd": target.cwd,
+                "session_id": target.claude_session_id,
+                "note": note,
+            }),
+        )?;
+        return Ok(target.claude_session_id.clone().unwrap_or_default());
+    }
+    // The entry below is written BEFORE the window is killed, so a target that names no
+    // session on this tmux server must stop here: otherwise it leaves a frozen entry for a
+    // window that was never ours. That is exactly what a remote row's placement
+    // (`"<session> @<host>"`) is, should one ever get past the callers' own checks.
+    let here = Command::new("tmux")
+        .args([
+            "has-session",
+            "-t",
+            &crate::common::tmux::exact(&target.session_name),
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !here {
+        return Err(anyhow!(
+            "no tmux session '{}' on this machine — nothing was frozen",
+            target.session_name
+        ));
+    }
     // Capture the auth profile before we touch the window.
     let claude_config_dir = capture_config_dir(&target.session_name);
 
