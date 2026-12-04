@@ -269,20 +269,26 @@ impl HiveConfig {
 }
 
 impl HiveConfig {
-    /// Load `~/.hive/config.toml`. Missing file or parse error → defaults.
-    /// [`HiveConfig::load`] without the warning, for callers on a timer (the remote
-    /// pollers re-read the file every few seconds, under a TUI that owns the screen).
-    /// `None` when the file is there and cannot be read as a config — caught mid-edit,
-    /// say — which is not the same as a config with nothing in it.
+    /// Like [`HiveConfig::load`], but silent, and **`None` — not defaults — when the file
+    /// is there and cannot be read as a config** (caught mid-edit, say). For callers on a
+    /// timer: the remote pollers re-read the file every few seconds, under a TUI that owns
+    /// the screen, and "no remotes" read from a half-written file would drop every remote
+    /// row and its snapshot. A missing file IS a config with nothing in it.
     pub fn load_quiet() -> Option<Self> {
         let path = hive_home()?.join("config.toml");
-        match std::fs::read_to_string(&path) {
+        Self::read_quiet(std::fs::read_to_string(&path))
+    }
+
+    fn read_quiet(file: std::io::Result<String>) -> Option<Self> {
+        match file {
             Ok(text) => toml::from_str(&text).ok(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Self::default()),
             Err(_) => None,
         }
     }
 
+    /// Load `~/.hive/config.toml`. Missing file or parse error → defaults (with a warning
+    /// on a parse error).
     pub fn load() -> Self {
         let Some(path) = hive_home().map(|p| p.join("config.toml")) else {
             return Self::default();
@@ -577,5 +583,20 @@ hive_path = "/Users/me/.local/bin/hive-boxes"
         assert!(c.web.autostart);
         assert_eq!(c.web.port, 9000);
         assert_eq!(c.web.tts_host.as_deref(), Some("http://10.0.0.2:9800"));
+    }
+    #[test]
+    fn a_config_caught_half_written_is_none_and_a_missing_one_is_empty() {
+        use std::io::{Error, ErrorKind};
+        let ok = "[[remotes]]\nname = \"mini\"\nssh = \"me@mini\"\n";
+        assert_eq!(
+            HiveConfig::read_quiet(Ok(ok.into())).unwrap().remotes.len(),
+            1
+        );
+        // No file: a config with nothing in it.
+        let missing = HiveConfig::read_quiet(Err(Error::from(ErrorKind::NotFound)));
+        assert!(missing.unwrap().remotes.is_empty());
+        // Saved half-written, or unreadable: NOT "no remotes" — the pollers change nothing.
+        assert!(HiveConfig::read_quiet(Ok("[[remotes]]\nname = \"mi".into())).is_none());
+        assert!(HiveConfig::read_quiet(Err(Error::from(ErrorKind::PermissionDenied))).is_none());
     }
 }
