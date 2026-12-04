@@ -342,7 +342,17 @@ pub fn run_web_server(
             // The federated gather: other machines' rows come along, tagged with their
             // host. Everything below that acts locally either skips them or cannot reach
             // them (see `Conversation::is_remote`).
-            let reg = crate::common::conversations::gather_conversations_federated(&mut sys);
+            let mut reg = crate::common::conversations::gather_conversations_stats(&mut sys);
+            // What this machine reports to others is taken BEFORE their rows are merged
+            // in: the map is keyed by id, so a peer's copy of a conversation that is merely
+            // closed here replaces the local row, and an export filtered afterwards would
+            // drop a conversation this machine still owns.
+            let export = crate::serve::server::local_registry_json(
+                &reg,
+                export_closed_days,
+                chrono::Utc::now(),
+            );
+            crate::common::federation::merge_into(&mut reg);
             let mut active = gather_active_views(&reg, &sys);
             // Rank for the sidebar's attention view. The git probe runs only for idle
             // windows and is memoized per working tree, so the common tick costs
@@ -408,11 +418,7 @@ pub fn run_web_server(
                 *data = Some(snapshot);
             }
             if let Ok(mut data) = registry_for_thread.lock() {
-                *data = Some(crate::serve::server::local_registry_json(
-                    &reg,
-                    export_closed_days,
-                    chrono::Utc::now(),
-                ));
+                *data = Some(export);
             }
 
             std::thread::sleep(Duration::from_secs(1));
@@ -489,25 +495,39 @@ pub fn run_web_server(
                         &host,
                         &frozen_there,
                     );
-                    match crate::common::federation::proxy_post(&host, path, &body) {
-                        Ok(v) => v.to_string(),
-                        Err(e) => {
-                            serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()
-                        }
-                    }
+                    // On its own thread: the request loop is serial, and a machine that
+                    // accepts the connection and then answers slowly would hold every
+                    // other request — the sidebar's polls and other machines' included.
+                    let path = path.to_string();
+                    std::thread::spawn(move || {
+                        let json = match crate::common::federation::proxy_post(&host, &path, &body)
+                        {
+                            Ok(v) => v.to_string(),
+                            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() })
+                                .to_string(),
+                        };
+                        respond_json(request, json);
+                    });
+                    continue;
                 } else if method == Method::Get && PROXIED_GETS.contains(&path) && by_session {
-                    crate::common::federation::proxy_get(&host, &query_for_the_remote(&url, &host))
-                        .unwrap_or_else(|e| {
-                            if path == "/api/messages" {
-                                serde_json::json!([{
-                                    "role": "assistant",
-                                    "text": format!("Could not read it from **{host}**: {e}"),
-                                }])
-                                .to_string()
-                            } else {
-                                serde_json::json!({ "error": e.to_string() }).to_string()
-                            }
-                        })
+                    let query = query_for_the_remote(&url, &host);
+                    let messages = path == "/api/messages";
+                    std::thread::spawn(move || {
+                        let json = crate::common::federation::proxy_get(&host, &query)
+                            .unwrap_or_else(|e| {
+                                if messages {
+                                    serde_json::json!([{
+                                        "role": "assistant",
+                                        "text": format!("Could not read it from **{host}**: {e}"),
+                                    }])
+                                    .to_string()
+                                } else {
+                                    serde_json::json!({ "error": e.to_string() }).to_string()
+                                }
+                            });
+                        respond_json(request, json);
+                    });
+                    continue;
                 } else if path == "/api/messages" {
                     // The phone's chat view expects a list. Its transcript is on the
                     // other machine, so the one entry says so.
@@ -1913,6 +1933,18 @@ pub fn run_web_server(
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
                     let note = req.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                    // The caller's view of that window may be old (another machine's is
+                    // a poll behind, a phone's page older): never kill a window that now
+                    // holds a different conversation.
+                    let active = shared_active.lock().map(|d| d.clone()).unwrap_or_default();
+                    if let Some(why) = crate::serve::server::freeze_target_moved(
+                        &active,
+                        &session_name,
+                        &window_index,
+                        claude_session_id.as_deref(),
+                    ) {
+                        return Some(serde_json::json!({ "error": why }).to_string());
+                    }
                     let target = FreezeTarget {
                         session_name,
                         window_index,
@@ -2124,6 +2156,11 @@ fn project_artifacts_json(project: &str, convs: &[ConversationView]) -> String {
 
 /// Read the request body once. The remote gate has usually read it already (to look for a
 /// remote target), in which case the handler gets that copy.
+fn respond_json(request: tiny_http::Request, json: String) {
+    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+    let _ = request.respond(Response::from_string(json).with_header(header));
+}
+
 fn read_body(request: &mut tiny_http::Request, prebody: &mut Option<String>) -> String {
     if let Some(b) = prebody.take() {
         return b;

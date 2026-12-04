@@ -320,6 +320,48 @@ pub(crate) fn gather_active_views(reg: &ConversationRegistry, sys: &System) -> V
     results
 }
 
+/// Why a freeze must not go ahead, when the window it names has moved on.
+///
+/// A freeze names its window by session and index, and whoever asks may be looking at an
+/// old list (another machine is a poll behind; a phone page can be older). tmux reuses an
+/// index as soon as it is free, so the window there may now hold ANOTHER conversation —
+/// and freezing kills the window. `None` = go ahead: the window holds `id`, or nothing
+/// here knows either of them (a window with no conversation, a request with no id).
+pub(crate) fn freeze_target_moved(
+    active: &[SessionView],
+    session: &str,
+    window_index: &str,
+    id: Option<&str>,
+) -> Option<String> {
+    let id = id.filter(|i| !i.is_empty())?;
+    let local = || active.iter().filter(|s| s.host.is_none());
+    let there = local()
+        .filter(|s| s.name == session)
+        .flat_map(|s| &s.windows)
+        .find(|w| w.window_index == window_index)
+        .and_then(|w| w.session_id.as_deref());
+    let short: String = id.chars().take(8).collect();
+    match there {
+        Some(now) if now == id => None,
+        Some(_) => Some(format!(
+            "window {window_index} of '{session}' now holds another conversation, not \
+             {short}: nothing was frozen"
+        )),
+        None => {
+            let elsewhere = local()
+                .flat_map(|s| s.windows.iter().map(move |w| (s, w)))
+                .find(|(_, w)| w.session_id.as_deref() == Some(id));
+            elsewhere.map(|(s, w)| {
+                format!(
+                    "{short} is now in window {} of '{}', not window {window_index} of \
+                     '{session}': nothing was frozen",
+                    w.window_index, s.name
+                )
+            })
+        }
+    }
+}
+
 /// What another machine listing this one should see (`GET /api/registry`): this machine's
 /// OWN conversations — running and frozen always, closed ones while their last activity is
 /// within `closed_days` — as the registry's own rows.
@@ -1810,5 +1852,27 @@ mod tests {
         assert!(v.unreachable);
         assert_eq!(v.project_key, None, "not this machine's project");
         assert_eq!(v.emoji, "🐝", "only the icon is borrowed");
+    }
+    #[test]
+    fn a_freeze_is_refused_when_its_window_holds_another_conversation() {
+        let mut other = win("bbb", None, "");
+        other.window_index = "2".into();
+        let active = vec![session("s", false, vec![win("aaa", None, ""), other])];
+        // The window still holds it.
+        assert_eq!(freeze_target_moved(&active, "s", "1", Some("aaa")), None);
+        // tmux reused the index: the window now holds someone else.
+        let why = freeze_target_moved(&active, "s", "2", Some("aaa")).unwrap();
+        assert!(why.contains("another conversation") && why.contains("nothing was frozen"));
+        // The index is free, and the conversation is alive in another window.
+        let why = freeze_target_moved(&active, "s", "7", Some("bbb")).unwrap();
+        assert!(why.contains("window 2 of 's'"), "{why}");
+        // Nothing here knows the id or the window (no conversation in it, or a request
+        // with no id): as before.
+        assert_eq!(freeze_target_moved(&active, "s", "7", Some("zzz")), None);
+        assert_eq!(freeze_target_moved(&active, "s", "2", None), None);
+        // Another machine's session of the same name is not this machine's window.
+        let mut theirs = session("s", false, vec![win("ccc", None, "")]);
+        theirs.host = Some("mini".into());
+        assert_eq!(freeze_target_moved(&[theirs], "s", "1", Some("aaa")), None);
     }
 }
