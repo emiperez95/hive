@@ -58,8 +58,9 @@ pub fn get_tmux_sessions() -> Result<Vec<TmuxSession>> {
     let mut sessions = Vec::new();
 
     for session_name in session_names.lines() {
-        // `WEB_SESSION` hosts an autostarted web server — infrastructure, never a
-        // work target, so it's hidden from every session listing.
+        // hive's own sessions (`config::is_hidden_session`: the autostarted web server,
+        // the attach windows, a view session another machine made) are infrastructure,
+        // never a work target, so they are hidden from every session listing.
         if session_name.is_empty() || is_hidden_session(session_name) {
             continue;
         }
@@ -197,7 +198,7 @@ pub fn get_all_windows() -> std::collections::HashMap<String, Vec<(String, Strin
         for line in String::from_utf8_lossy(&o.stdout).lines() {
             let mut parts = line.splitn(3, '\t');
             if let (Some(session), Some(idx)) = (parts.next(), parts.next()) {
-                // Hide the autostarted web server's session (see WEB_SESSION).
+                // Hide hive's own sessions (see `config::is_hidden_session`).
                 if is_hidden_session(session) {
                     continue;
                 }

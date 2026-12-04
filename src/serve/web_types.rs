@@ -143,7 +143,8 @@ pub struct WindowView {
 pub struct ConversationView {
     /// Claude conversation UUID (the transcript basename) — the stable key.
     pub id: String,
-    /// The machine it lives on, when it is not this one. Such a row is read-only here.
+    /// The machine it lives on, when it is not this one. Nothing is done to such a row
+    /// here: a thaw or resume of it is forwarded to that machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// `host` is not answering: this is the last state that was seen of it.

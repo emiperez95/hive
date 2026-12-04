@@ -97,7 +97,8 @@ impl Default for WebConfig {
 pub struct RemoteConfig {
     /// Short name, shown as `@name` on every row of that machine.
     pub name: String,
-    /// ssh target (`user@host`). Not used to LIST conversations; kept for opening them.
+    /// ssh target (`user@host`). Not used to LIST conversations: it is what the attach
+    /// window connects to when one is opened (`common::remote`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ssh: String,
     /// That machine's dashboard (`http://host:8375`). A remote without one lists nothing.

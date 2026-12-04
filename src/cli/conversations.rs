@@ -675,16 +675,19 @@ fn unskip_session(name: &str) {
     }
 }
 
-// ── Remote rows (the remote view, step 1: "See") ───────────────────────────
+// ── Remote rows (the remote view) ───────────────────────────────────────────
 //
-// A conversation that lives on another machine is listed here and nothing more: it
-// cannot be opened, frozen, closed, forked, pinned or annotated from this machine yet.
-// Each screen asks `remote_allows` before it handles a key for such a row, and each
-// function that acts (`freeze_target_of`, `close_conversation`, `fork_beside`, the
-// shared `reopen_conversation`) refuses on its own as well.
+// A conversation that lives on another machine is listed here. It can be opened (a window
+// attached to it), frozen, thawed and resumed, each done BY its machine; it cannot be
+// closed, forked, pinned or annotated from this one. Each screen asks `remote_allows`
+// before it handles a key for such a row, and each function that would act locally
+// (`close_conversation`, `fork_beside`, the shared `reopen_conversation`) refuses on its
+// own as well. `freeze_target_of` carries the host, and `freeze_window` hands the freeze
+// to that machine.
 
-/// What `Enter` answers on a remote row that cannot be opened: one that is not running on
-/// its machine (resuming it from here is not built yet), or whose machine is silent.
+/// What a remote row answers when nothing can be asked of its machine: it is silent. (A
+/// row on an answering machine is opened or resumed there, see `open_conv!`; the other
+/// branches here are for a caller that reaches this without going through it.)
 fn where_it_runs(c: &Conversation) -> String {
     let host = c.host.as_deref().unwrap_or("another machine");
     let id = short_id(c.id.as_str());
@@ -729,10 +732,11 @@ fn nothing_live_here(reg: &ConversationRegistry) -> bool {
         .any(|c| c.lifecycle == Lifecycle::Live && !c.is_remote())
 }
 
-/// The keys a remote row still takes: the ones that only look or move the cursor, plus
-/// the flags that are this machine's own preferences, kept under the listed session name
-/// (`s` skip, `v` favorite, `m` mute). An allowlist, so a key added later is refused
-/// until someone decides otherwise.
+/// The keys a remote row still takes: the ones that only look or move the cursor; the
+/// flags that are this machine's own preferences, kept under the listed session name
+/// (`s` skip, `v` favorite, `m` mute); and the ones its own machine carries out (`Enter`
+/// opens or resumes, `z`/`Z` freeze, `c` reconnects). An allowlist, so a key added later
+/// is refused until someone decides otherwise.
 fn remote_allows(code: KeyCode) -> bool {
     matches!(
         code,
@@ -1765,7 +1769,6 @@ impl ConvDetailState {
         }
     }
 
-    /// The tmux session this conversation runs in (todos are keyed by it).
     /// The LOCAL tmux session it runs in — where its todos and session flags live.
     /// `None` for a remote row: its session is another machine's.
     fn session(&self) -> Option<&str> {

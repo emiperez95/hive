@@ -149,7 +149,8 @@ pub struct Conversation {
     #[serde(default)]
     pub mem_kb: u64,
     /// Runtime-only listening TCP ports for this live conversation's process tree;
-    /// empty for closed conversations. Not persisted.
+    /// empty for closed conversations. Not kept in this machine's own state, but sent to
+    /// a machine listing ours (and so in its snapshot of us), like `cpu` above.
     #[serde(default)]
     pub ports: Vec<u16>,
     /// Runtime-only process ids of this live conversation's window tree; empty for

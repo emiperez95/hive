@@ -1,4 +1,5 @@
-//! The remote view, step 1 ("See"): other machines' conversations as rows on this one.
+//! The remote view: other machines' conversations as rows on this one, and the requests
+//! that have a machine act on its own conversations ([`proxy_post`], [`proxy_get`]).
 //!
 //! Each `[[remotes]]` entry with an `api` gets one poller thread. It asks that machine's
 //! dashboard for `GET /api/registry` once a second, bounded at 300 ms to connect and 800 ms

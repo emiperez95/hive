@@ -499,8 +499,9 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
         "{out}"
     );
 
-    // ── 3. Nothing of B's can be frozen, killed, forked, staged, closed, resumed,
-    //       thawed, discarded, typed into or switched to from A ──
+    // ── 3. What is refused from A: destroying, forking or moving B's conversations,
+    //       and any request that names A's own session beside one of B's ids. (What CAN
+    //       be asked of B — open, send, freeze, thaw, resume — is in 3b and 5b.) ──
     let b_before = (b.windows(), b.cache("frozen.json"));
     let a_before = a.windows();
     assert_eq!(a_before.len(), 1);

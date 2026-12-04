@@ -439,9 +439,10 @@ pub fn run_web_server(
         // their own query params.
         let path = url.split('?').next().unwrap_or("/");
 
-        // The remote view, step 1: a row that lives on another machine is read-only here.
+        // The remote view: nothing is done HERE to a row that lives on another machine.
         // One gate, before any handler, so no endpoint — present or future — acts locally
-        // on a session, pane or id that only exists there. A POST's body is read here to
+        // on a session, pane or id that only exists there. The gate opens it
+        // (`/api/switch`), forwards the request to that machine (`PROXIED_*`), or refuses. A POST's body is read here to
         // look for one; `prebody` hands it on to the handler.
         let mut prebody: Option<String> = None;
         if path.starts_with("/api/") && !REMOTE_SAFE_PATHS.contains(&path) {
@@ -2313,7 +2314,7 @@ fn body_targets(body: &str) -> Vec<String> {
 }
 
 /// `(what, host)` when any of `named` is a row that lives on another machine: a listed
-/// session name (`"<session> @<host>"`), a conversation id, or a remote window's pane.
+/// session name (`"<session> @<host>"`) or a conversation id.
 fn remote_refusal(
     named: &[String],
     active: &[SessionView],

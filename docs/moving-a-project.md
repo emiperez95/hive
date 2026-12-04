@@ -106,8 +106,9 @@ home path on both machines.
 
 - Claude on the server may ask whether to trust the folder, once, because the checkout is new there.
 - "Always allow" decisions and project MCP choices are asked again.
-- The conversations are answered on the server: its dashboard, or an ssh attach. This
-  machine lists them and cannot open them until step 2 of the remote view.
+- The conversations run on the server. This machine lists them and opens each in a
+  window attached to it over ssh (`Enter` on the row, or a click in the sidebar); the
+  server's own dashboard works too.
 - Going back is the same procedure the other way: close there, copy the transcripts back,
   resume here, unarchive the project.
 

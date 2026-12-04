@@ -182,6 +182,9 @@ pub struct FreezeTarget {
 ///
 /// The parent session and its other windows are left running; if this was the session's last
 /// window, tmux destroys the (now empty) session on its own. Returns the new entry's key.
+///
+/// A target with a `host` is another machine's window: that machine is asked to do all of
+/// the above, nothing is recorded or killed here, and the conversation's id is returned.
 pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
     // Another machine's window: it freezes it, and keeps the entry. Nothing is recorded
     // or killed here.

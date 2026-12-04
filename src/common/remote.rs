@@ -1,8 +1,10 @@
-//! The remote view, step 2 ("Open"): a local tmux window attached to a conversation that
+//! The remote view's attach window: a local tmux window attached to a conversation that
 //! runs on another machine.
 //!
-//! The window runs `ssh -t <target> "<PATH prefix>; tmux attach-session -t '=<session>:<index>'"`
-//! in the hidden session [`REMOTE_SESSION`] (`__hive_remote`), and is named
+//! The window runs, in a loop that reconnects ([`window_command`]),
+//! `ssh -t <target> "<PATH prefix>; tmux new-session -t '=<session>' -s __hive_view_… \;
+//! select-window -t ':<index>'"` — a view session grouped with the real one, see
+//! [`attach_script`] — in the hidden session [`REMOTE_SESSION`] (`__hive_remote`), and is named
 //! `"<session> @<host>:<index>"`. That one name is how a second open finds the window that is
 //! already there, and how a client sitting in it is mapped back to the row it shows
 //! ([`attached_target`]).
@@ -334,7 +336,8 @@ pub fn target_gone(
 impl AttachIdle {
     /// The windows to close now (their local indexes).
     ///
-    /// - A window some client is showing is never closed, whatever its state or age.
+    /// - A window some client is showing is never closed for being idle or down, whatever
+    ///   its age (the last rule below is the one exception).
     /// - A window that gave up is closed as soon as nobody shows it: it holds no
     ///   connection, and the next open makes a fresh one.
     /// - A working one is closed after `limit` without being shown; `None` = never.

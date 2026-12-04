@@ -159,10 +159,10 @@ pub fn run_cycle_free(pane: Option<&str>) -> Result<()> {
     let other_clients = get_other_client_sessions();
 
     // Reuse the dashboard's per-window status resolution (the conversation
-    // registry) so "busy" stays consistent across the app. Heavier than a plain
-    // cycle (full process scan), but it's a one-shot keypress.
+    // registry) so "busy" stays consistent across the app.
     // The dashboard's list first: it is the very list the panel draws, remote rows and
-    // held-for times included. Without a dashboard, compute the local one here.
+    // held-for times included. Without a dashboard, compute the local one here
+    // (a full process scan: heavier than a plain cycle, but it is one keypress).
     let from_dashboard = dashboard_active();
     let on_dashboard = from_dashboard.is_some();
     let mut session_data = match from_dashboard {

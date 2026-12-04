@@ -356,13 +356,13 @@ pub enum RemoteCommand {
     Add {
         /// Short name, shown as @name on its rows (letters, digits, - and _)
         name: String,
-        /// ssh target (user@host) — recorded for opening its conversations later
+        /// ssh target (user@host) — what opening one of its conversations connects to
         #[arg(long)]
         ssh: Option<String>,
         /// Its dashboard, http://host:8375 (`hive web` must be running there)
         #[arg(long)]
         api: Option<String>,
-        /// Where hive is on that machine, when a non-interactive ssh shell can't find it
+        /// Recorded, and not used by this build (kept so an older config and command line still work)
         #[arg(long)]
         hive_path: Option<String>,
     },
