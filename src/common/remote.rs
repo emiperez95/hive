@@ -434,6 +434,11 @@ pub fn open_window(
              hive remote remove {host} && hive remote add {host} --ssh user@host --api …"
         );
     }
+    // The target is one word handed to the connection program: one that starts with `-`
+    // would be read as an option (`-oProxyCommand=…` runs a command).
+    if r.ssh.trim_start().starts_with('-') || r.ssh.contains(char::is_whitespace) {
+        bail!("remote '{host}' has an unusable target '{}'", r.ssh);
+    }
     if !is_index(window_index) {
         bail!("'{window_index}' is not a window index");
     }
@@ -453,6 +458,10 @@ pub fn open_window(
         .map(|o| o.status.success())
         .unwrap_or(false);
 
+    // A window to replace is removed only AFTER its replacement exists: killing the last
+    // window of the hidden session destroys the session, and the new window then has
+    // nowhere to go.
+    let mut stale: Option<String> = None;
     let created = if session_alive {
         // Every time, not only at creation: a session made by an older build has no
         // override yet, and a theme change is picked up on the next open.
@@ -479,7 +488,11 @@ pub fn open_window(
             if down != "1" && is_current_attach(started) {
                 return Ok((REMOTE_SESSION.to_string(), idx));
             }
-            let _ = tmux(&["kill-window", "-t", &target]);
+            // By window id: an index can be taken by the window made below.
+            stale = tmux(&["display-message", "-p", "-t", &target, "#{window_id}"])
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|id| id.starts_with('@'));
         }
         tmux(&[
             "new-window",
@@ -516,6 +529,9 @@ pub fn open_window(
         );
     }
     let idx = String::from_utf8_lossy(&created.stdout).trim().to_string();
+    if let Some(id) = stale {
+        let _ = tmux(&["kill-window", "-t", &id]);
+    }
     // tmux would otherwise rename the window after the running program (`ssh`), and the
     // name is the only record of what the window shows.
     let target = crate::common::tmux::exact_window(REMOTE_SESSION, &idx);
