@@ -270,6 +270,9 @@ fn window_command(r: &RemoteConfig, session: &str, window_index: &str) -> String
 /// One window of the hidden attach session, as [`idle_windows`] needs it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttachWindow {
+    /// tmux's own id for the window (`@12`): what a kill must name, since an index can be
+    /// taken by another window between the listing and the kill.
+    pub id: String,
     pub index: String,
     pub name: String,
     /// It gave up ([`DOWN_OPTION`]): it shows a message, not a conversation.
@@ -284,17 +287,18 @@ pub fn attach_window_states() -> Vec<AttachWindow> {
             "-t",
             &exact(REMOTE_SESSION),
             "-F",
-            &format!("#{{window_index}}\t#{{{DOWN_OPTION}}}\t#{{window_name}}"),
+            &format!("#{{window_id}}\t#{{window_index}}\t#{{{DOWN_OPTION}}}\t#{{window_name}}"),
         ])
         .output();
     let Ok(out) = out else { return Vec::new() };
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| {
-            let mut f = l.splitn(3, '\t');
-            let (index, down, name) = (f.next()?, f.next()?, f.next()?);
+            let mut f = l.splitn(4, '\t');
+            let (id, index, down, name) = (f.next()?, f.next()?, f.next()?, f.next()?);
             attached_target(name)?;
             Some(AttachWindow {
+                id: id.to_string(),
                 index: index.to_string(),
                 name: name.to_string(),
                 down: down == "1",
@@ -400,9 +404,13 @@ pub fn close_idle_windows(
     let (answering, running) = crate::common::federation::answering_windows();
     let gone = |name: &str| target_gone(name, &answering, &running);
     for index in idle.observe(&windows, shown, &gone, limit, std::time::Instant::now()) {
-        let target = crate::common::tmux::exact_window(REMOTE_SESSION, &index);
+        // By window id, from the same listing the decision was made on: a reopen in
+        // between can put a NEW window at that index.
+        let Some(w) = windows.iter().find(|w| w.index == index) else {
+            continue;
+        };
         let _ = Command::new("tmux")
-            .args(["kill-window", "-t", &target])
+            .args(["kill-window", "-t", &w.id])
             .status();
     }
 }
@@ -532,6 +540,16 @@ pub fn open_window(
         );
     }
     let idx = String::from_utf8_lossy(&created.stdout).trim().to_string();
+    // The last attach window closing ends this session (a conversation that ended, an
+    // idle close). With tmux's default the client sitting in it would be DETACHED — thrown
+    // out of tmux; with this it lands in the most recently used other session.
+    let _ = tmux(&[
+        "set-option",
+        "-t",
+        &exact(REMOTE_SESSION),
+        "detach-on-destroy",
+        "off",
+    ]);
     if let Some(id) = stale {
         let _ = tmux(&["kill-window", "-t", &id]);
     }
@@ -870,6 +888,7 @@ mod tests {
         use std::collections::HashSet;
         use std::time::{Duration, Instant};
         let w = |index: &str, down: bool| AttachWindow {
+            id: format!("@{index}"),
             index: index.to_string(),
             name: format!("s @mini:{index}"),
             down,
@@ -1042,6 +1061,7 @@ mod tests {
         assert!(!target_gone("not an attach window", &answering, &running));
 
         let w = |index: &str| AttachWindow {
+            id: format!("@{index}"),
             index: index.to_string(),
             name: format!("s @mini:{index}"),
             down: false,

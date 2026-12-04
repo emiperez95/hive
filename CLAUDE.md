@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 694 tests (656 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 695 tests (657 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1156 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 656 unit + 35 smoke + 3 remote-view.
+> `cargo test` prints 1157 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 657 unit + 35 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -1211,14 +1211,15 @@ session that does not exist, instead of at the local one of the same name.
 | the attention git probe | `annotate_attention` never probes a window with a `host` (its cwd is a path on another disk) |
 | pings | on for remote rows: landing in the attach window clears the mark, since `focused` holds the row it shows |
 | the conversation detail | `gather_conv_resources` reads nothing off this machine for a remote row; `ConvDetailState::session()` is `None` |
-| one-shot commands (`hive freeze/close/stage/fork --id`, `cycle-free`, `--list`) | they use the plain gather, which holds no remote row. `federation::elsewhere_note` reads the snapshots so the error says `… runs on pc, not here` |
+| one-shot commands (`hive freeze/close/stage/fork --id`, `--list`) | they use the plain gather, which holds no remote row. `federation::elsewhere_note` reads the snapshots so the error says `… runs on pc, not here` |
 
 **In the TUI a remote row takes only the keys in `remote_allows`** — an allowlist, so a key
 added later is refused until someone decides otherwise: the cursor, `Enter`, `→`, and `s` / `v` /
 `m` (flags kept under the listed name). `c` reconnects, `z` freezes it on its machine. Each screen asks it before its key match (the list, the
 project detail, the conversation detail, Browse's `Del`), and answers in the footer:
 `abc12345 lives on pc — Enter opens it; this is done there`. `Enter` and the digits go through one macro,
-`open_conv!`: a remote row that is running becomes `Action::OpenRemote`, any other says where it is.
+`open_conv!`: a remote row that is running becomes `Action::OpenRemote`, a frozen or closed one
+`Action::ResumeRemote`, and one on a silent machine says where it was last seen.
 A remote machine's project (`"hive @pc"`) opens a detail with `remote: Some(host)`: no `n`, `r`,
 `w`, `a` there.
 
@@ -1234,10 +1235,6 @@ Not built, and how each stands:
 
 - **The board column of a remote card** is this machine's (unset → Now): the stage lives in the
   other machine's overlay, which is not on the wire.
-- **The sidebar's Frozen section and the phone's Resume actions**: a frozen or closed remote row
-  is in the TUI, on the board and in `/api/conversations` (so the phone's Resume list shows it,
-  and a tap asks that machine to resume it). `/api/frozen` lists another machine's
-  frozen and closed rows too (`elsewhere_rows`).
 - **`hive setup` does not write a LaunchAgent** for `hive web` on the server. What that machine
   needs is in the product document ("What the other machine needs"); the file is still made by hand.
 
@@ -1270,7 +1267,10 @@ tmux window "<session> @<host>:<index>"   in the hidden session __hive_remote
   vanished reads as a click that did nothing.
 - **A window that gave up is never reused.** `open_window` replaces one marked `@hive_down`,
   so the next click reconnects. The old window is removed only after the new one exists:
-  killing the last window of `__hive_remote` destroys the session.
+  killing the last window of `__hive_remote` destroys the session. The session has
+  `detach-on-destroy off`, so a client sitting in the last attach window when it closes lands
+  in another session instead of being thrown out of tmux. Windows are killed by tmux's
+  window id, never by index.
 - **Idle windows are closed by the web data thread** (`remote::AttachIdle`): one that gave
   up, as soon as no client shows it; a working one after `[web] attach_idle_minutes` (30;
   `0` = never) without being on a client's screen. "Not used" is "not looked at", never "no
@@ -1350,7 +1350,8 @@ remote row: **open** (`/api/switch`), **forward** it to that machine's own API, 
 - **`/api/freeze` refuses a window that has moved on** (`server::freeze_target_moved`), for
   every caller. A freeze names its window by index, the asker's list may be old (another
   machine is a poll behind), and tmux reuses an index at once: the window there may now
-  hold another conversation, and freezing kills the window.
+  hold another conversation, or a shell, and freezing kills the window. When the request
+  names a conversation, the window must be KNOWN to hold exactly that one.
 - **What this machine reports is taken before other machines' rows are merged in**
   (the data thread). The registry is keyed by id, so a peer's copy of a conversation that
   is merely closed here replaces the local row; an export filtered after the merge dropped
@@ -2476,13 +2477,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-694 distinct tests. Run with `cargo test`.
+695 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1156 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 462 · bin 656 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1157 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 462 · bin 657 (the superset — adds cli/daemon/serve)
 > · smoke 35 · remote-view 3.
 
-**Unit tests (656)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (657)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen

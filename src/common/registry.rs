@@ -833,7 +833,7 @@ pub fn settle_parent(
 }
 
 /// What another machine sends as a conversation id is data: it becomes a map key and is
-/// compared with local ids, and a later step sends it back in a request. Claude's ids are
+/// compared with local ids, and it is sent back in requests (thaw, resume). Claude's ids are
 /// UUIDs; a legacy composite key (`session#window`) is not one and is not taken.
 pub fn is_plain_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')

@@ -13,8 +13,10 @@
 //! does not depend on a process being up. The file goes when the remote is removed.
 //!
 //! Only the long-running loops merge (the TUI and the web data thread, through
-//! `gather_conversations_federated`). Every one-shot command uses the plain gather and so
-//! cannot pick a remote row by accident; [`host_of`] lets one say *why* an id is not here.
+//! `gather_conversations_federated`). A one-shot command that ACTS (`hive freeze`, `close`,
+//! `stage`, `fork`) uses the plain gather and so cannot pick a remote row by accident;
+//! [`host_of`] lets one say *why* an id is not here. The cycle keys read the dashboard's
+//! merged list instead, and open a remote row rather than act on it.
 //!
 //! The wire is the registry's own [`Conversation`], not the web views: those are
 //! projections for a page (no parent, no placement). What arrives is data — see
@@ -138,11 +140,22 @@ fn request(
     read_timeout: Duration,
 ) -> Result<String> {
     let (host, port) = split_api(api).ok_or_else(|| anyhow!("bad api url '{api}'"))?;
-    let addr = (host.as_str(), port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| anyhow!("cannot resolve {host}"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+    // Every address the name resolves to, in order: a `.local` name often gives an IPv6
+    // address first, and `hive web` listens on IPv4 unless told otherwise.
+    let mut stream = None;
+    let mut last = anyhow!("cannot resolve {host}");
+    for addr in (host.as_str(), port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last = anyhow!("{host}: {e}"),
+        }
+    }
+    let Some(mut stream) = stream else {
+        return Err(last);
+    };
     stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(READ_TIMEOUT))?;
     let req = match body {
@@ -220,6 +233,8 @@ pub fn enc(s: &str) -> String {
 pub fn fetch_one(host: &str, id: &str) -> Option<Conversation> {
     let rows = fetch_registry(&api_of(host).ok()?).ok()?;
     let mut reg = ConversationRegistry::default();
+    // No bound on how long ago a closed row was active: the caller asks for this exact
+    // id. (Divided so the day count cannot overflow where it is compared.)
     reg.merge_remote(host, rows, false, i64::MAX / 1_000_000, chrono::Utc::now());
     reg.conversations.remove(id)
 }

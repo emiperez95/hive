@@ -625,7 +625,7 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
             .join("\n")
     );
 
-    // ── 3b. The one thing a remote row can be asked for: open it ──
+    // ── 3b. Opening a remote row ──
     // "Switch to" B's running conversation opens a window on A attached to it over (fake)
     // ssh. A has no tmux client in this test, so nothing is switched; the window is there.
     let opened = post(

@@ -14,8 +14,8 @@ use crate::common::persistence::hive_home;
 /// up as a switch/cycle target in the TUI, the web dashboard, or `hive start`.
 pub const WEB_SESSION: &str = "__hive_web";
 
-/// The reserved tmux session that will hold the ssh windows attached to conversations on
-/// OTHER machines (the remote view's "Open" step; the name is the earlier build's, so a
+/// The reserved tmux session that holds the ssh windows attached to conversations on
+/// OTHER machines (`common::remote`; the name is the earlier build's, so a
 /// window it left open is found again). Hidden like [`WEB_SESSION`]: a conversation that
 /// lives elsewhere has exactly one row, `"<session> @<host>"`.
 pub const REMOTE_SESSION: &str = "__hive_remote";
@@ -104,7 +104,8 @@ pub struct RemoteConfig {
     /// That machine's dashboard (`http://host:8375`). A remote without one lists nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<String>,
-    /// Where `hive` is on that machine when a non-interactive ssh shell can't find it.
+    /// Read from a config the earlier build wrote, and not used: nothing here runs
+    /// `hive` on the other machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hive_path: Option<String>,
 }

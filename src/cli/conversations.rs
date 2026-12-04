@@ -2362,8 +2362,9 @@ fn conversations_loop(
     let mut showing_help = false;
 
     // Every "open this conversation" goes through here. A remote row that is running opens
-    // its attach window. One that is not running there, or whose machine is silent, cannot
-    // be opened from here: the footer says where it is, on whichever screen is showing.
+    // its attach window; one that is frozen or closed there is resumed by its machine,
+    // then opened. Only a row whose machine is silent cannot be opened: the footer says
+    // so, on whichever screen is showing.
     macro_rules! open_conv {
         ($c:expr) => {{
             let c: Conversation = ($c).clone();

@@ -1,7 +1,7 @@
 //! `hive remote` — the other machines whose conversations are listed here.
 //!
-//! Step 1 of the remote view ("See"): a remote is registered, polled and listed. Nothing
-//! is opened on it or sent to it yet. See `common::federation`.
+//! A remote is registered here; `common::federation` polls and lists it, and
+//! `common::remote` opens its conversations.
 
 use anyhow::{bail, Result};
 
@@ -79,10 +79,14 @@ pub fn run_remote_list() -> Result<()> {
         })
         .collect();
     for (r, h) in remotes.iter().zip(answers) {
-        let state = match h.join().ok().flatten() {
-            None => "no api — lists nothing".to_string(),
-            Some(Ok(rows)) => format!("✓ {}", counts(&rows)),
-            Some(Err(_)) => "✗ not answering".to_string(),
+        // The reason is the point of this command: "refused" (no `hive web` there),
+        // "timed out" (a firewall, a VPN that is down) and "answered 404" (an older
+        // build) are three different things to fix.
+        let state = match h.join() {
+            Err(_) => "✗ the check itself failed".to_string(),
+            Ok(None) => "no api — lists nothing".to_string(),
+            Ok(Some(Ok(rows))) => format!("✓ {}", counts(&rows)),
+            Ok(Some(Err(e))) => format!("✗ not answering ({e})"),
         };
         println!(
             "@{:<12} {:<28} {}",

@@ -63,8 +63,8 @@ pub struct Conv {
     pub age: String,
     pub unseen: bool,
     pub skipped: bool,
-    /// The machine it runs on, when that is not this one. Such a row is read-only: a
-    /// click says where it runs.
+    /// The machine it runs on, when that is not this one. A click opens the window
+    /// attached to it (`App::switch_to`).
     pub host: Option<String>,
 }
 

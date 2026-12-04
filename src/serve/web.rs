@@ -339,9 +339,9 @@ pub fn run_web_server(
         loop {
             // Gather the conversation registry ONCE, then project it into the Active view
             // (session-grouped), the Resume view (closed/frozen), and the metrics snapshot.
-            // The federated gather: other machines' rows come along, tagged with their
-            // host. Everything below that acts locally either skips them or cannot reach
-            // them (see `Conversation::is_remote`).
+            // Local rows first, then other machines' rows are merged in below, tagged with
+            // their host. Everything after that which acts locally either skips them or
+            // cannot reach them (see `Conversation::is_remote`).
             let mut reg = crate::common::conversations::gather_conversations_stats(&mut sys);
             // What this machine reports to others is taken BEFORE their rows are merged
             // in: the map is keyed by id, so a peer's copy of a conversation that is merely
@@ -2155,13 +2155,14 @@ fn project_artifacts_json(project: &str, convs: &[ConversationView]) -> String {
     .to_string()
 }
 
-/// Read the request body once. The remote gate has usually read it already (to look for a
-/// remote target), in which case the handler gets that copy.
+/// Answer with a JSON body (the forwarded requests answer from their own threads).
 fn respond_json(request: tiny_http::Request, json: String) {
     let header = Header::from_bytes("Content-Type", "application/json").unwrap();
     let _ = request.respond(Response::from_string(json).with_header(header));
 }
 
+/// Read the request body once. The remote gate has usually read it already (to look for a
+/// remote target), in which case the handler gets that copy.
 fn read_body(request: &mut tiny_http::Request, prebody: &mut Option<String>) -> String {
     if let Some(b) = prebody.take() {
         return b;
