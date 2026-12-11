@@ -89,6 +89,7 @@ pub fn run_spawn(args: SpawnArgs) -> Result<()> {
             let _ = ConversationSidecar::edit(&id, |o| {
                 o.reports_to = None;
                 o.spawn = None;
+                o.spawned_at = None;
             });
             return Err(e.context(format!(
                 "the worktree and its session '{session}' were created, but no conversation \
@@ -151,6 +152,7 @@ fn start_child(
             base: Some(base.to_string()),
             start,
         });
+        o.spawned_at = Some(chrono::Utc::now().to_rfc3339());
     })?;
     launch(&dst, &command)?;
     Ok(dst)
@@ -251,12 +253,16 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
             .as_deref()
             .and_then(|c| GitFacts::probe(c, overlay.spawn.as_ref())),
         cwd: cwd.unwrap_or_else(|| "(unknown)".to_string()),
+        ended: None,
     };
     let inbox = Inbox::of(&manager)?;
     inbox.append(&report)?;
     // The report is filed; failing here would tell the child it wasn't, and it would
     // report twice. `hive children` just shows it as unreported until the next one.
-    if let Err(e) = ConversationSidecar::edit(&child, |o| o.reported_at = Some(report.at.clone())) {
+    if let Err(e) = ConversationSidecar::edit(&child, |o| {
+        o.reported_at = Some(report.at.clone());
+        o.ended_at = None;
+    }) {
         eprintln!("hive report: filed, but couldn't record it on this conversation ({e})");
     }
 
@@ -291,6 +297,15 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
     // submitted: the next pass presses Enter instead of typing it a second time.
     let mut typed = false;
     let mut tries = 0;
+    // A waiting manager can be due with nothing new in its inbox: its last child was
+    // killed, and nothing recorded that. Checked once, before the early return below.
+    if inbox.unannounced() == 0 && waits(manager) {
+        let _wake = inbox.wake_lock();
+        let reg = crate::common::conversations::gather_conversations();
+        if reports::wake_if_due(manager, &reg)? {
+            return Ok(());
+        }
+    }
     loop {
         if inbox.unannounced() == 0 {
             println!("deliver {}: nothing unannounced", short(manager));
@@ -299,6 +314,10 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
         // No lock → another waiter is on this manager; it re-reads the inbox every
         // pass, so it will see our report. Stay until that is true.
         if let Some(_lock) = inbox.try_lock() {
+            // Held for the whole pass: the freeze `hive wait` ends in takes it too, so
+            // the window we are about to type into is not killed under the keys, and a
+            // manager frozen meanwhile is seen as frozen (see `Inbox::wake_lock`).
+            let _wake = inbox.wake_lock();
             let reg = crate::common::conversations::gather_conversations();
             let conv = reg.conversations.get(manager);
             let placed = conv.and_then(|c| c.placement.as_ref());
@@ -309,6 +328,10 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
                 .any(|s| s.session_id.as_deref() == Some(manager) && s.status.is_some());
             let status = conv.and_then(|c| c.status.as_ref()).filter(|_| up);
             match (reports::gate(placed.is_some(), status), placed) {
+                // It asked to wait and its freeze is still to come: a line typed now
+                // starts a turn in a window about to be killed. Met → it is typed, and
+                // the freeze step sees the same and leaves the window alone.
+                (Gate::Send, Some(_)) if held_for_wait(manager, &reg) => {}
                 (Gate::Send, Some(p)) => {
                     let all = inbox.load();
                     let state = inbox.state();
@@ -364,6 +387,10 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
                         }
                     }
                 }
+                (Gate::Gone, _) if reports::wake_if_due(manager, &reg)? => {
+                    // The thaw started its own waiter for the pointer.
+                    return Ok(());
+                }
                 (Gate::Gone, _) if start.elapsed() >= appear => {
                     println!(
                         "deliver {}: no window — kept in its inbox until it is thawed or resumed",
@@ -390,6 +417,31 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
         };
         std::thread::sleep(Duration::from_secs(nap));
     }
+}
+
+/// Has `manager` a `hive wait` on record? One overlay read.
+fn waits(manager: &str) -> bool {
+    ConversationSidecar::load()
+        .conversations
+        .get(manager)
+        .is_some_and(|o| o.wait.is_some())
+}
+
+/// [`reports::hold_for_unarmed`] with its facts read.
+fn held_for_wait(manager: &str, reg: &crate::common::registry::ConversationRegistry) -> bool {
+    let sidecar = ConversationSidecar::load();
+    let Some(wait) = sidecar
+        .conversations
+        .get(manager)
+        .and_then(|o| o.wait.clone())
+    else {
+        return false;
+    };
+    let age = chrono::DateTime::parse_from_rfc3339(&wait.at)
+        .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds())
+        .unwrap_or(i64::MAX);
+    let met = reports::assess(manager, &wait, &sidecar, reg).met;
+    reports::hold_for_unarmed(Some(&wait), met, age)
 }
 
 /// The marker every pointer starts with — what [`announce`] looks for in the
@@ -501,7 +553,12 @@ pub fn run_inbox(id: Option<String>, all: bool, peek: bool) -> Result<()> {
 
 fn render(r: &Report) -> String {
     let mut s = format!(
-        "── report from {} · {} · {}\n",
+        "── {} {} · {} · {}\n",
+        if r.ended.is_some() {
+            "NO REPORT from"
+        } else {
+            "report from"
+        },
         short(&r.child),
         r.parent.as_deref().unwrap_or("(no project)"),
         crate::common::frozen::relative_time(&r.at),
@@ -572,6 +629,20 @@ fn child_state(run: ChildRun, reported: Option<&str>) -> String {
     }
 }
 
+/// The line `hive children` ends with for a manager that ran `hive wait`.
+fn wait_line(wait: &reports::Wait, a: &reports::Assessment) -> String {
+    let out: Vec<&str> = a.out().iter().map(|c| c.place.as_str()).collect();
+    let mode = wait.mode.flag();
+    match (wait.armed, a.met) {
+        (true, true) => format!("waiting ({mode}) — met: it is being woken"),
+        (true, false) => format!(
+            "frozen, waiting ({mode}) for: {} — thaw it to wake it by hand",
+            out.join(", ")
+        ),
+        (false, _) => format!("asked to wait ({mode}) — not frozen for it (yet)"),
+    }
+}
+
 pub fn run_children(id: Option<String>) -> Result<()> {
     let manager = resolve_id(id, "--id")?;
     let sidecar = ConversationSidecar::load();
@@ -608,6 +679,19 @@ pub fn run_children(id: Option<String>) -> Result<()> {
     let unread = Inbox::of(&manager).map_or(0, |i| i.load().len().saturating_sub(i.state().read));
     if unread > 0 {
         println!("\n{unread} unread report(s) — `hive inbox`");
+    }
+    if let Some(wait) = sidecar
+        .conversations
+        .get(&manager)
+        .and_then(|o| o.wait.clone())
+    {
+        let a = reports::assess(&manager, &wait, &sidecar, &reg);
+        println!("\n{}", wait_line(&wait, &a));
+        // Asking is also the way to have the wait checked by hand: a child lost to a
+        // kill or a reboot is only noticed when something looks.
+        if wait.armed {
+            let _ = reports::spawn_detached(&["deliver", &manager]);
+        }
     }
     Ok(())
 }

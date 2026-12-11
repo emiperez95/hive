@@ -811,6 +811,9 @@ pub fn run_web_server(
                         .args(["kill-window", "-t", &target])
                         .output()
                         .is_ok_and(|o| o.status.success());
+                    if ok {
+                        crate::common::reports::note_ended(id, "window closed");
+                    }
                     Some(format!(r#"{{"ok":{ok}}}"#))
                 })()
                 .unwrap_or_else(|| r#"{"error":"not a live conversation"}"#.to_string());

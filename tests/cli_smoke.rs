@@ -548,6 +548,7 @@ fn spawn_report_inbox_children_help_list_their_flags() {
         ("report", &["--id"][..]),
         ("inbox", &["--id", "--all", "--peek"][..]),
         ("children", &["--id"][..]),
+        ("wait", &["--all", "--any", "--id", "--now"][..]),
     ] {
         let output = hive_cmd().args([cmd, "--help"]).output().unwrap();
         assert!(output.status.success(), "{cmd} --help failed");
@@ -565,6 +566,7 @@ fn spawn_and_report_outside_a_conversation_say_how_to_name_one() {
         (&["report", "--", "done"][..], "--id"),
         (&["inbox"][..], "--id"),
         (&["children"][..], "--id"),
+        (&["wait", "--all"][..], "--id"),
     ] {
         let output = hive_cmd()
             .args(args)
@@ -575,6 +577,14 @@ fn spawn_and_report_outside_a_conversation_say_how_to_name_one() {
         assert!(!output.status.success(), "{args:?} should fail");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(hint), "{args:?}: unhelpful error: {stderr}");
+    }
+}
+
+#[test]
+fn wait_needs_a_mode_and_only_one() {
+    for args in [&["wait"][..], &["wait", "--all", "--any"][..]] {
+        let output = hive_cmd().args(args).output().unwrap();
+        assert!(!output.status.success(), "{args:?} should fail");
     }
 }
 
