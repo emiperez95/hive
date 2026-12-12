@@ -310,6 +310,13 @@ pub fn restore_session_name(
 ///
 /// Returns the session name to switch to. The entry is removed only on success.
 pub fn thaw_window(key: &str) -> Result<String> {
+    thaw_window_in(key, false)
+}
+
+/// [`thaw_window`], optionally in the `background`: the new window is not made its
+/// session's current one, so a client sitting in that session keeps its screen. Used
+/// by the wake of a waiting manager (`reports::wake_if_due`): nobody asked to be moved.
+pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
     let mut state = FrozenState::load();
     let entry = state
         .frozen
@@ -358,23 +365,28 @@ pub fn thaw_window(key: &str) -> Result<String> {
         if let Some(dir) = &entry.claude_config_dir {
             cmd.arg("-e").arg(format!("CLAUDE_CONFIG_DIR={dir}"));
         }
-        let ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
-        if !ok {
+        // In the background the window is not the active one, so the keys go to the
+        // pane id `-P` prints, never to "the session's active pane".
+        if background {
+            cmd.args(["-d", "-P", "-F", "#{pane_id}"]);
+        }
+        let out = cmd.output().ok().filter(|o| o.status.success());
+        let Some(out) = out else {
             return Err(anyhow!(
                 "Failed to add window to session '{}'",
                 session_name
             ));
-        }
+        };
         // new-window makes the new window active; send the resume command to its
         // active PANE (`tmux_target` is a session target — send-keys rejects it).
+        let pane = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let keys_to = if background && pane.starts_with('%') {
+            pane
+        } else {
+            crate::common::tmux::exact_active_pane(&session_name)
+        };
         let _ = Command::new("tmux")
-            .args([
-                "send-keys",
-                "-t",
-                &crate::common::tmux::exact_active_pane(&session_name),
-                &startup,
-                "Enter",
-            ])
+            .args(["send-keys", "-t", &keys_to, &startup, "Enter"])
             .output();
     } else {
         // Session is gone (last window was frozen) — recreate it with this window.
@@ -392,10 +404,12 @@ pub fn thaw_window(key: &str) -> Result<String> {
     if let Some(sid) = &entry.claude_session_id {
         crate::common::activity::log_window_thaw(sid, &session_name);
         // The window is already back, so a failed overlay write must not read as a failed thaw.
-        if let Err(e) = crate::common::registry::ConversationSidecar::edit(
-            sid,
-            crate::common::registry::ConversationOverlay::return_to_now,
-        ) {
+        // Running again also ends a `hive wait`: thawed by its wake or by hand, it is
+        // no longer waiting, and a later freeze by hand must not be woken by a report.
+        if let Err(e) = crate::common::registry::ConversationSidecar::edit(sid, |o| {
+            o.return_to_now();
+            o.wait = None;
+        }) {
             crate::common::debug::debug_log(&format!("thaw: board stage not reset: {e}"));
         }
         // Reports that arrived while it was frozen are announced once Claude is up.
@@ -410,6 +424,8 @@ pub fn discard_frozen(key: &str) -> Result<bool> {
     let removed = state.frozen.remove(key).is_some();
     if removed {
         state.save()?;
+        // A spawned child discarded before it reported: its manager may be waiting.
+        crate::common::reports::note_ended(key, "discarded while frozen");
     }
     Ok(removed)
 }

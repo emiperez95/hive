@@ -235,6 +235,24 @@ pub enum Command {
         #[arg(long)]
         id: Option<String>,
     },
+    /// Stop running until the conversations this one spawned are done: freeze this
+    /// window at the end of the turn, and wake it (thaw + a pointer to the inbox)
+    /// when they report. A child that ends without reporting counts as done; a
+    /// frozen child does not. Thawing by hand cancels the wait.
+    Wait {
+        /// Wake when EVERY spawned conversation has reported or ended
+        #[arg(long, conflicts_with = "any", required_unless_present = "any")]
+        all: bool,
+        /// Wake as soon as ONE reports or ends
+        #[arg(long)]
+        any: bool,
+        /// Manager conversation (default: the Claude conversation running this command)
+        #[arg(long)]
+        id: Option<String>,
+        /// Freeze right away instead of at the end of the turn
+        #[arg(long)]
+        now: bool,
+    },
     /// Type a pointer to unannounced reports into a manager's pane once that is safe
     /// (started by `hive report` and on thaw)
     #[command(hide = true)]

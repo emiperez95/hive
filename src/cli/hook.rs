@@ -131,6 +131,11 @@ pub fn run_hook(event_type: &str) -> Result<()> {
             .unwrap_or_default();
         if activity::session_end_drops_window(reason) {
             activity::remove_window(&session_id);
+            // The same deliberate exit, for a spawned child that never reported: its
+            // manager is told, and woken if it was waiting. A signal (`other`) says
+            // nothing here: a reboot sends it to every Claude at once, and a freeze
+            // kills the window the same way.
+            crate::common::reports::note_ended(&session_id, "exited");
         }
         activity::log_window_close(&session_id, &session_name, reason);
         return Ok(());

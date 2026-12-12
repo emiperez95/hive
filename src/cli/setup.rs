@@ -22,6 +22,10 @@ const BUNDLED_COMMANDS: &[(&str, &str)] = &[
         include_str!("../../.claude/commands/hive/spawn.md"),
     ),
     (
+        "wait.md",
+        include_str!("../../.claude/commands/hive/wait.md"),
+    ),
+    (
         "stage.md",
         include_str!("../../.claude/commands/hive/stage.md"),
     ),

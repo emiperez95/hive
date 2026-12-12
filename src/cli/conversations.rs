@@ -6573,6 +6573,7 @@ fn close_conversation(conv: &Conversation) -> Result<String> {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if ok {
+        crate::common::reports::note_ended(conv.id.as_str(), "window closed");
         Ok(format!("Closed {}", short_id(conv.id.as_str())))
     } else {
         Err(anyhow!("failed to close window '{target}'"))

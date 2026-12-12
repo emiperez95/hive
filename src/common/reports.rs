@@ -50,6 +50,11 @@ pub struct Report {
     /// What git has checked out there; `None` when the tree couldn't be probed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitFacts>,
+    /// Set on an entry hive filed itself because the child ENDED without reporting:
+    /// how it ended (`closed`, `exited`, `discarded`, `no window`). `summary` then
+    /// says so in words; nothing in it came from the child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,6 +279,17 @@ impl Inbox {
         std::fs::create_dir_all(&self.dir).ok()?;
         flock(&self.lock_file(), false).map(|file| InboxLock { _file: file })
     }
+
+    /// The one lock around everything that depends on "is this manager frozen and
+    /// waiting": the freeze `hive wait` ends in, the wake, and typing a pointer.
+    /// Blocks; each holder keeps it for seconds at most. Without it a report filed
+    /// while the manager's window is being killed is typed into that window (and
+    /// counted as announced), and two reports wake the manager twice.
+    pub fn wake_lock(&self) -> Option<InboxLock> {
+        std::fs::create_dir_all(&self.dir).ok()?;
+        flock(&self.dir.join(format!("{}.wake.lock", self.manager)), true)
+            .map(|file| InboxLock { _file: file })
+    }
 }
 
 /// An exclusive `flock` on `path` (created if missing), held until the returned file
@@ -330,12 +346,23 @@ pub fn gate(live: bool, status: Option<&ConversationStatus>) -> Gate {
 /// The line typed into the manager. One line, no newline (every newline typed by
 /// `send-keys` is an Enter), and short: it only has to make the manager look.
 pub fn pointer(new: &[&Report]) -> String {
+    let ended = new.iter().filter(|r| r.ended.is_some()).count();
     let what = match new {
         [one] => format!(
-            "a spawned conversation ({}) reported back",
-            one.parent.as_deref().unwrap_or(short(&one.child))
+            "a spawned conversation ({}) {}",
+            one.parent.as_deref().unwrap_or(short(&one.child)),
+            if ended == 1 {
+                "ended WITHOUT reporting"
+            } else {
+                "reported back"
+            }
         ),
-        many => format!("{} spawned conversations reported back", many.len()),
+        many if ended == 0 => format!("{} spawned conversations reported back", many.len()),
+        many => format!(
+            "{} spawned conversations: {} reported back, {ended} ended WITHOUT reporting",
+            many.len(),
+            many.len() - ended
+        ),
     };
     format!(
         "[hive report] {what}. Run `hive inbox` to read it, then carry on from there \
@@ -414,6 +441,286 @@ pub fn deliver_after_reopen(id: &str) {
     }
 }
 
+// ── Waiting: a manager that freezes itself until its children are done ──────────────
+
+/// What a waiting manager wakes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitMode {
+    /// One new entry in its inbox: a report, or a child that ended without one.
+    Any,
+    /// Every child it spawned has reported or ended.
+    All,
+}
+
+impl WaitMode {
+    pub fn flag(self) -> &'static str {
+        match self {
+            WaitMode::Any => "--any",
+            WaitMode::All => "--all",
+        }
+    }
+}
+
+/// `hive wait`, recorded on the manager's overlay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Wait {
+    pub mode: WaitMode,
+    /// When it was asked for (RFC3339).
+    pub at: String,
+    /// Inbox lines at that moment. `Any` wakes on a line past this — not on the
+    /// `read` counter, which the manager moves itself if a pointer reaches it in the
+    /// turn it asked to wait in.
+    #[serde(default)]
+    pub baseline: usize,
+    /// The window was frozen FOR this wait. Until then the wait is only a request (the
+    /// freeze is deferred to the turn's end and may never happen); a manager frozen
+    /// by hand with an unarmed wait left over is not woken.
+    #[serde(default)]
+    pub armed: bool,
+}
+
+/// How long an unarmed wait holds a pointer back: the deferred freeze gives up after
+/// 30 minutes, so past this the freeze is not coming.
+pub const UNARMED_HOLD_SECS: i64 = 35 * 60;
+
+/// A child with no window this soon after `hive spawn` is still starting.
+pub const STARTING_SECS: i64 = 180;
+
+/// Where one child stands, as far as a waiting manager cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Reported, or its manager was already told it ended.
+    Settled,
+    /// Can still report: running, starting, or frozen.
+    Out,
+    /// No window, not frozen, never reported, and nobody said so: killed, crashed, or
+    /// lost to a reboot. Counts as ended; the wake files the entry.
+    Lost,
+}
+
+/// The facts [`standing`] reads, lifted out of the registry.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChildFacts {
+    pub reported: bool,
+    pub ended: bool,
+    /// Has a tmux window here.
+    pub live: bool,
+    pub frozen: bool,
+    /// Spawned less than [`STARTING_SECS`] ago.
+    pub starting: bool,
+}
+
+/// A FROZEN child is `Out`, not ended: it was set aside, its work is still there and
+/// it reports when thawed. Counting it as ended would wake a manager to merge work
+/// that is not finished. The cost: an `--all` manager waits until someone thaws it.
+pub fn standing(f: ChildFacts) -> Standing {
+    if f.reported || f.ended {
+        Standing::Settled
+    } else if f.live || f.frozen || f.starting {
+        Standing::Out
+    } else {
+        Standing::Lost
+    }
+}
+
+/// The wake rule. `new`: inbox lines past the wait's baseline. A `Lost` child is an
+/// ending nobody recorded yet, so it wakes `Any` and does not hold `All`. A manager
+/// with no children at all wakes: there is nothing it could be waiting for.
+pub fn should_wake(mode: WaitMode, new: usize, children: &[Standing]) -> bool {
+    match mode {
+        WaitMode::Any => new > 0 || children.contains(&Standing::Lost),
+        WaitMode::All => !children.contains(&Standing::Out),
+    }
+}
+
+/// Should a pointer be held back from a RUNNING manager? Only while it has asked to
+/// wait, has not been frozen for it yet, and the wait is not met: typed now, the line
+/// would start a turn in a window the deferred freeze is about to kill.
+pub fn hold_for_unarmed(wait: Option<&Wait>, met: bool, age_secs: i64) -> bool {
+    wait.is_some_and(|w| !w.armed && !met && age_secs < UNARMED_HOLD_SECS)
+}
+
+fn secs_since(rfc3339: &str) -> Option<i64> {
+    let then = chrono::DateTime::parse_from_rfc3339(rfc3339).ok()?;
+    Some((chrono::Utc::now() - then.with_timezone(&chrono::Utc)).num_seconds())
+}
+
+/// One child of a manager, as `hive children` and the wake see it.
+pub struct Child {
+    pub id: String,
+    pub standing: Standing,
+    /// Its project / worktree key, for messages.
+    pub place: String,
+}
+
+/// Every conversation `manager` spawned, with where each stands.
+pub fn children_of(
+    manager: &str,
+    sidecar: &crate::common::registry::ConversationSidecar,
+    reg: &crate::common::registry::ConversationRegistry,
+) -> Vec<Child> {
+    let frozen = crate::common::frozen::FrozenState::load();
+    let mut kids: Vec<Child> = sidecar
+        .conversations
+        .iter()
+        .filter(|(_, o)| o.reports_to.as_deref() == Some(manager))
+        .map(|(id, o)| {
+            let conv = reg.conversations.get(id.as_str());
+            Child {
+                id: id.clone(),
+                standing: standing(ChildFacts {
+                    reported: o.reported_at.is_some(),
+                    ended: o.ended_at.is_some(),
+                    live: conv.is_some_and(|c| c.placement.is_some()),
+                    frozen: frozen.get(id).is_some(),
+                    starting: o
+                        .spawned_at
+                        .as_deref()
+                        .and_then(secs_since)
+                        .is_some_and(|s| s < STARTING_SECS),
+                }),
+                place: conv
+                    .and_then(|c| c.parent.clone())
+                    .or_else(|| o.parent.clone())
+                    .unwrap_or_else(|| short(id).to_string()),
+            }
+        })
+        .collect();
+    kids.sort_by(|a, b| a.id.cmp(&b.id));
+    kids
+}
+
+/// Is `wait` met right now, and who is it still waiting for?
+pub struct Assessment {
+    pub met: bool,
+    pub children: Vec<Child>,
+}
+
+impl Assessment {
+    pub fn out(&self) -> Vec<&Child> {
+        self.children
+            .iter()
+            .filter(|c| c.standing == Standing::Out)
+            .collect()
+    }
+}
+
+pub fn assess(
+    manager: &str,
+    wait: &Wait,
+    sidecar: &crate::common::registry::ConversationSidecar,
+    reg: &crate::common::registry::ConversationRegistry,
+) -> Assessment {
+    let children = children_of(manager, sidecar, reg);
+    let new = Inbox::of(manager).map_or(0, |i| i.load().len().saturating_sub(wait.baseline));
+    let standings: Vec<Standing> = children.iter().map(|c| c.standing).collect();
+    Assessment {
+        met: should_wake(wait.mode, new, &standings),
+        children,
+    }
+}
+
+/// File "ended without reporting" for `child` in its manager's inbox, once. Returns
+/// the manager when an entry was filed. Nothing for a conversation nobody spawned,
+/// one that has reported, or one already recorded as ended.
+fn file_ended(child: &str, how: &str) -> Option<String> {
+    use crate::common::registry::ConversationSidecar;
+    let overlay = ConversationSidecar::load()
+        .conversations
+        .get(child)
+        .cloned()?;
+    let manager = overlay.reports_to.clone()?;
+    if overlay.reported_at.is_some() || overlay.ended_at.is_some() {
+        return None;
+    }
+    let cwd = overlay.spawn.as_ref().map(|s| s.cwd.clone());
+    let entry = Report {
+        child: child.to_string(),
+        at: chrono::Utc::now().to_rfc3339(),
+        summary: format!(
+            "Ended WITHOUT reporting ({how}). Nothing here came from the child: check its              worktree and branch before relying on the work. Resume it to carry on."
+        ),
+        parent: overlay.parent.clone(),
+        git: cwd
+            .as_deref()
+            .and_then(|c| GitFacts::probe(c, overlay.spawn.as_ref())),
+        cwd: cwd.unwrap_or_else(|| "(unknown)".to_string()),
+        ended: Some(how.to_string()),
+    };
+    let filed = Inbox::of(&manager).and_then(|i| i.append(&entry));
+    if let Err(e) = filed {
+        crate::common::debug::debug_log(&format!("ended {child}: not filed: {e}"));
+        return None;
+    }
+    let at = entry.at;
+    let _ = ConversationSidecar::edit(child, |o| o.ended_at = Some(at));
+    Some(manager)
+}
+
+/// A conversation's window was just closed, exited or discarded. When it is a spawned
+/// child that never reported, tell its manager (inbox entry + the usual waiter, which
+/// also runs the wake check). One overlay read for everything else.
+pub fn note_ended(child: &str, how: &str) {
+    if let Some(manager) = file_ended(child, how) {
+        if let Err(e) = spawn_detached(&["deliver", &manager]) {
+            crate::common::debug::debug_log(&format!("ended {child}: no waiter: {e}"));
+        }
+    }
+}
+
+/// Wake `manager` when it froze itself with `hive wait` and the wait is met: thaw it
+/// in the background (no client is moved) through the usual path, which starts the
+/// delivery of the pointer. `true` when it was woken. THE CALLER HOLDS
+/// [`Inbox::wake_lock`]: the wait is cleared by the thaw, under that lock, so a second
+/// caller finds nothing to do.
+pub fn wake_if_due(
+    manager: &str,
+    reg: &crate::common::registry::ConversationRegistry,
+) -> Result<bool> {
+    use crate::common::registry::ConversationSidecar;
+    let sidecar = ConversationSidecar::load();
+    let Some(wait) = sidecar
+        .conversations
+        .get(manager)
+        .and_then(|o| o.wait.clone())
+    else {
+        return Ok(false);
+    };
+    let live = reg
+        .conversations
+        .get(manager)
+        .is_some_and(|c| c.placement.is_some());
+    if live || !wait.armed {
+        return Ok(false);
+    }
+    if crate::common::frozen::FrozenState::load()
+        .get(manager)
+        .is_none()
+    {
+        // Its frozen entry was discarded by hand: it was set aside for good.
+        ConversationSidecar::edit(manager, |o| o.wait = None)?;
+        return Ok(false);
+    }
+    let a = assess(manager, &wait, &sidecar, reg);
+    if !a.met {
+        let out: Vec<&str> = a.out().iter().map(|c| c.place.as_str()).collect();
+        println!(
+            "wake {}: still waiting ({}) for {}",
+            short(manager),
+            wait.mode.flag(),
+            out.join(", ")
+        );
+        return Ok(false);
+    }
+    for c in a.children.iter().filter(|c| c.standing == Standing::Lost) {
+        file_ended(&c.id, "no window");
+    }
+    let session = crate::common::frozen::thaw_window_in(manager, true)?;
+    println!("wake {}: thawed into '{session}'", short(manager));
+    Ok(true)
+}
+
 /// The 8-char form shown everywhere. Never panics on text that isn't an id (a byte
 /// slice would, on a multi-byte character).
 pub fn short(id: &str) -> &str {
@@ -440,6 +747,7 @@ mod tests {
                 dirty: 0,
                 untracked: 0,
             }),
+            ended: None,
         }
     }
 
@@ -454,6 +762,129 @@ mod tests {
             needs_attention: s.blocks_human(),
             status: s,
         }
+    }
+
+    fn facts() -> ChildFacts {
+        ChildFacts::default()
+    }
+
+    #[test]
+    fn a_child_stands_settled_out_or_lost() {
+        let live = ChildFacts {
+            live: true,
+            ..facts()
+        };
+        assert_eq!(standing(live), Standing::Out);
+        // Reported or recorded as ended settles it, running or not.
+        assert_eq!(
+            standing(ChildFacts {
+                reported: true,
+                ..live
+            }),
+            Standing::Settled
+        );
+        assert_eq!(
+            standing(ChildFacts {
+                ended: true,
+                ..facts()
+            }),
+            Standing::Settled
+        );
+        // Frozen is NOT ended: it can still report once thawed.
+        assert_eq!(
+            standing(ChildFacts {
+                frozen: true,
+                ..facts()
+            }),
+            Standing::Out
+        );
+        // No window yet, seconds after the spawn: starting, not dead.
+        assert_eq!(
+            standing(ChildFacts {
+                starting: true,
+                ..facts()
+            }),
+            Standing::Out
+        );
+        // No window, not frozen, never reported, nobody said so.
+        assert_eq!(standing(facts()), Standing::Lost);
+    }
+
+    #[test]
+    fn any_wakes_on_one_new_entry_and_all_only_when_nobody_is_out() {
+        use Standing::*;
+        // Any: a line past the baseline, whoever else is out.
+        assert!(should_wake(WaitMode::Any, 1, &[Out, Out]));
+        assert!(!should_wake(WaitMode::Any, 0, &[Out, Settled]));
+        // A child found dead is an ending nobody filed yet.
+        assert!(should_wake(WaitMode::Any, 0, &[Out, Lost]));
+        // All: reports alone are not enough while one child is out.
+        assert!(!should_wake(WaitMode::All, 3, &[Settled, Out]));
+        assert!(should_wake(WaitMode::All, 0, &[Settled, Settled]));
+        // Ended without reporting counts, or the manager waits forever.
+        assert!(should_wake(WaitMode::All, 0, &[Settled, Lost]));
+        // No children left on record: nothing it could be waiting for.
+        assert!(should_wake(WaitMode::All, 0, &[]));
+    }
+
+    #[test]
+    fn a_pointer_is_held_only_for_a_young_unmet_wait_not_frozen_yet() {
+        let wait = |armed| Wait {
+            mode: WaitMode::All,
+            at: "2026-12-11T00:00:00Z".into(),
+            baseline: 0,
+            armed,
+        };
+        assert!(hold_for_unarmed(Some(&wait(false)), false, 10));
+        // Met: type it, the freeze step sees the same and leaves the window.
+        assert!(!hold_for_unarmed(Some(&wait(false)), true, 10));
+        // The deferred freeze gave up long ago: never hold a report for a wait that
+        // is not coming.
+        assert!(!hold_for_unarmed(
+            Some(&wait(false)),
+            false,
+            UNARMED_HOLD_SECS
+        ));
+        // Armed and running again means it was thawed; no wait at all is today's path.
+        assert!(!hold_for_unarmed(Some(&wait(true)), false, 10));
+        assert!(!hold_for_unarmed(None, false, 10));
+    }
+
+    #[test]
+    fn the_pointer_says_when_a_child_ended_without_reporting() {
+        let ended = Report {
+            ended: Some("closed".into()),
+            ..report("b")
+        };
+        let one = pointer(&[&ended]);
+        assert!(one.contains("ended WITHOUT reporting"), "{one}");
+        assert!(one.starts_with("[hive report]") && !one.contains('\n'));
+        let a = report("a");
+        let mixed = pointer(&[&a, &ended]);
+        assert!(
+            mixed.contains("1 reported back, 1 ended WITHOUT reporting"),
+            "{mixed}"
+        );
+        assert!(pointer(&[&a, &a]).contains("2 spawned conversations reported back"));
+    }
+
+    #[test]
+    fn a_wait_and_an_ended_entry_survive_serde_and_old_lines_still_load() {
+        let w = Wait {
+            mode: WaitMode::Any,
+            at: "2026-12-11T00:00:00Z".into(),
+            baseline: 2,
+            armed: true,
+        };
+        let text = serde_json::to_string(&w).unwrap();
+        assert!(text.contains(r#""mode":"any""#), "{text}");
+        assert_eq!(serde_json::from_str::<Wait>(&text).unwrap(), w);
+        // A report line written before `ended` existed.
+        let old = r#"{"child":"a","at":"t","summary":"s","cwd":"/x"}"#;
+        assert_eq!(serde_json::from_str::<Report>(old).unwrap().ended, None);
+        assert!(!serde_json::to_string(&report("a"))
+            .unwrap()
+            .contains("ended"));
     }
 
     #[test]

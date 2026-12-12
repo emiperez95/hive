@@ -78,6 +78,15 @@ fn main() -> Result<()> {
         }
         Some(Command::Inbox { id, all, peek }) => cli::spawn::run_inbox(id, all, peek),
         Some(Command::Children { id }) => cli::spawn::run_children(id),
+        Some(Command::Wait { all, id, now, .. }) => cli::stage::run_wait(
+            if all {
+                common::reports::WaitMode::All
+            } else {
+                common::reports::WaitMode::Any
+            },
+            id,
+            now,
+        ),
         Some(Command::Deliver {
             manager,
             appear,

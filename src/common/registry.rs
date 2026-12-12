@@ -293,6 +293,22 @@ pub struct ConversationOverlay {
     /// that has gone idle is "idle but unreported" — a Stop hook can't mean finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_at: Option<String>,
+    /// When it was spawned (RFC3339). A child with no window in its first minutes is
+    /// still starting, not ended. On the overlay itself, not inside `spawn`: an older
+    /// running hive carries unknown fields through only at this level (`extra`), and
+    /// measured, it dropped this one from `spawn` within a second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_at: Option<String>,
+    /// A spawned conversation that ended with no report (RFC3339): closed, exited,
+    /// discarded, or found with no window. Its manager was told once, in its inbox;
+    /// this is what stops it being told again. Cleared by a later `hive report`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    /// A manager that froze itself to wait for its children (`hive wait`). Present
+    /// only while it waits: the wake, and any thaw by hand, removes it. A frozen
+    /// conversation WITHOUT this is never woken by a report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<crate::common::reports::Wait>,
     /// Where this conversation's WORK stands on the board (`/board`), set by hand.
     /// Distinct from `status`, which is what the Claude process is doing right now:
     /// an idle conversation may be done, blocked on someone else, or not started.

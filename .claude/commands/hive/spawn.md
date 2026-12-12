@@ -46,4 +46,6 @@ hive appends the instruction to run `hive report` when finished; don't write tha
   review the branch, and merge if that was the plan.
 - `hive children` lists what you spawned and where each stands — including a child that
   went idle without reporting. If the inbox says NOT CLEAN, the work isn't all committed.
+- Nothing left to do until the children finish? `hive wait --all` (or `--any`) freezes
+  this conversation at the end of the turn and wakes it when they report (`/hive:wait`).
 - For a copy of THIS conversation's context instead, use `/hive:fork`.

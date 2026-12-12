@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 695 tests (657 unit + 35 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 701 tests (662 unit + 36 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1157 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 657 unit + 35 smoke + 3 remote-view.
+> `cargo test` prints 1168 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 662 unit + 36 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -88,6 +88,7 @@ hive spawn <project> <branch> -- <brief>    # hand work to a FRESH conversation 
 hive report -- <summary>                    # (the spawned conversation) tell the manager it's done — adds branch, commits ahead, clean/dirty
 hive inbox [--all] [--peek]                 # (the manager) read the reports sent to it
 hive children                               # (the manager) what it spawned and where each stands, incl. idle-but-unreported
+hive wait --all | --any                     # (the manager) freeze until its children report or end; woken when they do
 hive stage <now|waiting|later|done> [-- reason]  # move the conversation running this on the board (waiting/later freeze it, done closes it)
 hive freeze [-- note]                       # freeze the conversation running this — once its turn ends
 hive close                                  # close the conversation running this — once its turn ends (all three take --id / --now)
@@ -347,6 +348,83 @@ holder (a pid in a `create_new` file was empty until written, so it read as aban
 `reports_to` write itself is still the unlocked load-modify-save every overlay field uses. Not shown in the TUI or
 the web yet — `hive children` is the only view of the link.
 
+## Waiting for children — `hive wait --all | --any` (`/hive:wait`)
+
+A manager with nothing to do until its children finish stops running: `hive wait` freezes
+its window at the end of the turn (no Claude process while it waits) and hive thaws it when
+the wait is met, with the usual `[hive report]` pointer as its next message.
+
+```
+hive wait --all      # wake when EVERY child has reported or ended
+hive wait --any      # wake on ONE new inbox entry (a report, or a child that ended)
+hive children        # ends with: frozen, waiting (--all) for: hive/a, hive/b — thaw it to wake it by hand
+```
+
+- **Only a manager that asked is ever woken.** The wait is `wait` in the manager's overlay
+  (`reports::Wait`: mode, when, the inbox length then, `armed`). A manager frozen or closed
+  by hand has none: its reports are filed and announced on a manual thaw, as before.
+- **Two steps, like `hive freeze`.** From inside, `hive wait` records the wait and defers
+  `hive wait … --now --id <id>` to the turn's end (`stage::run_wait`). That step checks the
+  wait AGAIN: met in the meantime → the window stays and the held pointer is typed; else it
+  sets `armed`, moves the card to Waiting with a note naming who it waits for, and freezes.
+  Only an `armed` wait wakes: a deferred freeze that never ran leaves a request, not a
+  promise, and a later freeze by hand must not be woken by it.
+- **Any thaw ends the wait** (`thaw_window_in` clears it with `return_to_now`): the wake's,
+  the board's, the TUI's, `hive stage now --id`. That is also how to wake one by hand.
+- **The wake is `reports::wake_if_due`, run by the `hive deliver` waiter** every report
+  already starts: at `Gate::Gone`, and once up front when nothing is unannounced. Met →
+  `frozen::thaw_window_in(id, background = true)`, which starts the pointer's delivery.
+  In the background the window is opened with `new-window -d -P` and the keys go to its
+  pane id, so a client sitting in that session keeps its screen. No client is switched.
+- **One lock for freeze, wake and typing** (`Inbox::wake_lock`, `<manager>.wake.lock`,
+  blocking). The freeze step holds it from its check to the kill; a deliver pass holds it
+  from its gather to its Enter. Without it a pointer is typed into a window being killed
+  (and counted as announced), and two reports thaw twice. Measured: two `hive report`
+  started together → one `thawed`, one window, one pointer announcing both.
+- **A pointer is held back from a manager that asked to wait and is not frozen yet**
+  (`hold_for_unarmed`), unless the wait is already met. It gives up after 35 minutes —
+  the deferred freeze's own limit is 30 — so a report is never held for a freeze that
+  is not coming.
+
+**What counts as done** (`reports::standing`, pure):
+
+| Child | `--all` |
+|---|---|
+| ran `hive report` (ever) | done |
+| ended without reporting, and hive saw it | done — an inbox entry says `NO REPORT` and how |
+| running, or spawned under 3 minutes ago | out |
+| **frozen** | **out** — it was set aside, not finished; it reports when thawed |
+| no window, not frozen, nothing recorded | done ("lost"), noticed at the next check |
+
+- **Ended without a report is filed, once** (`reports::note_ended` → an inbox entry with
+  `ended: <how>` and the worktree's git facts, `ended_at` on the child, then the waiter):
+  a deliberate exit (SessionEnd `prompt_input_exit`), `hive close`, `hive stage done`, the
+  TUI's `Del`, the web's close-window, a discarded frozen entry. A later `hive report`
+  clears `ended_at`.
+- **A kill, a crash and a reboot fire nothing usable** (SessionEnd says `other`, which a
+  freeze and a reboot of every window also produce). Such a child is `Lost`, and only
+  seen when something looks: the next report or ending of a sibling, or **`hive children`**
+  run for that manager, which starts the check. The wake files its `no window` entry.
+- **`--any` counts inbox lines past the baseline taken when it was asked**, not the
+  `read` counter, which the manager moves itself. `hive wait` refuses while reports are
+  unread, and does nothing when the wait is already met.
+
+What can still leave a manager waiting, and the way out: a **frozen child** (thaw it, or
+discard it — discarding counts as ended); a child **killed with no sibling event after it**
+(run `hive children --id <manager>`); children **not restored after a reboot** are the
+opposite case — they read as lost and wake the manager at the next check. To wake a
+manager by hand, thaw it. Remote managers and children are out of scope: `hive wait`
+names the machine and refuses, like `hive freeze`.
+
+> **Gotcha — a new field goes on the overlay itself, not inside a nested struct.** The
+> spawn time was first `spawn.at`; the older `hive web` still running rewrote
+> `conversations.json` within a second and dropped it (`extra` carries unknown fields at
+> the top level only). Without it a child whose Claude was still loading read as lost, so
+> `hive wait` answered "nothing to wait for". It is `spawned_at` now.
+
+Not measured with real conversations, only as unit-tested rules: a report landing inside
+the turn that asked to wait (the hold, and "already met — not freezing").
+
 ## Acting on yourself — `hive stage` / `freeze` / `close` (`/hive:stage`, `/hive:freeze`, `/hive:close`)
 
 The board's actions, from inside the conversation (or on another with `--id`, which also
@@ -591,7 +669,7 @@ src/
 │   ├── web.html            embedded mobile-first SPA (HTML/CSS/JS)
 │   └── web_types.rs        SessionView, ProcessView, ConversationMessage, ToolSummary (web JSON)
 └── tests/
-    ├── cli_smoke.rs        35 integration tests: CLI arg parsing, read-only commands, todo roundtrip
+    ├── cli_smoke.rs        36 integration tests: CLI arg parsing, read-only commands, todo roundtrip
     └── remote_view.rs      the two-home test: two $HOMEs, two private tmux servers, two `hive web`s
 ```
 
@@ -665,7 +743,7 @@ All hive data lives under `~/.hive/`. The janus-wt-portal agent is installed to 
 │   ├── skipped.txt            # skipped-from-cycling session names
 │   ├── restore.txt            # sessions to restore
 │   ├── muted-global           # global mute flag (empty file)
-│   ├── inbox/                 # reports from spawned conversations: <manager id>.jsonl (+ .state.json, .lock)
+│   ├── inbox/                 # reports from spawned conversations: <manager id>.jsonl (+ .state.json, .lock, .wake.lock)
 │   ├── prompts/               # prompts a typed command reads back (fork, long first messages); swept after a day
 │   └── debug.log              # debug log (--debug)
 └── projects/                  # per-project config
@@ -2477,13 +2555,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-695 distinct tests. Run with `cargo test`.
+701 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1157 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 462 · bin 657 (the superset — adds cli/daemon/serve)
-> · smoke 35 · remote-view 3.
+> `cargo test` prints 1168 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 467 · bin 662 (the superset — adds cli/daemon/serve)
+> · smoke 36 · remote-view 3.
 
-**Unit tests (657)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (662)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -2581,6 +2659,11 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   cwd's owner beats the recorded session name, agreeing entries unchanged, unclaimed cwd
   falls back), activity (incl. `entry_line` single-line/one-syscall invariant), config
   (`[web]` parse, defaults-off, legacy `[defaults]` ignored)
+- `common/reports.rs` (waiting): `standing` (reported or ended settles; frozen and starting are
+  still out; no window and nothing said is lost), `should_wake` (`--any` on one new inbox line or
+  a lost child; `--all` only when nobody is out, ended-unreported included), `hold_for_unarmed`
+  (a pointer waits only for a young, unmet wait whose freeze is still to come), the pointer's
+  wording for a child that ended without reporting, and old inbox lines loading without `ended`
 - `common/fork.rs`: the command resumes the source under the minted id (and `parse_resume_id`
   attributes it to the fork), same-profile forks copy nothing even across directories, a
   cross-profile fork copies under the source's slug, the prompt is one quoted shell word with
@@ -2618,7 +2701,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   blocked-vs-working split, closed convs contributing no status/resources, auth-profile
   defaulting, payload-free status labels)
 
-**Integration tests (35)** — `tests/cli_smoke.rs`, run the actual binary:
+**Integration tests (36)** — `tests/cli_smoke.rs`, run the actual binary:
 - `--version`, `--help`, all subcommand help pages
 - Read-only commands exit 0 (project list, wt list, todo list, conversations)
 - Invalid args exit non-zero
@@ -2627,6 +2710,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 - `--auth-profile` persists to `projects.toml`, and is absent from the TOML when the flag is omitted
 - `wt new --help` still lists `--no-switch`
 - `fork --help` lists `--wt` / `--to` / `--id` / `--switch`; `fork` outside a conversation fails pointing at `--id`
+- `wait --help` lists `--all` / `--any` / `--id` / `--now`; `wait` with no mode, or both, fails
 - `spawn` / `report` / `inbox` / `children` help lists their flags; outside a conversation they point at `--from` / `--id`; a conversation nobody spawned can't report, and files nothing
 - `stage` / `freeze` / `close` help lists their flags; outside a conversation they point at `--id`; `stage` rejects an unknown stage before touching anything
 - `task set --help` lists `--append` / `--body`; `task set` with nothing to set fails, and `--body` excludes `--append`

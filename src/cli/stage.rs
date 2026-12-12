@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::common::claude_sessions::{self, ClaudeSessionStatus};
 use crate::common::frozen::{discard_frozen, freeze_window, FreezeTarget};
 use crate::common::registry::{Conversation, ConversationSidecar, Stage};
+use crate::common::reports::{self, Inbox, Wait, WaitMode};
 use crate::common::tmux::{exact_window, sh_quote};
 
 /// How long a deferred freeze/close waits for the turn to end before giving up.
@@ -178,6 +179,7 @@ fn close_subject(s: &Subject, now: bool) -> Result<()> {
     if !ok {
         bail!("failed to close window '{target}'");
     }
+    crate::common::reports::note_ended(s.conv.id.as_str(), "closed");
     println!("Closed {}", short(s.conv.id.as_str()));
     Ok(())
 }
@@ -210,6 +212,130 @@ fn freeze_subject(s: &Subject, note: &str, now: bool) -> Result<()> {
     };
     freeze_window(&target, note)?;
     println!("Froze {} — thaw it from the board or the TUI", short(id));
+    Ok(())
+}
+
+/// `hive wait --all | --any`: the manager stops running until its children are done.
+/// Run from the manager it records the wait and defers to the turn's end; the deferred
+/// step (`--now`) checks the wait again and freezes the window — or, when the wait was
+/// met in the meantime, leaves it running and has the pointer typed instead.
+pub fn run_wait(mode: WaitMode, id: Option<String>, now: bool) -> Result<()> {
+    let s = subject(id)?;
+    let p = placement(&s.conv)?.clone();
+    let id = s.conv.id.as_str().to_string();
+    let inbox = Inbox::of(&id)?;
+    let deferred = s.mid_turn && !now;
+
+    // The deferred step finds the wait its first half recorded, and keeps its baseline.
+    let recorded = ConversationSidecar::load()
+        .conversations
+        .get(&id)
+        .and_then(|o| o.wait.clone())
+        .filter(|w| now && w.mode == mode && !w.armed);
+    let fresh = recorded.is_none();
+    let wait = recorded.unwrap_or_else(|| Wait {
+        mode,
+        at: chrono::Utc::now().to_rfc3339(),
+        baseline: inbox.load().len(),
+        armed: false,
+    });
+
+    // From here to the freeze nothing else may type into, freeze or wake this manager.
+    let _lock = (!deferred).then(|| inbox.wake_lock()).flatten();
+    let reg = crate::common::conversations::gather_conversations();
+    let a = reports::assess(&id, &wait, &ConversationSidecar::load(), &reg);
+    let out: Vec<String> = a.out().iter().map(|c| c.place.clone()).collect();
+
+    if fresh {
+        if a.children.is_empty() {
+            bail!(
+                "{} has spawned nothing — there is nothing to wait for",
+                short(&id)
+            );
+        }
+        let unread = inbox.load().len().saturating_sub(inbox.state().read);
+        if unread > 0 {
+            bail!(
+                "{unread} unread report(s) — run `hive inbox` first, then decide whether to wait"
+            );
+        }
+    }
+    if a.met {
+        ConversationSidecar::edit(&id, |o| {
+            o.wait = None;
+            if !fresh {
+                o.return_to_now();
+            }
+        })?;
+        if fresh {
+            println!(
+                "Not waiting: every conversation {} spawned has already reported or ended \
+                 (`hive children`).",
+                short(&id)
+            );
+        } else {
+            // It came true between asking and the turn's end. The window stays; the
+            // pointer was held back for this moment.
+            println!("wait {}: already met — not freezing", short(&id));
+            let _ = reports::spawn_detached(&["deliver", &id]);
+        }
+        return Ok(());
+    }
+
+    let what = match mode {
+        WaitMode::All => format!("children: all to report or end — {}", out.join(", ")),
+        WaitMode::Any => format!("children: any one of {}", out.join(", ")),
+    };
+    if deferred {
+        ConversationSidecar::edit(&id, |o| o.wait = Some(wait.clone()))?;
+        if let Err(e) = defer(&["wait", mode.flag(), "--now", "--id", &id]) {
+            let _ = ConversationSidecar::edit(&id, |o| o.wait = None);
+            return Err(e);
+        }
+        println!(
+            "Will freeze this window ('{}' window {}) when this turn ends, and wake it when {}.",
+            p.session_name,
+            p.window_index,
+            match mode {
+                WaitMode::All => "every child has reported or ended",
+                WaitMode::Any => "one child reports or ends",
+            }
+        );
+        println!("  waiting for: {}", out.join(", "));
+        println!("  A frozen child counts as still out. To wake by hand: thaw this conversation.");
+        println!("  End your reply now; anything after it is cut off.");
+        return Ok(());
+    }
+
+    // Armed before the window goes: a waiter that sees the frozen entry must also see
+    // that it is ours to wake.
+    ConversationSidecar::edit(&id, |o| {
+        o.wait = Some(Wait {
+            armed: true,
+            ..wait.clone()
+        });
+        o.stage = Some(Stage::Waiting);
+        o.stage_at = Some(chrono::Utc::now().to_rfc3339());
+        o.stage_note = Some(what.clone());
+    })?;
+    let target = FreezeTarget {
+        session_name: p.session_name.clone(),
+        window_index: p.window_index.clone(),
+        window_name: p.window_name.clone(),
+        cwd: s.conv.cwd.clone(),
+        claude_session_id: Some(id.clone()),
+        host: None,
+    };
+    if let Err(e) = freeze_window(&target, &format!("Waiting: {what}")) {
+        let _ = ConversationSidecar::edit(&id, |o| o.wait = None);
+        return Err(e);
+    }
+    println!(
+        "Froze {} — waiting ({}) for {}",
+        short(&id),
+        mode.flag(),
+        out.join(", ")
+    );
     Ok(())
 }
 
