@@ -130,7 +130,18 @@ fn main() -> Result<()> {
             port,
             dev,
             tts_host,
-        }) => crate::serve::web::run_web_server(port, dev, tts_host),
+            bind,
+        }) => crate::serve::web::run_web_server(port, dev, tts_host, bind),
+        Some(Command::Remote { command }) => match command {
+            cli::RemoteCommand::Add {
+                name,
+                ssh,
+                api,
+                hive_path,
+            } => cli::remote::run_remote_add(&name, ssh, api, hive_path),
+            cli::RemoteCommand::List => cli::remote::run_remote_list(),
+            cli::RemoteCommand::Remove { name } => cli::remote::run_remote_remove(&name),
+        },
         Some(Command::Sidebar { split, fit }) => cli::sidebar::run_sidebar(split, fit),
         Some(Command::Start { sidebar }) => {
             if sidebar {

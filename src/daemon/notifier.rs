@@ -50,8 +50,8 @@ fn notify_macos(title: &str, message: &str) -> bool {
     // Fallback to osascript
     let script = format!(
         "display notification \"{}\" with title \"{}\"",
-        message.replace('"', "\\\""),
-        title.replace('"', "\\\"")
+        applescript_text(message),
+        applescript_text(title)
     );
     Command::new("osascript")
         .args(["-e", &script])
@@ -75,4 +75,22 @@ fn notify_tmux(message: &str) {
     let _ = Command::new("tmux")
         .args(["display-message", "-d", "3000", message])
         .output();
+}
+
+/// A string as the inside of an AppleScript `"…"` literal. The backslash first: a message
+/// can carry text from another machine (a session name, a tool name), and `\"` left as it
+/// is would end the string and run what follows.
+fn applescript_text(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(test)]
+mod applescript_tests {
+    use super::applescript_text;
+
+    #[test]
+    fn a_quote_or_a_backslash_cannot_end_the_string() {
+        assert_eq!(applescript_text(r#"say "hi""#), r#"say \"hi\""#);
+        assert_eq!(applescript_text(r#"a\" & b"#), r#"a\\\" & b"#);
+    }
 }

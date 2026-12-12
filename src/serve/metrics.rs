@@ -84,7 +84,9 @@ pub struct RegistrySnapshot {
 impl RegistrySnapshot {
     pub fn from_registry(reg: &ConversationRegistry) -> Self {
         let mut snap = Self::default();
-        for c in reg.conversations.values() {
+        // Local conversations only: another machine reports its own series, and counting
+        // its rows here would double them in the one Grafana both are scraped into.
+        for c in reg.conversations.values().filter(|c| !c.is_remote()) {
             // `parent` is "project" or "project/branch"; the project part is what groups.
             let project = c
                 .parent
@@ -559,6 +561,8 @@ mod tests {
             ports: Vec::new(),
             pids: Vec::new(),
             status_since_ms: None,
+            host: None,
+            host_unreachable: false,
         }
     }
 

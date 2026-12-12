@@ -5,7 +5,7 @@
 //! don't churn that file. Loading is best-effort: a missing or malformed file
 //! yields defaults (every feature off), never an error.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::common::persistence::hive_home;
 
@@ -13,6 +13,22 @@ use crate::common::persistence::hive_home;
 /// Filtered out of every session listing (see `common::tmux`) so it never shows
 /// up as a switch/cycle target in the TUI, the web dashboard, or `hive start`.
 pub const WEB_SESSION: &str = "__hive_web";
+
+/// The reserved tmux session that holds the ssh windows attached to conversations on
+/// OTHER machines (`common::remote`; the name is the earlier build's, so a
+/// window it left open is found again). Hidden like [`WEB_SESSION`]: a conversation that
+/// lives elsewhere has exactly one row, `"<session> @<host>"`.
+pub const REMOTE_SESSION: &str = "__hive_remote";
+
+/// Prefix of the short-lived sessions another machine's attach windows create HERE: one
+/// per attach, grouped with the session being looked at (`common::remote`). They hold no
+/// windows of their own and go when the viewer disconnects.
+pub const VIEW_SESSION_PREFIX: &str = "__hive_view_";
+
+/// Sessions that are hive's own plumbing, never a place work happens.
+pub fn is_hidden_session(name: &str) -> bool {
+    name == WEB_SESSION || name == REMOTE_SESSION || name.starts_with(VIEW_SESSION_PREFIX)
+}
 
 fn default_web_port() -> u16 {
     8375
@@ -33,6 +49,29 @@ pub struct WebConfig {
     /// TTS read-aloud host, passed through as `--tts-host`. Off when unset.
     #[serde(default)]
     pub tts_host: Option<String>,
+    /// Address the dashboard binds to (`hive web --bind` wins over it). Default `0.0.0.0`:
+    /// the phone, and another machine's remote view, reach it over the LAN. `127.0.0.1`
+    /// takes it off the network — it is then reached through an ssh forward.
+    #[serde(default)]
+    pub bind: Option<String>,
+    /// How long a CLOSED conversation stays in what this machine reports to another
+    /// (`GET /api/registry`), in days since its last activity. Running and frozen ones are
+    /// always reported.
+    #[serde(default = "default_export_closed_days")]
+    pub export_closed_days: u32,
+    /// Close the local window attached to a remote conversation after this many minutes
+    /// without being on anyone's screen (see `remote::AttachIdle`). `0` = never. Only the
+    /// window on this machine goes; opening the conversation again reconnects.
+    #[serde(default = "default_attach_idle_minutes")]
+    pub attach_idle_minutes: u32,
+}
+
+fn default_export_closed_days() -> u32 {
+    14
+}
+
+fn default_attach_idle_minutes() -> u32 {
+    30
 }
 
 impl Default for WebConfig {
@@ -41,8 +80,86 @@ impl Default for WebConfig {
             autostart: false,
             port: default_web_port(),
             tts_host: None,
+            bind: None,
+            export_closed_days: default_export_closed_days(),
+            attach_idle_minutes: default_attach_idle_minutes(),
         }
     }
+}
+
+/// One `[[remotes]]` entry: another machine running hive, whose conversations are listed
+/// here (see `common::federation`).
+///
+/// Every field but `name` is optional on purpose. `HiveConfig::load` answers a parse error
+/// with the defaults for the WHOLE file, so one half-written remote would otherwise switch
+/// off autostart and pricing too.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteConfig {
+    /// Short name, shown as `@name` on every row of that machine.
+    pub name: String,
+    /// ssh target (`user@host`). Not used to LIST conversations: it is what the attach
+    /// window connects to when one is opened (`common::remote`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ssh: String,
+    /// That machine's dashboard (`http://host:8375`). A remote without one lists nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    /// Read from a config the earlier build wrote, and not used: nothing here runs
+    /// `hive` on the other machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hive_path: Option<String>,
+}
+
+/// A remote's name ends up in a file name (`cache/remote-<name>.json`), in a session name
+/// (`"<session> @<name>"`) and in a tmux window name, so it is a plain word.
+pub fn valid_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// `text` without the `[[remotes]]` block named `name`, or `None` when there is none.
+/// Text surgery rather than a re-serialise, so comments and every other table survive.
+pub fn without_remote(text: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let is_header = |l: &str| l.trim_start().starts_with('[');
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() != "[[remotes]]" {
+            i += 1;
+            continue;
+        }
+        let end = (i + 1..lines.len())
+            .find(|&j| is_header(lines[j]))
+            .unwrap_or(lines.len());
+        let block = lines[i..end].join("\n");
+        #[derive(Deserialize)]
+        struct Only {
+            #[serde(default)]
+            remotes: Vec<RemoteConfig>,
+        }
+        let named = toml::from_str::<Only>(&block)
+            .map(|o| o.remotes.iter().any(|r| r.name == name))
+            .unwrap_or(false);
+        if named {
+            // Take the blank lines that led up to the block with it.
+            let mut start = i;
+            while start > 0 && lines[start - 1].trim().is_empty() {
+                start -= 1;
+            }
+            let mut out: Vec<&str> = lines[..start].to_vec();
+            out.extend_from_slice(&lines[end..]);
+            let mut s = out.join("\n");
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            return Some(s);
+        }
+        i = end;
+    }
+    None
 }
 
 /// Per-million-token rates for one model, as published by the vendor.
@@ -73,6 +190,9 @@ pub struct ModelPrice {
 pub struct HiveConfig {
     #[serde(default)]
     pub web: WebConfig,
+    /// `[[remotes]]` — the other machines whose conversations are listed here.
+    #[serde(default)]
+    pub remotes: Vec<RemoteConfig>,
     /// `[pricing.<model>]` blocks. **Ships empty on purpose.**
     ///
     /// Transcripts carry token counts but no cost, so a dollar figure requires a
@@ -151,7 +271,26 @@ impl HiveConfig {
 }
 
 impl HiveConfig {
-    /// Load `~/.hive/config.toml`. Missing file or parse error → defaults.
+    /// Like [`HiveConfig::load`], but silent, and **`None` — not defaults — when the file
+    /// is there and cannot be read as a config** (caught mid-edit, say). For callers on a
+    /// timer: the remote pollers re-read the file every few seconds, under a TUI that owns
+    /// the screen, and "no remotes" read from a half-written file would drop every remote
+    /// row and its snapshot. A missing file IS a config with nothing in it.
+    pub fn load_quiet() -> Option<Self> {
+        let path = hive_home()?.join("config.toml");
+        Self::read_quiet(std::fs::read_to_string(&path))
+    }
+
+    fn read_quiet(file: std::io::Result<String>) -> Option<Self> {
+        match file {
+            Ok(text) => toml::from_str(&text).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Self::default()),
+            Err(_) => None,
+        }
+    }
+
+    /// Load `~/.hive/config.toml`. Missing file or parse error → defaults (with a warning
+    /// on a parse error).
     pub fn load() -> Self {
         let Some(path) = hive_home().map(|p| p.join("config.toml")) else {
             return Self::default();
@@ -166,9 +305,148 @@ impl HiveConfig {
     }
 }
 
+impl HiveConfig {
+    fn path() -> anyhow::Result<std::path::PathBuf> {
+        hive_home()
+            .map(|p| p.join("config.toml"))
+            .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))
+    }
+
+    pub fn remote(&self, name: &str) -> Option<&RemoteConfig> {
+        self.remotes.iter().find(|r| r.name == name)
+    }
+
+    /// Append a `[[remotes]]` block to `config.toml`. Appended as text, not re-serialised,
+    /// so the file's comments and every other table stay as written.
+    pub fn add_remote(remote: &RemoteConfig) -> anyhow::Result<()> {
+        use std::io::Write;
+        if !valid_remote_name(&remote.name) {
+            anyhow::bail!(
+                "'{}' is not a usable name: letters, digits, '-' and '_' only",
+                remote.name
+            );
+        }
+        if Self::load().remote(&remote.name).is_some() {
+            anyhow::bail!("remote '{}' already exists", remote.name);
+        }
+        let path = Self::path()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        #[derive(Serialize)]
+        struct One<'a> {
+            remotes: [&'a RemoteConfig; 1],
+        }
+        let block = toml::to_string(&One { remotes: [remote] })?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        let existing_len = f.metadata()?.len();
+        write!(f, "{}{}", if existing_len > 0 { "\n" } else { "" }, block)?;
+        Ok(())
+    }
+
+    /// Remove the `[[remotes]]` block named `name` (write `.tmp`, rename).
+    pub fn remove_remote(name: &str) -> anyhow::Result<()> {
+        let path = Self::path()?;
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let Some(next) = without_remote(&text, name) else {
+            anyhow::bail!("no remote named '{name}' (see `hive remote list`)");
+        };
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, next)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A config written for the earlier build (`remote-boxes`): `hive_path` on a remote,
+    /// `accept_boxes` under `[web]`, a `[sandbox]` table. All of it must load.
+    const OLD_BUILD_CONFIG: &str = r#"
+[defaults]
+startup_command = "claude -c"
+
+[web]
+autostart = true
+port = 8375
+accept_boxes = true
+
+[sandbox]
+enabled = true
+allow_write = ["/tmp"]
+
+[pricing.opus]
+input = 5.0
+
+[[remotes]]
+name = "pc"
+ssh = "me@pc.local"
+api = "http://pc.local:8375"
+
+[[remotes]]
+name = "homeserver"
+ssh = "me@10.0.0.9"
+api = "http://10.0.0.9:8375"
+hive_path = "/Users/me/.local/bin/hive-boxes"
+"#;
+
+    #[test]
+    fn a_config_written_by_the_earlier_build_loads_whole() {
+        let c: HiveConfig = toml::from_str(OLD_BUILD_CONFIG).unwrap();
+        assert!(c.web.autostart, "the rest of the file is not lost");
+        assert_eq!(c.pricing.len(), 1);
+        assert_eq!(c.remotes.len(), 2);
+        assert_eq!(c.remotes[0].name, "pc");
+        assert_eq!(
+            c.remote("homeserver").unwrap().hive_path.as_deref(),
+            Some("/Users/me/.local/bin/hive-boxes")
+        );
+        assert_eq!(c.web.export_closed_days, 14);
+        assert!(c.web.bind.is_none());
+    }
+
+    #[test]
+    fn a_remote_missing_everything_but_its_name_does_not_cost_the_whole_file() {
+        let c: HiveConfig =
+            toml::from_str("[web]\nautostart = true\n\n[[remotes]]\nname = \"x\"\n").unwrap();
+        assert!(c.web.autostart);
+        assert!(c.remotes[0].api.is_none() && c.remotes[0].ssh.is_empty());
+    }
+
+    #[test]
+    fn removing_a_remote_leaves_every_other_line_as_written() {
+        let out = without_remote(OLD_BUILD_CONFIG, "pc").unwrap();
+        assert!(!out.contains("pc.local"));
+        assert!(out.contains("hive-boxes") && out.contains("[sandbox]"));
+        let c: HiveConfig = toml::from_str(&out).unwrap();
+        assert_eq!(c.remotes.len(), 1);
+        // The last block, and a name that is not there.
+        let out = without_remote(&out, "homeserver").unwrap();
+        assert!(!out.contains("[[remotes]]") && out.contains("[pricing.opus]"));
+        assert!(without_remote(&out, "homeserver").is_none());
+    }
+
+    #[test]
+    fn a_remote_name_is_a_plain_word() {
+        for ok in ["pc", "home-server", "mini_2"] {
+            assert!(valid_remote_name(ok), "{ok}");
+        }
+        for bad in ["", "a b", "../x", "a/b", "x@y", "é", "a:b"] {
+            assert!(!valid_remote_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hive_plumbing_sessions_are_hidden() {
+        assert!(is_hidden_session(WEB_SESSION) && is_hidden_session(REMOTE_SESSION));
+        assert!(is_hidden_session("__hive_view_2_4242"));
+        assert!(!is_hidden_session("🐝 hive"));
+    }
 
     #[test]
     fn defaults_are_feature_off() {
@@ -307,5 +585,20 @@ mod tests {
         assert!(c.web.autostart);
         assert_eq!(c.web.port, 9000);
         assert_eq!(c.web.tts_host.as_deref(), Some("http://10.0.0.2:9800"));
+    }
+    #[test]
+    fn a_config_caught_half_written_is_none_and_a_missing_one_is_empty() {
+        use std::io::{Error, ErrorKind};
+        let ok = "[[remotes]]\nname = \"mini\"\nssh = \"me@mini\"\n";
+        assert_eq!(
+            HiveConfig::read_quiet(Ok(ok.into())).unwrap().remotes.len(),
+            1
+        );
+        // No file: a config with nothing in it.
+        let missing = HiveConfig::read_quiet(Err(Error::from(ErrorKind::NotFound)));
+        assert!(missing.unwrap().remotes.is_empty());
+        // Saved half-written, or unreadable: NOT "no remotes" — the pollers change nothing.
+        assert!(HiveConfig::read_quiet(Ok("[[remotes]]\nname = \"mi".into())).is_none());
+        assert!(HiveConfig::read_quiet(Err(Error::from(ErrorKind::PermissionDenied))).is_none());
     }
 }

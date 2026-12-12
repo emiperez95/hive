@@ -45,6 +45,17 @@ pub fn gather_conversations_stats(sys: &mut System) -> ConversationRegistry {
     gather_conversations_inner(Some(sys))
 }
 
+/// [`gather_conversations_stats`] plus the other machines' rows (`[[remotes]]`, see
+/// `common::federation`), each tagged with its host. For the two long-running loops only
+/// — the TUI and the web data thread. A one-shot command must use one of the gathers above:
+/// a registry without remote rows is what keeps it from acting on one.
+pub fn gather_conversations_federated(sys: &mut System) -> ConversationRegistry {
+    let mut reg = gather_conversations_inner(Some(sys));
+    // Last: nothing in the local gather ever runs over a row that is not on this machine.
+    crate::common::federation::merge_into(&mut reg);
+    reg
+}
+
 fn gather_conversations_inner(stats: Option<&mut System>) -> ConversationRegistry {
     let hook = HookState::load();
     // Cached scan: unchanged transcripts (by mtime) skip the head+tail re-parse,
@@ -532,6 +543,9 @@ pub fn live_windows(reg: &ConversationRegistry) -> Vec<WindowSeen> {
         .conversations
         .values()
         .filter(|c| c.lifecycle == Lifecycle::Live)
+        // A remote window is not ours to restore: the machine that runs it keeps its own
+        // frame, and replaying it here would open it a second time, on the wrong machine.
+        .filter(|c| !c.is_remote())
         .filter_map(|c| {
             let p = c.placement.as_ref()?;
             Some(WindowSeen {
@@ -600,6 +614,9 @@ pub fn persist_parents(reg: &ConversationRegistry) {
 /// project parent maps to the project's generated session name. None when the
 /// conversation has no resolvable parent (e.g. the "unassigned" group).
 pub fn target_session(c: &Conversation) -> Option<String> {
+    if c.is_remote() {
+        return None; // its project and its session are another machine's
+    }
     let parent = c.parent.as_ref()?;
     if parent.contains('/') {
         let wts = WorktreeState::load();
@@ -618,6 +635,11 @@ pub fn target_session(c: &Conversation) -> Option<String> {
 /// must not). `fallback_session` is used when the conversation has no resolvable
 /// parent (the TUI passes the current tmux session; the web passes None).
 pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -> Result<String> {
+    // Its transcript is on another machine. Resuming here would at best fail, and at worst
+    // (the same id on this disk, from a copied project) continue a stale copy.
+    if let Some(why) = c.remote_refusal("resume") {
+        anyhow::bail!(why);
+    }
     // Resuming work in a project un-archives it — same rule as opening an archived
     // conversation, one level up. Shared by the TUI and the web's /api/resume.
     if let Some(parent) = c.parent.as_deref() {
@@ -837,6 +859,51 @@ mod tests {
                 None
             });
             assert!(!read, "{status:?} must not read the transcript");
+        }
+    }
+
+    // ── The remote view: local actions never take a remote row ──
+
+    fn remote_reg() -> ConversationRegistry {
+        let wire = |id: &str, live: bool| -> Conversation {
+            let mut v = serde_json::json!({
+                "id": id, "cwd": "/p", "parent": "hive",
+                "lifecycle": if live { "Live" } else { "Closed" },
+                "last_activity": chrono::Utc::now().to_rfc3339(),
+            });
+            if live {
+                v["placement"] = serde_json::json!({"session_name": "s", "window_index": "1", "window_name": "w"});
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let mut reg = ConversationRegistry::default();
+        reg.conversations.insert("here".into(), wire("here", true));
+        reg.merge_remote(
+            "mini",
+            vec![wire("there", true), wire("there-closed", false)],
+            false,
+            14,
+            chrono::Utc::now(),
+        );
+        reg
+    }
+
+    #[test]
+    fn remote_windows_never_enter_the_recovery_frame() {
+        let seen = live_windows(&remote_reg());
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].claude_session_id, "here");
+    }
+
+    #[test]
+    fn a_remote_conversation_is_never_resumed_here() {
+        let reg = remote_reg();
+        for id in ["there", "there-closed"] {
+            let err = reopen_conversation(&reg.conversations[id], Some("s".into()))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("runs on mini, not here"), "{err}");
+            assert_eq!(target_session(&reg.conversations[id]), None);
         }
     }
 }

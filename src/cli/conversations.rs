@@ -28,7 +28,7 @@ use crate::common::chrome::{
 };
 use crate::common::conv_work::ConvWork;
 use crate::common::conversations::{
-    gather_conversations, gather_conversations_stats, reopen_conversation,
+    gather_conversations, gather_conversations_federated, reopen_conversation,
 };
 use crate::common::frozen::{discard_frozen, freeze_window, relative_time, FreezeTarget};
 use crate::common::instances;
@@ -113,6 +113,11 @@ enum Action {
     SwitchSession(String),
     /// Switch to a specific non-Claude tmux window (session name, window index).
     SwitchWindow(String, String),
+    /// Open the window attached over ssh to a conversation running on another machine.
+    OpenRemote(Box<Conversation>),
+    /// Resume (or thaw) a conversation that is not running on its machine, there, then
+    /// open it.
+    ResumeRemote(Box<Conversation>),
 }
 
 /// Which list the TUI is showing.
@@ -170,7 +175,9 @@ fn project_emoji(key: &str, projects: &ProjectRegistry) -> String {
     if key == FROZEN_GROUP {
         return String::new(); // already carries 💤
     }
-    let pkey = key.split('/').next().unwrap_or(key);
+    // A remote machine's project (`"hive @pc"`) borrows the icon of the project of the
+    // same name here, when there is one. Only the icon: it is not that project.
+    let pkey = bare_group_key(key.split('/').next().unwrap_or(key));
     projects
         .projects
         .get(pkey)
@@ -668,11 +675,128 @@ fn unskip_session(name: &str) {
     }
 }
 
-/// Build a freeze target from a live conversation (its window placement + id).
+// ── Remote rows (the remote view) ───────────────────────────────────────────
+//
+// A conversation that lives on another machine is listed here. It can be opened (a window
+// attached to it), frozen, thawed and resumed, each done BY its machine; it cannot be
+// closed, forked, pinned or annotated from this one. Each screen asks `remote_allows`
+// before it handles a key for such a row, and each function that would act locally
+// (`close_conversation`, `fork_beside`, the shared `reopen_conversation`) refuses on its
+// own as well. `freeze_target_of` carries the host, and `freeze_window` hands the freeze
+// to that machine.
+
+/// What a remote row answers when nothing can be asked of its machine: it is silent. (A
+/// row on an answering machine is opened or resumed there, see `open_conv!`; the other
+/// branches here are for a caller that reaches this without going through it.)
+fn where_it_runs(c: &Conversation) -> String {
+    let host = c.host.as_deref().unwrap_or("another machine");
+    let id = short_id(c.id.as_str());
+    if c.host_unreachable {
+        format!("{id} was last seen on {host}, which is not answering")
+    } else if c.lifecycle.is_actionable_here() {
+        format!("{id} runs on {host}")
+    } else if c.is_frozen() {
+        format!("{id} is frozen on {host} — thaw it there, then open it from here")
+    } else {
+        format!("{id} is closed on {host} — resume it there, then open it from here")
+    }
+}
+
+/// `c` on a remote row: drop the local attach window (a hung ssh connection has no other
+/// way out) so the open that follows makes a fresh one. Only the window on THIS machine
+/// goes. `None` when the row has nothing to attach to.
+fn reconnect(c: &Conversation) -> Option<Action> {
+    let p = c.placement.as_ref()?;
+    if !c.is_remote() || !c.lifecycle.is_actionable_here() || c.host_unreachable {
+        return None;
+    }
+    crate::common::remote::close_window(&p.session_name, &p.window_index);
+    Some(Action::OpenRemote(Box::new(c.clone())))
+}
+
+/// What any other key on a remote row answers.
+fn remote_read_only(c: &Conversation) -> String {
+    format!(
+        "{} lives on {} — Enter opens it; this is done there",
+        short_id(c.id.as_str()),
+        c.host.as_deref().unwrap_or("another machine")
+    )
+}
+
+/// Whether no conversation is running on THIS machine: the state right after a reboot,
+/// which is what opens the recovery screen. Another machine's running conversations say
+/// nothing about whether this one just restarted.
+fn nothing_live_here(reg: &ConversationRegistry) -> bool {
+    !reg.conversations
+        .values()
+        .any(|c| c.lifecycle == Lifecycle::Live && !c.is_remote())
+}
+
+/// The keys a remote row still takes: the ones that only look or move the cursor; the
+/// flags that are this machine's own preferences, kept under the listed session name
+/// (`s` skip, `v` favorite, `m` mute); and the ones its own machine carries out (`Enter`
+/// opens or resumes, `z`/`Z` freeze, `c` reconnects). An allowlist, so a key added later
+/// is refused until someone decides otherwise.
+fn remote_allows(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Esc
+            | KeyCode::Enter
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Char(
+                'h' | 'j'
+                    | 'k'
+                    | 'l'
+                    | 'q'
+                    | 'Q'
+                    | '?'
+                    | '/'
+                    | 'r'
+                    | 't'
+                    | 'R'
+                    | 'G'
+                    | 'L'
+                    | 'N'
+                    | 's'
+                    | 'v'
+                    | 'm'
+                    | 'z'
+                    | 'Z'
+                    | '1'..='9'
+            )
+    )
+}
+
+/// `"hive @pc"` → `"hive"` when the group key is a remote machine's project.
+fn bare_group_key(key: &str) -> &str {
+    match key.rsplit_once(" @") {
+        Some((bare, host)) if crate::common::config::valid_remote_name(host) => bare,
+        _ => key,
+    }
+}
+
+/// Build a freeze target from a live conversation (its window placement + id). For a
+/// remote row it names the session as that machine does, and carries the host: the freeze
+/// is then done there (`freeze_window`), never on a window of this machine.
 fn freeze_target_of(c: &Conversation) -> Option<FreezeTarget> {
     let p = c.placement.as_ref()?;
+    if c.host_unreachable {
+        return None;
+    }
+    let session_name = match &c.host {
+        Some(h) => crate::common::registry::bare_session_name(&p.session_name, h).to_string(),
+        None => p.session_name.clone(),
+    };
     Some(FreezeTarget {
-        session_name: p.session_name.clone(),
+        host: c.host.clone(),
+        session_name,
         window_index: p.window_index.clone(),
         window_name: p.window_name.clone(),
         cwd: c.cwd.clone(),
@@ -1177,6 +1301,11 @@ struct ProjectDetailState {
     /// project: it has no config, no worktrees, and its conversations come from
     /// everywhere — so it labels each row with the project it belongs to.
     bucket: bool,
+    /// Some(host) ⇒ this is a project on ANOTHER machine (`"hive @pc"`): every row in it
+    /// is remote, and nothing project-level here applies to it.
+    remote: Option<String>,
+    /// Transient footer message (a refused key, where a remote row runs).
+    notice: Option<(String, Instant)>,
 }
 
 impl ProjectDetailState {
@@ -1304,10 +1433,14 @@ fn project_label(c: &Conversation, projects: &ProjectRegistry) -> Option<String>
         Some((k, b)) => (k, Some(b)),
         None => (parent, None),
     };
-    let config = projects.projects.get(key);
-    let name = config
+    // Another machine's project (`"hive @pc"`) is labelled like the project of the same
+    // name here, with the machine kept on the end.
+    let bare = bare_group_key(key);
+    let config = projects.projects.get(bare);
+    let mut name = config
         .and_then(|p| p.display_name.clone())
-        .unwrap_or_else(|| key.to_string());
+        .unwrap_or_else(|| bare.to_string());
+    name.push_str(&key[bare.len()..]);
     let emoji = config.map(|p| p.emoji.clone()).unwrap_or_default();
     let mut label = if emoji.is_empty() {
         name
@@ -1469,6 +1602,10 @@ fn build_group_detail(key: &str, reg: &ConversationRegistry) -> ProjectDetailSta
             .collect()
     };
 
+    let remote = (!frozen_bucket && !unassigned && wt_entry.is_none())
+        .then(|| convs.first().and_then(|c| c.host.clone()))
+        .flatten()
+        .filter(|h| convs.iter().all(|c| c.host.as_deref() == Some(h.as_str())));
     ProjectDetailState {
         key: key.to_string(),
         worktrees,
@@ -1480,6 +1617,8 @@ fn build_group_detail(key: &str, reg: &ConversationRegistry) -> ProjectDetailSta
         archive_input: None,
         show_all: false,
         bucket: frozen_bucket || unassigned,
+        remote,
+        notice: None,
         wt_info: wt_entry.map(|e| WtInfo {
             project: e.project_key,
             branch: e.branch,
@@ -1614,6 +1753,8 @@ struct ConvDetailState {
     /// What the last open did, shown in the footer. Written by the thread that
     /// talks to Chrome: that call can take seconds and must not hold the keys.
     page_msg: Arc<Mutex<Option<String>>>,
+    /// Transient footer message (a refused key, where a remote row runs).
+    notice: Option<(String, Instant)>,
 }
 
 impl ConvDetailState {
@@ -1628,8 +1769,12 @@ impl ConvDetailState {
         }
     }
 
-    /// The tmux session this conversation runs in (todos are keyed by it).
+    /// The LOCAL tmux session it runs in — where its todos and session flags live.
+    /// `None` for a remote row: its session is another machine's.
     fn session(&self) -> Option<&str> {
+        if self.conv.is_remote() {
+            return None;
+        }
         self.conv
             .placement
             .as_ref()
@@ -1647,6 +1792,23 @@ impl ConvDetailState {
 /// can't be read or doesn't line up — e.g. a popup reporting its own window.
 fn current_window_conv(reg: &ConversationRegistry) -> Option<Conversation> {
     let session = get_current_tmux_session()?;
+    // In an attach window the conversation on screen is the remote row it shows.
+    if session == crate::common::config::REMOTE_SESSION {
+        let (listed, index) = crate::common::remote::shown_position(
+            &session,
+            &get_current_tmux_window()?,
+            &crate::common::remote::attach_windows(),
+        );
+        return reg
+            .conversations
+            .values()
+            .find(|c| {
+                c.placement
+                    .as_ref()
+                    .is_some_and(|p| p.session_name == listed && p.window_index == index)
+            })
+            .cloned();
+    }
     let in_session: Vec<&Conversation> = reg
         .conversations
         .values()
@@ -1708,6 +1870,7 @@ fn spawn_conv_detail(c: &Conversation) -> ConvDetailState {
     let todos = conv
         .placement
         .as_ref()
+        .filter(|_| !conv.is_remote())
         .map(|p| session_todos(&p.session_name))
         .unwrap_or_default();
     ConvDetailState {
@@ -1721,12 +1884,30 @@ fn spawn_conv_detail(c: &Conversation) -> ConvDetailState {
         input: String::new(),
         page_sel: None,
         page_msg: Arc::default(),
+        notice: None,
     }
 }
 
 /// Gather the slow bits. Live conversations get a CPU/mem/process/port sample;
 /// commits and the transcript tail come from disk for live AND closed ones.
 fn gather_conv_resources(conv: &Conversation) -> ConvResources {
+    // A remote conversation: everything below would be read off THIS machine — the
+    // processes behind pids that are another machine's, the commits of a path that may be
+    // an unrelated checkout here, a transcript that is not on this disk. Show what the
+    // other machine reported and nothing else.
+    if conv.is_remote() {
+        return ConvResources {
+            running: conv.lifecycle.is_actionable_here(),
+            cpu: conv.cpu,
+            mem_kb: conv.mem_kb,
+            processes: Vec::new(),
+            ports: Vec::new(),
+            chrome: Vec::new(),
+            commits: Vec::new(),
+            preview: Vec::new(),
+            work: Default::default(),
+        };
+    }
     let (running, cpu, mem_kb, processes, ports) = if conv.lifecycle.is_actionable_here() {
         gather_live_resources(conv)
     } else {
@@ -1886,6 +2067,54 @@ fn run_conversations_tui(opts: &ConvOptions) -> Result<()> {
 
     match action? {
         Action::Quit => {}
+        // (A remote row never gets here — `open_conv!` sends it to `OpenRemote` — and its
+        // placement names no session on this machine.)
+        Action::Switch(c) if c.is_remote() => println!("{}", where_it_runs(&c)),
+        Action::ResumeRemote(c) => {
+            let host = c.host.clone().unwrap_or_default();
+            let id = c.id.as_str().to_string();
+            let (path, body) = if c.is_frozen() {
+                ("/api/thaw", serde_json::json!({ "key": id }))
+            } else {
+                ("/api/resume", serde_json::json!({ "id": id }))
+            };
+            println!("Resuming {} on {host}…", short_id(&id));
+            crate::common::federation::proxy_post(&host, path, &body)?;
+            // Claude takes a moment to come up there; its window is what we attach to.
+            let mut running = None;
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(500));
+                running = crate::common::federation::fetch_one(&host, &id)
+                    .filter(|c| c.lifecycle.is_actionable_here() && c.placement.is_some());
+                if running.is_some() {
+                    break;
+                }
+            }
+            let Some(c) = running else {
+                return Err(anyhow!(
+                    "{} was asked to resume on {host}, but is not running there yet — open it \
+                     from the list in a moment",
+                    short_id(&id)
+                ));
+            };
+            let (session, window) = crate::common::remote::open_conversation(&c)?;
+            select_window(&session, &window);
+            if std::env::var_os("TMUX").is_some() {
+                switch_to_session(&session);
+            } else {
+                attach_or_switch(&session);
+            }
+        }
+        Action::OpenRemote(c) => {
+            let (session, window) = crate::common::remote::open_conversation(&c)?;
+            // Same landing as any window: switch inside tmux, attach from a bare terminal.
+            select_window(&session, &window);
+            if std::env::var_os("TMUX").is_some() {
+                switch_to_session(&session);
+            } else {
+                attach_or_switch(&session);
+            }
+        }
         Action::Switch(c) => {
             if let Some(p) = &c.placement {
                 unskip_session(&p.session_name);
@@ -1976,7 +2205,7 @@ fn conversations_loop(
     // Kept alive across gathers so per-conversation cpu_percent is a real delta.
     let mut sys = System::new_all();
     sys.refresh_all();
-    let mut reg = gather_conversations_stats(&mut sys);
+    let mut reg = gather_conversations_federated(&mut sys);
     // The TUI is one of hive's two continuous observers of the live set (the web data thread
     // is the other). Syncing here keeps the recovery frame current for anyone who hasn't
     // turned on the web autostart — opening the popup is enough to top it up.
@@ -1986,14 +2215,10 @@ fn conversations_loop(
     // recovery screen is what you opened hive FOR — so offer it without being asked. It only
     // ever offers: nothing reopens until you press Enter. During normal use it stays out of
     // the way behind `R`.
-    let mut recover: Option<RecoverState> = if reg
-        .conversations
-        .values()
-        .any(|c| c.lifecycle == Lifecycle::Live)
-    {
-        None
-    } else {
+    let mut recover: Option<RecoverState> = if nothing_live_here(&reg) {
         build_recover(&reg)
+    } else {
+        None
     };
     let mut flags = Flags::load();
     let projects = ProjectRegistry::load();
@@ -2136,6 +2361,36 @@ fn conversations_loop(
 
     let mut showing_help = false;
 
+    // Every "open this conversation" goes through here. A remote row that is running opens
+    // its attach window; one that is frozen or closed there is resumed by its machine,
+    // then opened. Only a row whose machine is silent cannot be opened: the footer says
+    // so, on whichever screen is showing.
+    macro_rules! open_conv {
+        ($c:expr) => {{
+            let c: Conversation = ($c).clone();
+            // Running on a machine that answers: open the window attached to it.
+            if c.is_remote() && c.lifecycle.is_actionable_here() && !c.host_unreachable {
+                return Ok(Action::OpenRemote(Box::new(c)));
+            }
+            // Frozen or closed there, and its machine answers: resume it there, then open.
+            if c.is_remote() && !c.host_unreachable {
+                return Ok(Action::ResumeRemote(Box::new(c)));
+            }
+            if c.is_remote() {
+                let msg = (where_it_runs(&c), Instant::now());
+                if let Some(cd) = conv_detail.as_mut() {
+                    cd.notice = Some(msg);
+                } else if let Some(d) = detail.as_mut() {
+                    d.notice = Some(msg);
+                } else {
+                    notice = Some(msg);
+                }
+                continue;
+            }
+            return Ok(activate(&c));
+        }};
+    }
+
     loop {
         // ── Close confirmation ──────────────────────────────────────────────
         // Closing kills a running Claude process, so it's gated behind y/n. On
@@ -2160,7 +2415,7 @@ fn conversations_loop(
                     confirm = None;
                     conv_detail = None;
                     detail = None;
-                    reg = gather_conversations_stats(&mut sys);
+                    reg = gather_conversations_federated(&mut sys);
                     flags = Flags::load();
                     (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
                     sel = 0;
@@ -2283,6 +2538,19 @@ fn conversations_loop(
                 continue;
             }
 
+            // A remote row is read-only: keys that would act on it say so instead.
+            if key.code == KeyCode::Char('c') {
+                if let Some(a) = reconnect(&conv_detail.as_ref().unwrap().conv) {
+                    return Ok(a);
+                }
+            }
+            {
+                let cd = conv_detail.as_mut().unwrap();
+                if cd.conv.is_remote() && !remote_allows(key.code) {
+                    cd.notice = Some((remote_read_only(&cd.conv), Instant::now()));
+                    continue;
+                }
+            }
             match key.code {
                 // Esc first lets go of a selected page; the next one leaves.
                 KeyCode::Esc if conv_detail.as_ref().unwrap().page_sel.is_some() => {
@@ -2333,7 +2601,7 @@ fn conversations_loop(
                 }
                 KeyCode::Enter => {
                     let c = conv_detail.as_ref().unwrap().conv.clone();
-                    return Ok(activate(&c));
+                    open_conv!(&c)
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     conv_detail.as_mut().unwrap().scroll += 1;
@@ -2360,7 +2628,7 @@ fn conversations_loop(
                     if c.is_frozen() {
                         let _ = discard_frozen(c.id.as_str());
                         conv_detail = None;
-                        reg = gather_conversations_stats(&mut sys);
+                        reg = gather_conversations_federated(&mut sys);
                         flags = Flags::load();
                         (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
                         sel = 0;
@@ -2577,7 +2845,7 @@ fn conversations_loop(
                     r.errors = errors;
                     let done = r.rows.is_empty();
                     // Refresh the list underneath so backing out lands on current state.
-                    reg = gather_conversations_stats(&mut sys);
+                    reg = gather_conversations_federated(&mut sys);
                     flags = Flags::load();
                     (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
                     // The list changed shape; other handlers reset the cursor the same way.
@@ -2642,7 +2910,7 @@ fn conversations_loop(
                     KeyCode::Enter => {
                         let (id, reason) = d.archive_input.take().unwrap();
                         set_conversation_archived(&id, true, Some(&reason));
-                        reg = gather_conversations_stats(&mut sys);
+                        reg = gather_conversations_federated(&mut sys);
                         flags = Flags::load();
                         let key = detail.as_ref().unwrap().key.clone();
                         let sel = detail.as_ref().unwrap().sel;
@@ -2670,6 +2938,25 @@ fn conversations_loop(
                     _ => {}
                 }
                 continue;
+            }
+            // A remote machine's project, or a remote row selected in a mixed list
+            // (💤 frozen): read-only, and `r` / `n` / `w` / `a` have no project here to
+            // act on.
+            {
+                let d = detail.as_mut().unwrap();
+                let refused = if remote_allows(key.code) && key.code != KeyCode::Char('r') {
+                    None
+                } else if let Some(c) = d.selected_conv().filter(|c| c.is_remote()) {
+                    Some(remote_read_only(c))
+                } else {
+                    d.remote
+                        .as_ref()
+                        .map(|host| format!("'{}' is on {host} — read-only from here", d.key))
+                };
+                if let Some(msg) = refused {
+                    d.notice = Some((msg, Instant::now()));
+                    continue;
+                }
             }
             match key.code {
                 // Esc pops one level (worktree → its project → the list); q/Q leaves
@@ -2710,7 +2997,7 @@ fn conversations_loop(
                     } else if let Some((session, text)) = d.selected_todo() {
                         return Ok(Action::NewTask(session.clone(), format!("task: {text}")));
                     } else if let Some(c) = d.selected_conv() {
-                        return Ok(activate(c));
+                        open_conv!(c)
                     }
                 }
                 // → drills in: a worktree → its detail, a conversation → its own
@@ -2735,7 +3022,7 @@ fn conversations_loop(
                     } else if let Some(c) = d.selected_conv().cloned() {
                         if c.is_frozen() {
                             let _ = discard_frozen(c.id.as_str());
-                            reg = gather_conversations_stats(&mut sys);
+                            reg = gather_conversations_federated(&mut sys);
                             flags = Flags::load();
                             let key = detail.as_ref().unwrap().key.clone();
                             let show_all = detail.as_ref().unwrap().show_all;
@@ -2755,7 +3042,7 @@ fn conversations_loop(
                     let n = dch as usize - '1' as usize;
                     if n < d.visible_convs() {
                         if let Some(c) = d.convs.get(n) {
-                            return Ok(activate(c));
+                            open_conv!(c)
                         }
                     }
                 }
@@ -2772,7 +3059,7 @@ fn conversations_loop(
                 }
                 KeyCode::Char('r') => {
                     if let Some(c) = detail.as_ref().unwrap().most_recent().cloned() {
-                        return Ok(activate(&c));
+                        open_conv!(&c)
                     }
                 }
                 // `m` toggles the project's remembered mute (real projects only).
@@ -2803,7 +3090,7 @@ fn conversations_loop(
                     if let Some(c) = d.selected_conv().cloned() {
                         if c.archived {
                             set_conversation_archived(c.id.as_str(), false, None);
-                            reg = gather_conversations_stats(&mut sys);
+                            reg = gather_conversations_federated(&mut sys);
                             flags = Flags::load();
                             let key = detail.as_ref().unwrap().key.clone();
                             let sel = detail.as_ref().unwrap().sel;
@@ -3070,7 +3357,7 @@ fn conversations_loop(
                     Some(Row::Conv { ci, .. }) => Some(convs[*ci].id.clone()),
                     _ => None,
                 };
-                reg = gather_conversations_stats(&mut sys);
+                reg = gather_conversations_federated(&mut sys);
                 crate::common::conversations::sync_recovery_frame(&reg);
                 crate::common::conversations::persist_parents(&reg);
                 flags = Flags::load();
@@ -3116,7 +3403,7 @@ fn conversations_loop(
                     if hint_labels.iter().any(|(l, _)| l.starts_with(&cand)) {
                         hint_buffer = cand.clone();
                         if let Some((_, ci)) = hint_labels.iter().find(|(l, _)| *l == cand) {
-                            return Ok(activate(&convs[*ci]));
+                            open_conv!(&convs[*ci])
                         }
                     }
                 }
@@ -3219,7 +3506,7 @@ fn conversations_loop(
                 // Enter opens: a conversation switches/resumes; a worktree opens its
                 // session (creating it if it isn't running); a project opens detail.
                 KeyCode::Enter => match rows.get(sel) {
-                    Some(Row::Conv { ci, .. }) => return Ok(activate(&convs[*ci])),
+                    Some(Row::Conv { ci, .. }) => open_conv!(&convs[*ci]),
                     Some(Row::Wt { gi, wi }) => {
                         let w = &groups[*gi].worktrees[*wi];
                         return Ok(Action::ConnectWorktree(w.project.clone(), w.branch.clone()));
@@ -3291,11 +3578,14 @@ fn conversations_loop(
                                 rebuild(&view, &reg, &flags.skipped, &query);
                         }
                     }
+                    Some(Row::Conv { ci, .. }) if convs[*ci].is_remote() => {
+                        notice = Some((remote_read_only(&convs[*ci]), Instant::now()));
+                    }
                     Some(Row::Conv { ci, .. }) => {
                         let c = convs[*ci].clone();
                         if c.is_frozen() {
                             let _ = discard_frozen(c.id.as_str());
-                            reg = gather_conversations_stats(&mut sys);
+                            reg = gather_conversations_federated(&mut sys);
                             flags = Flags::load();
                             (groups, convs, collapsed) =
                                 rebuild(&view, &reg, &flags.skipped, &query);
@@ -3347,10 +3637,14 @@ fn conversations_loop(
                     freeze_note.clear();
                 }
                 KeyCode::Enter => {
-                    let _ = freeze_window(&target, &freeze_note);
+                    // A remote row is frozen by its own machine, over the network: say so
+                    // when that fails, or the list redraws as if it had worked.
+                    if let Err(e) = freeze_window(&target, &freeze_note) {
+                        notice = Some((format!("not frozen: {e}"), Instant::now()));
+                    }
                     freezing = None;
                     freeze_note.clear();
-                    reg = gather_conversations_stats(&mut sys);
+                    reg = gather_conversations_federated(&mut sys);
                     flags = Flags::load();
                     (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
                     sel = 0;
@@ -3372,6 +3666,20 @@ fn conversations_loop(
             }
         };
 
+        // A remote row is read-only: keys that would act on it say so instead.
+        // (`f` is hint-jump in this list — it moves, it does not fork — so it stays.)
+        if let (KeyCode::Char('c'), Some(Row::Conv { ci, .. })) = (key.code, rows.get(sel)) {
+            if let Some(a) = reconnect(&convs[*ci]) {
+                return Ok(a);
+            }
+        }
+        if let Some(Row::Conv { ci, .. }) = rows.get(sel) {
+            if convs[*ci].is_remote() && !remote_allows(key.code) && key.code != KeyCode::Char('f')
+            {
+                notice = Some((remote_read_only(&convs[*ci]), Instant::now()));
+                continue;
+            }
+        }
         match key.code {
             KeyCode::Char('?') => showing_help = true,
             KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(Action::Quit),
@@ -3401,7 +3709,7 @@ fn conversations_loop(
                     .filter(|r| matches!(r, Row::Conv { .. } | Row::Window { .. }))
                     .nth(n)
                 {
-                    Some(Row::Conv { ci, .. }) => return Ok(activate(&convs[*ci])),
+                    Some(Row::Conv { ci, .. }) => open_conv!(&convs[*ci]),
                     Some(Row::Window { gi, wi }) => {
                         let g = &groups[*gi];
                         return Ok(Action::SwitchWindow(
@@ -3472,7 +3780,7 @@ fn conversations_loop(
                 // switches to that window; on a header it opens the project detail —
                 // except a bare Active session (no live conv), where there's nothing
                 // to detail, so Enter attaches to the session.
-                Some(Row::Conv { ci, .. }) => return Ok(activate(&convs[*ci])),
+                Some(Row::Conv { ci, .. }) => open_conv!(&convs[*ci]),
                 Some(Row::Window { gi, wi }) => {
                     let g = &groups[*gi];
                     return Ok(Action::SwitchWindow(
@@ -3506,7 +3814,7 @@ fn conversations_loop(
                 None => {}
             },
             KeyCode::Char('r') => {
-                reg = gather_conversations_stats(&mut sys);
+                reg = gather_conversations_federated(&mut sys);
                 flags = Flags::load();
                 (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
                 sel = 0;
@@ -3629,7 +3937,7 @@ fn conversations_loop(
                 if let Some(c) = selected_conv(&rows, &convs) {
                     if c.is_frozen() {
                         let _ = discard_frozen(c.id.as_str());
-                        reg = gather_conversations_stats(&mut sys);
+                        reg = gather_conversations_federated(&mut sys);
                         flags = Flags::load();
                         (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
                     } else if c.lifecycle.is_actionable_here() {
@@ -3718,6 +4026,13 @@ fn draw(
     if is_globally_muted() {
         header_spans.push(Span::raw("   "));
         header_spans.push(Span::styled("🔇 muted", Style::default().fg(Color::Yellow)));
+    }
+    // `@pc ✗ 5m`: a machine whose conversations are listed here is not answering. Its
+    // rows stay, as last seen that long ago.
+    let down = crate::common::federation::down_label();
+    if !down.is_empty() {
+        header_spans.push(Span::raw("  "));
+        header_spans.push(Span::styled(down, Style::default().fg(Color::Red)));
     }
     let hint = match view {
         View::Active => "  ( / search )",
@@ -4611,7 +4926,17 @@ fn draw_project_detail(
     let lines: Vec<Line> = display.into_iter().skip(offset).take(h).collect();
     frame.render_widget(Paragraph::new(lines), chunks[1]);
 
-    let footer_line = if let Some(branch) = &state.wt_input {
+    let note = state
+        .notice
+        .as_ref()
+        .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
+        .map(|(m, _)| m.clone());
+    let footer_line = if let Some(msg) = note {
+        Line::from(Span::styled(
+            format!(" {msg}"),
+            Style::default().fg(Color::Yellow),
+        ))
+    } else if let Some(branch) = &state.wt_input {
         Line::from(vec![
             Span::styled(" new worktree branch: ", Style::default().fg(Color::Green)),
             Span::styled(branch.clone(), Style::default().fg(Color::Green)),
@@ -4835,6 +5160,20 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &mut ConvDetailState, flags:
         Line::from(v)
     };
     lines.push(field("id", vec![Span::raw(short_id(c.id.as_str()))]));
+    if let Some(host) = &c.host {
+        let state = if c.host_unreachable {
+            Span::styled(
+                format!("@{host} ✗ not answering — this is the last state seen"),
+                Style::default().fg(Color::Red),
+            )
+        } else {
+            Span::styled(
+                format!("@{host} — read-only from here"),
+                Style::default().fg(Color::Cyan),
+            )
+        };
+        lines.push(field("machine", vec![state]));
+    }
     let (slabel, scolor) = status_span(c);
     let status_text = if slabel.is_empty() {
         "closed".to_string()
@@ -5001,7 +5340,17 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &mut ConvDetailState, flags:
     let view: Vec<Line> = lines.into_iter().skip(off).take(h).collect();
     frame.render_widget(Paragraph::new(view), chunks[1]);
 
-    let footer_line = if cd.adding || cd.editing_note {
+    let fresh = |n: &Option<(String, Instant)>| {
+        n.as_ref()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
+            .map(|(m, _)| m.clone())
+    };
+    let footer_line = if let Some(msg) = fresh(&cd.notice) {
+        Line::from(Span::styled(
+            format!(" {msg}"),
+            Style::default().fg(Color::Yellow),
+        ))
+    } else if cd.adding || cd.editing_note {
         let (label, verb) = if cd.adding {
             (" + todo: ", "add")
         } else {
@@ -5039,7 +5388,11 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &mut ConvDetailState, flags:
         ])
     } else {
         Line::from(Span::styled(
-            " Enter switch · Tab pages · v★ m ! s · z freeze · P pin · f fork · M ring · e note · a/1-9/d todo · o chrome · Del close · Esc back",
+            if cd.conv.is_remote() {
+                " Lives on another machine · Enter opens it over ssh · c reconnect · the rest is done there · Esc back"
+            } else {
+                " Enter switch · Tab pages · v★ m ! s · z freeze · P pin · f fork · M ring · e note · a/1-9/d todo · o chrome · Del close · Esc back"
+            },
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -5888,6 +6241,21 @@ fn conv_line(
         };
         spans.push(Span::styled(format!("  [{env}]"), col));
     }
+    // Where it lives, when that is not here. In the Active view the session header
+    // says so too; in a search result or the 💤 list this is the only place.
+    if let Some(host) = &c.host {
+        let (text, fg) = if c.host_unreachable {
+            (format!("  @{host} ✗"), Color::Red)
+        } else {
+            (format!("  @{host}"), Color::Cyan)
+        };
+        let col = if selected {
+            base
+        } else {
+            Style::default().fg(fg)
+        };
+        spans.push(Span::styled(text, col));
+    }
     let tag = |on: bool, text: &'static str, fg: Color| -> Option<Span<'static>> {
         on.then(|| {
             let col = if selected {
@@ -6041,6 +6409,11 @@ fn reopen(c: &Conversation) -> Result<String> {
 /// project / worktree is registered under, else the caller's.
 fn fork_beside(c: &Conversation) -> Result<crate::common::fork::Forked> {
     use crate::common::fork::{fork, ForkSource, ForkTarget};
+    // Its transcript is on another machine; a copy with the same id on this disk (a
+    // copied project) would fork stale history.
+    if let Some(why) = c.remote_refusal("fork") {
+        return Err(anyhow!(why));
+    }
     let src = ForkSource::locate(c.id.as_str())?;
     let session = c
         .placement
@@ -6181,6 +6554,10 @@ fn new_task_in_session(session: &str, prompt: &str) -> Result<String> {
 /// if it was the last window, tmux drops the session. History stays on disk, so
 /// the conversation becomes Closed and is resumable.
 fn close_conversation(conv: &Conversation) -> Result<String> {
+    // Another machine's window is not ours to kill.
+    if let Some(why) = conv.remote_refusal("close") {
+        return Err(anyhow!(why));
+    }
     let p = conv
         .placement
         .as_ref()
@@ -7080,6 +7457,8 @@ mod tests {
             ports: Vec::new(),
             pids: Vec::new(),
             status_since_ms: None,
+            host: None,
+            host_unreachable: false,
         }
     }
 
@@ -7250,6 +7629,8 @@ mod tests {
             show_all: false,
             wt_info: None,
             bucket: false,
+            remote: None,
+            notice: None,
         };
         assert_eq!(state.archived_from(), Some(1));
         assert_eq!(
@@ -7434,6 +7815,8 @@ mod tests {
             show_all: false,
             wt_info: None,
             bucket: false,
+            remote: None,
+            notice: None,
         };
         assert_eq!(state.frozen_from(), Some(1));
         assert_eq!(state.closed_from(), Some(2));
@@ -7479,6 +7862,8 @@ mod tests {
             show_all: false,
             wt_info: None,
             bucket: true,
+            remote: None,
+            notice: None,
         };
         assert!(state.is_freeze_screen());
         assert_eq!(
@@ -7527,6 +7912,8 @@ mod tests {
             show_all: false,
             wt_info: None,
             bucket: false,
+            remote: None,
+            notice: None,
         };
         assert_eq!(state.visible_worktrees(), BROWSE_PAGE);
         assert_eq!(state.visible_convs(), BROWSE_PAGE);
@@ -7721,5 +8108,280 @@ mod tests {
         );
         assert_eq!(pages[0], "https://claude.ai/artifact/a");
         assert_eq!(pages[1], "https://example.com/0");
+    }
+
+    // ── The remote view: rows from another machine are listed, and read-only ──
+
+    /// A registry holding one local live conversation and, merged from `mini`, a running,
+    /// a frozen and a closed one — as `gather_conversations_federated` hands it over.
+    fn with_remote_rows() -> ConversationRegistry {
+        let now = chrono::Utc::now().to_rfc3339();
+        let wire = |id: &str, live: bool, frozen: bool| -> Conversation {
+            let mut c = mk(
+                id,
+                if live {
+                    Lifecycle::Live
+                } else {
+                    Lifecycle::Closed
+                },
+                Some("hive"),
+                Some(&now),
+            );
+            if live {
+                c.placement = Some(crate::common::registry::TmuxPlacement {
+                    session_name: "🐝 hive".into(),
+                    window_index: "3".into(),
+                    window_name: "w".into(),
+                    pane_id: Some("%1".into()),
+                });
+            }
+            if frozen {
+                c.frozen = Some(crate::common::registry::FrozenInfo {
+                    note: "parked there".into(),
+                    pinned: true,
+                    frozen_at: now.clone(),
+                });
+            }
+            c
+        };
+        let mut reg = registry_of(vec![wire("local-live", true, false)]);
+        reg.merge_remote(
+            "mini",
+            vec![
+                wire("r-live", true, false),
+                wire("r-frozen", false, true),
+                wire("r-closed", false, false),
+            ],
+            false,
+            14,
+            chrono::Utc::now(),
+        );
+        reg
+    }
+
+    #[test]
+    fn a_remote_session_is_a_group_of_its_own_in_the_active_view() {
+        let reg = with_remote_rows();
+        // Both machines have a `🐝 hive` session; only this machine's has tmux windows.
+        let windows = HashMap::from([(
+            "🐝 hive".to_string(),
+            vec![
+                ("3".to_string(), "w".to_string()),
+                ("4".to_string(), "zsh".to_string()),
+            ],
+        )]);
+        let (groups, convs) = build_active(&reg, &HashSet::new(), &windows);
+        let keys: Vec<&str> = groups.iter().map(|g| g.key.as_str()).collect();
+        assert_eq!(keys, vec!["🐝 hive", "🐝 hive @mini"]);
+        let ids =
+            |g: &Group| -> Vec<&str> { g.convs.iter().map(|&ci| convs[ci].id.as_str()).collect() };
+        assert_eq!(ids(&groups[0]), vec!["local-live"]);
+        assert_eq!(
+            ids(&groups[1]),
+            vec!["r-live"],
+            "running there; not the parked ones"
+        );
+        // The local session's spare window stays with the local session: the remote
+        // group claims no window of this tmux server.
+        assert_eq!(groups[0].windows.len(), 1);
+        assert!(groups[1].windows.is_empty());
+    }
+
+    #[test]
+    fn a_remote_machines_project_is_a_group_of_its_own_in_browse() {
+        let reg = with_remote_rows();
+        let mut projects = ProjectRegistry::default();
+        projects.projects.insert(
+            "hive".into(),
+            ProjectConfig {
+                emoji: "🐝".into(),
+                ..Default::default()
+            },
+        );
+        let (groups, convs) = build_browse(
+            &reg,
+            &projects,
+            false,
+            false,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        let by_key: HashMap<&str, &Group> = groups.iter().map(|g| (g.key.as_str(), g)).collect();
+        let ids = |g: &Group| -> Vec<&str> {
+            let mut v: Vec<&str> = g.convs.iter().map(|&ci| convs[ci].id.as_str()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids(by_key["hive"]), vec!["local-live"]);
+        assert_eq!(
+            ids(by_key["hive @mini"]),
+            vec!["r-closed", "r-live"],
+            "its running and its closed conversations, apart from this machine's project"
+        );
+        assert_eq!(
+            by_key["hive @mini"].emoji, "🐝",
+            "borrows the icon, nothing else"
+        );
+        assert_eq!(
+            ids(by_key[FROZEN_GROUP]),
+            vec!["r-frozen"],
+            "frozen there is listed too"
+        );
+        // It is no project here: nothing project-level resolves for it.
+        assert_eq!(project_key_of("hive @mini", &projects), None);
+    }
+
+    #[test]
+    fn a_remote_projects_detail_is_marked_remote_and_a_mixed_bucket_is_not() {
+        let reg = with_remote_rows();
+        let d = build_group_detail("hive @mini", &reg);
+        assert_eq!(d.remote.as_deref(), Some("mini"));
+        assert_eq!(d.convs.len(), 3, "running, frozen and closed there");
+        assert!(d.worktrees.is_empty() && d.todos.is_empty());
+        assert_eq!(build_group_detail("hive", &reg).remote, None);
+        assert_eq!(build_group_detail(FROZEN_GROUP, &reg).remote, None);
+    }
+
+    #[test]
+    fn a_remote_row_that_is_not_running_says_where_it_is() {
+        let reg = with_remote_rows();
+        assert!(where_it_runs(&reg.conversations["r-frozen"]).contains("is frozen on mini"));
+        assert!(where_it_runs(&reg.conversations["r-closed"]).contains("is closed on mini"));
+        let mut silent = reg.conversations["r-live"].clone();
+        silent.host_unreachable = true;
+        assert!(where_it_runs(&silent).contains("last seen on mini, which is not answering"));
+        // Only a row that is running there has a window to attach to.
+        let open = crate::common::remote::open_conversation;
+        let err = open(&reg.conversations["r-closed"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not running on mini"), "{err}");
+        assert!(open(&reg.conversations["local-live"]).is_err());
+    }
+
+    #[test]
+    fn no_key_that_acts_on_a_conversation_is_taken_for_a_remote_row() {
+        // Close/discard, fork, pin, note, ring-override, archive, auto-approve, todos,
+        // chrome, new conversation / worktree, delete worktree. (Freeze is allowed: it is
+        // done by the machine that runs the conversation.)
+        for c in [
+            'f', 'F', 'P', 'e', 'M', 'A', 'a', '!', 'd', 'o', 'n', 'w', 'x', 'p',
+        ] {
+            assert!(!remote_allows(KeyCode::Char(c)), "{c}");
+        }
+        assert!(!remote_allows(KeyCode::Delete));
+        assert!(!remote_allows(KeyCode::Backspace));
+        for k in [
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Right,
+            KeyCode::Down,
+            KeyCode::Tab,
+        ] {
+            assert!(remote_allows(k), "{k:?}");
+        }
+        // Skip / favorite / mute are this machine's preferences, under the listed name.
+        for c in ['s', 'v', 'm'] {
+            assert!(remote_allows(KeyCode::Char(c)), "{c}");
+        }
+    }
+
+    #[test]
+    fn the_functions_that_act_refuse_a_remote_row_on_their_own() {
+        let reg = with_remote_rows();
+        let live = &reg.conversations["r-live"];
+        // A freeze of a remote row is done by its machine: the target says which, and
+        // names the session as that machine does — never a session of this one.
+        let t = freeze_target_of(live).unwrap();
+        assert_eq!(t.host.as_deref(), Some("mini"));
+        assert_eq!(t.session_name, "🐝 hive");
+        let local = freeze_target_of(&reg.conversations["local-live"]).unwrap();
+        assert_eq!(local.host, None);
+        let mut silent = live.clone();
+        silent.host_unreachable = true;
+        assert!(
+            freeze_target_of(&silent).is_none(),
+            "nothing can be asked of it"
+        );
+        let err = close_conversation(live).unwrap_err().to_string();
+        assert!(err.contains("runs on mini, not here"), "{err}");
+        let err = fork_beside(live).unwrap_err().to_string();
+        assert!(err.contains("runs on mini, not here"), "{err}");
+        let err = reopen(&reg.conversations["r-closed"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("runs on mini, not here"), "{err}");
+    }
+
+    #[test]
+    fn a_remote_rows_detail_reads_nothing_off_this_machine() {
+        let reg = with_remote_rows();
+        let mut live = reg.conversations["r-live"].clone();
+        // This process's own pid and cwd: were either probed, there would be something.
+        live.pids = vec![std::process::id()];
+        live.cwd = env!("CARGO_MANIFEST_DIR").to_string();
+        live.cpu = 7.0;
+        let r = gather_conv_resources(&live);
+        assert!(r.running);
+        assert_eq!(r.cpu, 7.0, "what the other machine reported");
+        assert!(r.processes.is_empty() && r.ports.is_empty());
+        assert!(r.commits.is_empty() && r.preview.is_empty());
+        let d = ConvDetailState {
+            conv: live,
+            res: Arc::new(Mutex::new(ResourceState::Loading)),
+            scroll: 0,
+            todos: Vec::new(),
+            adding: false,
+            editing_note: false,
+            del_armed: false,
+            input: String::new(),
+            page_sel: None,
+            page_msg: Arc::default(),
+            notice: None,
+        };
+        assert_eq!(
+            d.session(),
+            None,
+            "no local session to flag or to hold todos"
+        );
+    }
+
+    #[test]
+    fn a_remote_row_is_tagged_with_its_machine() {
+        let reg = with_remote_rows();
+        let flags = Flags {
+            favorite: HashSet::new(),
+            muted: HashSet::new(),
+            auto_approve: HashSet::new(),
+            skipped: HashSet::new(),
+            muted_projects: HashSet::new(),
+            archived_projects: HashSet::new(),
+            todo_counts: HashMap::new(),
+        };
+        let line =
+            |c: &Conversation| text_of(&conv_line(c, "", false, None, &flags, false, None, None));
+        assert!(line(&reg.conversations["r-closed"]).contains("@mini"));
+        let mut silent = reg.conversations["r-closed"].clone();
+        silent.host_unreachable = true;
+        assert!(line(&silent).contains("@mini ✗"));
+        assert!(!line(&reg.conversations["local-live"]).contains('@'));
+        assert_eq!(
+            project_label(&reg.conversations["r-closed"], &ProjectRegistry::default()).as_deref(),
+            Some("hive @mini")
+        );
+    }
+
+    #[test]
+    fn another_machines_running_conversations_do_not_hide_the_recovery_screen() {
+        // "Nothing is live HERE" is what decides it — see the loop's start-up.
+        let reg = with_remote_rows();
+        assert!(!nothing_live_here(&reg));
+        let mut only_remote = reg.clone();
+        only_remote.conversations.remove("local-live");
+        assert!(only_remote
+            .conversations
+            .values()
+            .any(|c| c.is_remote() && c.lifecycle == Lifecycle::Live));
+        assert!(nothing_live_here(&only_remote));
     }
 }

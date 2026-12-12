@@ -21,6 +21,8 @@ pub struct Focus {
     pub window_index: Option<String>,
     pub global_mute: bool,
     pub muted_projects: Vec<String>,
+    /// Machines whose conversations are listed here and that are not answering.
+    pub remotes_down: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -364,15 +366,19 @@ fn parse_focus(v: &serde_json::Value) -> Focus {
         session: v["session"].as_str().map(str::to_string),
         window_index: v["window_index"].as_str().map(str::to_string),
         global_mute: v["global_mute"].as_bool().unwrap_or(false),
-        muted_projects: v["muted_projects"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        muted_projects: strings(&v["muted_projects"]),
+        remotes_down: strings(&v["remotes_down"]),
     }
+}
+
+fn strings(v: &serde_json::Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn json(body: &str) -> Option<serde_json::Value> {
