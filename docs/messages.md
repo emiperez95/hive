@@ -1,0 +1,188 @@
+# Messages between conversations, and the ship / orchestrator modes
+
+Product decisions taken 2026-12-13/14 in the "Main" manager conversation. This is the
+spec for the `messages` build (v1) and the list of what comes after (v2). The SDK remake
+may change every implementation detail here; it should not change the product.
+
+## Why
+
+A manager conversation hands features to children (`hive spawn`). Today a child can only
+talk back once, at the end (`hive report`). What is missing:
+
+- a child that hits a product question, an irreversible step or a cost has no way to ask
+  and wait for the answer;
+- a manager cannot send a child anything after the brief;
+- nothing marks which conversations run autonomously, or what they owe each other.
+
+The answer is ONE primitive, a message with an id, rather than separate ask / answer
+commands. A message can need a reply or not; a reply names the message it answers.
+
+## The message
+
+```json
+{"id": "m_7f3a2c", "kind": "msg", "from": "<conv id | hive>", "to": "<conv id>",
+ "thread": "m_7f3a2c", "reply_to": null, "reply_needed": true,
+ "body": "…", "at": "RFC3339"}
+```
+
+- Stored in the existing inbox, `~/.hive/cache/inbox/<to>.jsonl`, one `O_APPEND` line per
+  message. Today's report lines (`Report`) must keep loading: read them as `kind: report`
+  (their git facts stay attached). Hive's own "ended without reporting" entries are
+  `kind: ended`, `from: hive`.
+- `thread` = the id of the first message of the exchange. A reply inherits it; a forward
+  up the chain (escalation) passes `--thread` explicitly.
+- **"Owed" is derived, never stored**: a message with `reply_needed` and no message in
+  the recipient's sent replies with `reply_to` = its id. (Where replies are looked up is
+  an implementation choice: the sender's inbox holds the reply, so the recipient's
+  outbox, or a scan of the sender's inbox, both work. Keep it derived.)
+
+## Commands
+
+```
+hive msg <to> [--reply-needed] [--wait] [--thread <id>] -- <text>   # `-` = text on stdin; prints the id
+hive msg --reply-to <id> [--wait] -- <text>                          # to = the original sender
+hive inbox [--all] [--peek]                                          # adds "owed replies" section
+hive wait --reply <id>                                               # new wait mode, beside --all / --any
+hive mode <orchestrator|ship|off> [--id <conv>]
+hive close --delete-worktree                                         # deferred like close
+```
+
+- `--wait` = `--reply-needed` plus freeze at the end of the turn until the reply lands
+  (it is `hive wait --reply <id>` deferred, same two-step as `hive wait`).
+- `hive report` stays, as a shorthand: a message to `parent` with the git facts. Its
+  observable behaviour must not change (children report exactly as today).
+- **Addresses** (v1): full id, short id, `parent`, `child:<branch>`. Resolved and
+  validated like every other id (`resolve_id`); the inbox file name is only ever a full id.
+- `hive close --delete-worktree`: after the turn ends, close the window, then
+  `hive wt delete` the worktree — **only if every commit on the branch is on a remote**
+  (`prune::branch_unpushed == Some(0)`), else close only and say why in
+  `after-turn.log`. Refuses while the conversation has children still out.
+
+## Delivery
+
+| Recipient | v1 | v2 |
+|---|---|---|
+| running (busy) | today's `hive deliver`: typed pointer, gate, receipt | Stop hook (`decision: block`, reason = the pointer) — measure first |
+| idle | typed pointer | same |
+| frozen, waiting on this reply (`Wait::Reply`) | `wake_if_due` thaws it; pointer is its next message | same |
+| frozen / closed, not waiting | filed; announced on thaw / reopen (today) | headless turn: `claude --resume <id> -p … --permission-mode auto`, never while it has a window |
+
+- The pointer is one line, the body stays in the inbox (typed input is cut at ~1 KB):
+  `[hive msg] from hive/messages (reply needed): "<first 80 chars>" — run hive inbox`.
+- Same locks as reports: `<id>.lock` for the waiter, `<id>.wake.lock` for freeze / wake /
+  typing. A reply wakes only an `armed` `Wait::Reply` for that id.
+
+## Escalation
+
+A child decides alone anything reversible and technical. It asks (`hive msg parent
+--reply-needed --wait`) for: product decisions, anything that cannot be rolled back,
+anything that costs money. The parent:
+
+1. answers from what it knows (often context the brief did not carry) → `--reply-to`;
+2. else, if it is the conversation the human is talking to, asks the human in its own chat;
+3. else forwards up: `hive msg parent --reply-needed --wait --thread <thread> -- …`, and
+   replies down when the answer comes.
+
+v2 adds the `user` address (notification + board Waiting with the question as note).
+
+## Modes
+
+`mode` is a TOP-LEVEL overlay field (`orchestrator | ship`, absent = none) — not nested,
+see the `spawned_at` gotcha in CLAUDE.md.
+
+- **Loaded by the hook**, for both modes, so they can be toggled: hive's
+  `UserPromptSubmit` hook injects `~/.hive/modes/<mode>.md` (installed by `hive setup`,
+  source in the repo) as `additionalContext` when the mode changed since last injection
+  and after a compact / resume (`SessionStart` source `compact` / `resume`); other turns a
+  one-line reminder. Turning a mode off injects once: "<mode> mode is off: stop that
+  protocol and wait for instructions". Record what was injected
+  (`mode_injected`) so the hook stays cheap. The hook must stay fast (it is on every prompt).
+- `--append-system-prompt` is NOT used: it is fixed for the process, so ship could not be
+  turned off.
+- `hive spawn --ship` sets `mode: ship` before Claude starts and launches with
+  `--permission-mode auto`. Turning ship off does not leave auto mode (that is Claude's
+  Shift+Tab).
+
+### ship.md — the protocol (draft; the build writes the final text)
+
+1. Build the feature from the brief alone.
+2. Decide reversible technical questions yourself. Ask the parent (`--reply-needed
+   --wait`) for product decisions, irreversible steps and anything with a cost.
+3. Test it (`cargo test`, clippy, fmt for hive; the project's own checks elsewhere).
+4. Commit, push the branch, open a PR. Screenshots when the change is visible: commit
+   them under `docs/pr-assets/<branch>/` and reference the raw URLs (gh cannot upload).
+5. Review with the athena-pr-reviewer-workflow skill; fix what you agree with, say why
+   for what you don't; push.
+6. `hive report -- PR #N: <one line> …`.
+7. `hive close --delete-worktree`.
+- Spawn children only for truly independent parts; merge them into your branch yourself;
+  one PR per feature. Never remove yourself while your children are out.
+
+### orchestrator.md (draft)
+
+Features we have discussed go to `hive spawn <project> <branch> --ship -- <brief>`; the
+brief carries everything from the discussion the child needs. Answer children's questions
+from what you know; ask the human when you can't. Use `hive wait --any` when there is
+nothing else to do. Review and merge reported PRs only when the human says so.
+
+### Toggles
+
+| Surface | How |
+|---|---|
+| inside | `/hive:mode orchestrator`, `/hive:mode off` (command installed by `hive setup`) |
+| CLI | `hive mode <m> [--id]` |
+| TUI | `o` cycles none → orchestrator → ship → none (not in Browse: letters are query text) |
+| sidebar | click the mode in Details |
+| web / board | info sheet toggle; card menu "Mode ▸" |
+
+## Nesting
+
+- Children may spawn children. **Depth cap 2** (manager → child → grandchild): `hive
+  spawn` refuses beyond it and says why. A grandchild's base is its parent's branch
+  (already the default).
+
+## Marks (sidebar first; TUI, web, board follow)
+
+```
+🐝 hive
+ ◆ Main                       ?   2m ●
+   ↳ ⇡ messages               ✉  now ●
+   ↳ ⇡ wake-docs                  5m ●
+   ↳ ⇡ remote-auth  v1 API?   ⧗  12m
+   Fix sidebar width              1h ●
+   ⎇ old-experiment               3d ●
+```
+
+- **`↳` = spawned by the row above** (`reports_to`). A child stays under its parent
+  whatever its state — frozen ones too, out of the Frozen fold. Grandchildren indent once
+  more; deeper is drawn at level 2 with `↰ <parent>` on the detail line. A child in
+  another project nests under its manager with its project icon, and its own project
+  lists it with `↰ <parent>`.
+- **Child rows have no `⎇`**: the arrow implies the worktree; the branch is the title.
+  `⎇` stays for one-conversation worktrees nobody spawned.
+- **Left icon = mode**: `◆` orchestrator, `⇡` ship (blue), blank otherwise.
+- **One message mark, fixed column before the age**, priority `?` > `✉` > `⧗`:
+  `?` yellow owes a reply · `✉` unread · `⧗` dim frozen waiting on a reply. A frozen
+  waiting child shows its question as the note.
+- An owed reply puts the row in the BLOCKED attention tier only when it is owed to the
+  human (v2 `user` address). A child's question to its manager is the manager agent's job.
+- Attention view has no tree: the detail line gets `↰ <parent>`.
+- Details: `Mode ◆ orchestrator [change]`, owed / unread messages with the first owed
+  question quoted, children count and how many wait on a reply.
+- The sidebar decides nothing: mode, marks, parent and depth come from the API
+  (`/api/active` rows), computed in Rust.
+
+## To measure during the build (record results here)
+
+- Stop hook `decision: block` with a reason: is the reason delivered as the next input,
+  is it visible in the transcript, does it loop?
+- Claude Code's own cross-session `SendMessage` to another local session: what happens
+  when the recipient is idle, frozen, closed? Is it usable as a transport?
+- `claude --resume <id> -p …`: same conversation id appended, or a new one?
+
+## v2 (noted, not built)
+
+Stop-hook delivery · headless replies · `user` address · messages between machines (needs
+auth on the remote API first) · any process as sender · cap / cost guard on headless
+wakes · SDK: native `msg` tool, permission callback for escalation, one shared MCP host
+instead of one per conversation (memory).
