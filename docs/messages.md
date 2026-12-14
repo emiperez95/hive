@@ -109,8 +109,10 @@ see the `spawned_at` gotcha in CLAUDE.md.
 2. Decide reversible technical questions yourself. Ask the parent (`--reply-needed
    --wait`) for product decisions, irreversible steps and anything with a cost.
 3. Test it (`cargo test`, clippy, fmt for hive; the project's own checks elsewhere).
-4. Commit, push the branch, open a PR. Screenshots when the change is visible: commit
-   them under `docs/pr-assets/<branch>/` and reference the raw URLs (gh cannot upload).
+4. Commit, push the branch, open a PR. Screenshots when the change is visible go in
+   the PR description, never in the repo: uploaded through the PR page's comment box in
+   Chrome (claude-in-chrome `file_upload`), the `user-attachments` URLs copied into the
+   body with `gh pr edit`, the comment box cleared unposted.
 5. Review with the athena-pr-reviewer-workflow skill; fix what you agree with, say why
    for what you don't; push.
 6. `hive report -- PR #N: <one line> …`.
