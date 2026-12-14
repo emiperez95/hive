@@ -317,6 +317,14 @@ pub struct ConversationOverlay {
     /// prompt from injecting it again (see `common/modes.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_injected: Option<String>,
+    /// The `--model` a spawned conversation was started with (`hive spawn --model`, or
+    /// the project's own flag when that won). Written before Claude starts; shown by
+    /// `hive children`. Top-level, like `mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The `--effort` it was started with, the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Where this conversation's WORK stands on the board (`/board`), set by hand.
     /// Distinct from `status`, which is what the Claude process is doing right now:
     /// an idle conversation may be done, blocked on someone else, or not started.
@@ -386,6 +394,20 @@ pub enum Stage {
     #[serde(alias = "planning")]
     Later,
     Done,
+}
+
+/// ` --model <m> --effort <e>` for a `claude --resume` of a conversation started with
+/// them (`hive spawn --model/--effort`): a thawed ship child must not fall back to the
+/// settings default. Empty when it recorded neither.
+pub fn tier_flags(o: Option<&ConversationOverlay>) -> String {
+    let Some(o) = o else { return String::new() };
+    let mut out = String::new();
+    for (flag, v) in [("--model", &o.model), ("--effort", &o.effort)] {
+        if let Some(v) = v.as_deref().filter(|v| !v.is_empty()) {
+            out.push_str(&format!(" {flag} {}", crate::common::tmux::sh_quote(v)));
+        }
+    }
+    out
 }
 
 impl ConversationSidecar {
@@ -897,6 +919,26 @@ pub fn should_surface_closed(
 mod tests {
     use super::*;
     use crate::ipc::messages::{HookState, SessionState, SessionStatus};
+
+    #[test]
+    fn a_resume_replays_the_model_and_effort_it_was_started_with() {
+        assert_eq!(tier_flags(None), "");
+        assert_eq!(tier_flags(Some(&ConversationOverlay::default())), "");
+        let o = ConversationOverlay {
+            model: Some("fable".into()),
+            effort: Some("low".into()),
+            ..Default::default()
+        };
+        assert_eq!(tier_flags(Some(&o)), " --model 'fable' --effort 'low'");
+        let cmd = format!(
+            "claude{} --resume 38139292-442c-47ff-8169-51a81aae73fa",
+            tier_flags(Some(&o))
+        );
+        assert_eq!(
+            crate::common::process::parse_resume_id(&cmd).as_deref(),
+            Some("38139292-442c-47ff-8169-51a81aae73fa")
+        );
+    }
 
     #[test]
     fn return_to_now_moves_a_parked_card_and_drops_its_reason() {

@@ -339,7 +339,14 @@ pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
     }
 
     let startup = match &entry.claude_session_id {
-        Some(id) => format!("claude --resume {id}"),
+        Some(id) => format!(
+            "claude{} --resume {id}",
+            crate::common::registry::tier_flags(
+                crate::common::registry::ConversationSidecar::load()
+                    .conversations
+                    .get(id)
+            )
+        ),
         None => "claude -c".to_string(),
     };
 

@@ -653,7 +653,15 @@ pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -
         return crate::common::frozen::thaw_window(c.id.as_str());
     }
 
-    let startup = format!("claude --resume {}", c.id.as_str());
+    let startup = format!(
+        "claude{} --resume {}",
+        crate::common::registry::tier_flags(
+            crate::common::registry::ConversationSidecar::load()
+                .conversations
+                .get(c.id.as_str())
+        ),
+        c.id.as_str()
+    );
     // Resume under the same auth profile the conversation was created in.
     let env: Vec<(String, String)> = match &c.auth_config_dir {
         Some(dir) => vec![("CLAUDE_CONFIG_DIR".to_string(), dir.clone())],
