@@ -537,7 +537,14 @@ pub fn pointer(new: &[&Report]) -> String {
 
 /// What the child is told, appended to its brief. A Stop hook can't stand in for this:
 /// it fires at every turn end, finished or not.
-pub fn brief(manager: &str, cwd: &str, branch: &str, task: &str, ship: bool) -> String {
+pub fn brief(
+    manager: &str,
+    cwd: &str,
+    branch: &str,
+    task: &str,
+    mode: Option<crate::common::modes::Mode>,
+) -> String {
+    use crate::common::modes::Mode;
     let head = format!(
         "[hive spawn] You were started by manager conversation {m} to do one piece of work, \
          in your own worktree: {cwd} (branch {branch}). Nothing from the manager's \
@@ -546,7 +553,17 @@ pub fn brief(manager: &str, cwd: &str, branch: &str, task: &str, ship: bool) -> 
         m = short(manager),
         task = task.trim(),
     );
-    let tail = if ship {
+    let tail = if mode == Some(Mode::Discuss) {
+        "You run in DISCUSS MODE: hive injects its protocol with this message (if you \
+         don't see it, read ~/.hive/modes/discuss.md). In short: the brief above is only \
+         the seed. The human is here in this window to talk the feature through with \
+         you — ask THEM, not your manager. Explore, read and prototype freely in this \
+         worktree, and keep a written plan. Do not build the feature to a PR yet. When \
+         the plan seems agreed, ask: \"Plan's agreed — want me to switch to ship mode \
+         and take it to a PR?\" and only on an explicit yes run `hive mode ship`, then \
+         follow the protocol it prints. Start by saying what you understood from the \
+         seed and what you want to settle first."
+    } else if mode == Some(Mode::Ship) {
         "You run in SHIP MODE: hive injects its protocol with this message (if you don't \
          see it, read ~/.hive/modes/ship.md). In short: build it, decide reversible \
          technical questions yourself, ask your manager only for product decisions, \
@@ -948,7 +965,13 @@ impl MsgMark {
 /// else) draws them. Decided here so no client derives it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConvMarks {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Read leniently: a mode a newer dashboard names must not cost this client (a
+    /// sidebar started before an upgrade) the whole answer.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::common::registry::lenient_mode"
+    )]
     pub mode: Option<crate::common::modes::Mode>,
     /// The conversation that spawned this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1518,13 +1541,40 @@ mod tests {
             "/wt/fix-x",
             "fix-x",
             "  Fix the thing.\n- step one\n",
-            false,
+            None,
         );
         assert!(b.contains("manager conversation 01234567 "));
         // The task keeps its own line breaks: a real brief is structured.
         assert!(b.contains("Fix the thing.\n- step one\n\nWhen the work is finished"));
         assert!(b.contains("hive report -- '"));
         assert!(b.contains("BLOCKED:"));
+    }
+
+    #[test]
+    fn a_discuss_brief_sends_the_child_to_the_human_and_never_to_a_pr_unasked() {
+        use crate::common::modes::Mode;
+        let b = brief(
+            "0123456789abcdef",
+            "/wt/x",
+            "x",
+            "seed",
+            Some(Mode::Discuss),
+        );
+        assert!(b.contains("Your brief:\nseed\n\nYou run in DISCUSS MODE"));
+        assert!(b.contains("ask THEM, not your manager"));
+        assert!(b.contains("only on an explicit yes run `hive mode ship`"));
+        assert!(!b.contains("hive close --delete-worktree"));
+        let s = brief("0123456789abcdef", "/wt/x", "x", "seed", Some(Mode::Ship));
+        assert!(s.contains("SHIP MODE") && s.contains("hive close --delete-worktree"));
+        // Another mode on a spawned child is a plain child.
+        let o = brief(
+            "0123456789abcdef",
+            "/wt/x",
+            "x",
+            "seed",
+            Some(Mode::Orchestrator),
+        );
+        assert!(o.contains("When the work is finished"));
     }
 
     #[test]

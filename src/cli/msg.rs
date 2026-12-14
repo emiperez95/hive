@@ -1,4 +1,4 @@
-//! `hive msg` and `hive mode`: messages between conversations, and the orchestrator /
+//! `hive msg` and `hive mode`: messages between conversations, and the orchestrator / discuss /
 //! ship modes. The spec is `docs/messages.md`; the inbox, its locks and the delivery
 //! are `common/reports.rs`' — a message travels exactly like a report (inbox line,
 //! then the `hive deliver` waiter types a pointer when that is safe).
@@ -160,13 +160,13 @@ pub fn resolve_address(addr: &str, me: &str) -> Result<String> {
 pub use crate::common::reports::{depth, MAX_DEPTH};
 
 pub fn run_mode(mode: &str, id: Option<String>) -> Result<()> {
-    let wanted = match mode.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" => None,
-        m => Some(
-            Mode::parse(m)
-                .ok_or_else(|| anyhow!("unknown mode '{m}' — orchestrator, ship or off"))?,
-        ),
-    };
+    let wanted =
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => None,
+            m => Some(Mode::parse(m).ok_or_else(|| {
+                anyhow!("unknown mode '{m}' — orchestrator, discuss, ship or off")
+            })?),
+        };
     let target = resolve_id(id, "--id")?;
     let running = crate::cli::fork::running_conversation_id();
     let inside = running.as_deref() == Some(target.as_str());

@@ -646,6 +646,52 @@ fn a_ship_spawn_without_a_model_refuses_with_the_rubric() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("floor is sonnet"));
 }
 
+#[test]
+fn a_discuss_spawn_needs_no_tier_but_keeps_the_floor_and_excludes_ship() {
+    let fails = |args: &[&str]| {
+        let output = hive_cmd()
+            .args(args)
+            .env_remove("CLAUDE_PID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?} should fail");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    // No --model / --effort: it gets past the tier check, to the first lookup.
+    let err = fails(&["spawn", "hive", "x", "--discuss", "--", "talk"]);
+    assert!(!err.contains("needs an explicit model"), "{err}");
+    assert!(err.contains("--from"), "{err}");
+    let err = fails(&[
+        "spawn",
+        "hive",
+        "x",
+        "--discuss",
+        "--model",
+        "haiku",
+        "--",
+        "talk",
+    ]);
+    assert!(err.contains("floor is sonnet"), "{err}");
+    let err = fails(&[
+        "spawn",
+        "hive",
+        "x",
+        "--ship",
+        "--discuss",
+        "--model",
+        "fable",
+        "--effort",
+        "low",
+        "--",
+        "talk",
+    ]);
+    assert!(
+        err.contains("--discuss") && err.contains("cannot be used with"),
+        "{err}"
+    );
+}
+
 // --- Messages and modes ---
 
 #[test]
@@ -660,6 +706,8 @@ fn msg_mode_and_close_help_list_their_flags() {
         assert!(msg.contains(flag), "msg --help lacks {flag}");
     }
     assert!(help(&["mode", "--help"]).contains("orchestrator"));
+    assert!(help(&["mode", "--help"]).contains("discuss"));
+    assert!(help(&["spawn", "--help"]).contains("--discuss"));
     assert!(help(&["close", "--help"]).contains("--delete-worktree"));
     assert!(help(&["wait", "--help"]).contains("--reply"));
     assert!(help(&["spawn", "--help"]).contains("--ship"));
@@ -737,6 +785,14 @@ fn a_message_is_owed_until_it_is_answered_and_the_answer_reaches_the_sender() {
     // The mode is an overlay field; a conversation set from outside is told later.
     let (ok, out) = run(&["mode", "ship", "--id", A]);
     assert!(ok && out.contains("ship mode"), "{out}");
+    // Discuss is written where a build from before it can't trip on it.
+    let (ok, out) = run(&["mode", "discuss", "--id", A]);
+    assert!(ok && out.contains("discuss mode"), "{out}");
+    let disk = std::fs::read_to_string(home.join(".hive/cache/conversations.json")).unwrap();
+    assert!(disk.contains(r#""mode_ext": "discuss""#), "{disk}");
+    assert!(!disk.contains(r#""mode": "discuss""#), "{disk}");
+    let (ok, out) = run(&["mode", "discuss", "--id", A]);
+    assert!(ok && out.contains("already in discuss mode"), "{out}");
     let (ok, _) = run(&["mode", "sideways", "--id", A]);
     assert!(!ok);
     std::fs::remove_dir_all(&home).ok();

@@ -23,7 +23,7 @@ pub mod instances;
 #[allow(dead_code)]
 pub mod jsonl;
 pub mod machine;
-// Conversation modes (orchestrator / ship) and the hook that injects their protocol.
+// Conversation modes (orchestrator / discuss / ship) and the hook that injects their protocol.
 pub mod modes;
 pub mod persistence;
 pub mod ports;

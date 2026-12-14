@@ -103,7 +103,7 @@ fn branch_tag(branch: Option<&str>, room: usize) -> String {
 }
 
 /// What goes before a row's title: `↳ ` for a spawned child (the tree), then the
-/// mode's icon — `◆` orchestrator, `⇡` ship (blue). Nothing for a plain row.
+/// mode's icon — `◆` orchestrator, `✎` discuss (magenta), `⇡` ship (blue). Nothing for a plain row.
 fn lead_marks(
     tree: u8,
     marks: Option<&crate::common::reports::ConvMarks>,
@@ -118,6 +118,7 @@ fn lead_marks(
     if let Some(m) = marks.and_then(|m| m.mode) {
         let fg = match m {
             Mode::Ship => t.primary,
+            Mode::Discuss => ratatui::style::Color::Magenta,
             Mode::Orchestrator => t.text,
         };
         v.push(Span::styled(format!("{} ", m.icon()), card.fg(fg)));

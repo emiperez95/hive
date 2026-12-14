@@ -309,10 +309,25 @@ pub struct ConversationOverlay {
     /// conversation WITHOUT this is never woken by a report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<crate::common::reports::Wait>,
-    /// `orchestrator` / `ship` (`hive mode`). Top-level, like every field added
-    /// since `extra`: an older running hive only carries unknown fields through here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `orchestrator` / `discuss` / `ship` (`hive mode`). Top-level, like every field
+    /// added since `extra`: an older running hive only carries unknown fields through
+    /// here. A value this build has no name for reads as none, never as a file that
+    /// can't be parsed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_mode"
+    )]
     pub mode: Option<crate::common::modes::Mode>,
+    /// ON DISK ONLY: a `mode` that builds before it existed can't name (`discuss`).
+    /// Such a build fails the whole file on an unknown variant, reads it as empty and
+    /// then saves that — every overlay gone — so the value is written here instead,
+    /// where that build carries it through `extra` untouched. `load_from` folds it
+    /// back into `mode` and `save_to` moves it out, so in memory it is `None` — except
+    /// for a value THIS build can't name (a newer build's mode), kept here as it was
+    /// read so that a save doesn't erase it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_ext: Option<serde_json::Value>,
     /// The mode whose protocol the hook last injected — what keeps the hook on every
     /// prompt from injecting it again (see `common/modes.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -396,6 +411,17 @@ pub enum Stage {
     Done,
 }
 
+/// An unknown mode (a newer build's) is no mode, not a parse error for the whole file.
+pub(crate) fn lenient_mode<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<crate::common::modes::Mode>, D::Error> {
+    // Any JSON value: a number or an object there is no mode either.
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.as_ref()
+        .and_then(|v| v.as_str())
+        .and_then(crate::common::modes::Mode::from_wire))
+}
+
 /// ` --model <m> --effort <e>` for a `claude --resume` of a conversation started with
 /// them (`hive spawn --model/--effort`): a thawed ship child must not fall back to the
 /// settings default. Empty when it recorded neither.
@@ -443,7 +469,20 @@ impl ConversationSidecar {
         let Ok(content) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&content).unwrap_or_default()
+        let mut sc: Self = serde_json::from_str(&content).unwrap_or_default();
+        for o in sc.conversations.values_mut() {
+            // `mode` wins when both are set (an older build wrote it later).
+            let named = o
+                .mode_ext
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .and_then(crate::common::modes::Mode::from_wire);
+            if named.is_some() || o.mode.is_some() {
+                o.mode_ext = None;
+            }
+            o.mode = o.mode.or(named);
+        }
+        sc
     }
 
     /// Save atomically (write .tmp, rename), cloning the `FrozenState` idiom.
@@ -457,7 +496,14 @@ impl ConversationSidecar {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let content = serde_json::to_string_pretty(self)?;
+        // A mode older builds can't name goes to `mode_ext` (see the field).
+        let mut disk = self.clone();
+        for o in disk.conversations.values_mut() {
+            if o.mode.is_some_and(|m| !m.read_by_older_builds()) {
+                o.mode_ext = o.mode.take().map(|m| m.name().into());
+            }
+        }
+        let content = serde_json::to_string_pretty(&disk)?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, &content)?;
         std::fs::rename(&tmp, path)?;
@@ -2118,6 +2164,72 @@ mod tests {
         sidecar.save_to(&path).unwrap();
         let again = std::fs::read_to_string(&path).unwrap();
         assert!(again.contains(r#""location""#) && again.contains("homeserver"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A build from before `discuss` fails the whole file on a mode it can't name, and
+    /// then saves the empty result. So `discuss` is never written under `mode`, and a
+    /// mode THIS build can't name costs that one value, not the file.
+    #[test]
+    fn a_mode_older_builds_cannot_name_is_kept_out_of_their_way() {
+        use crate::common::modes::Mode;
+        let dir = std::env::temp_dir().join(format!("hive-mode-ext-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("conversations.json");
+        let mut sc = ConversationSidecar::default();
+        for (id, mode) in [("d", Mode::Discuss), ("s", Mode::Ship)] {
+            sc.conversations.insert(
+                id.into(),
+                ConversationOverlay {
+                    mode: Some(mode),
+                    pinned: true,
+                    ..Default::default()
+                },
+            );
+        }
+        sc.save_to(&path).unwrap();
+        let disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let d = &disk["conversations"]["d"];
+        assert!(d.get("mode").is_none(), "an older build would fail on it");
+        assert_eq!(d["mode_ext"], "discuss");
+        assert_eq!(disk["conversations"]["s"]["mode"], "ship");
+        assert!(disk["conversations"]["s"].get("mode_ext").is_none());
+        // Read back as the mode, with nothing left in the disk-only field.
+        let back = ConversationSidecar::load_from(&path);
+        assert_eq!(back.conversations["d"].mode, Some(Mode::Discuss));
+        assert_eq!(back.conversations["d"].mode_ext, None);
+        assert_eq!(back.conversations["s"].mode, Some(Mode::Ship));
+        assert_eq!(back.conversations, sc.conversations);
+
+        std::fs::write(
+            &path,
+            r#"{"conversations": {"x": {"pinned": true, "mode": "review"},
+                                  "y": {"note": "n", "mode_ext": "later", "mode": "ship"}}}"#,
+        )
+        .unwrap();
+        let newer = ConversationSidecar::load_from(&path);
+        assert!(newer.conversations["x"].pinned);
+        assert_eq!(newer.conversations["x"].mode, None);
+        assert_eq!(newer.conversations["y"].mode, Some(Mode::Ship));
+        assert_eq!(newer.conversations["y"].mode_ext, None);
+
+        // A mode only a NEWER build can name: no mode here, and still there after a
+        // save that changed something else. A value that isn't a string is no mode,
+        // not a file that can't be read.
+        std::fs::write(
+            &path,
+            r#"{"conversations": {"x": {"pinned": true, "mode_ext": "later"},
+                                  "z": {"note": "n", "mode": 7}}}"#,
+        )
+        .unwrap();
+        let mut newer = ConversationSidecar::load_from(&path);
+        assert_eq!(newer.conversations["x"].mode, None);
+        assert_eq!(newer.conversations["z"].note, "n");
+        newer.conversations.get_mut("x").unwrap().note = "edited".into();
+        newer.save_to(&path).unwrap();
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""mode_ext": "later""#), "{disk}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

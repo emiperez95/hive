@@ -65,6 +65,7 @@ fn main() -> Result<()> {
             from,
             switch,
             ship,
+            discuss,
             model,
             effort,
             brief,
@@ -75,9 +76,11 @@ fn main() -> Result<()> {
             from,
             switch,
             ship,
+            discuss,
             model,
             effort,
             brief: (!brief.is_empty()).then(|| brief.join(" ")),
+            defaulted: Vec::new(),
         }),
         Some(Command::Report { id, summary }) => {
             cli::spawn::run_report(id, (!summary.is_empty()).then(|| summary.join(" ")))

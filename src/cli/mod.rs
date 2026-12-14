@@ -206,14 +206,21 @@ pub enum Command {
         /// Ship mode: the child builds, tests, opens and reviews a PR, reports and
         /// removes itself, asking only for product / irreversible / costly decisions.
         /// Started with `--permission-mode auto`. Needs --model and --effort.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "discuss")]
         ship: bool,
+        /// Discuss mode: the human talks the feature through in the child's window
+        /// (the text after `--` is only the seed). The child explores and keeps a plan,
+        /// and switches itself to ship mode once the human says yes. Started with
+        /// `--permission-mode auto`; fable + low unless --model / --effort say otherwise.
+        #[arg(long)]
+        discuss: bool,
         /// Model the child's `claude` runs on (an alias like sonnet / fable, or a full
-        /// id). Required with --ship, where haiku is refused: the floor is sonnet.
+        /// id). Required with --ship; haiku is refused there and with --discuss: the
+        /// floor is sonnet.
         /// A model the project's startup command already sets is kept.
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
-        /// Effort for the child's `claude`. Required with --ship
+        /// Effort for the child's `claude`. Required with --ship (--discuss: low)
         #[arg(long, value_enum, ignore_case = true)]
         effort: Option<crate::cli::spawn::Effort>,
         /// The brief — the new conversation's first message (`-` reads stdin)
@@ -256,10 +263,10 @@ pub enum Command {
         #[arg(trailing_var_arg = true)]
         text: Vec<String>,
     },
-    /// Set a conversation's mode: orchestrator, ship or off. hive's prompt hook
+    /// Set a conversation's mode: orchestrator, discuss, ship or off. hive's prompt hook
     /// injects the mode's protocol (~/.hive/modes/<mode>.md) at its next prompt.
     Mode {
-        /// orchestrator | ship | off
+        /// orchestrator | discuss | ship | off
         mode: String,
         /// Conversation (default: the Claude conversation running this command)
         #[arg(long)]

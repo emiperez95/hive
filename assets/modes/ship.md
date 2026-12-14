@@ -6,7 +6,9 @@ ship`, and injects this text again after a compact or resume. If you are told
 "ship mode is off", stop following this protocol and wait for instructions.
 
 1. **Build the feature from the brief alone.** Read what it points at; don't wait
-   for more context.
+   for more context. Switched here from discuss mode? Then the brief is the plan you
+   agreed with the human (your plan file), and the human in this window, not your
+   parent, answers product questions.
 2. **Decide reversible technical questions yourself.** Ask your parent — and wait —
    only for a product decision, a step that cannot be rolled back, or anything that
    costs money:

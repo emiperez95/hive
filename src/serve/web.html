@@ -1989,9 +1989,10 @@
   .stat-total b { font-size: 26px; font-weight: 700; }
   .stat-total span, .stat-note { font-size: 12px; color: var(--on-surface-variant); }
   .stat-row { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 4px 0; }
-  /* The mode icon before a title (◆ orchestrator, ⇡ ship) and the info sheet's Mode control. */
+  /* The mode icon before a title (◆ orchestrator, ✎ discuss, ⇡ ship) and the info sheet's Mode control. */
   .mode-ic { display: inline-block; margin-right: 5px; font-weight: 700; color: var(--on-surface-variant); }
   .mode-ic.ship { color: var(--primary); }
+  .mode-ic.discuss { color: #8f7ee7; }
   .mode-seg { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
   .mode-seg button {
     min-height: 36px; padding: 0 12px; border: 1px solid var(--outline); border-radius: 9999px; cursor: pointer;
@@ -4218,6 +4219,7 @@ function fmtSecs(n) {
 const MODES = [
   { key: null, label: 'None' },
   { key: 'orchestrator', icon: '◆', label: 'Orchestrator' },
+  { key: 'discuss', icon: '✎', label: 'Discuss' },
   { key: 'ship', icon: '⇡', label: 'Ship' },
 ];
 // A mode set from this page, shown until the server's marks agree: they come from the
@@ -4669,7 +4671,7 @@ function renderConvExtras() {
   h += '<div id="infoWork"></div>';
   return h;
 }
-// The info sheet's Mode control: the current mode, and the three choices. Its hook
+// The info sheet's Mode control: the current mode, and the choices. Its hook
 // tells the conversation at its next prompt (`POST /api/mode`). A conversation on
 // another machine is set there: shown, not offered.
 function renderModeRow(c) {

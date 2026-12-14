@@ -1,5 +1,5 @@
-//! Conversation modes: `orchestrator` and `ship` (`hive mode`, `hive spawn --ship`,
-//! `/hive:mode`, the TUI's `o`). A mode is the TOP-LEVEL overlay field `mode`; its
+//! Conversation modes: `orchestrator`, `discuss` and `ship` (`hive mode`, `hive spawn
+//! --ship` / `--discuss`, `/hive:mode`, the TUI's `o`). A mode is the TOP-LEVEL overlay field `mode`; its
 //! protocol is plain text, `~/.hive/modes/<mode>.md` (installed by `hive setup`,
 //! source in `assets/modes/`), injected by hive's own hooks as `additionalContext`:
 //!
@@ -19,27 +19,37 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Orchestrator,
+    /// Talk a feature through with the human in this window; becomes `Ship` when the
+    /// human agrees (the conversation runs `hive mode ship` itself).
+    Discuss,
     Ship,
 }
 
 pub const SHIP_MD: &str = include_str!("../../assets/modes/ship.md");
 pub const ORCHESTRATOR_MD: &str = include_str!("../../assets/modes/orchestrator.md");
+pub const DISCUSS_MD: &str = include_str!("../../assets/modes/discuss.md");
 
 /// Files `hive setup` installs into `~/.hive/modes/`.
-pub const BUNDLED: &[(&str, &str)] = &[("ship.md", SHIP_MD), ("orchestrator.md", ORCHESTRATOR_MD)];
+pub const BUNDLED: &[(&str, &str)] = &[
+    ("ship.md", SHIP_MD),
+    ("orchestrator.md", ORCHESTRATOR_MD),
+    ("discuss.md", DISCUSS_MD),
+];
 
 impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::Orchestrator => "orchestrator",
+            Mode::Discuss => "discuss",
             Mode::Ship => "ship",
         }
     }
 
-    /// The row's left icon: `◆` orchestrator, `⇡` ship.
+    /// The row's left icon: `◆` orchestrator, `✎` discuss, `⇡` ship.
     pub fn icon(self) -> &'static str {
         match self {
             Mode::Orchestrator => "◆",
+            Mode::Discuss => "✎",
             Mode::Ship => "⇡",
         }
     }
@@ -47,16 +57,30 @@ impl Mode {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "orchestrator" | "orch" => Some(Mode::Orchestrator),
+            "discuss" => Some(Mode::Discuss),
             "ship" => Some(Mode::Ship),
             _ => None,
         }
     }
 
-    /// none → orchestrator → ship → none: the TUI's `o`.
+    /// The serde name back to the mode (no aliases): the overlay's lenient read.
+    pub fn from_wire(s: &str) -> Option<Self> {
+        serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
+    }
+
+    /// Whether builds from before `discuss` can parse this mode in `conversations.json`.
+    /// The others are written under `mode_ext` (`ConversationOverlay::mode_ext`).
+    pub fn read_by_older_builds(self) -> bool {
+        matches!(self, Mode::Orchestrator | Mode::Ship)
+    }
+
+    /// none → orchestrator → discuss → ship → none: the TUI's `o`, the sidebar's Mode
+    /// line. Discuss sits before ship because that is the way a conversation moves.
     pub fn cycle(m: Option<Mode>) -> Option<Mode> {
         match m {
             None => Some(Mode::Orchestrator),
-            Some(Mode::Orchestrator) => Some(Mode::Ship),
+            Some(Mode::Orchestrator) => Some(Mode::Discuss),
+            Some(Mode::Discuss) => Some(Mode::Ship),
             Some(Mode::Ship) => None,
         }
     }
@@ -64,6 +88,7 @@ impl Mode {
     fn embedded(self) -> &'static str {
         match self {
             Mode::Orchestrator => ORCHESTRATOR_MD,
+            Mode::Discuss => DISCUSS_MD,
             Mode::Ship => SHIP_MD,
         }
     }
@@ -167,7 +192,28 @@ mod tests {
             "\"orchestrator\""
         );
         assert_eq!(serde_json::to_string(&Mode::Ship).unwrap(), "\"ship\"");
-        assert_eq!((Mode::Orchestrator.icon(), Mode::Ship.icon()), ("◆", "⇡"));
+        assert_eq!(
+            serde_json::to_string(&Mode::Discuss).unwrap(),
+            "\"discuss\""
+        );
+        assert_eq!(
+            (
+                Mode::Orchestrator.icon(),
+                Mode::Discuss.icon(),
+                Mode::Ship.icon()
+            ),
+            ("◆", "✎", "⇡")
+        );
+        // One cell each: the lists pad by display width.
+        for m in [Mode::Orchestrator, Mode::Discuss, Mode::Ship] {
+            assert_eq!(unicode_width::UnicodeWidthStr::width(m.icon()), 1);
+        }
+        for page in [
+            include_str!("../serve/web.html"),
+            include_str!("../serve/board.html"),
+        ] {
+            assert!(page.contains("{ key: 'discuss', icon: '✎', label: 'Discuss' }"));
+        }
     }
 
     #[test]
@@ -210,11 +256,24 @@ mod tests {
         assert_eq!(Mode::parse("orchestrator"), Some(Mode::Orchestrator));
         assert_eq!(Mode::parse("off"), None);
         assert_eq!(Mode::cycle(None), Some(Mode::Orchestrator));
-        assert_eq!(Mode::cycle(Some(Mode::Orchestrator)), Some(Mode::Ship));
+        assert_eq!(Mode::parse("discuss"), Some(Mode::Discuss));
+        assert_eq!(Mode::parse(Mode::Discuss.name()), Some(Mode::Discuss));
+        assert_eq!(Mode::cycle(Some(Mode::Orchestrator)), Some(Mode::Discuss));
+        assert_eq!(Mode::cycle(Some(Mode::Discuss)), Some(Mode::Ship));
         assert_eq!(Mode::cycle(Some(Mode::Ship)), None);
         assert!(SHIP_MD.contains("hive close --delete-worktree"));
         assert!(SHIP_MD.contains("hive msg parent --wait"));
         assert!(ORCHESTRATOR_MD.contains("--ship"));
+        assert!(ORCHESTRATOR_MD.contains("--discuss"));
+        // The switch is the child's own command, and only on the human's yes.
+        assert!(DISCUSS_MD.contains("hive mode ship"));
+        assert!(DISCUSS_MD.contains("explicit yes"));
+        assert!(BUNDLED.iter().any(|(f, _)| *f == "discuss.md"));
+        // Leaving discuss for ship injects ship whole, not a reminder.
+        assert_eq!(
+            decide(Some(Mode::Ship), Some("discuss"), false),
+            Inject::Full(Mode::Ship)
+        );
         let json = serde_json::to_string(&Mode::Ship).unwrap();
         assert_eq!(json, "\"ship\"");
     }
