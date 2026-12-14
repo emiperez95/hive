@@ -4213,12 +4213,24 @@ function fmtSecs(n) {
   return Math.floor(n / 86400) + 'd';
 }
 // The hive mode of a conversation, as the server's marks say (`/api/active`, `/api/frozen`).
+// Keys and icons are the Rust `Mode` enum's (`common/modes.rs`: serde names, `Mode::icon`);
+// board.html carries the same table.
 const MODES = [
   { key: null, label: 'None' },
   { key: 'orchestrator', icon: '◆', label: 'Orchestrator' },
   { key: 'ship', icon: '⇡', label: 'Ship' },
 ];
-function modeOf(x) { return (x && x.marks && x.marks.mode) || null; }
+// A mode set from this page, shown until the server's marks agree: they come from the
+// data thread's 1s gather, so the first polls after a write can still carry the old one.
+const modePending = {};   // conversation id -> { mode, busy, until }
+function modeOf(x) {
+  const server = (x && x.marks && x.marks.mode) || null;
+  const id = x && (x.session_id || x.key);
+  const p = id && modePending[id];
+  if (!p) return server;
+  if (!p.busy && (server === p.mode || Date.now() > p.until)) { delete modePending[id]; return server; }
+  return p.mode;
+}
 // The icon drawn before a title — the same mark as the terminal sidebar and the board card.
 function modeMark(mode) {
   const m = MODES.find(m => m.key === mode);
@@ -4661,11 +4673,14 @@ function renderConvExtras() {
 // tells the conversation at its next prompt (`POST /api/mode`). A conversation on
 // another machine is set there: shown, not offered.
 function renderModeRow(c) {
-  const cur = modeOf(c.w);
+  // Another machine's mode is not on the wire (its marks are computed there), so a
+  // remote row marks no choice rather than claim "None".
   const remote = !!c.s.host;
+  const cur = remote ? undefined : modeOf(c.w);
+  const busy = !!(modePending[c.id] && modePending[c.id].busy);
   const btns = MODES.map(m => {
     const on = m.key === cur;
-    return `<button type="button" class="${on ? 'on' : ''}" aria-pressed="${on}" ${remote ? 'disabled' : ''}
+    return `<button type="button" class="${on ? 'on' : ''}" aria-pressed="${on}" ${remote || busy ? 'disabled' : ''}
       onclick="setMode('${encodeURIComponent(c.id)}', ${m.key ? `'${m.key}'` : 'null'})">${m.icon ? m.icon + ' ' : ''}${m.label}</button>`;
   }).join('');
   return `<span class="m" style="font-weight:400;color:var(--on-surface-variant)" title="${remote ? 'Set on ' + esc(c.s.host) : 'hive mode — its protocol reaches the conversation at its next prompt'}">Mode</span><div class="mode-seg" role="group" aria-label="Mode">${btns}</div>`;
@@ -4674,25 +4689,33 @@ function refreshInfoMode() {
   const el = document.getElementById('infoMode');
   const c = infoConv();
   if (el && c) el.innerHTML = renderModeRow(c);
-  const err = document.getElementById('infoModeErr');
-  if (err) err.textContent = '';
 }
 async function setMode(encId, mode) {
   const id = decodeURIComponent(encId);
   const c = infoConv();
-  if (!c || c.id !== id || modeOf(c.w) === mode) return;
+  if (!c || c.id !== id || c.s.host || (modePending[id] && modePending[id].busy)) return;
+  if (modeOf(c.w) === mode) return;
+  const err = document.getElementById('infoModeErr');
+  if (err) err.textContent = '';
+  // Shown at once, buttons held until the write settles.
+  modePending[id] = { mode, busy: true, until: 0 };
+  refreshInfoMode();
+  renderList();
   let r;
   try { r = await postJson('/api/mode', { id, mode: mode || 'off' }); } catch (e) { r = { error: 'Could not reach hive.' }; }
-  if (!r.ok) {
+  if (r.ok) {
+    modePending[id] = { mode, busy: false, until: Date.now() + 5000 };
+  } else {
+    delete modePending[id];
+  }
+  refreshInfoMode();
+  renderList();
+  // The sheet may show another conversation by now: its error is not this one's.
+  const cur = infoConv();
+  if (!r.ok && cur && cur.id === id) {
     const el = document.getElementById('infoModeErr');
     if (el) el.textContent = r.error === 'invalid request' ? 'hive does not list this conversation any more.' : (r.error || 'Could not set the mode.');
-    return;
   }
-  // Show it now; the next poll brings the server's marks, which say the same.
-  c.w.marks = Object.assign({}, c.w.marks, { mode: mode || undefined });
-  refreshInfoMode();
-  lastSessionsJson = '';
-  renderList();
 }
 async function loadConvExtras() {
   const c = infoConv();

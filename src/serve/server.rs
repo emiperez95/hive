@@ -166,7 +166,9 @@ pub(crate) fn build_board(
                 auth_profile: c.auth_profile.clone(),
                 note: c.note.clone(),
                 frozen_note: c.frozen_note.clone(),
-                mode: overlay.and_then(|o| o.mode),
+                // Another machine's mode is in ITS overlay, not on the wire; a local
+                // closed copy of the same id must not lend it an old one.
+                mode: overlay.filter(|_| c.host.is_none()).and_then(|o| o.mode),
             })
         })
         .collect();
@@ -1166,6 +1168,12 @@ mod tests {
         // The mode rides on the card (the `⇡` before its title); unset is absent.
         assert_eq!(cards[1].mode, Some(crate::common::modes::Mode::Ship));
         assert_eq!(cards[0].mode, None);
+
+        // A card that lives on another machine never takes a mode from this overlay.
+        let mut remote = conv("x", "live", false);
+        remote.host = Some("mini".into());
+        let remote_cards = build_board(&[remote], &active, &sc);
+        assert_eq!(remote_cards[0].mode, None);
         // Never placed → Now; there is no Unsorted column.
         assert_eq!(cards[0].stage, Stage::Now);
         assert_eq!(cards[1].stage, Stage::Waiting);

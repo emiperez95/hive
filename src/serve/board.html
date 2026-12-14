@@ -167,15 +167,20 @@ function matches(c) {
 }
 
 // hive modes (`hive mode`): the icon before a card's title, and the menu's "Mode ▸".
+// Keys and icons are the Rust `Mode` enum's (`common/modes.rs`); web.html carries the same table.
 const MODES = [
   { key: null, label: 'None' },
   { key: 'orchestrator', icon: '◆', label: 'Orchestrator' },
   { key: 'ship', icon: '⇡', label: 'Ship' },
 ];
+// The entry for a mode; an unknown or missing one reads as None.
+const modeInfo = mode => MODES.find(m => m.key === (mode || null)) || MODES[0];
 function modeMark(mode) {
-  const m = MODES.find(m => m.key === (mode || null));
-  return m && m.icon ? `<span class="mode-ic ${mode}" title="${m.label} mode">${m.icon}</span>` : '';
+  const m = modeInfo(mode);
+  return m.icon ? `<span class="mode-ic ${mode}" title="${m.label} mode">${m.icon}</span>` : '';
 }
+// The card as the latest poll has it: the menu's copy is from when it opened.
+const latest = c => cards.find(x => x.id === c.id) || c;
 
 function cardHtml(c) {
   const rt = runtime(c);
@@ -530,7 +535,7 @@ function closeMenu() { menu.close(); }
 
 // "Mode ▸" opens its three choices in place of the menu, the current one checked.
 function openModeMenu(c) {
-  const cur = c.mode || null;
+  const cur = latest(c).mode || null;
   const parts = [`<div class="who">${esc(c.title || c.short_id)}</div>`,
     '<button role="menuitem" data-act="back"><span class="ic">‹</span>Back</button>',
     '<hr><div class="sec">Mode</div>'];
@@ -558,7 +563,7 @@ function openMenu(c, x, y) {
       <span class="dot" style="background:${stageVar(s.key)}"></span>${s.label}${cur === s.key ? '<span class="check">✓</span>' : ''}</button>`);
   }
   parts.push('<hr>');
-  const curMode = MODES.find(m => m.key === (c.mode || null));
+  const curMode = modeInfo(latest(c).mode);
   parts.push(`<button role="menuitem" data-act="modes" aria-haspopup="menu"><span class="ic">${curMode.icon || '○'}</span>Mode<span class="sub">${curMode.label} ▸</span></button>`);
   parts.push('<hr>');
   if (live) {
@@ -601,10 +606,12 @@ menu.el.addEventListener('click', async e => {
     case 'resume': moveCard(c, 'now'); break;
     case 'stage': moveCard(c, btn.dataset.stage || null); break;
     case 'mode': {
+      // Sent even when it matches what the menu showed: that may be a poll old.
       const mode = btn.dataset.mode || null;
-      if ((c.mode || null) === mode) break;
-      const res = await post('/api/mode', { id: c.id, mode: mode || 'off' });
-      const name = (MODES.find(m => m.key === mode) || MODES[0]).label.toLowerCase();
+      let res;
+      try { res = await post('/api/mode', { id: c.id, mode: mode || 'off' }); }
+      catch (err) { res = { error: 'Could not reach hive' }; }
+      const name = modeInfo(mode).label.toLowerCase();
       toast(res.ok ? (mode ? `${label}: ${name} mode — it takes effect at its next prompt` : `${label}: mode off`) : (res.error || 'Could not set the mode'));
       refresh();
       break;

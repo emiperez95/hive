@@ -236,8 +236,9 @@ returned the **same session_id**, answered "kiwi", and appended to the **same .j
   focuses Chrome tabs, so it is not rebound there.
 - **Web / board**: both set the mode through `POST /api/mode` (an overlay write: the
   gate refuses it for a conversation on another machine, like `/api/stage`). The phone
-  page's info sheet has a `Mode  None | ◆ Orchestrator | ⇡ Ship` row (read-only for a
-  remote row); the board card's menu has `Mode ▸`, which opens the three choices in
+  page's info sheet has a `Mode  None | ◆ Orchestrator | ⇡ Ship` row; for a remote row
+  it is disabled and marks no choice, since another machine's mode is not on the wire
+  (its marks are computed there, and `/api/board` gives a remote card none). The board card's menu has `Mode ▸`, which opens the three choices in
   place of the menu, the current one checked. `/api/board` cards carry `mode`.
 - **The mode icon** (`◆` / `⇡`) is drawn before the title on every surface but the TUI:
   the sidebar, the board card, and the phone's Attention, Live (session and window
