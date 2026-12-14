@@ -128,6 +128,10 @@ pub struct WindowView {
     /// window (clicking the row does that). See `UnseenPings`.
     #[serde(default)]
     pub unseen: bool,
+    /// Mode, spawn tree and messages (`hive msg`, `hive mode`). `None` when there is
+    /// nothing to mark — the common case. Computed in Rust; the sidebar only draws it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks: Option<crate::common::reports::ConvMarks>,
     /// When Claude says this window entered its current status (epoch ms). Seeds
     /// `StateAges` on first sighting; not sent to the browser, which gets the
     /// resulting `state_secs`.

@@ -450,6 +450,28 @@ fn edit_overlay(id: &str, f: impl FnOnce(&mut ConversationOverlay)) {
     let _ = ConversationSidecar::edit(id, f);
 }
 
+/// The TUI's `o`: none → orchestrator → ship → none. Returns the footer's notice.
+fn cycle_mode(id: &str) -> String {
+    use crate::common::modes::Mode;
+    let now = ConversationSidecar::load()
+        .conversations
+        .get(id)
+        .and_then(|o| o.mode);
+    let next = Mode::cycle(now);
+    let short = id.get(..8).unwrap_or(id);
+    match crate::cli::msg::set_mode(id, next, false) {
+        Ok(()) => match next {
+            Some(m) => format!(
+                "{short} → {} {} mode (told at its next prompt)",
+                m.icon(),
+                m.name()
+            ),
+            None => format!("{short} → no mode"),
+        },
+        Err(e) => format!("couldn't set the mode: {e}"),
+    }
+}
+
 /// Set (or clear) a conversation's pinned flag (persisted overlay).
 fn set_conversation_pin(id: &str, pinned: bool) {
     edit_overlay(id, |o| o.pinned = pinned);
@@ -3906,6 +3928,13 @@ fn conversations_loop(
                     return Ok(Action::Fork(Box::new(c)));
                 }
             }
+            // `o` cycles the selected conversation's mode: none → orchestrator → ship →
+            // none (`hive mode`). Its hook injects the protocol at its next prompt.
+            KeyCode::Char('o') => {
+                if let Some(c) = selected_conv(&rows, &convs) {
+                    notice = Some((cycle_mode(c.id.as_str()), Instant::now()));
+                }
+            }
             // `P` pins/unpins the selected conversation (persisted overlay). A pinned
             // conversation sorts to the top of its group and survives age-bounding.
             KeyCode::Char('P') => {
@@ -3993,7 +4022,7 @@ fn draw(
         View::Active => (
             "active",
             format!("{live} running · {} sessions", groups.len()),
-            " → detail · Enter switch · f jump · z freeze · R recover · t todos · P pin · F fork · Del close · v★ m ! s · M ring · G mute-all · / search · ? · q",
+            " → detail · Enter switch · f jump · z freeze · R recover · t todos · P pin · o mode · F fork · Del close · v★ m ! s · M ring · G mute-all · / search · ? · q",
         ),
         View::Browse => (
             "projects",

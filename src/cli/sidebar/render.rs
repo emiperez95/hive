@@ -102,6 +102,50 @@ fn branch_tag(branch: Option<&str>, room: usize) -> String {
     format!("{cut} ")
 }
 
+/// What goes before a row's title: `↳ ` for a spawned child (the tree), then the
+/// mode's icon — `◆` orchestrator, `⇡` ship (blue). Nothing for a plain row.
+fn lead_marks(
+    tree: u8,
+    marks: Option<&crate::common::reports::ConvMarks>,
+    card: Style,
+    t: &super::theme::Theme,
+) -> Vec<Span<'static>> {
+    use crate::common::modes::Mode;
+    let mut v = Vec::new();
+    if tree > 0 {
+        v.push(Span::styled("↳ ", card.fg(t.faint)));
+    }
+    if let Some(m) = marks.and_then(|m| m.mode) {
+        let fg = match m {
+            Mode::Ship => t.primary,
+            Mode::Orchestrator => t.text,
+        };
+        v.push(Span::styled(format!("{} ", m.icon()), card.fg(fg)));
+    }
+    v
+}
+
+/// The message column, two cells before the age: `?` owes a reply (yellow), `✉`
+/// unread, `⧗` frozen waiting on a reply (dim); blank otherwise.
+fn msg_mark(
+    marks: Option<&crate::common::reports::ConvMarks>,
+    card: Style,
+    t: &super::theme::Theme,
+) -> Span<'static> {
+    use crate::common::reports::MsgMark;
+    match marks.and_then(|m| m.mark) {
+        Some(m) => {
+            let fg = match m {
+                MsgMark::Owes => t.attention,
+                MsgMark::Unread => t.text,
+                MsgMark::WaitingReply => t.faint,
+            };
+            Span::styled(format!("{} ", m.glyph()), card.fg(fg))
+        }
+        None => Span::styled("  ", card),
+    }
+}
+
 fn width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
@@ -438,6 +482,7 @@ impl App {
                 flat,
                 indent,
                 branch,
+                tree,
             } => {
                 let Some(c) = self.convs.get(*idx) else {
                     return;
@@ -482,30 +527,47 @@ impl App {
                 };
                 // One mark per fact: the state is the dot on the right (no word
                 // repeating its colour), a ping is the left edge alone.
-                // gutter · bar · space · title · space · age · space · dot · space
-                let title_w = w.saturating_sub(gutter.len() + 1 + 1 + 1 + 4 + 2);
+                // gutter · bar · space · [↳ ][mode ]title · space · mark · age · space · dot · space
+                let marks = c.marks.as_ref();
+                let lead = lead_marks(*tree, marks, card, &t);
+                let lead_w: usize = lead.iter().map(|sp| width(&sp.content)).sum();
+                let title_w = w.saturating_sub(gutter.len() + 1 + 1 + 1 + 2 + 4 + 2 + lead_w);
                 // A coupled worktree row is named by its branch alone: it is the
-                // worktree's only conversation, so the branch already says which.
-                let label = match branch {
-                    Some(b) if !*flat => format!("⎇ {b}"),
+                // worktree's only conversation, so the branch already says which. A
+                // spawned child too, without the `⎇`: the arrow implies the worktree.
+                let label = match (branch, &c.place.branch) {
+                    (_, Some(b)) if *tree > 0 => b.clone(),
+                    (Some(b), _) if !*flat => format!("⎇ {b}"),
                     _ => c.title.clone(),
                 };
+                let mark = msg_mark(marks, card, &t);
                 let place_fg = if current { t.on_current } else { t.faint };
-                out.push(
-                    Line::from(vec![
-                        Span::raw(gutter.clone()),
-                        bar.clone(),
-                        Span::styled(" ", card),
-                        Span::styled(fit_cells(&label, title_w), title_style),
-                        Span::styled(" ", card),
-                        Span::styled(format!("{:>3} ", c.age), card.fg(t.faint)),
-                        Span::styled("● ", card.fg(t.state(&c.status))),
-                    ]),
-                    whole(w),
-                );
+                let mut spans = vec![
+                    Span::raw(gutter.clone()),
+                    bar.clone(),
+                    Span::styled(" ", card),
+                ];
+                spans.extend(lead);
+                spans.extend([
+                    Span::styled(fit_cells(&label, title_w), title_style),
+                    Span::styled(" ", card),
+                    mark,
+                    Span::styled(format!("{:>3} ", c.age), card.fg(t.faint)),
+                    Span::styled("● ", card.fg(t.state(&c.status))),
+                ]);
+                out.push(Line::from(spans), whole(w));
                 // The attention view is ungrouped, so each row says where it lives.
                 if *flat {
-                    let place = c.place.line();
+                    let mut place = c.place.line();
+                    if let Some(p) = marks.and_then(|m| m.reports_to.as_deref()) {
+                        let who = self
+                            .convs
+                            .iter()
+                            .find(|x| x.session_id.as_deref() == Some(p))
+                            .map(|x| x.title.clone())
+                            .unwrap_or_else(|| p.chars().take(8).collect());
+                        place.push_str(&format!(" · ↰ {who}"));
+                    }
                     out.push(
                         Line::from(vec![
                             Span::raw(gutter.clone()),
@@ -525,6 +587,7 @@ impl App {
                 idx,
                 indent,
                 branch,
+                tree,
             } => {
                 let Some(fz) = self.frozen.get(*idx) else {
                     return;
@@ -542,20 +605,26 @@ impl App {
                 } else {
                     t.card
                 });
-                let title_w = w.saturating_sub(gutter.len() + 4 + 1 + width(&age) + 3);
+                let marks = fz.marks.as_ref();
+                // A child frozen until its question is answered says the question.
+                let title = marks.and_then(|m| m.waiting_for.clone()).unwrap_or(title);
+                let lead = lead_marks(*tree, marks, card, &t);
+                let lead_w: usize = lead.iter().map(|sp| width(&sp.content)).sum();
+                let title_w = w.saturating_sub(gutter.len() + 4 + 1 + width(&age) + 3 + 2 + lead_w);
                 let tag = branch_tag(branch.as_deref(), title_w);
                 let title_w = title_w - width(&tag);
-                out.push(
-                    Line::from(vec![
-                        Span::raw(gutter),
-                        Span::styled(" 💤 ", card),
-                        Span::styled(tag, card.fg(t.faint)),
-                        Span::styled(fit_cells(&title, title_w), card.fg(t.text)),
-                        Span::styled(format!(" {age} "), card.fg(t.faint)),
-                        Span::styled(" ", card),
-                    ]),
-                    whole(w),
-                );
+                let mut spans = vec![Span::raw(gutter), Span::styled(" ", card)];
+                spans.extend(lead);
+                spans.extend([
+                    Span::styled("💤 ", card),
+                    Span::styled(tag, card.fg(t.faint)),
+                    Span::styled(fit_cells(&title, title_w), card.fg(t.text)),
+                    Span::styled(" ", card),
+                    msg_mark(marks, card, &t),
+                    Span::styled(format!("{age} "), card.fg(t.faint)),
+                    Span::styled(" ", card),
+                ]);
+                out.push(Line::from(spans), whole(w));
             }
         }
     }
@@ -677,6 +746,70 @@ impl App {
         lines
     }
 
+    /// `Mode ◆ orchestrator [change]`, then what it owes, what is unread, who it
+    /// waits on, and its children — each line only when there is something to say.
+    fn mode_lines(&self, conv: &Conv, w: usize) -> Vec<Line<'static>> {
+        let dim = self.theme.dim();
+        let m = conv.marks.clone().unwrap_or_default();
+        let (icon, name) = match m.mode {
+            Some(mode) => (mode.icon(), mode.name()),
+            None => (" ", "none"),
+        };
+        let mut lines = vec![Line::from(vec![
+            Span::styled(" Mode ", dim),
+            Span::styled(format!("{icon} "), Style::default().fg(self.theme.primary)),
+            Span::styled(
+                name.to_string(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" [change]", dim),
+        ])];
+        if let Some(parent) = &m.reports_to {
+            let who = self
+                .convs
+                .iter()
+                .find(|c| c.session_id.as_deref() == Some(parent.as_str()))
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| parent.chars().take(8).collect());
+            lines.push(Line::styled(fit_cells(&format!(" ↰ {who}"), w), dim));
+        }
+        if m.owed > 0 {
+            let q = m.owed_question.clone().unwrap_or_default();
+            lines.push(Line::styled(
+                fit_cells(&format!(" ? owes {} reply: \"{q}\"", m.owed), w),
+                Style::default().fg(self.theme.attention),
+            ));
+        }
+        if m.unread > 0 {
+            lines.push(Line::styled(
+                format!(" ✉ {} unread — hive inbox", m.unread),
+                Style::default(),
+            ));
+        }
+        if let Some(q) = &m.waiting_for {
+            lines.push(Line::styled(
+                fit_cells(&format!(" ⧗ waits for: {q}"), w),
+                dim,
+            ));
+        }
+        if m.children > 0 {
+            let waiting = if m.children_waiting > 0 {
+                format!(", {} waiting on a reply", m.children_waiting)
+            } else {
+                String::new()
+            };
+            lines.push(Line::styled(
+                format!(
+                    " ↳ {} child{}{waiting}",
+                    m.children,
+                    if m.children == 1 { "" } else { "ren" }
+                ),
+                dim,
+            ));
+        }
+        lines
+    }
+
     fn draw_project(&mut self, f: &mut Frame, r: Rect) {
         let w = r.width as usize;
         let t = self.theme;
@@ -732,6 +865,17 @@ impl App {
             self.theme.dim(),
         ));
         lines.extend(self.column_lines(conv.session_id.as_deref(), w));
+        // Mode, messages and children. The mode line is clickable: it cycles the mode.
+        let mode_row = lines.len();
+        lines.extend(self.mode_lines(&conv, w));
+        if let Some(id) = conv.session_id.clone() {
+            if let Some(row) = (mode_row as u16)
+                .checked_sub(self.details_scroll as u16)
+                .filter(|row| *row < r.height)
+            {
+                self.place_hits(r.y + row, vec![vec![(0, r.width, Hit::Mode(id))]]);
+            }
+        }
         match &self.stats {
             None => lines.push(Line::styled(" Reading transcript…", self.theme.dim())),
             Some(s) if s.error.is_some() => lines.push(Line::styled(

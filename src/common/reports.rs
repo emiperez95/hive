@@ -34,18 +34,55 @@ use serde::{Deserialize, Serialize};
 use crate::common::registry::{ConversationStatus, SpawnInfo};
 use crate::common::tmux::sh_quote;
 
-/// One report, as the child filed it. The git facts are read by hive at report time,
-/// not claimed by the child.
+/// What an inbox line is. Lines written before messages existed carry no `kind`:
+/// they are reports, or hive's own "ended" entries (see [`Report::kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// `hive msg`: a message between two conversations.
+    Msg,
+    /// `hive report`: a child's finished work, with its git facts.
+    Report,
+    /// Filed by hive: a child ended without reporting.
+    Ended,
+}
+
+/// One inbox line: a report, an "ended" entry, or a message (`hive msg`). One type
+/// for all three so the counters (`notified`, `read`) keep indexing LINES whatever
+/// they hold. Written with the spec's names (`from`, `body`); the names report lines
+/// were written with before (`child`, `summary`) still read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
-    /// The reporting (child) conversation.
+    /// `m_<8 hex>`: what a reply names. Old report lines have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    /// The sender: a conversation id. For a report or an ended entry, the child it
+    /// is about (an ended entry is filed by hive, but names the child it concerns).
+    #[serde(rename = "from", alias = "child")]
     pub child: String,
+    /// The recipient (also the inbox's name); kept on the line so an outbox copy
+    /// says where it went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// The id of the first message of the exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    /// The message this one answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reply_needed: bool,
     /// RFC3339.
     pub at: String,
+    #[serde(rename = "body", alias = "summary")]
     pub summary: String,
-    /// The child's project / worktree key (`hive/feature-x`), when it has one.
+    /// The sender's project / worktree key (`hive/feature-x`), when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Where the work is (a report). Empty on a message.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cwd: String,
     /// What git has checked out there; `None` when the tree couldn't be probed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +92,52 @@ pub struct Report {
     /// says so in words; nothing in it came from the child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<String>,
+}
+
+impl Report {
+    pub fn kind(&self) -> Kind {
+        match self.kind {
+            Some(k) => k,
+            None if self.ended.is_some() => Kind::Ended,
+            None => Kind::Report,
+        }
+    }
+
+    pub fn is_msg(&self) -> bool {
+        self.kind() == Kind::Msg
+    }
+
+    /// The body's first line, cut to `n` chars — for a pointer or a row's note.
+    pub fn gist(&self, n: usize) -> String {
+        let first = self.summary.trim().lines().next().unwrap_or("").trim();
+        if first.chars().count() <= n {
+            first.to_string()
+        } else {
+            format!("{}…", first.chars().take(n).collect::<String>())
+        }
+    }
+}
+
+/// A fresh message id: `m_` + 8 hex chars, from the same source as conversation ids.
+pub fn new_msg_id() -> String {
+    let hex: String = crate::common::fork::new_uuid()
+        .unwrap_or_else(|_| {
+            format!(
+                "{:032x}",
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            )
+        })
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(8)
+        .collect();
+    format!("m_{hex}")
+}
+
+/// A message id as `hive msg` mints them — validated before it is looked up.
+pub fn is_msg_id(s: &str) -> bool {
+    s.strip_prefix("m_")
+        .is_some_and(|h| (4..=32).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -198,24 +281,30 @@ impl Inbox {
         self.dir.join(format!("{}.lock", self.manager))
     }
 
-    /// Append one report as one line in one write. Private to the user: a summary can
+    /// The copies of what this conversation SENT (`hive msg`): where "has it replied
+    /// to m_x yet" is answered, without reading anyone else's inbox.
+    fn sent_file(&self) -> PathBuf {
+        self.dir.join(format!("{}.sent.jsonl", self.manager))
+    }
+
+    /// Append one entry as one line in one write. Private to the user: a summary can
     /// say anything.
     pub fn append(&self, r: &Report) -> Result<()> {
-        use std::io::Write;
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)?;
-        let mut line = serde_json::to_string(r)?;
-        line.push('\n');
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(self.file())?;
-        f.write_all(line.as_bytes())?;
-        Ok(())
+        append_line(&self.dir, &self.file(), r)
+    }
+
+    /// Record a message this conversation sent.
+    pub fn append_sent(&self, r: &Report) -> Result<()> {
+        append_line(&self.dir, &self.sent_file(), r)
+    }
+
+    /// What this conversation sent, oldest first (unreadable lines dropped: nothing
+    /// indexes this file by line).
+    pub fn load_sent(&self) -> Vec<Report> {
+        read_lines(&self.sent_file())
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Every complete line, oldest first; `None` for one that doesn't parse.
@@ -224,18 +313,7 @@ impl Inbox {
     /// first (`all[from..]`), flatten after. Dropping the `None`s before slicing would
     /// shift every report behind a bad line by one.
     pub fn load(&self) -> Vec<Option<Report>> {
-        let Ok(text) = std::fs::read_to_string(self.file()) else {
-            return Vec::new();
-        };
-        // Only complete lines: one caught mid-append is read whole next time.
-        let complete = match text.rfind('\n') {
-            Some(i) => &text[..i],
-            None => return Vec::new(),
-        };
-        complete
-            .lines()
-            .map(|l| serde_json::from_str(l).ok())
-            .collect()
+        read_lines(&self.file())
     }
 
     pub fn state(&self) -> InboxState {
@@ -307,6 +385,62 @@ fn flock(path: &Path, wait: bool) -> Option<std::fs::File> {
     (unsafe { libc::flock(file.as_raw_fd(), op) } == 0).then_some(file)
 }
 
+fn append_line(dir: &Path, file: &Path, r: &Report) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let mut line = serde_json::to_string(r)?;
+    line.push('\n');
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(file)?;
+    f.write_all(line.as_bytes())?;
+    Ok(())
+}
+
+/// Every complete line of `file`; `None` for one that doesn't parse.
+fn read_lines(file: &Path) -> Vec<Option<Report>> {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    // Only complete lines: one caught mid-append is read whole next time.
+    let complete = match text.rfind('\n') {
+        Some(i) => &text[..i],
+        None => return Vec::new(),
+    };
+    complete
+        .lines()
+        .map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// Messages in `inbox` that need a reply and have none among `sent` — what this
+/// conversation OWES. Derived every time, never stored.
+pub fn owed<'a>(inbox: &'a [Option<Report>], sent: &[Report]) -> Vec<&'a Report> {
+    inbox
+        .iter()
+        .flatten()
+        .filter(|r| r.is_msg() && r.reply_needed)
+        .filter(|r| {
+            r.id.as_deref()
+                .is_some_and(|id| !sent.iter().any(|s| s.reply_to.as_deref() == Some(id)))
+        })
+        .collect()
+}
+
+/// Has a reply to message `id` arrived in `inbox`?
+pub fn reply_arrived(inbox: &[Option<Report>], id: &str) -> bool {
+    inbox
+        .iter()
+        .flatten()
+        .any(|r| r.reply_to.as_deref() == Some(id))
+}
+
 /// Held while a waiter delivers; released when dropped, or when the process dies.
 pub struct InboxLock {
     _file: std::fs::File,
@@ -346,6 +480,37 @@ pub fn gate(live: bool, status: Option<&ConversationStatus>) -> Gate {
 /// The line typed into the manager. One line, no newline (every newline typed by
 /// `send-keys` is an Enter), and short: it only has to make the manager look.
 pub fn pointer(new: &[&Report]) -> String {
+    let msgs: Vec<&Report> = new.iter().copied().filter(|r| r.is_msg()).collect();
+    if let [m] = new {
+        if m.is_msg() {
+            let what = if m.reply_needed {
+                "reply needed"
+            } else if m.reply_to.is_some() {
+                "a reply"
+            } else {
+                "no reply needed"
+            };
+            return format!(
+                "[hive msg] from {} ({what}): \"{}\" — run `hive inbox`",
+                m.parent.as_deref().unwrap_or(short(&m.child)),
+                m.gist(80)
+            );
+        }
+    }
+    if !msgs.is_empty() {
+        let asks = msgs.iter().filter(|m| m.reply_needed).count();
+        return format!(
+            "[hive msg] {} new in your inbox ({} message{}{}) — run `hive inbox`",
+            new.len(),
+            msgs.len(),
+            if msgs.len() == 1 { "" } else { "s" },
+            if asks > 0 {
+                format!(", {asks} need a reply")
+            } else {
+                String::new()
+            }
+        );
+    }
     let ended = new.iter().filter(|r| r.ended.is_some()).count();
     let what = match new {
         [one] => format!(
@@ -372,22 +537,34 @@ pub fn pointer(new: &[&Report]) -> String {
 
 /// What the child is told, appended to its brief. A Stop hook can't stand in for this:
 /// it fires at every turn end, finished or not.
-pub fn brief(manager: &str, cwd: &str, branch: &str, task: &str) -> String {
-    format!(
+pub fn brief(manager: &str, cwd: &str, branch: &str, task: &str, ship: bool) -> String {
+    let head = format!(
         "[hive spawn] You were started by manager conversation {m} to do one piece of work, \
          in your own worktree: {cwd} (branch {branch}). Nothing from the manager's \
          conversation came with you except this brief.\n\n\
-         Your brief:\n{task}\n\n\
-         When the work is finished: commit it on this branch (do not merge or push \
+         Your brief:\n{task}\n\n",
+        m = short(manager),
+        task = task.trim(),
+    );
+    let tail = if ship {
+        "You run in SHIP MODE: hive injects its protocol with this message (if you don't \
+         see it, read ~/.hive/modes/ship.md). In short: build it, decide reversible \
+         technical questions yourself, ask your manager only for product decisions, \
+         irreversible steps or costs (`hive msg parent --wait -- '<question>'`), test, \
+         commit, push, open a PR, review it, then run `hive report -- 'PR #<n>: …'` \
+         ONCE and `hive close --delete-worktree` last. If you are blocked and cannot \
+         finish, report with a summary that starts with BLOCKED: and says what you need."
+    } else {
+        "When the work is finished: commit it on this branch (do not merge or push \
          unless the brief says so), then run this ONCE and end your turn:\n\n    \
          hive report -- '<what you did, how you verified it, anything the manager must \
          know before merging>'\n\n\
          That command is the only way the manager learns you are done — going idle \
          tells it nothing. If you are blocked and cannot finish, run it with a summary \
-         that starts with BLOCKED: and says what you need.",
-        m = short(manager),
-        task = task.trim(),
-    )
+         that starts with BLOCKED: and says what you need. To ask the manager something \
+         on the way: `hive msg parent --wait -- '<question>'`."
+    };
+    format!("{head}{tail}")
 }
 
 /// Start `hive <args>` so that it outlives the caller. Inside tmux it is handed to the
@@ -451,6 +628,8 @@ pub enum WaitMode {
     Any,
     /// Every child it spawned has reported or ended.
     All,
+    /// The reply to one message it sent (`hive msg --wait`, `hive wait --reply`).
+    Reply,
 }
 
 impl WaitMode {
@@ -458,6 +637,7 @@ impl WaitMode {
         match self {
             WaitMode::Any => "--any",
             WaitMode::All => "--all",
+            WaitMode::Reply => "--reply",
         }
     }
 }
@@ -478,6 +658,9 @@ pub struct Wait {
     /// by hand with an unarmed wait left over is not woken.
     #[serde(default)]
     pub armed: bool,
+    /// `Reply`: the message whose reply it waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
 }
 
 /// How long an unarmed wait holds a pointer back: the deferred freeze gives up after
@@ -531,6 +714,8 @@ pub fn should_wake(mode: WaitMode, new: usize, children: &[Standing]) -> bool {
     match mode {
         WaitMode::Any => new > 0 || children.contains(&Standing::Lost),
         WaitMode::All => !children.contains(&Standing::Out),
+        // Decided by the inbox alone (`assess`), never by the children.
+        WaitMode::Reply => false,
     }
 }
 
@@ -612,6 +797,16 @@ pub fn assess(
     sidecar: &crate::common::registry::ConversationSidecar,
     reg: &crate::common::registry::ConversationRegistry,
 ) -> Assessment {
+    if wait.mode == WaitMode::Reply {
+        let met = wait
+            .msg
+            .as_deref()
+            .is_some_and(|id| Inbox::of(manager).is_ok_and(|i| reply_arrived(&i.load(), id)));
+        return Assessment {
+            met,
+            children: Vec::new(),
+        };
+    }
     let children = children_of(manager, sidecar, reg);
     let new = Inbox::of(manager).map_or(0, |i| i.load().len().saturating_sub(wait.baseline));
     let standings: Vec<Standing> = children.iter().map(|c| c.standing).collect();
@@ -636,6 +831,12 @@ fn file_ended(child: &str, how: &str) -> Option<String> {
     }
     let cwd = overlay.spawn.as_ref().map(|s| s.cwd.clone());
     let entry = Report {
+        id: Some(new_msg_id()),
+        kind: Some(Kind::Ended),
+        to: Some(manager.clone()),
+        thread: None,
+        reply_to: None,
+        reply_needed: false,
         child: child.to_string(),
         at: chrono::Utc::now().to_rfc3339(),
         summary: format!(
@@ -721,6 +922,153 @@ pub fn wake_if_due(
     Ok(true)
 }
 
+// ── Marks: what the sidebar draws for mode, tree and messages ─────────────────────
+
+/// The one message mark a row carries, by priority: `?` owes a reply > `✉` unread >
+/// `⧗` frozen waiting on a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MsgMark {
+    Owes,
+    Unread,
+    WaitingReply,
+}
+
+impl MsgMark {
+    pub fn glyph(self) -> &'static str {
+        match self {
+            MsgMark::Owes => "?",
+            MsgMark::Unread => "✉",
+            MsgMark::WaitingReply => "⧗",
+        }
+    }
+}
+
+/// Mode, spawn tree and messages of one conversation, as the sidebar (and anything
+/// else) draws them. Decided here so no client derives it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConvMarks {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::common::modes::Mode>,
+    /// The conversation that spawned this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports_to: Option<String>,
+    /// `reports_to` hops up to a conversation nobody spawned (0 = none).
+    #[serde(default)]
+    pub depth: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<MsgMark>,
+    #[serde(default)]
+    pub owed: u32,
+    #[serde(default)]
+    pub unread: u32,
+    /// The first question it owes a reply to, quoted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owed_question: Option<String>,
+    /// What it waits on, when frozen for a reply: its own question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
+    #[serde(default)]
+    pub children: u32,
+    /// Children frozen until a reply reaches them.
+    #[serde(default)]
+    pub children_waiting: u32,
+}
+
+/// How many `reports_to` hops above `id`: 0 for a conversation nobody spawned.
+pub fn depth(id: &str, sidecar: &crate::common::registry::ConversationSidecar) -> usize {
+    let mut d = 0;
+    let mut cur = id.to_string();
+    while let Some(up) = sidecar
+        .conversations
+        .get(&cur)
+        .and_then(|o| o.reports_to.clone())
+    {
+        d += 1;
+        // A loop in hand-edited data must not hang a command.
+        if d > 16 {
+            break;
+        }
+        cur = up;
+    }
+    d
+}
+
+/// manager → child → grandchild, and no deeper.
+pub const MAX_DEPTH: usize = 2;
+
+/// The priority rule, pure.
+pub fn mark_of(owed: usize, unread: usize, waiting_reply: bool) -> Option<MsgMark> {
+    if owed > 0 {
+        Some(MsgMark::Owes)
+    } else if unread > 0 {
+        Some(MsgMark::Unread)
+    } else if waiting_reply {
+        Some(MsgMark::WaitingReply)
+    } else {
+        None
+    }
+}
+
+fn waits_for_reply(o: &crate::common::registry::ConversationOverlay) -> bool {
+    o.wait
+        .as_ref()
+        .is_some_and(|w| w.mode == WaitMode::Reply && w.armed)
+}
+
+/// The marks of conversation `id`, or `None` when there is nothing to draw.
+pub fn conv_marks(
+    id: &str,
+    sidecar: &crate::common::registry::ConversationSidecar,
+) -> Option<ConvMarks> {
+    let overlay = sidecar.conversations.get(id);
+    let kids: Vec<_> = sidecar
+        .conversations
+        .values()
+        .filter(|o| o.reports_to.as_deref() == Some(id))
+        .collect();
+    let (owed, unread, question) = match Inbox::of(id) {
+        Ok(inbox) => {
+            let entries = inbox.load();
+            let unread = entries.len().saturating_sub(inbox.state().read);
+            if entries.is_empty() {
+                (0, 0, None)
+            } else {
+                let sent = inbox.load_sent();
+                let owed = owed(&entries, &sent);
+                let q = owed.first().map(|m| m.gist(80));
+                (owed.len(), unread, q)
+            }
+        }
+        Err(_) => (0, 0, None),
+    };
+    let waiting = overlay.is_some_and(waits_for_reply);
+    let waiting_for = waiting
+        .then(|| {
+            let m = overlay?.wait.as_ref()?.msg.clone()?;
+            Inbox::of(id)
+                .ok()?
+                .load_sent()
+                .into_iter()
+                .find(|s| s.id.as_deref() == Some(m.as_str()))
+                .map(|s| s.gist(80))
+        })
+        .flatten();
+    let m = ConvMarks {
+        mode: overlay.and_then(|o| o.mode),
+        reports_to: overlay.and_then(|o| o.reports_to.clone()),
+        depth: depth(id, sidecar).min(255) as u8,
+        mark: mark_of(owed, unread, waiting),
+        owed: owed as u32,
+        unread: unread as u32,
+        owed_question: question,
+        waiting_for,
+        children: kids.len() as u32,
+        children_waiting: kids.iter().filter(|o| waits_for_reply(o)).count() as u32,
+    };
+    (m != ConvMarks::default()).then_some(m)
+}
+
 /// The 8-char form shown everywhere. Never panics on text that isn't an id (a byte
 /// slice would, on a multi-byte character).
 pub fn short(id: &str) -> &str {
@@ -734,6 +1082,12 @@ mod tests {
 
     fn report(child: &str) -> Report {
         Report {
+            id: None,
+            kind: None,
+            to: None,
+            thread: None,
+            reply_to: None,
+            reply_needed: false,
             child: child.into(),
             at: "2026-11-28T00:00:00Z".into(),
             summary: "did it\nsecond line".into(),
@@ -834,6 +1188,7 @@ mod tests {
             at: "2026-12-11T00:00:00Z".into(),
             baseline: 0,
             armed,
+            msg: None,
         };
         assert!(hold_for_unarmed(Some(&wait(false)), false, 10));
         // Met: type it, the freeze step sees the same and leaves the window.
@@ -875,6 +1230,7 @@ mod tests {
             at: "2026-12-11T00:00:00Z".into(),
             baseline: 2,
             armed: true,
+            msg: None,
         };
         let text = serde_json::to_string(&w).unwrap();
         assert!(text.contains(r#""mode":"any""#), "{text}");
@@ -885,6 +1241,113 @@ mod tests {
         assert!(!serde_json::to_string(&report("a"))
             .unwrap()
             .contains("ended"));
+    }
+
+    fn msg(id: &str, from: &str, needs: bool, reply_to: Option<&str>) -> Report {
+        Report {
+            id: Some(id.into()),
+            kind: Some(Kind::Msg),
+            to: None,
+            thread: Some(id.into()),
+            reply_to: reply_to.map(str::to_string),
+            reply_needed: needs,
+            child: from.into(),
+            at: "2026-12-14T00:00:00Z".into(),
+            summary: "Ship the v1 API?\nmore".into(),
+            parent: Some("hive/remote-auth".into()),
+            cwd: String::new(),
+            git: None,
+            ended: None,
+        }
+    }
+
+    #[test]
+    fn old_report_lines_load_as_reports_and_new_lines_use_the_specs_names() {
+        let old = r#"{"child":"a","at":"t","summary":"s","cwd":"/x"}"#;
+        let r: Report = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            (r.kind(), r.child.as_str(), r.summary.as_str()),
+            (Kind::Report, "a", "s")
+        );
+        let ended = r#"{"child":"a","at":"t","summary":"s","cwd":"/x","ended":"closed"}"#;
+        assert_eq!(
+            serde_json::from_str::<Report>(ended).unwrap().kind(),
+            Kind::Ended
+        );
+        let text = serde_json::to_string(&msg("m_1", "a", true, None)).unwrap();
+        assert!(
+            text.contains(r#""from":"a""#) && text.contains(r#""body":"#),
+            "{text}"
+        );
+        assert!(text.contains(r#""kind":"msg""#) && text.contains(r#""reply_needed":true"#));
+        assert!(
+            !text.contains("\"cwd\""),
+            "a message carries no worktree: {text}"
+        );
+    }
+
+    #[test]
+    fn owed_is_a_question_with_no_reply_among_what_was_sent() {
+        let inbox = vec![
+            Some(msg("m_1", "a", true, None)),
+            Some(msg("m_2", "a", false, None)),
+            None,
+            Some(msg("m_3", "b", true, None)),
+        ];
+        let sent = vec![msg("m_9", "me", false, Some("m_1"))];
+        let owed: Vec<_> = owed(&inbox, &sent).iter().map(|r| r.id.clone()).collect();
+        // m_1 answered, m_2 never asked for one: only m_3 is owed.
+        assert_eq!(owed, vec![Some("m_3".to_string())]);
+        assert!(reply_arrived(
+            &[Some(msg("m_8", "b", false, Some("m_3")))],
+            "m_3"
+        ));
+        assert!(!reply_arrived(&inbox, "m_3"));
+    }
+
+    #[test]
+    fn a_messages_pointer_quotes_it_on_one_line() {
+        let m = msg("m_1", "aaaaaaaa-1", true, None);
+        let p = pointer(&[&m]);
+        assert!(
+            p.starts_with("[hive msg] from hive/remote-auth (reply needed): \"Ship the v1 API?\""),
+            "{p}"
+        );
+        assert!(!p.contains('\n') && p.contains("`hive inbox`"));
+        let r = report("b");
+        let mixed = pointer(&[&m, &r]);
+        assert!(
+            mixed.starts_with("[hive msg] 2 new") && mixed.contains("1 need a reply"),
+            "{mixed}"
+        );
+        // Reports alone keep today's pointer.
+        assert!(pointer(&[&r]).starts_with("[hive report]"));
+    }
+
+    #[test]
+    fn the_message_mark_is_owed_then_unread_then_waiting() {
+        assert_eq!(mark_of(1, 3, true), Some(MsgMark::Owes));
+        assert_eq!(mark_of(0, 3, true), Some(MsgMark::Unread));
+        assert_eq!(mark_of(0, 0, true), Some(MsgMark::WaitingReply));
+        assert_eq!(mark_of(0, 0, false), None);
+        assert_eq!(MsgMark::Owes.glyph(), "?");
+    }
+
+    #[test]
+    fn message_ids_are_minted_and_checked() {
+        let id = new_msg_id();
+        assert!(is_msg_id(&id), "{id}");
+        assert_ne!(id, new_msg_id());
+        for bad in ["m_", "m_xyz123", "../m_1234", "1234abcd", "m_12"] {
+            assert!(!is_msg_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_reply_wait_is_met_by_the_inbox_alone() {
+        // Children never decide it.
+        assert!(!should_wake(WaitMode::Reply, 5, &[]));
+        assert_eq!(WaitMode::Reply.flag(), "--reply");
     }
 
     #[test]
@@ -1055,6 +1518,7 @@ mod tests {
             "/wt/fix-x",
             "fix-x",
             "  Fix the thing.\n- step one\n",
+            false,
         );
         assert!(b.contains("manager conversation 01234567 "));
         // The task keeps its own line breaks: a real brief is structured.

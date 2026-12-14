@@ -610,3 +610,99 @@ fn a_conversation_nobody_spawned_cannot_report() {
     assert!(!home.join(".hive/cache/inbox").exists());
     std::fs::remove_dir_all(&home).ok();
 }
+
+// --- Messages and modes ---
+
+#[test]
+fn msg_mode_and_close_help_list_their_flags() {
+    let help = |args: &[&str]| {
+        let out = hive_cmd().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let msg = help(&["msg", "--help"]);
+    for flag in ["--reply-to", "--reply-needed", "--wait", "--thread", "--id"] {
+        assert!(msg.contains(flag), "msg --help lacks {flag}");
+    }
+    assert!(help(&["mode", "--help"]).contains("orchestrator"));
+    assert!(help(&["close", "--help"]).contains("--delete-worktree"));
+    assert!(help(&["wait", "--help"]).contains("--reply"));
+    assert!(help(&["spawn", "--help"]).contains("--ship"));
+    // --reply excludes the other two modes.
+    let out = hive_cmd()
+        .args(["wait", "--all", "--reply", "m_1234abcd"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}
+
+/// A question, its answer and what is owed, through the real binary in an isolated
+/// HOME. Full ids need no registry gather; the nudge waiter finds no window and stops.
+#[test]
+fn a_message_is_owed_until_it_is_answered_and_the_answer_reaches_the_sender() {
+    let home = std::env::temp_dir().join(format!("hive-msg-test-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    const A: &str = "11111111-2222-4333-8444-555555555555";
+    const B: &str = "66666666-7777-4888-9999-aaaaaaaaaaaa";
+    let run = |args: &[&str]| {
+        let out = hive_cmd()
+            .args(args)
+            .env("HOME", &home)
+            .env_remove("TMUX")
+            .env_remove("CLAUDE_PID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let (ok, out) = run(&["msg", "--id", A, B, "--reply-needed", "--", "ship v1 API?"]);
+    assert!(ok, "{out}");
+    let id = out
+        .split_whitespace()
+        .find(|w| w.starts_with("m_"))
+        .expect("prints the message id")
+        .to_string();
+
+    let (ok, out) = run(&["inbox", "--id", B]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("ship v1 API?") && out.contains("REPLY NEEDED"),
+        "{out}"
+    );
+    assert!(out.contains("Owed replies (1)"), "{out}");
+
+    // Not a message of B's inbox: refused, nothing sent.
+    let (ok, _) = run(&["msg", "--id", B, "--reply-to", "m_00000000", "--", "x"]);
+    assert!(!ok);
+
+    let (ok, out) = run(&[
+        "msg",
+        "--id",
+        B,
+        "--reply-to",
+        &id,
+        "--",
+        "yes,",
+        "ship",
+        "it",
+    ]);
+    assert!(ok, "{out}");
+    let (_, out) = run(&["inbox", "--id", B, "--all"]);
+    assert!(!out.contains("Owed replies"), "answered, still owed: {out}");
+    let (_, out) = run(&["inbox", "--id", A]);
+    assert!(
+        out.contains("yes, ship it") && out.contains(&format!("in reply to {id}")),
+        "{out}"
+    );
+
+    // The mode is an overlay field; a conversation set from outside is told later.
+    let (ok, out) = run(&["mode", "ship", "--id", A]);
+    assert!(ok && out.contains("ship mode"), "{out}");
+    let (ok, _) = run(&["mode", "sideways", "--id", A]);
+    assert!(!ok);
+    std::fs::remove_dir_all(&home).ok();
+}

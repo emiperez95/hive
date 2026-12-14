@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 701 tests (662 unit + 36 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 715 tests (674 unit + 38 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1168 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 662 unit + 36 smoke + 3 remote-view.
+> `cargo test` prints 1191 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 674 unit + 38 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -86,9 +86,15 @@ hive fork --wt <branch> [-- <directive>]    # …into a NEW worktree branched of
 hive fork --to <project|project/branch>     # …into a registered project / worktree   (--switch: land in the fork)
 hive spawn <project> <branch> -- <brief>    # hand work to a FRESH conversation in a new worktree; it reports back to the one running this
 hive report -- <summary>                    # (the spawned conversation) tell the manager it's done — adds branch, commits ahead, clean/dirty
-hive inbox [--all] [--peek]                 # (the manager) read the reports sent to it
+hive inbox [--all] [--peek]                 # read the reports and messages sent to it, and the replies it owes
 hive children                               # (the manager) what it spawned and where each stands, incl. idle-but-unreported
 hive wait --all | --any                     # (the manager) freeze until its children report or end; woken when they do
+hive spawn <project> <branch> --ship -- <brief>  # …a child in SHIP mode: PR, review, report, remove itself (auto mode)
+hive msg <to> [--reply-needed] [--wait] [--thread <id>] -- <text>  # message a conversation (id, `parent`, `child:<branch>`); prints m_…
+hive msg --reply-to <id> [--wait] -- <text> # answer a message in your inbox (goes to its sender)
+hive wait --reply <id>                      # freeze until the reply to message <id> arrives
+hive mode <orchestrator|ship|off> [--id]    # set a conversation's mode; the prompt hook injects ~/.hive/modes/<mode>.md
+hive close --delete-worktree                # close, then `wt delete` its worktree if every commit is pushed and it is clean
 hive stage <now|waiting|later|done> [-- reason]  # move the conversation running this on the board (waiting/later freeze it, done closes it)
 hive freeze [-- note]                       # freeze the conversation running this — once its turn ends
 hive close                                  # close the conversation running this — once its turn ends (all three take --id / --now)
@@ -425,6 +431,64 @@ names the machine and refuses, like `hive freeze`.
 Not measured with real conversations, only as unit-tested rules: a report landing inside
 the turn that asked to wait (the hold, and "already met — not freezing").
 
+## Messages and modes — `hive msg` / `hive mode` (`/hive:mode`; spec `docs/messages.md`)
+
+One primitive, a **message with an id** (`m_<8 hex>`), between any two conversations of
+this machine. It rides the report machinery whole (`common/reports.rs`): one `O_APPEND`
+line in the recipient's `inbox/<id>.jsonl`, then the same `hive deliver` waiter types a
+one-line pointer (`[hive msg] from hive/x (reply needed): "<80 chars>" — run hive inbox`)
+through the same gate, locks and receipt (the receipt looks for the pointer's own
+`[hive …]` tag).
+
+- **One line type for the inbox** (`Report`, `kind: msg | report | ended`), so the
+  `notified` / `read` counters keep indexing lines. New lines use the spec's names
+  (`from`, `body`); old report lines (`child`, `summary`, no `kind`) still load as
+  reports. `hive report` behaves as before.
+- **Addresses**: full id, any unambiguous prefix, `parent` (`reports_to`) or
+  `child:<branch>`. Always resolved to a full id — it becomes an inbox file name.
+- **Owed is derived, never stored**: the sender keeps a copy in `inbox/<id>.sent.jsonl`;
+  a message is owed while it has `reply_needed` and nothing in the recipient's outbox
+  has `reply_to` = its id. `hive inbox` lists them under "Owed replies".
+- **`--wait`** = `--reply-needed` + `hive wait --reply <id>` deferred to the turn's end
+  (`WaitMode::Reply`, `Wait.msg`). Met when the waiter's inbox holds a line with
+  `reply_to` = id; `wake_if_due` thaws it exactly as for `--any` / `--all`. The frozen
+  card's note and the board's Waiting reason are the question itself.
+- **Depth cap 2**: `hive spawn` refuses from a conversation already two `reports_to`
+  hops down (`reports::depth`, `MAX_DEPTH`).
+- **`hive close --delete-worktree`**: refused while children are out; after the window
+  closes, `wt delete` runs only when `prune::branch_unpushed == Some(0)` AND the tree is
+  clean, else it says why (in `after-turn.log` when deferred).
+
+**Modes** (`common/modes.rs`): `mode` (`orchestrator` | `ship`) and `mode_injected` are
+top-level overlay fields. hive's `UserPromptSubmit` hook prints the protocol
+(`~/.hive/modes/<mode>.md`, source `assets/modes/`, embedded as the fallback) as
+`additionalContext` when the mode changed since the last injection, a one-line reminder
+otherwise, and "<mode> mode is off …" once after it is turned off. `SessionStart` (now
+registered by `hive setup`) re-injects it whole after `compact` / `resume`. The no-mode
+path costs one file read and a substring check. `hive mode` run from inside the
+conversation prints the protocol itself and records it as injected. `hive spawn --ship`
+sets `mode: ship` before Claude starts and adds `--permission-mode auto` unless the
+project's startup command picks a mode.
+
+**Marks** are computed server-side (`reports::conv_marks` → `WindowView.marks`, and
+`marks` on `/api/frozen` rows): mode, `reports_to`, depth, ONE message mark (`?` owes >
+`✉` unread > `⧗` frozen waiting on a reply), owed / unread counts, the first owed
+question, children and how many wait on a reply. The sidebar nests a child under its
+parent with `↳` in the Live view (`model::nest_children`; frozen children leave the
+Frozen fold), draws `◆` / `⇡` before the title, the message mark in a fixed column
+before the age, `↰ <parent>` on Attention rows, and Details lines — the Mode line is
+clickable and cycles it through `POST /api/mode`.
+
+Measured for the next steps (Claude Code 2.1.346; full notes in the doc): a Stop hook's
+`decision: block` reason is the model's next input in the same turn and does not loop
+when `stop_hook_active` is checked (Claude caps an always-blocking hook at 9);
+Claude's own `SendMessage` reaches only live sessions of one profile and fails hard for
+a closed one, so it is no transport for hive; `claude --resume <id> -p` appends to the
+same conversation.
+
+Not built in v1: the phone / board mode toggles, marks in the TUI and web lists, nesting
+in the sidebar's Projects view, and everything the doc lists as v2.
+
 ## Acting on yourself — `hive stage` / `freeze` / `close` (`/hive:stage`, `/hive:freeze`, `/hive:close`)
 
 The board's actions, from inside the conversation (or on another with `--id`, which also
@@ -612,6 +676,7 @@ src/
 │   │                         render (draw + click map) · editor (notes text editor) · mod (state, input)
 │   ├── fork.rs             run_fork(): `hive fork` — source from $CLAUDE_PID, target beside / --wt / --to
 │   ├── spawn.rs            `hive spawn` / `report` / `inbox` / `children` / (hidden) `deliver` — manager ⇄ child
+│   ├── msg.rs              `hive msg` (addresses, replies, `--wait`) and `hive mode`
 │   ├── open.rs             run_open(): `hive open` — focus the tab that has the URL, else a new one; `--dedupe` for the publish hook
 │   ├── hook.rs             run_hook(): parse stdin JSON, update state, notify (honors muted projects)
 │   ├── setup.rs            run_setup(), run_uninstall(), is_hive_hook_command()
@@ -630,7 +695,8 @@ src/
 │   │                         ConversationRegistry::from_shadow(), resolve_parent(), sidecar/overlay
 │   ├── instances.rs        ★ per-WINDOW Claude detection (a session may host many); HookIndex pane→id resolve
 │   ├── fork.rs             split a conversation: ForkSource/ForkTarget, plan (pure), launch, forked_from
-│   ├── reports.rs          manager ⇄ child: Report, the per-manager Inbox, the delivery gate, the child's brief
+│   ├── reports.rs          manager ⇄ child: inbox lines (report / ended / msg), outbox, owed, the gate, marks
+│   ├── modes.rs            orchestrator / ship: the protocol texts and the hook's inject rule
 │   ├── frozen.rs           freeze/thaw one Claude window (FrozenState/FrozenEntry, frozen.json)
 │   ├── activity.rs         append-only activity log + open-windows snapshot; compute_stats()
 │   ├── machine.rs          machine sleep/wake intervals from `pmset -g log` (macOS), for accurate usage time
@@ -669,7 +735,7 @@ src/
 │   ├── web.html            embedded mobile-first SPA (HTML/CSS/JS)
 │   └── web_types.rs        SessionView, ProcessView, ConversationMessage, ToolSummary (web JSON)
 └── tests/
-    ├── cli_smoke.rs        36 integration tests: CLI arg parsing, read-only commands, todo roundtrip
+    ├── cli_smoke.rs        38 integration tests: CLI arg parsing, read-only commands, todo roundtrip
     └── remote_view.rs      the two-home test: two $HOMEs, two private tmux servers, two `hive web`s
 ```
 
@@ -724,6 +790,7 @@ All hive data lives under `~/.hive/`. The janus-wt-portal agent is installed to 
 ~/.hive/
 ├── projects.toml              # project registry
 ├── config.toml                # global settings — `[web]` autostart (common/config.rs)
+├── modes/                     # ship.md, orchestrator.md — mode protocols the hook injects (`hive setup` keeps them current)
 ├── cache/                     # runtime state
 │   ├── state.json             # hook state (session statuses) — PRUNED after 10min idle
 │   ├── worktrees.json         # registered worktrees
@@ -743,7 +810,7 @@ All hive data lives under `~/.hive/`. The janus-wt-portal agent is installed to 
 │   ├── skipped.txt            # skipped-from-cycling session names
 │   ├── restore.txt            # sessions to restore
 │   ├── muted-global           # global mute flag (empty file)
-│   ├── inbox/                 # reports from spawned conversations: <manager id>.jsonl (+ .state.json, .lock, .wake.lock)
+│   ├── inbox/                 # <id>.jsonl: reports + messages to it; <id>.sent.jsonl: what it sent (+ .state.json, .lock, .wake.lock)
 │   ├── prompts/               # prompts a typed command reads back (fork, long first messages); swept after a day
 │   └── debug.log              # debug log (--debug)
 └── projects/                  # per-project config
@@ -926,6 +993,7 @@ the cwd's shared-prefix remainder just restates the project).
 | `Enter`/`→` on a worktree row | project detail: open that worktree's own detail (`Esc` pops back) |
 | `v` `m` `s` `!` | favorite · mute · skip · auto-approve (session-level) |
 | `M` | mute override 🔔 (per conversation) · `G` global mute · `P` pin conversation · `e` edit note |
+| `o` | Active list: cycle the conversation's mode — none → orchestrator → ship → none |
 | `F` | fork the conversation — same history, new window beside it, and land there (see **Forking**). In the conversation detail plain `f` works too (no hint-jump there) |
 | `z`/`Z` | freeze a Claude window (prompts for a note) |
 | `t` | todos screen — every project's todos in one list (see below) |
@@ -2555,13 +2623,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-701 distinct tests. Run with `cargo test`.
+715 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1168 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 467 · bin 662 (the superset — adds cli/daemon/serve)
-> · smoke 36 · remote-view 3.
+> `cargo test` prints 1191 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 476 · bin 674 (the superset — adds cli/daemon/serve)
+> · smoke 38 · remote-view 3.
 
-**Unit tests (662)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (674)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -2664,6 +2732,16 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   a lost child; `--all` only when nobody is out, ended-unreported included), `hold_for_unarmed`
   (a pointer waits only for a young, unmet wait whose freeze is still to come), the pointer's
   wording for a child that ended without reporting, and old inbox lines loading without `ended`
+- `common/reports.rs` (messages): old report lines load as `kind: report` and new lines use
+  `from` / `body`; owed = a question with no reply in the outbox; a message's pointer quotes it
+  on one line, mixed batches count what needs a reply; the mark is owed > unread > waiting;
+  message ids are minted and validated; a `--reply` wait is never decided by the children
+- `common/modes.rs`: a mode is injected whole once, then reminded, whole again after a compact
+  or a change; turning it off is said once; modes parse and cycle
+- `cli/msg.rs`: `depth` counts `reports_to` hops and ends on a loop; `cli/spawn.rs`: a ship
+  child runs in auto mode unless the project picks a mode
+- `cli/sidebar/model.rs`: a spawned child (live, and frozen out of the fold) sits right under
+  its parent and its emptied heading goes
 - `common/fork.rs`: the command resumes the source under the minted id (and `parse_resume_id`
   attributes it to the fork), same-profile forks copy nothing even across directories, a
   cross-profile fork copies under the source's slug, the prompt is one quoted shell word with
@@ -2701,7 +2779,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   blocked-vs-working split, closed convs contributing no status/resources, auth-profile
   defaulting, payload-free status labels)
 
-**Integration tests (36)** — `tests/cli_smoke.rs`, run the actual binary:
+**Integration tests (38)** — `tests/cli_smoke.rs`, run the actual binary:
 - `--version`, `--help`, all subcommand help pages
 - Read-only commands exit 0 (project list, wt list, todo list, conversations)
 - Invalid args exit non-zero
@@ -2715,6 +2793,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 - `stage` / `freeze` / `close` help lists their flags; outside a conversation they point at `--id`; `stage` rejects an unknown stage before touching anything
 - `task set --help` lists `--append` / `--body`; `task set` with nothing to set fails, and `--body` excludes `--append`
 - `wt prune --dry-run` over an empty registry is a no-op (isolated `$HOME`)
+- `msg` / `mode` / `close --delete-worktree` / `wait --reply` / `spawn --ship` help; a question is owed until answered and the answer reaches the sender (isolated `$HOME`, the real binary)
 
 **The two-home test (3)** — `tests/remote_view.rs`. Two `$HOME`s stand in for two machines:
 each has a private tmux server (`TMUX_TMPDIR`, `$TMUX` removed — hive spawns a bare `tmux`, so

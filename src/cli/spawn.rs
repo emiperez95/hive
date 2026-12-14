@@ -26,6 +26,7 @@ pub struct SpawnArgs {
     pub base: Option<String>,
     pub from: Option<String>,
     pub switch: bool,
+    pub ship: bool,
     pub brief: Option<String>,
 }
 
@@ -33,6 +34,17 @@ pub fn run_spawn(args: SpawnArgs) -> Result<()> {
     // Resolved like every other id argument: the 8-char form is what hive prints, and
     // a prefix stored as `reports_to` would be a link nothing can follow.
     let manager = resolve_id(args.from.clone(), "--from")?;
+    // manager → child → grandchild. Deeper trees are where nobody reads the reports.
+    let depth = crate::cli::msg::depth(&manager, &ConversationSidecar::load());
+    if depth + 1 > crate::cli::msg::MAX_DEPTH {
+        bail!(
+            "{} is already {depth} level(s) below a conversation nobody spawned — hive \
+             stops at {} (manager → child → grandchild). Do this part yourself, or ask \
+             your parent to spawn it (`hive msg parent`).",
+            short(&manager),
+            crate::cli::msg::MAX_DEPTH
+        );
+    }
     let task = text_arg(args.brief.clone())?
         .ok_or_else(|| anyhow!("no brief — say what the work is after `--` (or `-` for stdin)"))?;
     let projects = ProjectRegistry::load();
@@ -102,7 +114,14 @@ pub fn run_spawn(args: SpawnArgs) -> Result<()> {
     println!("Spawned {} → reports to {}", short(&id), short(&manager));
     println!("  running in '{}'", dst.session);
     println!("  at {}", dst.cwd);
-    println!("  it will run `hive report` when finished; `hive children` shows where it stands");
+    if args.ship {
+        println!("  ship mode: it builds, opens and reviews a PR, reports, then removes itself;");
+        println!("  questions arrive as `[hive msg]` — answer with `hive msg --reply-to <id>`");
+    } else {
+        println!(
+            "  it will run `hive report` when finished; `hive children` shows where it stands"
+        );
+    }
     if args.switch && std::env::var_os("TMUX").is_some() {
         crate::common::tmux::switch_to_session(&dst.session);
     }
@@ -125,8 +144,8 @@ fn start_child(
     dst.session = session.to_string();
     dst.fresh_session = true;
 
-    let prompt = reports::brief(manager, &dst.cwd, &args.branch, task);
-    let command = spawn_command(startup, id, &park_prompt(id, &prompt));
+    let prompt = reports::brief(manager, &dst.cwd, &args.branch, task, args.ship);
+    let command = spawn_command(startup, id, &park_prompt(id, &prompt), args.ship);
     // Measured on the command itself — startup flags, id and all — not on the prompt
     // plus a guess: past the limit the line is cut and nothing runs.
     if command.len() > TYPED_COMMAND_MAX {
@@ -153,6 +172,11 @@ fn start_child(
             start,
         });
         o.spawned_at = Some(chrono::Utc::now().to_rfc3339());
+        // Before Claude starts: its first hook injects the protocol.
+        if args.ship {
+            o.mode = Some(crate::common::modes::Mode::Ship);
+            o.mode_injected = None;
+        }
     })?;
     launch(&dst, &command)?;
     Ok(dst)
@@ -192,7 +216,7 @@ const NOT_A_FRESH_CONVERSATION: &[&str] = &[
 /// minus `-c` / `--continue` — there is nothing to continue. One that names another
 /// conversation or runs non-interactively is not kept at all, and neither is anything
 /// that isn't `claude` (an editor, a server): a spawned conversation is plain `claude`.
-fn spawn_command(startup: Option<&str>, id: &str, prompt_word: &str) -> String {
+fn spawn_command(startup: Option<&str>, id: &str, prompt_word: &str, ship: bool) -> String {
     let toks: Vec<&str> = startup.unwrap_or("").split_whitespace().collect();
     let flag_of = |t: &str| t.split('=').next().unwrap_or(t).to_string();
     let usable = toks.first() == Some(&"claude")
@@ -208,7 +232,13 @@ fn spawn_command(startup: Option<&str>, id: &str, prompt_word: &str) -> String {
     } else {
         "claude".to_string()
     };
-    format!("{claude} --session-id {id} {prompt_word}")
+    // Ship runs without asking: auto mode, unless the project already picks a mode.
+    let auto = if ship && !claude.contains("--permission-mode") {
+        " --permission-mode auto"
+    } else {
+        ""
+    };
+    format!("{claude}{auto} --session-id {id} {prompt_word}")
 }
 
 pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
@@ -243,6 +273,12 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
                 .map(|p| p.to_string_lossy().into_owned())
         });
     let report = Report {
+        id: Some(reports::new_msg_id()),
+        kind: Some(reports::Kind::Report),
+        to: Some(manager.clone()),
+        thread: None,
+        reply_to: None,
+        reply_needed: false,
         child: child.clone(),
         at: chrono::Utc::now().to_rfc3339(),
         summary,
@@ -444,9 +480,18 @@ fn held_for_wait(manager: &str, reg: &crate::common::registry::ConversationRegis
     reports::hold_for_unarmed(Some(&wait), met, age)
 }
 
-/// The marker every pointer starts with — what [`announce`] looks for in the
-/// manager's transcript to know the line was submitted.
+/// The marker a report pointer starts with — what [`announce`] looks for in the
+/// manager's transcript to know the line was submitted. A message's pointer starts
+/// with `[hive msg]` instead ([`pointer_mark`]).
 const POINTER_MARK: &str = "[hive report]";
+
+/// The `[hive …]` tag a pointer starts with: its receipt in the transcript.
+fn pointer_mark(text: &str) -> &str {
+    match text.find(']') {
+        Some(i) if text.starts_with("[hive ") => &text[..=i],
+        _ => POINTER_MARK,
+    }
+}
 
 /// Passes that end with no receipt before a waiter gives up (the reports stay
 /// unannounced; the next report, thaw or resume starts a new waiter).
@@ -501,7 +546,7 @@ fn announce(manager: &str, target: &str, text: &str, already_typed: bool) -> Res
             bail!("couldn't press Enter in {target}");
         }
         std::thread::sleep(Duration::from_millis(1500));
-        if grew_with(&transcript, before, POINTER_MARK) {
+        if grew_with(&transcript, before, pointer_mark(text)) {
             return Ok(Announced::Submitted);
         }
     }
@@ -524,19 +569,19 @@ fn grew_with(path: &std::path::Path, from: u64, needle: &str) -> bool {
 pub fn run_inbox(id: Option<String>, all: bool, peek: bool) -> Result<()> {
     let manager = resolve_id(id, "--id")?;
     let inbox = Inbox::of(&manager)?;
-    let reports = inbox.load();
+    let entries = inbox.load();
     let state = inbox.state();
     let from = if all {
         0
     } else {
-        state.read.min(reports.len())
+        state.read.min(entries.len())
     };
-    let shown: Vec<&Report> = reports[from..].iter().flatten().collect();
+    let shown: Vec<&Report> = entries[from..].iter().flatten().collect();
     if shown.is_empty() {
-        match reports.len() {
-            0 => println!("No reports for {}.", short(&manager)),
+        match entries.len() {
+            0 => println!("Nothing in the inbox of {}.", short(&manager)),
             n => println!(
-                "No new reports for {} ({n} read — `--all` shows them).",
+                "Nothing new for {} ({n} read — `--all` shows them).",
                 short(&manager)
             ),
         }
@@ -544,14 +589,32 @@ pub fn run_inbox(id: Option<String>, all: bool, peek: bool) -> Result<()> {
     for r in &shown {
         println!("{}", render(r));
     }
-    if !peek && state.read < reports.len() {
-        let n = reports.len();
+    let sent = inbox.load_sent();
+    let owed = reports::owed(&entries, &sent);
+    if !owed.is_empty() {
+        println!("Owed replies ({}):", owed.len());
+        for m in &owed {
+            println!(
+                "  {} from {} ({}): \"{}\"",
+                m.id.as_deref().unwrap_or("?"),
+                short(&m.child),
+                m.parent.as_deref().unwrap_or("no project"),
+                m.gist(80)
+            );
+        }
+        println!("  answer with `hive msg --reply-to <id> -- <text>`");
+    }
+    if !peek && state.read < entries.len() {
+        let n = entries.len();
         inbox.update_state(|s| s.read = s.read.max(n))?;
     }
     Ok(())
 }
 
 fn render(r: &Report) -> String {
+    if r.is_msg() {
+        return render_msg(r);
+    }
     let mut s = format!(
         "── {} {} · {} · {}\n",
         if r.ended.is_some() {
@@ -570,6 +633,38 @@ fn render(r: &Report) -> String {
     s.push_str(&format!("   worktree {}\n\n", r.cwd));
     for line in r.summary.trim().lines() {
         s.push_str(&format!("   {line}\n"));
+    }
+    s
+}
+
+/// `── msg m_7f3a2c1d from 1234abcd · hive/messages · 2m ago · REPLY NEEDED`
+fn render_msg(r: &Report) -> String {
+    let id = r.id.as_deref().unwrap_or("?");
+    let mut s = format!(
+        "── msg {id} from {} · {} · {}{}\n",
+        short(&r.child),
+        r.parent.as_deref().unwrap_or("(no project)"),
+        crate::common::frozen::relative_time(&r.at).trim(),
+        if r.reply_needed {
+            " · REPLY NEEDED"
+        } else {
+            ""
+        },
+    );
+    if let Some(to) = &r.reply_to {
+        s.push_str(&format!("   in reply to {to}\n"));
+    }
+    if let Some(t) = r.thread.as_ref().filter(|t| Some(*t) != r.id.as_ref()) {
+        s.push_str(&format!("   thread {t}\n"));
+    }
+    s.push('\n');
+    for line in r.summary.trim().lines() {
+        s.push_str(&format!("   {line}\n"));
+    }
+    if r.reply_needed {
+        s.push_str(&format!(
+            "\n   answer: hive msg --reply-to {id} -- '<your answer>'\n"
+        ));
     }
     s
 }
@@ -699,7 +794,7 @@ pub fn run_children(id: Option<String>) -> Result<()> {
 /// The conversation a command is about: the id given with `flag` (full, or a prefix of
 /// one hive can see), else the one running this. Always a full conversation id — it
 /// becomes an overlay key and an inbox file name.
-fn resolve_id(id: Option<String>, flag: &str) -> Result<String> {
+pub(crate) fn resolve_id(id: Option<String>, flag: &str) -> Result<String> {
     use crate::common::process::is_uuidish;
     let Some(wanted) = id.map(|w| w.trim().to_string()) else {
         return crate::cli::fork::running_conversation_id()
@@ -726,7 +821,7 @@ fn resolve_id(id: Option<String>, flag: &str) -> Result<String> {
 
 /// A trailing free-text argument; `-` reads stdin (a brief or a summary is often long
 /// and multi-line). Blank is `None`.
-fn text_arg(arg: Option<String>) -> Result<Option<String>> {
+pub(crate) fn text_arg(arg: Option<String>) -> Result<Option<String>> {
     let text = match arg.as_deref().map(str::trim) {
         Some("-") => {
             let mut s = String::new();
@@ -747,7 +842,7 @@ mod tests {
 
     #[test]
     fn a_spawn_starts_a_fresh_conversation_under_the_minted_id() {
-        let cmd = spawn_command(None, ID, "'do it'");
+        let cmd = spawn_command(None, ID, "'do it'", false);
         assert_eq!(cmd, format!("claude --session-id {ID} 'do it'"));
         // Not a fork: nothing is resumed.
         assert!(!cmd.contains("--resume") && !cmd.contains("--fork-session"));
@@ -759,8 +854,20 @@ mod tests {
     }
 
     #[test]
+    fn a_ship_child_runs_in_auto_mode_unless_the_project_picks_one() {
+        assert_eq!(
+            spawn_command(None, ID, "'x'", true),
+            format!("claude --permission-mode auto --session-id {ID} 'x'")
+        );
+        assert_eq!(
+            spawn_command(Some("claude --permission-mode plan"), ID, "'x'", true),
+            format!("claude --permission-mode plan --session-id {ID} 'x'")
+        );
+    }
+
+    #[test]
     fn the_projects_claude_flags_are_kept_and_a_non_claude_startup_is_not() {
-        let with = |s| spawn_command(Some(s), ID, "'x'");
+        let with = |s| spawn_command(Some(s), ID, "'x'", false);
         assert_eq!(
             with("claude -c --permission-mode auto"),
             format!("claude --permission-mode auto --session-id {ID} 'x'")
@@ -785,7 +892,7 @@ mod tests {
             "claude -p",
             "claude --print --model x",
         ] {
-            let cmd = spawn_command(Some(bad), ID, "'x'");
+            let cmd = spawn_command(Some(bad), ID, "'x'", false);
             assert_eq!(cmd, format!("claude --session-id {ID} 'x'"), "{bad}");
         }
     }
@@ -796,6 +903,7 @@ mod tests {
             None,
             ID,
             "'never run claude --resume 41ba8d5c-93d7-4545-9b49-784a401ec8d6 here'",
+            false,
         );
         assert_eq!(
             crate::common::process::parse_resume_id(&cmd).as_deref(),

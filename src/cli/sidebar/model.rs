@@ -66,6 +66,8 @@ pub struct Conv {
     /// The machine it runs on, when that is not this one. A click opens the window
     /// attached to it (`App::switch_to`).
     pub host: Option<String>,
+    /// Mode, spawn parent and message mark (`/api/active`); `None` = nothing to draw.
+    pub marks: Option<crate::common::reports::ConvMarks>,
 }
 
 impl Conv {
@@ -208,6 +210,7 @@ pub fn conv_rows(
                 unseen: false,
                 skipped: s.skipped,
                 host: s.host.clone(),
+                marks: None,
             });
             continue;
         }
@@ -247,6 +250,7 @@ pub fn conv_rows(
                 unseen: w.unseen,
                 skipped: s.skipped,
                 host: s.host.clone(),
+                marks: w.marks.clone(),
             });
         }
     }
@@ -374,11 +378,14 @@ pub enum Item {
         flat: bool,
         indent: u8,
         branch: Option<String>,
+        /// Nesting under the conversation that spawned it (`↳`): 0 = not nested.
+        tree: u8,
     },
     Frozen {
         idx: usize,
         indent: u8,
         branch: Option<String>,
+        tree: u8,
     },
 }
 
@@ -480,6 +487,7 @@ pub fn build_items(
                     flat: true,
                     indent: 0,
                     branch: None,
+                    tree: 0,
                 }));
             }
         }
@@ -544,6 +552,7 @@ pub fn build_items(
                         flat: false,
                         indent: 1,
                         branch: convs[i].place.branch.clone(),
+                        tree: 0,
                     }));
                 }
                 let mut last: Option<&str> = None;
@@ -563,11 +572,37 @@ pub fn build_items(
                         flat: false,
                         indent: 1,
                         branch: None,
+                        tree: 0,
                     });
                 }
             }
         }
     }
+
+    // A spawned conversation sits under the one that spawned it, frozen ones included:
+    // pulled out of the Frozen fold below and nested in the Live list.
+    let mut pulled: HashSet<usize> = HashSet::new();
+    if st.view == View::Live {
+        let live_ids: HashSet<&str> = convs
+            .iter()
+            .filter(|c| !c.skipped)
+            .filter_map(|c| c.session_id.as_deref())
+            .collect();
+        for (i, f) in frozen.iter().enumerate() {
+            let parent = f.marks.as_ref().and_then(|m| m.reports_to.as_deref());
+            if parent.is_some_and(|p| live_ids.contains(p)) {
+                pulled.insert(i);
+                items.push(Item::Frozen {
+                    idx: i,
+                    indent: 1,
+                    branch: None,
+                    tree: 0,
+                });
+            }
+        }
+        nest_children(&mut items, convs, frozen);
+    }
+    let frozen_shown: Vec<usize> = (0..frozen.len()).filter(|i| !pulled.contains(i)).collect();
 
     // Skipped and Frozen sit below in both live views — set aside, not ranked.
     let skipped: Vec<usize> = (0..convs.len()).filter(|&i| convs[i].skipped).collect();
@@ -594,6 +629,7 @@ pub fn build_items(
                             flat: false,
                             indent: 2,
                             branch: None,
+                            tree: 0,
                         },
                     )
                 })
@@ -601,17 +637,17 @@ pub fn build_items(
             nested(&mut items, entries, projects);
         }
     }
-    if !frozen.is_empty() {
+    if !frozen_shown.is_empty() {
         items.push(Item::Blank);
         items.push(Item::Section {
             sect: Sect::Frozen,
-            n: frozen.len(),
+            n: frozen_shown.len(),
             open: st.frozen_open,
         });
         if st.frozen_open {
-            let entries = frozen
+            let entries = frozen_shown
                 .iter()
-                .enumerate()
+                .map(|&i| (i, &frozen[i]))
                 .map(|(i, f)| {
                     (
                         place_of(&f.session_name, projects),
@@ -619,6 +655,7 @@ pub fn build_items(
                             idx: i,
                             indent: 2,
                             branch: None,
+                            tree: 0,
                         },
                     )
                 })
@@ -627,6 +664,134 @@ pub fn build_items(
         }
     }
     items
+}
+
+/// The conversation an item is (its id) and the one that spawned it.
+fn ids_of(item: &Item, convs: &[Conv], frozen: &[FrozenItem]) -> (Option<String>, Option<String>) {
+    let parent =
+        |m: Option<&crate::common::reports::ConvMarks>| m.and_then(|m| m.reports_to.clone());
+    match item {
+        Item::Conv { idx, .. } => convs
+            .get(*idx)
+            .map(|c| (c.session_id.clone(), parent(c.marks.as_ref())))
+            .unwrap_or_default(),
+        Item::Frozen { idx, .. } => frozen
+            .get(*idx)
+            .map(|f| (Some(f.key.clone()), parent(f.marks.as_ref())))
+            .unwrap_or_default(),
+        _ => (None, None),
+    }
+}
+
+/// Move every row whose spawner is also listed to just under it, `tree` levels deep,
+/// in list order — grandchildren under their parent in turn. Headings left with no row
+/// under them go, and so do the blank lines they leave doubled. Deeper than two
+/// levels is drawn at two (the cap `hive spawn` keeps).
+pub fn nest_children(items: &mut Vec<Item>, convs: &[Conv], frozen: &[FrozenItem]) {
+    let ids: Vec<(Option<String>, Option<String>)> =
+        items.iter().map(|it| ids_of(it, convs, frozen)).collect();
+    let present: HashSet<&str> = ids.iter().filter_map(|(id, _)| id.as_deref()).collect();
+    let is_child = |i: usize| {
+        let (id, parent) = &ids[i];
+        parent
+            .as_deref()
+            .is_some_and(|p| present.contains(p) && id.as_deref() != Some(p))
+    };
+    // Children by parent id, in list order.
+    let mut kids: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, (_, parent)) in ids.iter().enumerate() {
+        if is_child(i) {
+            kids.entry(parent.clone().unwrap_or_default())
+                .or_default()
+                .push(i);
+        }
+    }
+    if kids.is_empty() {
+        return;
+    }
+    fn place(
+        out: &mut Vec<Item>,
+        items: &[Item],
+        ids: &[(Option<String>, Option<String>)],
+        kids: &HashMap<String, Vec<usize>>,
+        i: usize,
+        level: u8,
+        seen: &mut HashSet<usize>,
+    ) {
+        if !seen.insert(i) {
+            return;
+        }
+        let mut it = items[i].clone();
+        let lv = level.min(2);
+        match &mut it {
+            Item::Conv {
+                indent,
+                tree,
+                branch,
+                flat,
+                ..
+            } if lv > 0 => {
+                *indent = 1 + 2 * (lv - 1);
+                *tree = lv;
+                *branch = None;
+                *flat = false;
+            }
+            Item::Frozen {
+                indent,
+                tree,
+                branch,
+                ..
+            } if lv > 0 => {
+                *indent = 1 + 2 * (lv - 1);
+                *tree = lv;
+                *branch = None;
+            }
+            _ => {}
+        }
+        out.push(it);
+        if let Some(id) = &ids[i].0 {
+            for &k in kids.get(id).map(Vec::as_slice).unwrap_or(&[]) {
+                place(out, items, ids, kids, k, level + 1, seen);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen = HashSet::new();
+    for i in 0..items.len() {
+        if !is_child(i) {
+            place(&mut out, items, &ids, &kids, i, 0, &mut seen);
+        }
+    }
+    // A cycle in hand-edited data: whatever was never reached stays, un-nested.
+    for (i, it) in items.iter().enumerate() {
+        if !seen.contains(&i) {
+            out.push(it.clone());
+        }
+    }
+    // Drop headings with nothing under them, then doubled / leading blanks.
+    let rowish = |it: &Item| matches!(it, Item::Conv { .. } | Item::Frozen { .. });
+    let mut kept: Vec<Item> = Vec::with_capacity(out.len());
+    for (n, it) in out.iter().enumerate() {
+        if matches!(it, Item::Group { .. } | Item::Worktree(_)) {
+            let has_row = out[n + 1..]
+                .iter()
+                .take_while(|x| !matches!(x, Item::Group { .. } | Item::Blank))
+                .any(rowish);
+            if !has_row {
+                continue;
+            }
+        }
+        if matches!(it, Item::Blank)
+            && (kept.is_empty() || matches!(kept.last(), Some(Item::Blank)))
+        {
+            continue;
+        }
+        kept.push(it.clone());
+    }
+    while matches!(kept.last(), Some(Item::Blank)) {
+        kept.pop();
+    }
+    *items = kept;
 }
 
 /// Entries bucketed by project, then worktree — source order kept at every level.
@@ -700,11 +865,13 @@ fn push_body(items: &mut Vec<Item>, b: Bucket) {
                 flat,
                 indent,
                 branch: Some(name.clone()),
+                tree: 0,
             },
             Item::Frozen { idx, indent, .. } => Item::Frozen {
                 idx,
                 indent,
                 branch: Some(name.clone()),
+                tree: 0,
             },
             other => other,
         }));
@@ -737,6 +904,7 @@ fn projects_view(
                     flat: false,
                     indent: 2,
                     branch: None,
+                    tree: 0,
                 },
             )
         })
@@ -748,6 +916,7 @@ fn projects_view(
                 idx: i,
                 indent: 2,
                 branch: None,
+                tree: 0,
             },
         )
     }));
@@ -937,6 +1106,72 @@ mod tests {
             window_label: "w".into(),
             note: note.into(),
             relative: "4d ago".into(),
+            marks: None,
+        }
+    }
+
+    fn marked(parent: Option<&str>) -> Option<crate::common::reports::ConvMarks> {
+        Some(crate::common::reports::ConvMarks {
+            reports_to: parent.map(str::to_string),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_spawned_child_sits_under_its_parent_and_its_worktree_heading_goes() {
+        let p = Projects::new(vec![]);
+        let w = |name: &str| win("1", name, 2, Some(0), SessionStatus::Waiting);
+        let mut convs = conv_rows(
+            &[
+                session("🐝 hive", false, vec![w("Main")]),
+                session("📁 other", false, vec![w("Other")]),
+                session("🐝 [hive] messages", false, vec![w("child")]),
+            ],
+            &p,
+            now(),
+        );
+        for (c, id) in convs.iter_mut().zip(["parent-id", "x", "child-id"]) {
+            c.session_id = Some(id.into());
+        }
+        convs[2].marks = marked(Some("parent-id"));
+        let st = ListState {
+            view: View::Live,
+            skipped_open: false,
+            frozen_open: false,
+            show_archived: false,
+            expanded: &HashSet::new(),
+        };
+        let mut fz = frozen("🐝 [hive] old", "Waiting: reply to m_1");
+        fz.key = "frozen-child".into();
+        fz.marks = marked(Some("parent-id"));
+        let items = build_items(&st, &convs, &[fz], &p);
+        let rows: Vec<(usize, u8)> = items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Conv { idx, tree, .. } => Some((*idx, *tree)),
+                Item::Frozen { tree, .. } => Some((99, *tree)),
+                _ => None,
+            })
+            .collect();
+        let parent = rows.iter().position(|r| r.0 == 0).unwrap();
+        // The live child and the frozen one, right under the parent, one level in.
+        assert_eq!(&rows[parent + 1..parent + 3], &[(2, 1), (99, 1)]);
+        // Out of the Frozen fold: there is nothing left in it.
+        assert!(!items.iter().any(|it| matches!(
+            it,
+            Item::Section {
+                sect: Sect::Frozen,
+                ..
+            }
+        )));
+        // No heading left with nothing under it.
+        for (i, it) in items.iter().enumerate() {
+            if matches!(it, Item::Group { .. }) {
+                assert!(matches!(
+                    items.get(i + 1),
+                    Some(Item::Conv { .. }) | Some(Item::Frozen { .. })
+                ));
+            }
         }
     }
 
@@ -1099,6 +1334,7 @@ mod tests {
             i,
             Item::Conv {
                 branch: Some(_),
+                tree: 0,
                 ..
             }
         )));
@@ -1291,6 +1527,7 @@ mod tests {
             flat: false,
             indent: 0,
             branch: None,
+            tree: 0,
         };
         assert_eq!(item.key(&convs, &[]).as_deref(), Some("c:s:2"));
         assert!(Item::Blank.key(&convs, &[]).is_none());

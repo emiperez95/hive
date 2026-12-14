@@ -64,6 +64,7 @@ fn main() -> Result<()> {
             base,
             from,
             switch,
+            ship,
             brief,
         }) => cli::spawn::run_spawn(cli::spawn::SpawnArgs {
             project,
@@ -71,19 +72,54 @@ fn main() -> Result<()> {
             base,
             from,
             switch,
+            ship,
             brief: (!brief.is_empty()).then(|| brief.join(" ")),
         }),
         Some(Command::Report { id, summary }) => {
             cli::spawn::run_report(id, (!summary.is_empty()).then(|| summary.join(" ")))
         }
+        Some(Command::Msg {
+            to,
+            reply_to,
+            reply_needed,
+            wait,
+            thread,
+            id,
+            text,
+        }) => {
+            // With --reply-to there is no address: the first word is text.
+            let (to, text) = match (&reply_to, to) {
+                (Some(_), Some(first)) => (None, std::iter::once(first).chain(text).collect()),
+                (_, to) => (to, text),
+            };
+            cli::msg::run_msg(cli::msg::MsgArgs {
+                to,
+                reply_to,
+                reply_needed,
+                wait,
+                thread,
+                id,
+                text: (!text.is_empty()).then(|| text.join(" ")),
+            })
+        }
+        Some(Command::Mode { mode, id }) => cli::msg::run_mode(&mode, id),
         Some(Command::Inbox { id, all, peek }) => cli::spawn::run_inbox(id, all, peek),
         Some(Command::Children { id }) => cli::spawn::run_children(id),
-        Some(Command::Wait { all, id, now, .. }) => cli::stage::run_wait(
-            if all {
+        Some(Command::Wait {
+            all,
+            reply,
+            id,
+            now,
+            ..
+        }) => cli::stage::run_wait(
+            if reply.is_some() {
+                common::reports::WaitMode::Reply
+            } else if all {
                 common::reports::WaitMode::All
             } else {
                 common::reports::WaitMode::Any
             },
+            reply,
             id,
             now,
         ),
@@ -106,7 +142,11 @@ fn main() -> Result<()> {
         Some(Command::Freeze { id, now, note }) => {
             cli::stage::run_freeze((!note.is_empty()).then(|| note.join(" ")), id, now)
         }
-        Some(Command::Close { id, now }) => cli::stage::run_close(id, now),
+        Some(Command::Close {
+            id,
+            now,
+            delete_worktree,
+        }) => cli::stage::run_close(id, now, delete_worktree),
         Some(Command::WaitTurn { pid, timeout }) => cli::stage::run_wait_turn(pid, timeout),
         Some(Command::Project { command }) => match *command {
             cmd @ ProjectCommand::Add { .. } => cli::project::run_project_add(cmd),

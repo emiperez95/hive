@@ -41,7 +41,28 @@ const BUNDLED_COMMANDS: &[(&str, &str)] = &[
         "tasks.md",
         include_str!("../../.claude/commands/hive/tasks.md"),
     ),
+    (
+        "mode.md",
+        include_str!("../../.claude/commands/hive/mode.md"),
+    ),
 ];
+
+/// The mode protocols (`common/modes.rs`), kept up to date in `~/.hive/modes/` on
+/// every setup run: hive's own data, so no question is asked. Returns what changed.
+fn install_modes(home: &std::path::Path) -> Vec<String> {
+    let dir = home.join(".hive").join("modes");
+    let mut changed = Vec::new();
+    for (file, content) in crate::common::modes::BUNDLED {
+        let dest = dir.join(file);
+        if std::fs::read_to_string(&dest).ok().as_deref() == Some(*content) {
+            continue;
+        }
+        if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&dest, content).is_ok() {
+            changed.push(dest.display().to_string());
+        }
+    }
+    changed
+}
 
 fn commands_dir(home: &std::path::Path) -> std::path::PathBuf {
     home.join(".claude").join("commands").join("hive")
@@ -74,7 +95,8 @@ pub(crate) fn is_hive_hook_command(cmd: &str) -> bool {
         || cmd.ends_with(" hook UserPromptSubmit")
         || cmd.ends_with(" hook PermissionRequest")
         || cmd.ends_with(" hook Notification")
-        || cmd.ends_with(" hook SessionEnd");
+        || cmd.ends_with(" hook SessionEnd")
+        || cmd.ends_with(" hook SessionStart");
     is_hive_event && (cmd.contains("/hive hook ") || cmd.starts_with("hive hook "))
 }
 
@@ -299,6 +321,7 @@ pub fn run_setup(yes: bool) -> Result<()> {
         "UserPromptSubmit",
         "PermissionRequest",
         "SessionEnd",
+        "SessionStart",
     ];
 
     // Check which hooks are already installed (with correct binary path)
@@ -490,6 +513,9 @@ pub fn run_setup(yes: bool) -> Result<()> {
     };
 
     // Runs before the "already set up" early return, so it always happens once.
+    for path in install_modes(&home) {
+        println!("  [update]  mode protocol {path}");
+    }
     if let Some(path) = remove_legacy_iterm_sidebar(&home) {
         println!("  [removed] retired iTerm2 sidebar script {:?}", path);
         println!("            (untick 'hive' in iTerm's Toolbelt list if you ever open it)");

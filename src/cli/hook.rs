@@ -77,6 +77,19 @@ fn collapse_duplicate_tabs(url: &str) {
         .spawn();
 }
 
+/// Hand Claude text to add to the model's context, the documented hook output shape.
+fn print_context(event: &str, text: &str) {
+    println!(
+        "{}",
+        serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": event,
+                "additionalContext": text,
+            }
+        })
+    );
+}
+
 /// Process a hook event from stdin
 pub fn run_hook(event_type: &str) -> Result<()> {
     use std::io::BufRead;
@@ -139,6 +152,23 @@ pub fn run_hook(event_type: &str) -> Result<()> {
         }
         activity::log_window_close(&session_id, &session_name, reason);
         return Ok(());
+    }
+
+    // Modes (`common/modes.rs`): a SessionStart has no HookEvent of its own — it only
+    // re-injects a mode's protocol (whole after a compact or a resume, the first time
+    // otherwise). A prompt gets the protocol, a one-line reminder, or the off notice.
+    if event_type == "SessionStart" {
+        let source = json.get("source").and_then(|v| v.as_str()).unwrap_or("");
+        let fresh = matches!(source, "compact" | "resume");
+        if let Some(text) = crate::common::modes::hook_context(&session_id, fresh) {
+            print_context("SessionStart", &text);
+        }
+        return Ok(());
+    }
+    if event_type == "UserPromptSubmit" {
+        if let Some(text) = crate::common::modes::hook_context(&session_id, false) {
+            print_context("UserPromptSubmit", &text);
+        }
     }
 
     // Build HookEvent based on event type

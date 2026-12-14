@@ -172,13 +172,75 @@ nothing else to do. Review and merge reported PRs only when the human says so.
 - The sidebar decides nothing: mode, marks, parent and depth come from the API
   (`/api/active` rows), computed in Rust.
 
-## To measure during the build (record results here)
+## Measured during the build (Claude Code 2.1.346, isolated tmux server)
 
-- Stop hook `decision: block` with a reason: is the reason delivered as the next input,
-  is it visible in the transcript, does it loop?
-- Claude Code's own cross-session `SendMessage` to another local session: what happens
-  when the recipient is idle, frozen, closed? Is it usable as a transport?
-- `claude --resume <id> -p …`: same conversation id appended, or a new one?
+**Stop hook `decision: block` with a reason** — a project-local Stop hook that blocks
+once (`stop_hook_active` false) with `[hive msg] test pointer: reply with the word PONG`.
+
+- The reason is delivered as the model's **next input in the same turn** (same
+  `prompt_id`); it answered PONG. The model sees it as hook output wrapped in a system
+  reminder, not as a user message.
+- **In the transcript** three times: a `type:"user"` row with `isMeta:true`,
+  `hookText:true` and content `Stop hook feedback:\n<reason>`; an `attachment` row
+  (`hook_blocking_error`) with the reason and the command; a `system` row
+  (`stop_hook_summary`, `hookErrors: [<reason>]`). A receipt can look for the reason.
+- **No loop** when the hook checks `stop_hook_active`: the second Stop arrives with it
+  `true` (and `last_assistant_message`), and is allowed. A hook that ALWAYS blocks ran
+  13 times in one turn; Claude Code then ended the turn itself: "A hook blocked the turn
+  from ending 9 consecutive times — overriding and ending turn" (cap:
+  `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`).
+- Stop's stdin also carries `background_tasks` and `transcript_path`.
+- → v2 Stop-hook delivery is viable for a BUSY recipient: block once with the pointer
+  when the inbox has something unannounced, never when `stop_hook_active`.
+
+**Claude Code's own `SendMessage` / `ListAgents` between local sessions** — the tools
+exist in an interactive session (`CLAUDE_CODE_MESSAGING_SOCKET` per process).
+
+- `ListAgents` lists the live interactive sessions **of the same profile** on this
+  machine (rows like `name [ref] · idle · tmux m1:@1.%1`); the `~/.claude-work` ones
+  were not listed.
+- To an **idle** recipient: `success:true`, and the recipient started a turn by itself
+  within about a second. Its transcript row is `type:"user"`, `isMeta:true`,
+  `turnOrigin:"peer"`, with a verified `origin` (peer pid, name) and the text wrapped
+  in a `cross-session-message` tag.
+- To a **closed** recipient (frozen is the same: no process): `success:false`, "No
+  agent named … is reachable" — by name or by session UUID. Nothing is queued, nothing
+  resumed.
+- → Not hive's transport: live-to-live only, one profile, a hard failure for anything
+  frozen or closed, addressed by an auto-generated name. hive keeps its own inbox; the
+  peer socket could at most replace the TYPED pointer for a live same-profile recipient.
+
+**`claude --resume <id> -p …`** — `-p "remember the word kiwi" --output-format json`
+gave session `ae7fd980-…`; `--resume ae7fd980-… -p "…the word?" --output-format json`
+returned the **same session_id**, answered "kiwi", and appended to the **same .jsonl**
+(39 → 60 lines, every row with that sessionId). No new conversation without
+`--fork-session`. → a v2 headless reply lands in the conversation itself.
+
+## What v1 built, and where it differs from the text above
+
+- **One inbox line type** (`reports::Report`): reports, ended entries and messages, so
+  the `notified` / `read` counters keep indexing lines. New lines are written with the
+  spec's names (`from`, `body`, `kind`, `id`); old lines (`child`, `summary`, no kind)
+  read as `kind: report` (or `ended` when they carry `ended`).
+- **An `ended` entry keeps the CHILD as `from`** rather than `hive`: the entry is about
+  that child, and the pointer and `hive inbox` name it.
+- **"Owed" is read from an outbox**: every message sent is also appended to
+  `inbox/<sender>.sent.jsonl`. Owed = a `reply_needed` message in my inbox with no line
+  in my outbox whose `reply_to` is its id. `hive wait --reply <id>` checks the id is in
+  the outbox, and is met when my inbox holds a line with `reply_to` = id.
+- Message ids are `m_` + 8 hex characters.
+- **The ship child's brief** says it runs in ship mode and names `ship.md`; the
+  protocol itself arrives through the hook (`SessionStart` at startup, then the first
+  prompt). A plain child's brief now also says how to ask (`hive msg parent --wait`).
+- **TUI `o`** is on the Active list (and footer); in the conversation detail `o` already
+  focuses Chrome tabs, so it is not rebound there.
+- **Web / board**: `POST /api/mode` exists (the sidebar's Details line uses it), but
+  the phone page's info-sheet toggle and the board's "Mode ▸" menu are NOT built.
+- **TUI and web marks** (`↳`, `◆`/`⇡`, `? ✉ ⧗`) are NOT drawn outside the sidebar yet;
+  `/api/active` and `/api/frozen` carry them (`marks`) for whoever draws them next.
+- **Sidebar**: children nest in the Live view (frozen children pulled out of the Frozen
+  fold); the Projects view does not nest, and a child in another project is drawn under
+  its manager without `↰ <parent>` on its own project's list.
 
 ## v2 (noted, not built)
 

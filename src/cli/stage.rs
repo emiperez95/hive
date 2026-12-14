@@ -136,7 +136,7 @@ pub fn run_stage(stage: &str, reason: Option<String>, id: Option<String>, now: b
             };
             freeze_subject(&s, &freeze_note, now)
         }
-        WindowAction::Close => close_subject(&s, now),
+        WindowAction::Close => close_subject(&s, now, None),
         WindowAction::DiscardFrozen => {
             discard_frozen(&id)?;
             println!("Closed {} — no longer frozen", short(&id));
@@ -155,14 +155,111 @@ pub fn run_freeze(note: Option<String>, id: Option<String>, now: bool) -> Result
     freeze_subject(&s, note.as_deref().unwrap_or(""), now)
 }
 
-pub fn run_close(id: Option<String>, now: bool) -> Result<()> {
-    close_subject(&subject(id)?, now)
+pub fn run_close(id: Option<String>, now: bool, delete_worktree: bool) -> Result<()> {
+    let s = subject(id)?;
+    if !delete_worktree {
+        return close_subject(&s, now, None);
+    }
+    let wt = own_worktree(&s.conv)?;
+    // Never remove yourself while your children are out: their reports and questions
+    // come to this conversation.
+    let reg = crate::common::conversations::gather_conversations();
+    let out: Vec<String> =
+        reports::children_of(s.conv.id.as_str(), &ConversationSidecar::load(), &reg)
+            .into_iter()
+            .filter(|c| c.standing == reports::Standing::Out)
+            .map(|c| c.place)
+            .collect();
+    if !out.is_empty() {
+        bail!(
+            "{} still has children out ({}) — wait for them (`hive wait --all`) before \
+             removing it",
+            short(s.conv.id.as_str()),
+            out.join(", ")
+        );
+    }
+    close_subject(&s, now, Some(wt))
 }
 
-fn close_subject(s: &Subject, now: bool) -> Result<()> {
+/// The hive worktree a conversation runs in: the one `hive spawn` recorded, else the
+/// registered worktree whose path is its cwd. A project's main checkout is not one.
+fn own_worktree(c: &Conversation) -> Result<crate::common::worktree::WorktreeEntry> {
+    let spawn_cwd = ConversationSidecar::load()
+        .conversations
+        .get(c.id.as_str())
+        .and_then(|o| o.spawn.as_ref().map(|s| s.cwd.clone()));
+    let cwd = spawn_cwd.unwrap_or_else(|| c.cwd.clone());
+    let norm = |p: &str| p.trim_end_matches('/').to_string();
+    crate::common::worktree::WorktreeState::load()
+        .worktrees
+        .into_values()
+        .find(|e| norm(&e.path) == norm(&cwd))
+        .ok_or_else(|| {
+            anyhow!(
+                "{} doesn't run in a hive worktree ({cwd}) — nothing to delete; use `hive close`",
+                short(c.id.as_str())
+            )
+        })
+}
+
+/// After the window is gone: `hive wt delete` the worktree — only when every commit on
+/// its branch is on a remote and nothing is uncommitted. Otherwise it stays, and the
+/// reason goes to the output (`after-turn.log` when deferred).
+fn delete_own_worktree(wt: &crate::common::worktree::WorktreeEntry) -> Result<()> {
+    let unpushed = crate::common::prune::branch_unpushed(&wt.path, &wt.branch);
+    let dirty = crate::common::gitcmd::read_only(&wt.path, &["status", "--porcelain"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| !o.stdout.is_empty());
+    match (unpushed, dirty) {
+        (Some(0), Some(false)) => {
+            crate::cli::worktree::run_wt_delete(&wt.project_key, &wt.branch, false, true)
+        }
+        (Some(0), _) => {
+            println!(
+                "Kept worktree {}/{}: it has uncommitted changes (or its state can't be read)",
+                wt.project_key, wt.branch
+            );
+            Ok(())
+        }
+        (Some(n), _) => {
+            println!(
+                "Kept worktree {}/{}: {n} commit(s) on {} are on no remote — push, then \
+                 `hive wt delete {} {}`",
+                wt.project_key, wt.branch, wt.branch, wt.project_key, wt.branch
+            );
+            Ok(())
+        }
+        (None, _) => {
+            println!(
+                "Kept worktree {}/{}: couldn't tell whether its commits are pushed",
+                wt.project_key, wt.branch
+            );
+            Ok(())
+        }
+    }
+}
+
+fn close_subject(
+    s: &Subject,
+    now: bool,
+    delete: Option<crate::common::worktree::WorktreeEntry>,
+) -> Result<()> {
     let p = placement(&s.conv)?;
     if s.mid_turn && !now {
-        defer(&["close", "--now", "--id", s.conv.id.as_str()])?;
+        let mut args = vec!["close", "--now", "--id", s.conv.id.as_str()];
+        if delete.is_some() {
+            args.push("--delete-worktree");
+        }
+        defer(&args)?;
+        if let Some(wt) = &delete {
+            println!(
+                "  Then deletes worktree {}/{} if every commit is pushed and it is clean \
+                 (else it stays; the reason goes to ~/.hive/cache/after-turn.log).",
+                wt.project_key, wt.branch
+            );
+        }
         println!(
             "Will close this window ('{}' window {}) when this turn ends.",
             p.session_name, p.window_index
@@ -181,7 +278,10 @@ fn close_subject(s: &Subject, now: bool) -> Result<()> {
     }
     crate::common::reports::note_ended(s.conv.id.as_str(), "closed");
     println!("Closed {}", short(s.conv.id.as_str()));
-    Ok(())
+    match delete {
+        Some(wt) => delete_own_worktree(&wt),
+        None => Ok(()),
+    }
 }
 
 fn freeze_subject(s: &Subject, note: &str, now: bool) -> Result<()> {
@@ -219,7 +319,10 @@ fn freeze_subject(s: &Subject, note: &str, now: bool) -> Result<()> {
 /// Run from the manager it records the wait and defers to the turn's end; the deferred
 /// step (`--now`) checks the wait again and freezes the window — or, when the wait was
 /// met in the meantime, leaves it running and has the pointer typed instead.
-pub fn run_wait(mode: WaitMode, id: Option<String>, now: bool) -> Result<()> {
+pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bool) -> Result<()> {
+    if mode == WaitMode::Reply && !msg.as_deref().is_some_and(reports::is_msg_id) {
+        bail!("--reply takes a message id (m_…), as `hive msg` printed it");
+    }
     let s = subject(id)?;
     let p = placement(&s.conv)?.clone();
     let id = s.conv.id.as_str().to_string();
@@ -231,22 +334,39 @@ pub fn run_wait(mode: WaitMode, id: Option<String>, now: bool) -> Result<()> {
         .conversations
         .get(&id)
         .and_then(|o| o.wait.clone())
-        .filter(|w| now && w.mode == mode && !w.armed);
+        .filter(|w| now && w.mode == mode && w.msg == msg && !w.armed);
     let fresh = recorded.is_none();
     let wait = recorded.unwrap_or_else(|| Wait {
         mode,
         at: chrono::Utc::now().to_rfc3339(),
         baseline: inbox.load().len(),
         armed: false,
+        msg: msg.clone(),
     });
+    // What it waits for: the question itself, for a reply — it becomes the frozen
+    // card's note and the board's Waiting reason.
+    let asked = msg.as_deref().and_then(|m| {
+        inbox
+            .load_sent()
+            .into_iter()
+            .find(|s| s.id.as_deref() == Some(m))
+    });
+    if mode == WaitMode::Reply && asked.is_none() {
+        bail!(
+            "{} sent no message {} — `hive wait --reply` waits for an answer to one of \
+             its own",
+            short(&id),
+            msg.as_deref().unwrap_or("")
+        );
+    }
 
     // From here to the freeze nothing else may type into, freeze or wake this manager.
     let _lock = (!deferred).then(|| inbox.wake_lock()).flatten();
     let reg = crate::common::conversations::gather_conversations();
     let a = reports::assess(&id, &wait, &ConversationSidecar::load(), &reg);
-    let out: Vec<String> = a.out().iter().map(|c| c.place.clone()).collect();
+    let mut out: Vec<String> = a.out().iter().map(|c| c.place.clone()).collect();
 
-    if fresh {
+    if fresh && mode != WaitMode::Reply {
         if a.children.is_empty() {
             bail!(
                 "{} has spawned nothing — there is nothing to wait for",
@@ -267,7 +387,9 @@ pub fn run_wait(mode: WaitMode, id: Option<String>, now: bool) -> Result<()> {
                 o.return_to_now();
             }
         })?;
-        if fresh {
+        if fresh && mode == WaitMode::Reply {
+            println!("Not waiting: the reply is already in — run `hive inbox`.");
+        } else if fresh {
             println!(
                 "Not waiting: every conversation {} spawned has already reported or ended \
                  (`hive children`).",
@@ -282,13 +404,28 @@ pub fn run_wait(mode: WaitMode, id: Option<String>, now: bool) -> Result<()> {
         return Ok(());
     }
 
-    let what = match mode {
-        WaitMode::All => format!("children: all to report or end — {}", out.join(", ")),
-        WaitMode::Any => format!("children: any one of {}", out.join(", ")),
+    let what = match (mode, &asked) {
+        (WaitMode::Reply, Some(q)) => format!(
+            "reply to {} from {}: {}",
+            q.id.as_deref().unwrap_or("?"),
+            q.to.as_deref().map(short).unwrap_or("?"),
+            q.gist(60)
+        ),
+        (WaitMode::All, _) => format!("children: all to report or end — {}", out.join(", ")),
+        _ => format!("children: any one of {}", out.join(", ")),
     };
+    if mode == WaitMode::Reply {
+        out.clear();
+        out.push(what.clone());
+    }
     if deferred {
         ConversationSidecar::edit(&id, |o| o.wait = Some(wait.clone()))?;
-        if let Err(e) = defer(&["wait", mode.flag(), "--now", "--id", &id]) {
+        let mut args = vec!["wait", mode.flag()];
+        if let Some(m) = msg.as_deref() {
+            args.push(m);
+        }
+        args.extend(["--now", "--id", &id]);
+        if let Err(e) = defer(&args) {
             let _ = ConversationSidecar::edit(&id, |o| o.wait = None);
             return Err(e);
         }
@@ -299,6 +436,7 @@ pub fn run_wait(mode: WaitMode, id: Option<String>, now: bool) -> Result<()> {
             match mode {
                 WaitMode::All => "every child has reported or ended",
                 WaitMode::Any => "one child reports or ends",
+                WaitMode::Reply => "the reply arrives",
             }
         );
         println!("  waiting for: {}", out.join(", "));

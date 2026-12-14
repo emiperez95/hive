@@ -176,6 +176,8 @@ pub(crate) enum Hit {
     DoneToggle,
     Done(usize),
     Dlg(DlgHit),
+    /// The Details pane's mode line: cycle this conversation's mode.
+    Mode(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1270,6 +1272,16 @@ impl App {
             Hit::Ctl(Ctl::Projects) => self.set_view(View::Projects),
             Hit::Ctl(Ctl::Mute) => self.api.toggle_mute(),
             Hit::Mute(key) => self.api.toggle_project_mute(key),
+            Hit::Mode(id) => {
+                let now = self
+                    .convs
+                    .iter()
+                    .find(|c| c.session_id.as_deref() == Some(id.as_str()))
+                    .and_then(|c| c.marks.as_ref())
+                    .and_then(|m| m.mode);
+                self.api
+                    .set_mode(id, crate::common::modes::Mode::cycle(now));
+            }
             Hit::Item(i) => {
                 let items = self.items();
                 if let Some(item) = items.get(i).cloned() {
@@ -1738,6 +1750,7 @@ mod tests {
             window_label: "w".into(),
             note: "parked".into(),
             relative: "2d ago".into(),
+            marks: None,
         }];
         screen(&mut a, 40, 40);
         let items = a.items();

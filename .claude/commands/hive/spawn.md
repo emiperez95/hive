@@ -1,7 +1,7 @@
 ---
 description: Hand a piece of work to a fresh conversation in a new worktree — it reports back here when done, so you can review and merge
 argument-hint: "<project> <branch> [--base <branch>] [--switch] <what the work is>"
-allowed-tools: Bash(hive spawn:*), Bash(hive children:*), Bash(hive inbox:*)
+allowed-tools: Bash(hive spawn:*), Bash(hive children:*), Bash(hive inbox:*), Bash(hive msg:*)
 ---
 
 Delegate work with `hive spawn`. It creates a worktree, starts a NEW conversation there
@@ -23,6 +23,9 @@ BRIEF
   project and pick a short branch name for the work.
 - The base defaults to the branch checked out here (same project), so the work merges
   back into it. `--switch` moves the tmux client to the new conversation.
+- `--ship` starts it in SHIP mode (auto permissions): it builds, tests, opens and reviews
+  a PR, reports `PR #N`, and removes its own worktree. Use it when the arguments say
+  ship / PR, or this conversation is in orchestrator mode.
 - `-` reads the brief from stdin: use the heredoc, quoted (`<<'BRIEF'`), so nothing in
   it is expanded. A one-line brief may go after `--` instead.
 
@@ -44,6 +47,9 @@ hive appends the instruction to run `hive report` when finished; don't write tha
 - When the child finishes, a line starting `[hive report]` arrives as a message. Run
   `hive inbox` to read the report (branch, commits ahead, clean or not, its summary),
   review the branch, and merge if that was the plan.
+- A child may ASK you something: a line starting `[hive msg]` arrives. Run `hive inbox`,
+  then answer with `hive msg --reply-to <id> -- '<answer>'` (ask the human first if you
+  don't know).
 - `hive children` lists what you spawned and where each stands — including a child that
   went idle without reporting. If the inbox says NOT CLEAN, the work isn't all committed.
 - Nothing left to do until the children finish? `hive wait --all` (or `--any`) freezes
