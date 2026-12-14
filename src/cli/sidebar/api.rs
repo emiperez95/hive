@@ -35,6 +35,9 @@ pub struct FrozenItem {
     pub note: String,
     #[serde(default)]
     pub relative: String,
+    /// Mode, spawn parent and message mark, as the server computed them.
+    #[serde(default)]
+    pub marks: Option<crate::common::reports::ConvMarks>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -290,6 +293,20 @@ impl Api {
             let body = serde_json::json!({ "key": key });
             let v = json(&post(p, "/api/toggle-project-mute", &body)?)?;
             Some(Msg::ProjectMute(key, v["muted"].as_bool()?))
+        });
+    }
+
+    /// Set (or clear) a conversation's mode; the next poll shows it.
+    pub fn set_mode(&self, id: String, mode: Option<crate::common::modes::Mode>) {
+        self.spawn(move |p| {
+            let body = serde_json::json!({
+                "id": id,
+                "mode": mode.map_or("off", |m| m.name()),
+            });
+            let v = post(p, "/api/mode", &body).and_then(|b| json(&b));
+            Some(Msg::Refresh(
+                v.and_then(|v| v["error"].as_str().map(str::to_string)),
+            ))
         });
     }
 

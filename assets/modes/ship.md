@@ -1,0 +1,37 @@
+# hive: ship mode is ON
+
+You run autonomously: take the feature from the brief to a reviewed pull request
+without asking the human. hive turns this on with `hive spawn --ship` or `hive mode
+ship`, and injects this text again after a compact or resume. If you are told
+"ship mode is off", stop following this protocol and wait for instructions.
+
+1. **Build the feature from the brief alone.** Read what it points at; don't wait
+   for more context.
+2. **Decide reversible technical questions yourself.** Ask your parent — and wait —
+   only for a product decision, a step that cannot be rolled back, or anything that
+   costs money:
+
+   ```bash
+   hive msg parent --wait -- '<the question, with the options you see and your pick>'
+   ```
+
+   Your window is frozen when the turn ends and woken when the answer arrives; read
+   it with `hive inbox`.
+3. **Test it** with the project's own checks (for hive: `cargo fmt`, `cargo clippy
+   --all-targets -- -D warnings`, `cargo test`). Fix what fails.
+4. **Commit, push the branch, open a PR** against the base you were started from
+   (`gh pr create`). When the change is visible, take screenshots, commit them under
+   `docs/pr-assets/<branch>/` and reference their raw URLs in the PR body (gh cannot
+   upload images).
+5. **Review it** with the athena-pr-reviewer-workflow skill. Fix what you agree with,
+   say why in the PR for what you don't, and push.
+6. **Report**: `hive report -- 'PR #<n>: <one line> — <how it was verified, what the
+   reviewer should look at>'`.
+7. **Remove yourself**: `hive close --delete-worktree` as the LAST command, then end
+   your turn. hive deletes the worktree only when every commit is on the remote.
+
+- Spawn children (`hive spawn … --ship`) only for truly independent parts; merge them
+  into your branch yourself; one PR per feature. Never close yourself while children
+  are still out (`hive children`); `hive wait --all` waits for them.
+- Messages that arrive (`[hive msg] …`) are read with `hive inbox`. Answer the ones
+  that need a reply with `hive msg --reply-to <id> -- …`.

@@ -1,0 +1,243 @@
+//! `hive msg` and `hive mode`: messages between conversations, and the orchestrator /
+//! ship modes. The spec is `docs/messages.md`; the inbox, its locks and the delivery
+//! are `common/reports.rs`' — a message travels exactly like a report (inbox line,
+//! then the `hive deliver` waiter types a pointer when that is safe).
+
+use anyhow::{anyhow, bail, Result};
+
+use crate::cli::spawn::{resolve_id, text_arg};
+use crate::common::modes::{self, Mode};
+use crate::common::process::is_uuidish;
+use crate::common::registry::ConversationSidecar;
+use crate::common::reports::{self, short, Inbox, Kind, Report, WaitMode};
+
+pub struct MsgArgs {
+    pub to: Option<String>,
+    pub reply_to: Option<String>,
+    pub reply_needed: bool,
+    pub wait: bool,
+    pub thread: Option<String>,
+    pub id: Option<String>,
+    pub text: Option<String>,
+}
+
+pub fn run_msg(args: MsgArgs) -> Result<()> {
+    let me = resolve_id(args.id.clone(), "--id")?;
+    let body = text_arg(args.text.clone())?
+        .ok_or_else(|| anyhow!("no text — say it after `--` (or `-` to read it from stdin)"))?;
+    let (to, thread, reply_to) = match &args.reply_to {
+        Some(rid) => {
+            if !reports::is_msg_id(rid) {
+                bail!("'{rid}' is not a message id (m_…)");
+            }
+            let orig = Inbox::of(&me)?
+                .load()
+                .into_iter()
+                .flatten()
+                .find(|r| r.id.as_deref() == Some(rid.as_str()))
+                .ok_or_else(|| anyhow!("no message {rid} in the inbox of {}", short(&me)))?;
+            if !is_uuidish(&orig.child) {
+                bail!("{rid} came from hive itself — there is no one to reply to");
+            }
+            let thread = orig.thread.clone().or(orig.id.clone());
+            (orig.child, thread, Some(rid.clone()))
+        }
+        None => {
+            let addr = args.to.as_deref().ok_or_else(|| {
+                anyhow!("say who to: a conversation id, `parent` or `child:<branch>`")
+            })?;
+            if let Some(t) = &args.thread {
+                if !reports::is_msg_id(t) {
+                    bail!("--thread takes a message id (m_…)");
+                }
+            }
+            (resolve_address(addr, &me)?, args.thread.clone(), None)
+        }
+    };
+    if to == me {
+        bail!("that address is this conversation itself");
+    }
+    let id = reports::new_msg_id();
+    let reply_needed = args.reply_needed || args.wait;
+    let msg = Report {
+        id: Some(id.clone()),
+        kind: Some(Kind::Msg),
+        child: me.clone(),
+        to: Some(to.clone()),
+        thread: Some(thread.unwrap_or_else(|| id.clone())),
+        reply_to,
+        reply_needed,
+        at: chrono::Utc::now().to_rfc3339(),
+        summary: body,
+        parent: place_of(&me),
+        cwd: String::new(),
+        git: None,
+        ended: None,
+    };
+    Inbox::of(&to)?.append(&msg)?;
+    // The copy is what "owed" and `hive wait --reply` read; the message is delivered
+    // either way, so a failure here is said, not fatal.
+    if let Err(e) = Inbox::of(&me).and_then(|i| i.append_sent(&msg)) {
+        eprintln!("hive msg: sent, but couldn't keep a copy ({e}) — `--wait` can't find it");
+    }
+    println!(
+        "Sent {id} to {} ({}){}",
+        short(&to),
+        place_of(&to).unwrap_or_else(|| "no project".into()),
+        if reply_needed {
+            " — reply needed"
+        } else {
+            ""
+        }
+    );
+    if let Err(e) = reports::spawn_detached(&["deliver", &to]) {
+        println!("  in its inbox, but the nudge couldn't start ({e})");
+    }
+    if args.wait {
+        return crate::cli::stage::run_wait(WaitMode::Reply, Some(id), Some(me), false);
+    }
+    Ok(())
+}
+
+/// Where a conversation lives (`hive/messages`), for the recipient to read.
+fn place_of(id: &str) -> Option<String> {
+    let overlay = ConversationSidecar::load().conversations.get(id).cloned();
+    overlay.and_then(|o| o.parent).or_else(|| {
+        let cwd = crate::common::fork::ForkSource::locate(id).ok()?.cwd;
+        crate::common::registry::resolve_parent(
+            &cwd,
+            &crate::common::worktree::WorktreeState::load(),
+            &crate::common::projects::ProjectRegistry::load(),
+        )
+    })
+}
+
+/// An address, as a full conversation id: a full id, an 8-char (or any unambiguous)
+/// prefix, `parent` (who spawned `me`) or `child:<branch>` (what `me` spawned there).
+pub fn resolve_address(addr: &str, me: &str) -> Result<String> {
+    let sidecar = ConversationSidecar::load();
+    match addr.trim() {
+        "parent" => sidecar
+            .conversations
+            .get(me)
+            .and_then(|o| o.reports_to.clone())
+            .filter(|p| is_uuidish(p))
+            .ok_or_else(|| anyhow!("{} was spawned by no one — no `parent`", short(me))),
+        a if a.starts_with("child:") => {
+            let branch = &a["child:".len()..];
+            let hits: Vec<&String> = sidecar
+                .conversations
+                .iter()
+                .filter(|(_, o)| o.reports_to.as_deref() == Some(me))
+                .filter(|(_, o)| {
+                    o.parent
+                        .as_deref()
+                        .is_some_and(|p| p.ends_with(&format!("/{branch}")))
+                        || o.spawn.as_ref().is_some_and(|s| {
+                            std::path::Path::new(&s.cwd)
+                                .file_name()
+                                .is_some_and(|n| n == branch)
+                        })
+                })
+                .map(|(id, _)| id)
+                .collect();
+            match hits.as_slice() {
+                [one] => Ok((*one).clone()),
+                [] => bail!(
+                    "{} spawned nothing on branch '{branch}' (`hive children`)",
+                    short(me)
+                ),
+                _ => bail!(
+                    "several children of {} on '{branch}' — use an id",
+                    short(me)
+                ),
+            }
+        }
+        a => resolve_id(Some(a.to_string()), "the address"),
+    }
+}
+
+pub use crate::common::reports::{depth, MAX_DEPTH};
+
+pub fn run_mode(mode: &str, id: Option<String>) -> Result<()> {
+    let wanted = match mode.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => None,
+        m => Some(
+            Mode::parse(m)
+                .ok_or_else(|| anyhow!("unknown mode '{m}' — orchestrator, ship or off"))?,
+        ),
+    };
+    let target = resolve_id(id, "--id")?;
+    let running = crate::cli::fork::running_conversation_id();
+    let inside = running.as_deref() == Some(target.as_str());
+    let before = ConversationSidecar::load()
+        .conversations
+        .get(&target)
+        .and_then(|o| o.mode);
+    set_mode(&target, wanted, inside)?;
+    match (wanted, before) {
+        (Some(m), b) if b == Some(m) => {
+            println!("{} is already in {} mode", short(&target), m.name())
+        }
+        (Some(m), _) => println!("{} → {} mode", short(&target), m.name()),
+        (None, Some(b)) => println!("{} → {} mode off", short(&target), b.name()),
+        (None, None) => println!("{} has no mode", short(&target)),
+    }
+    if inside {
+        // Run from the conversation itself: it reads the protocol now, from this
+        // output, rather than at its next prompt.
+        match (wanted, before) {
+            (Some(m), _) => println!("\n{}", m.protocol()),
+            (None, Some(b)) => println!("\n{}", modes::off_notice(b.name())),
+            _ => {}
+        }
+    } else if wanted != before {
+        println!("  it is told at its next prompt");
+    }
+    Ok(())
+}
+
+/// Set (or clear) a conversation's mode. `told`: the conversation has just been shown
+/// the protocol (or the off notice) by the caller, so the hook must not repeat it.
+pub fn set_mode(id: &str, mode: Option<Mode>, told: bool) -> Result<()> {
+    ConversationSidecar::edit(id, |o| {
+        o.mode = mode;
+        if told {
+            o.mode_injected = mode.map(|m| m.name().to_string());
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::registry::ConversationOverlay;
+
+    fn linked(pairs: &[(&str, &str)]) -> ConversationSidecar {
+        let mut sc = ConversationSidecar::default();
+        for (child, parent) in pairs {
+            sc.conversations.insert(
+                child.to_string(),
+                ConversationOverlay {
+                    reports_to: Some(parent.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        sc
+    }
+
+    #[test]
+    fn depth_counts_the_hops_to_a_conversation_nobody_spawned() {
+        let sc = linked(&[("b", "a"), ("c", "b")]);
+        assert_eq!(depth("a", &sc), 0);
+        assert_eq!(depth("b", &sc), 1);
+        assert_eq!(depth("c", &sc), 2);
+        // A grandchild may not spawn: its child would be at depth 3.
+        assert!(depth("c", &sc) + 1 > MAX_DEPTH);
+        assert!(depth("b", &sc) < MAX_DEPTH);
+        // A loop in hand-edited data ends.
+        let looped = linked(&[("x", "y"), ("y", "x")]);
+        assert!(depth("x", &looped) > MAX_DEPTH);
+    }
+}

@@ -490,7 +490,23 @@ fn conv_to_window_view(c: &Conversation, is_auto_approve: bool) -> WindowView {
         state_secs: None,
         attention_rank: None,
         unseen: false,
+        marks: None,
         status_since_ms: c.status_since_ms,
+    }
+}
+
+/// Fill each local window's [`ConvMarks`](crate::common::reports::ConvMarks): mode,
+/// parent and depth, and the message mark. One overlay read for the whole list, plus
+/// a look at each live conversation's inbox files (absent for most: one failed open).
+pub(crate) fn annotate_marks(views: &mut [SessionView]) {
+    let sidecar = crate::common::registry::ConversationSidecar::load();
+    for w in views.iter_mut().flat_map(|s| s.windows.iter_mut()) {
+        if w.host.is_some() {
+            continue;
+        }
+        if let Some(id) = &w.session_id {
+            w.marks = crate::common::reports::conv_marks(id, &sidecar);
+        }
     }
 }
 
@@ -1023,6 +1039,7 @@ mod tests {
             state_secs: None,
             attention_rank: None,
             unseen: false,
+            marks: None,
             status_since_ms: None,
         }
     }

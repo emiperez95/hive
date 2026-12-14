@@ -6,6 +6,7 @@
 pub mod conversations;
 pub mod fork;
 pub mod hook;
+pub mod msg;
 pub mod open;
 pub mod project;
 pub mod remote;
@@ -202,6 +203,11 @@ pub enum Command {
         /// Switch the tmux client to the new conversation (default: stay)
         #[arg(long)]
         switch: bool,
+        /// Ship mode: the child builds, tests, opens and reviews a PR, reports and
+        /// removes itself, asking only for product / irreversible / costly decisions.
+        /// Started with `--permission-mode auto`.
+        #[arg(long)]
+        ship: bool,
         /// The brief — the new conversation's first message (`-` reads stdin)
         #[arg(trailing_var_arg = true)]
         brief: Vec<String>,
@@ -216,7 +222,42 @@ pub enum Command {
         #[arg(trailing_var_arg = true)]
         summary: Vec<String>,
     },
-    /// Read the reports spawned conversations sent to this one
+    /// Send a message to another conversation: its id (or 8-char prefix), `parent`
+    /// or `child:<branch>`. It lands in that conversation's inbox and a pointer is
+    /// typed into its window when that is safe. Prints the message id.
+    Msg {
+        /// Who to: a conversation id, `parent` or `child:<branch>` (not with --reply-to)
+        to: Option<String>,
+        /// Answer message <ID> (from your inbox); goes to whoever sent it
+        #[arg(long, value_name = "ID")]
+        reply_to: Option<String>,
+        /// The recipient owes a reply
+        #[arg(long)]
+        reply_needed: bool,
+        /// --reply-needed, then freeze this window at the end of the turn until the
+        /// reply arrives (`hive wait --reply <id>`)
+        #[arg(long)]
+        wait: bool,
+        /// Thread to file it under (a message id) — when forwarding a question up
+        #[arg(long, value_name = "ID", conflicts_with = "reply_to")]
+        thread: Option<String>,
+        /// Sending conversation (default: the Claude conversation running this command)
+        #[arg(long)]
+        id: Option<String>,
+        /// The text, after `--` (`-` reads stdin)
+        #[arg(trailing_var_arg = true)]
+        text: Vec<String>,
+    },
+    /// Set a conversation's mode: orchestrator, ship or off. hive's prompt hook
+    /// injects the mode's protocol (~/.hive/modes/<mode>.md) at its next prompt.
+    Mode {
+        /// orchestrator | ship | off
+        mode: String,
+        /// Conversation (default: the Claude conversation running this command)
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Read the reports and messages sent to this conversation, and what it owes
     Inbox {
         /// Manager conversation (default: the Claude conversation running this command)
         #[arg(long)]
@@ -241,11 +282,14 @@ pub enum Command {
     /// frozen child does not. Thawing by hand cancels the wait.
     Wait {
         /// Wake when EVERY spawned conversation has reported or ended
-        #[arg(long, conflicts_with = "any", required_unless_present = "any")]
+        #[arg(long, conflicts_with_all = ["any", "reply"], required_unless_present_any = ["any", "reply"])]
         all: bool,
         /// Wake as soon as ONE reports or ends
-        #[arg(long)]
+        #[arg(long, conflicts_with = "reply")]
         any: bool,
+        /// Wake when the reply to message <ID> (sent with `hive msg`) arrives
+        #[arg(long, value_name = "ID")]
+        reply: Option<String>,
         /// Manager conversation (default: the Claude conversation running this command)
         #[arg(long)]
         id: Option<String>,
@@ -303,6 +347,10 @@ pub enum Command {
         /// Act right away — from inside, this cuts the reply off
         #[arg(long)]
         now: bool,
+        /// Then `hive wt delete` its worktree — only when every commit on the branch
+        /// is on a remote and nothing is uncommitted. Refused while it has children out.
+        #[arg(long)]
+        delete_worktree: bool,
     },
     /// Block until Claude process <pid> ends its turn (used by deferred freeze/close)
     #[command(hide = true)]

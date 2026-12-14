@@ -17,7 +17,10 @@ Run ONE command with Bash, once:
 ```bash
 hive wait --all     # wake when EVERY child has reported or ended
 hive wait --any     # wake as soon as ONE reports or ends
+hive wait --reply <m_id>   # wake when the reply to a message you sent arrives
 ```
+
+(`hive msg <to> --wait -- …` already waits for its own reply; no second command.)
 
 No argument, or anything that doesn't say "any" → `--all`.
 

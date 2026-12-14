@@ -309,6 +309,14 @@ pub struct ConversationOverlay {
     /// conversation WITHOUT this is never woken by a report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<crate::common::reports::Wait>,
+    /// `orchestrator` / `ship` (`hive mode`). Top-level, like every field added
+    /// since `extra`: an older running hive only carries unknown fields through here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::common::modes::Mode>,
+    /// The mode whose protocol the hook last injected — what keeps the hook on every
+    /// prompt from injecting it again (see `common/modes.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_injected: Option<String>,
     /// Where this conversation's WORK stands on the board (`/board`), set by hand.
     /// Distinct from `status`, which is what the Claude process is doing right now:
     /// an idle conversation may be done, blocked on someone else, or not started.

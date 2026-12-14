@@ -366,6 +366,7 @@ pub fn run_web_server(
                 },
                 std::time::Instant::now(),
             );
+            crate::serve::server::annotate_marks(&mut active);
             // Where every person-driven client is right now: landing on a window is
             // what "looked at it" means, however you got there.
             let clients = crate::common::tmux::list_clients();
@@ -780,6 +781,31 @@ pub fn run_web_server(
                         o.stage_note = note.filter(|_| stage == Some(Stage::Waiting));
                     })
                     .is_ok();
+                    Some(format!(r#"{{"ok":{ok}}}"#))
+                })()
+                .unwrap_or_else(|| r#"{"error":"invalid request"}"#.to_string());
+                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                let _ = request.respond(Response::from_string(json).with_header(header));
+            }
+
+            // Set a conversation's mode (`hive mode`): `{"id", "mode": "orchestrator" |
+            // "ship" | "off"}`. Like `/api/stage`, only for a conversation hive lists.
+            // Its hook injects the protocol at the next prompt.
+            (Method::Post, "/api/mode") => {
+                let body = read_body(&mut request, &mut prebody);
+                let json = (|| -> Option<String> {
+                    use crate::common::modes::Mode;
+                    let req: serde_json::Value = serde_json::from_str(&body).ok()?;
+                    let id = req.get("id")?.as_str()?.to_string();
+                    let mode = match req.get("mode")?.as_str()? {
+                        "off" | "none" => None,
+                        m => Some(Mode::parse(m)?),
+                    };
+                    let known = shared_conversations.lock().ok()?.iter().any(|c| c.id == id);
+                    if !known {
+                        return None;
+                    }
+                    let ok = crate::cli::msg::set_mode(&id, mode, false).is_ok();
                     Some(format!(r#"{{"ok":{ok}}}"#))
                 })()
                 .unwrap_or_else(|| r#"{"error":"invalid request"}"#.to_string());
@@ -1893,6 +1919,7 @@ pub fn run_web_server(
                 // List frozen Claude windows, newest first.
                 use crate::common::frozen::{relative_time, FrozenState};
                 let state = FrozenState::load();
+                let sidecar = crate::common::registry::ConversationSidecar::load();
                 let list: Vec<serde_json::Value> = state
                     .sorted()
                     .iter()
@@ -1904,6 +1931,9 @@ pub fn run_web_server(
                             "note": e.note,
                             "frozen_at": e.frozen_at,
                             "relative": relative_time(&e.frozen_at),
+                            "marks": e.claude_session_id.as_deref().and_then(|id| {
+                                crate::common::reports::conv_marks(id, &sidecar)
+                            }),
                         })
                     })
                     .collect();
