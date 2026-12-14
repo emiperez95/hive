@@ -213,10 +213,9 @@ pub enum Command {
         /// A model the project's startup command already sets is kept.
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
-        /// Effort for the child's `claude`: low, medium, high, xhigh or max.
-        /// Required with --ship
-        #[arg(long, value_name = "EFFORT")]
-        effort: Option<String>,
+        /// Effort for the child's `claude`. Required with --ship
+        #[arg(long, value_enum, ignore_case = true)]
+        effort: Option<crate::cli::spawn::Effort>,
         /// The brief — the new conversation's first message (`-` reads stdin)
         #[arg(trailing_var_arg = true)]
         brief: Vec<String>,

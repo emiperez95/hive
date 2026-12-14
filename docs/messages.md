@@ -104,19 +104,19 @@ see the `spawned_at` gotcha in CLAUDE.md.
   Shift+Tab).
 - `hive spawn --ship` **requires `--model` and `--effort`** (optional without `--ship`).
   Without them it refuses, and the error carries the rubric — the refusal is the
-  teaching channel, as in the workflow-model-tiering hook's denial. Effort is one of
-  `low | medium | high | xhigh | max`; the model is any non-empty name `claude --model`
-  takes, except that a ship child refuses haiku: the child is the judgment layer
-  (minor vs escalate, which review findings are real), so the floor is sonnet. Both are
-  passed to `claude`; a `--model` / `--effort` the project's startup command already
-  sets is kept, and `hive spawn` says so. The choice that ran is recorded as top-level
-  `model` / `effort` overlay fields before Claude starts; `hive children` shows it.
-
-  | Feature | Child | It delegates to |
-  |---|---|---|
-  | small / mechanical (copy, a flag, a one-file fix, config) | sonnet, high | haiku, low |
-  | normal feature | fable, low | haiku or sonnet |
-  | hardest (concurrency, state/data migrations, anything irreversible) | fable, high | haiku or sonnet |
+  teaching channel, as in the workflow-model-tiering hook's denial. The rubric itself
+  lives in `assets/modes/orchestrator.md` (and `SHIP_TIER_RUBRIC`, which a test holds to
+  it). Effort is one of `low | medium | high | xhigh | max` (clap rejects anything else);
+  the model is any name `claude --model` takes, Bedrock / Vertex ids included, except
+  that a ship child refuses haiku: the child is the judgment layer (minor vs escalate,
+  which review findings are real), so the floor is sonnet. The floor holds for the
+  model that RUNS: a project startup command that sets `--model haiku` refuses too,
+  before the worktree is made. Both are passed to `claude`; a `--model` / `--effort` the
+  project's startup command sets is kept (read quote-aware, so flag text inside another
+  option's value doesn't count), and `hive spawn` says so. What runs is recorded as
+  top-level `model` / `effort` overlay fields before Claude starts; `hive children`
+  shows it, and a thaw or resume replays it (`registry::tier_flags`), so a ship child
+  frozen on `hive msg --wait` comes back on the same model.
 
 ### ship.md — the protocol (draft; the build writes the final text)
 

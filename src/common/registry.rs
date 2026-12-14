@@ -396,6 +396,20 @@ pub enum Stage {
     Done,
 }
 
+/// ` --model <m> --effort <e>` for a `claude --resume` of a conversation started with
+/// them (`hive spawn --model/--effort`): a thawed ship child must not fall back to the
+/// settings default. Empty when it recorded neither.
+pub fn tier_flags(o: Option<&ConversationOverlay>) -> String {
+    let Some(o) = o else { return String::new() };
+    let mut out = String::new();
+    for (flag, v) in [("--model", &o.model), ("--effort", &o.effort)] {
+        if let Some(v) = v.as_deref().filter(|v| !v.is_empty()) {
+            out.push_str(&format!(" {flag} {}", crate::common::tmux::sh_quote(v)));
+        }
+    }
+    out
+}
+
 impl ConversationSidecar {
     /// Load, apply `f` to one conversation's overlay, and save — dropping the entry
     /// when it ends up all-default so the file doesn't collect empty records.
@@ -905,6 +919,26 @@ pub fn should_surface_closed(
 mod tests {
     use super::*;
     use crate::ipc::messages::{HookState, SessionState, SessionStatus};
+
+    #[test]
+    fn a_resume_replays_the_model_and_effort_it_was_started_with() {
+        assert_eq!(tier_flags(None), "");
+        assert_eq!(tier_flags(Some(&ConversationOverlay::default())), "");
+        let o = ConversationOverlay {
+            model: Some("fable".into()),
+            effort: Some("low".into()),
+            ..Default::default()
+        };
+        assert_eq!(tier_flags(Some(&o)), " --model 'fable' --effort 'low'");
+        let cmd = format!(
+            "claude{} --resume 38139292-442c-47ff-8169-51a81aae73fa",
+            tier_flags(Some(&o))
+        );
+        assert_eq!(
+            crate::common::process::parse_resume_id(&cmd).as_deref(),
+            Some("38139292-442c-47ff-8169-51a81aae73fa")
+        );
+    }
 
     #[test]
     fn return_to_now_moves_a_parked_card_and_drops_its_reason() {

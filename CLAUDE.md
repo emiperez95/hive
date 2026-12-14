@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 720 tests (678 unit + 39 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 725 tests (683 unit + 39 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1197 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 678 unit + 39 smoke + 3 remote-view.
+> `cargo test` prints 1203 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 683 unit + 39 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -469,14 +469,17 @@ path costs one file read and a substring check. `hive mode` run from inside the
 conversation prints the protocol itself and records it as injected. `hive spawn --ship`
 sets `mode: ship` before Claude starts and adds `--permission-mode auto` unless the
 project's startup command picks a mode. **`--ship` requires `--model` and `--effort`**
-(`check_tier`; optional on a plain spawn): without them it refuses and the error carries
-the tier rubric (`SHIP_TIER_RUBRIC`, also in `assets/modes/orchestrator.md`) — the
-refusal teaches, like the workflow-model-tiering hook. Haiku is refused for a ship child
-(the floor is sonnet: the child judges; it delegates the mechanical work down, which
-`ship.md` now says, along with scaling the athena review to the diff). A `--model` /
-`--effort` the project's startup command sets wins and is named. What ran is recorded
-as top-level `model` / `effort` overlay fields before Claude starts; `hive children`
-prints it (`fable/low`).
+(`check_tier`; optional on a plain spawn; effort is a clap `ValueEnum`): without them it
+refuses and the error carries the tier rubric (`SHIP_TIER_RUBRIC`, held by a test to
+`assets/modes/orchestrator.md`) — the refusal teaches, like the workflow-model-tiering
+hook. Haiku is refused for a ship child — on what RUNS, so a project startup command
+with `--model haiku` refuses too, before the worktree exists (the floor is sonnet: the
+child judges; it delegates the mechanical work down, which `ship.md` now says, along with
+scaling the athena review to the diff). A `--model` / `--effort` the project's startup
+command sets wins and is named (`resolve_tier`, over a quote-aware `shell_split`). What
+runs is recorded as top-level `model` / `effort` overlay fields before Claude starts;
+`hive children` prints it (`fable/low`) and thaw / resume replay it
+(`registry::tier_flags`).
 
 **Marks** are computed server-side (`reports::conv_marks` → `WindowView.marks`, and
 `marks` on `/api/frozen` rows): mode, `reports_to`, depth, ONE message mark (`?` owes >
@@ -2634,13 +2637,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-720 distinct tests. Run with `cargo test`.
+725 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1197 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 477 · bin 678 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1203 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 478 · bin 683 (the superset — adds cli/daemon/serve)
 > · smoke 39 · remote-view 3.
 
-**Unit tests (678)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (683)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -2747,7 +2750,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   `from` / `body`; owed = a question with no reply in the outbox; a message's pointer quotes it
   on one line, mixed batches count what needs a reply; the mark is owed > unread > waiting;
   message ids are minted and validated; a `--reply` wait is never decided by the children
-- `cli/spawn.rs` (tiers): `check_tier` — ship needs both, haiku is below the floor, empty or shell-unsafe models and unknown efforts refused; `--model` / `--effort` reach the command unless the project sets them (then named); `launched_value` never reads the brief
+- `cli/spawn.rs` (tiers): `check_tier` — ship needs both, haiku is below the floor (also when the project's startup sets it), empty, option-like or shell-unsafe models refused, Bedrock/Vertex ids accepted; `--model` / `--effort` reach the command unless the project sets them (then named and recorded); `shell_split` follows quotes, so flag text inside a quoted value is not that flag; the rubric matches `orchestrator.md`; `registry::tier_flags` replays the tier on resume
 - `common/modes.rs`: a mode is injected whole once, then reminded, whole again after a compact
   or a change; turning it off is said once; modes parse and cycle
 - `cli/msg.rs`: `depth` counts `reports_to` hops and ends on a loop; `cli/spawn.rs`: a ship
