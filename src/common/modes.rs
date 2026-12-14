@@ -65,9 +65,7 @@ impl Mode {
 
     /// The serde name back to the mode (no aliases): the overlay's lenient read.
     pub fn from_wire(s: &str) -> Option<Self> {
-        [Mode::Orchestrator, Mode::Discuss, Mode::Ship]
-            .into_iter()
-            .find(|m| m.name() == s)
+        serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
     }
 
     /// Whether builds from before `discuss` can parse this mode in `conversations.json`.

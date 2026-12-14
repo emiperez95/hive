@@ -149,8 +149,16 @@ context, becomes the ship child.
   variant it can't name, reads it as empty, and saves that. Such a build carries
   `mode_ext` through `extra` untouched and simply sees no mode. `load_from` folds it
   back into `mode`, `save_to` moves it out, and from this build on an unknown mode
-  reads as none (`lenient_mode`). A future mode goes the same way
-  (`Mode::read_by_older_builds`).
+  reads as none (`lenient_mode`, on the wire's `ConvMarks` too) and an unknown
+  `mode_ext` is kept as read. A future mode goes the same way
+  (`Mode::read_by_older_builds`). Not covered, so restart them on upgrade: a sidebar
+  from before discuss fails `/api/active` once a discuss conversation is listed, and
+  an old `hive web` setting a discuss conversation's mode off leaves `mode_ext`
+  behind (it reads as discuss again).
+- Leaving for ship: the plan file is never committed and is deleted before `hive
+  close --delete-worktree` (an untracked file keeps the worktree), and `ship.md` says
+  that a conversation that came from discuss builds from the agreed plan and asks
+  the human in its window.
 - Icon `✎` (one cell; magenta in the sidebar, purple on the pages). Cycle: none →
   orchestrator → discuss → ship → none, discuss before ship because that is the way a
   conversation moves.

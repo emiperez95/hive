@@ -36,6 +36,9 @@ pub struct SpawnArgs {
     pub model: Option<String>,
     pub effort: Option<Effort>,
     pub brief: Option<String>,
+    /// Flags nobody asked for (`--discuss` filled them in): a project that sets its
+    /// own is then not reported as overriding a request. Set by `run_spawn`.
+    pub defaulted: Vec<&'static str>,
 }
 
 /// The efforts `claude --effort` takes.
@@ -167,6 +170,13 @@ pub fn run_spawn(mut args: SpawnArgs) -> Result<()> {
     let mode = args.mode();
     args.model = check_tier(mode, args.model.as_deref(), args.effort)?;
     if mode == Some(Mode::Discuss) {
+        args.defaulted = [
+            ("--model", args.model.is_none()),
+            ("--effort", args.effort.is_none()),
+        ]
+        .into_iter()
+        .filter_map(|(f, d)| d.then_some(f))
+        .collect();
         (args.model, args.effort) = discuss_defaults(args.model.take(), args.effort);
     }
     // Resolved like every other id argument: the 8-char form is what hive prints, and
@@ -303,7 +313,12 @@ fn start_child(
         tier_of(args),
     );
     let command = &launch_cmd.command;
-    for flag in &launch_cmd.tier.project_wins {
+    for flag in launch_cmd
+        .tier
+        .project_wins
+        .iter()
+        .filter(|f| !args.defaulted.contains(f))
+    {
         println!("  the project's startup command sets {flag}: kept the project's, not the one asked for");
     }
     // Measured on the command itself — startup flags, id and all — not on the prompt
@@ -1391,6 +1406,7 @@ mod tests {
             model: None,
             effort: None,
             brief: None,
+            defaulted: Vec::new(),
         };
         assert_eq!(args(false, true).mode(), Some(Mode::Discuss));
         assert_eq!(args(true, false).mode(), Some(Mode::Ship));
@@ -1440,6 +1456,17 @@ mod tests {
             assert!(err.contains("discuss child"), "{m}: {err}");
         }
         assert!(check_tier(Some(Mode::Discuss), Some("sonnet"), None).is_ok());
+        // …and for what RUNS: the project's own haiku beats the fable default.
+        let (m, e) = discuss_defaults(None, None);
+        let r = resolve_tier(
+            Some("claude --model haiku"),
+            Tier {
+                model: m.as_deref(),
+                effort: e,
+            },
+        );
+        assert!(floored(Some(Mode::Discuss)) && below_ship_floor(r.model.as_deref().unwrap()));
+        assert!(!floored(None) && !floored(Some(Mode::Orchestrator)));
         assert!(check_tier(Some(Mode::Discuss), Some("x; rm -rf ~"), None).is_err());
     }
 

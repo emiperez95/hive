@@ -323,13 +323,11 @@ pub struct ConversationOverlay {
     /// Such a build fails the whole file on an unknown variant, reads it as empty and
     /// then saves that — every overlay gone — so the value is written here instead,
     /// where that build carries it through `extra` untouched. `load_from` folds it
-    /// back into `mode` and `save_to` moves it out; in memory it is always `None`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient_mode"
-    )]
-    pub mode_ext: Option<crate::common::modes::Mode>,
+    /// back into `mode` and `save_to` moves it out, so in memory it is `None` — except
+    /// for a value THIS build can't name (a newer build's mode), kept here as it was
+    /// read so that a save doesn't erase it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_ext: Option<serde_json::Value>,
     /// The mode whose protocol the hook last injected — what keeps the hook on every
     /// prompt from injecting it again (see `common/modes.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -414,11 +412,14 @@ pub enum Stage {
 }
 
 /// An unknown mode (a newer build's) is no mode, not a parse error for the whole file.
-fn lenient_mode<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn lenient_mode<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<crate::common::modes::Mode>, D::Error> {
-    let v = Option::<String>::deserialize(d)?;
-    Ok(v.as_deref().and_then(crate::common::modes::Mode::from_wire))
+    // Any JSON value: a number or an object there is no mode either.
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.as_ref()
+        .and_then(|v| v.as_str())
+        .and_then(crate::common::modes::Mode::from_wire))
 }
 
 /// ` --model <m> --effort <e>` for a `claude --resume` of a conversation started with
@@ -470,8 +471,16 @@ impl ConversationSidecar {
         };
         let mut sc: Self = serde_json::from_str(&content).unwrap_or_default();
         for o in sc.conversations.values_mut() {
-            let ext = o.mode_ext.take();
-            o.mode = o.mode.or(ext);
+            // `mode` wins when both are set (an older build wrote it later).
+            let named = o
+                .mode_ext
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .and_then(crate::common::modes::Mode::from_wire);
+            if named.is_some() || o.mode.is_some() {
+                o.mode_ext = None;
+            }
+            o.mode = o.mode.or(named);
         }
         sc
     }
@@ -491,7 +500,7 @@ impl ConversationSidecar {
         let mut disk = self.clone();
         for o in disk.conversations.values_mut() {
             if o.mode.is_some_and(|m| !m.read_by_older_builds()) {
-                o.mode_ext = o.mode.take();
+                o.mode_ext = o.mode.take().map(|m| m.name().into());
             }
         }
         let content = serde_json::to_string_pretty(&disk)?;
@@ -2203,6 +2212,24 @@ mod tests {
         assert!(newer.conversations["x"].pinned);
         assert_eq!(newer.conversations["x"].mode, None);
         assert_eq!(newer.conversations["y"].mode, Some(Mode::Ship));
+        assert_eq!(newer.conversations["y"].mode_ext, None);
+
+        // A mode only a NEWER build can name: no mode here, and still there after a
+        // save that changed something else. A value that isn't a string is no mode,
+        // not a file that can't be read.
+        std::fs::write(
+            &path,
+            r#"{"conversations": {"x": {"pinned": true, "mode_ext": "later"},
+                                  "z": {"note": "n", "mode": 7}}}"#,
+        )
+        .unwrap();
+        let mut newer = ConversationSidecar::load_from(&path);
+        assert_eq!(newer.conversations["x"].mode, None);
+        assert_eq!(newer.conversations["z"].note, "n");
+        newer.conversations.get_mut("x").unwrap().note = "edited".into();
+        newer.save_to(&path).unwrap();
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""mode_ext": "later""#), "{disk}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

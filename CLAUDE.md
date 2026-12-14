@@ -498,8 +498,14 @@ ship → none.
 > reads it as empty and saves that: every overlay gone. `discuss` is therefore written
 > as `mode_ext` (carried through `extra` by such a build) — `save_to` moves it out,
 > `load_from` folds it back, in memory it is always `mode`. From this build on an
-> unknown mode reads as none (`lenient_mode`). A future mode: leave it out of
-> `Mode::read_by_older_builds`.
+> unknown mode reads as none (`lenient_mode`, also on `ConvMarks` for an old sidebar),
+> and an unknown `mode_ext` is kept as read, so a save doesn't erase a newer build's
+> mode. A future mode: leave it out of `Mode::read_by_older_builds`.
+>
+> What this does NOT cover, so restart them on upgrade: a sidebar from before discuss
+> fails `/api/active` once a discuss conversation is listed (the wire carries the
+> mode as is), and an old `hive web` turning a discuss conversation's mode off leaves
+> `mode_ext` behind, so it reads as discuss again.
 
 **Marks** are computed server-side (`reports::conv_marks` → `WindowView.marks`, and
 `marks` on `/api/frozen` rows): mode, `reports_to`, depth, ONE message mark (`?` owes >

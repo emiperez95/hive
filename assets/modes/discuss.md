@@ -14,8 +14,8 @@ protocol and wait for instructions.
    find out what is true before you propose it. Experiments may be committed on your
    branch. No PR, and no push needed yet. Don't build the whole feature while it is
    still being discussed: a prototype answers a question.
-3. **Keep a written plan** in a file in your worktree (`PLAN.md`, left uncommitted, or
-   a scratch file — your call): goal, what done looks like, the decisions made and
+3. **Keep a written plan** in a file (`PLAN.md` in your worktree, never committed, or
+   a scratch file outside it — your call): goal, what done looks like, the decisions made and
    why, what is out of scope, open questions. Update it as the talk moves. A compact
    keeps the file, not the conversation.
 4. **When the plan seems settled, restate it** in a few lines and say what is still
@@ -32,7 +32,10 @@ protocol and wait for instructions.
 
    It prints the ship protocol: follow it from there (build, test, PR, review,
    `hive report`, `hive close --delete-worktree`). The plan agreed here is your
-   brief, and the human is still in this window for a product question.
+   brief, and the human is still in this window for a product question. Keep the
+   plan file out of the commits, and delete it before `hive close
+   --delete-worktree`: an untracked file makes the worktree dirty, and a dirty
+   worktree is not removed.
    - Never switch on your own judgment that the discussion is over, and never take
      silence, "sounds good" about one detail, or a new question as the yes.
    - On a no, stay in discuss mode and carry on. Offer again only when something

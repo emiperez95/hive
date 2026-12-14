@@ -965,7 +965,13 @@ impl MsgMark {
 /// else) draws them. Decided here so no client derives it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConvMarks {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Read leniently: a mode a newer dashboard names must not cost this client (a
+    /// sidebar started before an upgrade) the whole answer.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::common::registry::lenient_mode"
+    )]
     pub mode: Option<crate::common::modes::Mode>,
     /// The conversation that spawned this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
