@@ -1,4 +1,4 @@
-# Messages between conversations, and the ship / orchestrator modes
+# Messages between conversations, and the ship / orchestrator / discuss modes
 
 Product decisions taken 2026-12-13/14 in the "Main" manager conversation. This is the
 spec for the `messages` build (v1) and the list of what comes after (v2). The SDK remake
@@ -43,7 +43,7 @@ hive msg <to> [--reply-needed] [--wait] [--thread <id>] -- <text>   # `-` = text
 hive msg --reply-to <id> [--wait] -- <text>                          # to = the original sender
 hive inbox [--all] [--peek]                                          # adds "owed replies" section
 hive wait --reply <id>                                               # new wait mode, beside --all / --any
-hive mode <orchestrator|ship|off> [--id <conv>]
+hive mode <orchestrator|discuss|ship|off> [--id <conv>]
 hive close --delete-worktree                                         # deferred like close
 ```
 
@@ -87,10 +87,10 @@ v2 adds the `user` address (notification + board Waiting with the question as no
 
 ## Modes
 
-`mode` is a TOP-LEVEL overlay field (`orchestrator | ship`, absent = none) — not nested,
+`mode` is a TOP-LEVEL overlay field (`orchestrator | discuss | ship`, absent = none) — not nested,
 see the `spawned_at` gotcha in CLAUDE.md.
 
-- **Loaded by the hook**, for both modes, so they can be toggled: hive's
+- **Loaded by the hook**, for every mode, so they can be toggled: hive's
   `UserPromptSubmit` hook injects `~/.hive/modes/<mode>.md` (installed by `hive setup`,
   source in the repo) as `additionalContext` when the mode changed since last injection
   and after a compact / resume (`SessionStart` source `compact` / `resume`); other turns a
@@ -117,6 +117,43 @@ see the `spawned_at` gotcha in CLAUDE.md.
   top-level `model` / `effort` overlay fields before Claude starts; `hive children`
   shows it, and a thaw or resume replays it (`registry::tier_flags`), so a ship child
   frozen on `hive msg --wait` comes back on the same model.
+
+### discuss — talk it through in the child, then ship (added after v1)
+
+An orchestrator hands work to a ship child through a brief, and whatever the brief
+leaves out is lost. `discuss` is for a feature the human wants to TALK through first:
+they discuss it in the child's own window, and the child, which then holds the whole
+context, becomes the ship child.
+
+- `hive spawn <project> <branch> --discuss -- <seed>` sets `mode: discuss` before Claude
+  starts and launches with `--permission-mode auto` (same rule as ship: unless the
+  project's startup command picks a mode) — auto so it can explore and try things
+  freely while discussing. `--ship` and `--discuss` exclude each other (clap).
+- **No tier needed**: it defaults to fable + low (`DISCUSS_MODEL` / `DISCUSS_EFFORT`);
+  `--model` / `--effort` override, with ship's validation, ship's floor (haiku refused,
+  also when the project's startup sets it — the child ships later) and the same
+  `model` / `effort` overlay fields.
+- **The switch is the child running `hive mode ship` itself**, which prints the ship
+  protocol and records it injected. It must OFFER it ("Plan's agreed — want me to
+  switch to ship mode and take it to a PR?") and wait for an explicit yes; on a no it
+  stays in discuss. The human may also close it without shipping: the manager gets the
+  usual "ended without a report" entry.
+- `discuss.md`: ask the human in this window, not the parent; explore and prototype in
+  the worktree (commits fine, no PR, no push needed); keep a written plan and restate
+  it when settled; offer the switch; the model and permission mode can't be changed by
+  the child (the human can `/model` it down before saying yes to a small plan).
+- The brief's footer for a discuss child says the same in short, and that the text
+  above it is a seed, not a brief to build from.
+- **On disk, `discuss` is written as `mode_ext`, not `mode`.** A build from before it
+  (an old `hive web` still running) fails the whole of `conversations.json` on a
+  variant it can't name, reads it as empty, and saves that. Such a build carries
+  `mode_ext` through `extra` untouched and simply sees no mode. `load_from` folds it
+  back into `mode`, `save_to` moves it out, and from this build on an unknown mode
+  reads as none (`lenient_mode`). A future mode goes the same way
+  (`Mode::read_by_older_builds`).
+- Icon `✎` (one cell; magenta in the sidebar, purple on the pages). Cycle: none →
+  orchestrator → discuss → ship → none, discuss before ship because that is the way a
+  conversation moves.
 
 ### ship.md — the protocol (draft; the build writes the final text)
 
@@ -146,15 +183,17 @@ Features we have discussed go to `hive spawn <project> <branch> --ship --model <
 brief carries everything from the discussion the child needs. Answer children's questions
 from what you know; ask the human when you can't. Use `hive wait --any` when there is
 nothing else to do. Review and merge reported PRs only when the human says so.
+`--discuss` instead of `--ship` only when the human asks to talk a feature through in a
+child; that child needs no brief beyond the seed of what was said so far.
 
 ### Toggles
 
 | Surface | How |
 |---|---|
-| inside | `/hive:mode orchestrator`, `/hive:mode off` (command installed by `hive setup`) |
+| inside | `/hive:mode orchestrator`, `/hive:mode discuss`, `/hive:mode off` (command installed by `hive setup`) |
 | CLI | `hive mode <m> [--id]` |
-| TUI | `o` cycles none → orchestrator → ship → none (not in Browse: letters are query text) |
-| sidebar | click the mode in Details |
+| TUI | `o` cycles none → orchestrator → discuss → ship → none (not in Browse: letters are query text) |
+| sidebar | click the mode in Details (same cycle) |
 | web / board | info sheet toggle; card menu "Mode ▸" |
 
 ## Nesting
@@ -182,7 +221,7 @@ nothing else to do. Review and merge reported PRs only when the human says so.
   lists it with `↰ <parent>`.
 - **Child rows have no `⎇`**: the arrow implies the worktree; the branch is the title.
   `⎇` stays for one-conversation worktrees nobody spawned.
-- **Left icon = mode**: `◆` orchestrator, `⇡` ship (blue), blank otherwise.
+- **Left icon = mode**: `◆` orchestrator, `✎` discuss (magenta), `⇡` ship (blue), blank otherwise.
 - **One message mark, fixed column before the age**, priority `?` > `✉` > `⧗`:
   `?` yellow owes a reply · `✉` unread · `⧗` dim frozen waiting on a reply. A frozen
   waiting child shows its question as the note.
@@ -258,11 +297,11 @@ returned the **same session_id**, answered "kiwi", and appended to the **same .j
   focuses Chrome tabs, so it is not rebound there.
 - **Web / board**: both set the mode through `POST /api/mode` (an overlay write: the
   gate refuses it for a conversation on another machine, like `/api/stage`). The phone
-  page's info sheet has a `Mode  None | ◆ Orchestrator | ⇡ Ship` row; for a remote row
+  page's info sheet has a `Mode  None | ◆ Orchestrator | ✎ Discuss | ⇡ Ship` row; for a remote row
   it is disabled and marks no choice, since another machine's mode is not on the wire
-  (its marks are computed there, and `/api/board` gives a remote card none). The board card's menu has `Mode ▸`, which opens the three choices in
+  (its marks are computed there, and `/api/board` gives a remote card none). The board card's menu has `Mode ▸`, which opens the choices in
   place of the menu, the current one checked. `/api/board` cards carry `mode`.
-- **The mode icon** (`◆` / `⇡`) is drawn before the title on every surface but the TUI:
+- **The mode icon** (`◆` / `✎` / `⇡`) is drawn before the title on every surface but the TUI:
   the sidebar, the board card, and the phone's Attention, Live (session and window
   rows, frozen items) and Projects rows. The other marks (`↳`, `? ✉ ⧗`) are still
   sidebar-only; `/api/active` and `/api/frozen` carry them (`marks`) for whoever draws

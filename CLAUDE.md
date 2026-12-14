@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 725 tests (683 unit + 39 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 730 tests (687 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1203 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 683 unit + 39 smoke + 3 remote-view.
+> `cargo test` prints 1210 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 687 unit + 40 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -93,7 +93,8 @@ hive spawn <project> <branch> --ship --model <m> --effort <e> -- <brief>  # …a
 hive msg <to> [--reply-needed] [--wait] [--thread <id>] -- <text>  # message a conversation (id, `parent`, `child:<branch>`); prints m_…
 hive msg --reply-to <id> [--wait] -- <text> # answer a message in your inbox (goes to its sender)
 hive wait --reply <id>                      # freeze until the reply to message <id> arrives
-hive mode <orchestrator|ship|off> [--id]    # set a conversation's mode; the prompt hook injects ~/.hive/modes/<mode>.md
+hive spawn <project> <branch> --discuss -- <seed>  # …a child in DISCUSS mode: the human talks it through there; it ships on their yes (auto mode, fable/low)
+hive mode <orchestrator|discuss|ship|off> [--id]  # set a conversation's mode; the prompt hook injects ~/.hive/modes/<mode>.md
 hive close --delete-worktree                # close, then `wt delete` its worktree if every commit is pushed and it is clean
 hive stage <now|waiting|later|done> [-- reason]  # move the conversation running this on the board (waiting/later freeze it, done closes it)
 hive freeze [-- note]                       # freeze the conversation running this — once its turn ends
@@ -459,7 +460,7 @@ through the same gate, locks and receipt (the receipt looks for the pointer's ow
   closes, `wt delete` runs only when `prune::branch_unpushed == Some(0)` AND the tree is
   clean, else it says why (in `after-turn.log` when deferred).
 
-**Modes** (`common/modes.rs`): `mode` (`orchestrator` | `ship`) and `mode_injected` are
+**Modes** (`common/modes.rs`): `mode` (`orchestrator` | `discuss` | `ship`) and `mode_injected` are
 top-level overlay fields. hive's `UserPromptSubmit` hook prints the protocol
 (`~/.hive/modes/<mode>.md`, source `assets/modes/`, embedded as the fallback) as
 `additionalContext` when the mode changed since the last injection, a one-line reminder
@@ -481,6 +482,25 @@ runs is recorded as top-level `model` / `effort` overlay fields before Claude st
 `hive children` prints it (`fable/low`) and thaw / resume replay it
 (`registry::tier_flags`).
 
+**Discuss** (`hive spawn --discuss -- <seed>`, `hive mode discuss`, icon `✎`) is for a
+feature the human wants to talk through in the child before it is built: a brief loses
+what it leaves out, a child that held the discussion does not. It starts in auto mode
+(the same rule as ship) so it can explore and prototype, on fable + low unless
+`--model` / `--effort` say otherwise (`discuss_defaults`; ship's floor holds — it ships
+later), and its brief footer sends it to the human in its window, not to its parent.
+**The switch is the child's own `hive mode ship`, run only after it offered and the
+human said yes** (`assets/modes/discuss.md`); nothing in hive switches it. `--ship` and
+`--discuss` exclude each other. The cycle everywhere is none → orchestrator → discuss →
+ship → none.
+
+> **Gotcha — a new mode must not be written under `mode`.** A build that can't name the
+> variant (an older `hive web` still running) fails the whole of `conversations.json`,
+> reads it as empty and saves that: every overlay gone. `discuss` is therefore written
+> as `mode_ext` (carried through `extra` by such a build) — `save_to` moves it out,
+> `load_from` folds it back, in memory it is always `mode`. From this build on an
+> unknown mode reads as none (`lenient_mode`). A future mode: leave it out of
+> `Mode::read_by_older_builds`.
+
 **Marks** are computed server-side (`reports::conv_marks` → `WindowView.marks`, and
 `marks` on `/api/frozen` rows): mode, `reports_to`, depth, ONE message mark (`?` owes >
 `✉` unread > `⧗` frozen waiting on a reply), owed / unread counts, the first owed
@@ -498,7 +518,7 @@ a closed one, so it is no transport for hive; `claude --resume <id> -p` appends 
 same conversation.
 
 The phone page sets the mode from the info sheet (`Mode` row) and the board from the
-card menu (`Mode ▸`), both through `POST /api/mode`; both draw `◆` / `⇡` before the
+card menu (`Mode ▸`), both through `POST /api/mode`; both draw `◆` / `✎` / `⇡` before the
 title (`/api/board` cards carry `mode`). Not built: the other marks (`↳`, `? ✉ ⧗`) in
 the TUI and web lists, nesting in the sidebar's Projects view, and everything the doc
 lists as v2.
@@ -710,7 +730,7 @@ src/
 │   ├── instances.rs        ★ per-WINDOW Claude detection (a session may host many); HookIndex pane→id resolve
 │   ├── fork.rs             split a conversation: ForkSource/ForkTarget, plan (pure), launch, forked_from
 │   ├── reports.rs          manager ⇄ child: inbox lines (report / ended / msg), outbox, owed, the gate, marks
-│   ├── modes.rs            orchestrator / ship: the protocol texts and the hook's inject rule
+│   ├── modes.rs            orchestrator / discuss / ship: the protocol texts and the hook's inject rule
 │   ├── frozen.rs           freeze/thaw one Claude window (FrozenState/FrozenEntry, frozen.json)
 │   ├── activity.rs         append-only activity log + open-windows snapshot; compute_stats()
 │   ├── machine.rs          machine sleep/wake intervals from `pmset -g log` (macOS), for accurate usage time
@@ -804,7 +824,7 @@ All hive data lives under `~/.hive/`. The janus-wt-portal agent is installed to 
 ~/.hive/
 ├── projects.toml              # project registry
 ├── config.toml                # global settings — `[web]` autostart (common/config.rs)
-├── modes/                     # ship.md, orchestrator.md — mode protocols the hook injects (`hive setup` keeps them current)
+├── modes/                     # ship.md, orchestrator.md, discuss.md — mode protocols the hook injects (`hive setup` keeps them current)
 ├── cache/                     # runtime state
 │   ├── state.json             # hook state (session statuses) — PRUNED after 10min idle
 │   ├── worktrees.json         # registered worktrees
@@ -1007,7 +1027,7 @@ the cwd's shared-prefix remainder just restates the project).
 | `Enter`/`→` on a worktree row | project detail: open that worktree's own detail (`Esc` pops back) |
 | `v` `m` `s` `!` | favorite · mute · skip · auto-approve (session-level) |
 | `M` | mute override 🔔 (per conversation) · `G` global mute · `P` pin conversation · `e` edit note |
-| `o` | Active list: cycle the conversation's mode — none → orchestrator → ship → none |
+| `o` | Active list: cycle the conversation's mode — none → orchestrator → discuss → ship → none |
 | `F` | fork the conversation — same history, new window beside it, and land there (see **Forking**). In the conversation detail plain `f` works too (no hint-jump there) |
 | `z`/`Z` | freeze a Claude window (prompts for a note) |
 | `t` | todos screen — every project's todos in one list (see below) |
@@ -2637,13 +2657,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-725 distinct tests. Run with `cargo test`.
+730 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1203 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 478 · bin 683 (the superset — adds cli/daemon/serve)
-> · smoke 39 · remote-view 3.
+> `cargo test` prints 1210 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 480 · bin 687 (the superset — adds cli/daemon/serve)
+> · smoke 40 · remote-view 3.
 
-**Unit tests (683)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (687)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -2752,7 +2772,11 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   message ids are minted and validated; a `--reply` wait is never decided by the children
 - `cli/spawn.rs` (tiers): `check_tier` — ship needs both, haiku is below the floor (also when the project's startup sets it), empty, option-like or shell-unsafe models refused, Bedrock/Vertex ids accepted; `--model` / `--effort` reach the command unless the project sets them (then named and recorded); `shell_split` follows quotes, so flag text inside a quoted value is not that flag; the rubric matches `orchestrator.md`; `registry::tier_flags` replays the tier on resume
 - `common/modes.rs`: a mode is injected whole once, then reminded, whole again after a compact
-  or a change; turning it off is said once; modes parse and cycle
+  or a change (discuss → ship included); turning it off is said once; modes parse and cycle
+  through discuss; the pages' `MODES` tables carry it; `common/registry.rs`: discuss is written
+  as `mode_ext`, read back as `mode`, and an unknown mode costs that value, not the file;
+  `cli/spawn.rs`: a discuss child gets auto mode and fable/low unless told otherwise, and the
+  ship floor; `common/reports.rs`: its brief sends it to the human and never to a PR unasked
 - `cli/msg.rs`: `depth` counts `reports_to` hops and ends on a loop; `cli/spawn.rs`: a ship
   child runs in auto mode unless the project picks a mode
 - `cli/sidebar/model.rs`: a spawned child (live, and frozen out of the fold) sits right under
@@ -2794,7 +2818,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   blocked-vs-working split, closed convs contributing no status/resources, auth-profile
   defaulting, payload-free status labels)
 
-**Integration tests (39)** — `tests/cli_smoke.rs`, run the actual binary:
+**Integration tests (40)** — `tests/cli_smoke.rs`, run the actual binary:
 - `--version`, `--help`, all subcommand help pages
 - Read-only commands exit 0 (project list, wt list, todo list, conversations)
 - Invalid args exit non-zero
@@ -2810,6 +2834,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 - `wt prune --dry-run` over an empty registry is a no-op (isolated `$HOME`)
 - `msg` / `mode` / `close --delete-worktree` / `wait --reply` / `spawn --ship` help; a question is owed until answered and the answer reaches the sender (isolated `$HOME`, the real binary)
 - `spawn --ship` without `--model` / `--effort` refuses with the rubric, and `--model haiku` with "floor is sonnet", before anything is looked up
+- `spawn --discuss` needs no tier, keeps the floor, and is refused with `--ship`; `mode discuss` lands in `mode_ext` on disk
 
 **The two-home test (3)** — `tests/remote_view.rs`. Two `$HOME`s stand in for two machines:
 each has a private tmux server (`TMUX_TMPDIR`, `$TMUX` removed — hive spawns a bare `tmux`, so

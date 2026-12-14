@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 
 use crate::common::fork::{launch, new_uuid, ForkSource, ForkTarget};
+use crate::common::modes::Mode;
 use crate::common::projects::ProjectRegistry;
 use crate::common::registry::{resolve_parent, Conversation, ConversationSidecar, SpawnInfo};
 use crate::common::reports::{self, short, Gate, GitFacts, Inbox, Report};
@@ -27,7 +28,11 @@ pub struct SpawnArgs {
     pub from: Option<String>,
     pub switch: bool,
     pub ship: bool,
-    /// `--model` / `--effort` for the child's `claude`. Required with `--ship`.
+    /// `--discuss`: the human talks the feature through in the child's window; the
+    /// child switches itself to ship on their yes. Excludes `ship`.
+    pub discuss: bool,
+    /// `--model` / `--effort` for the child's `claude`. Required with `--ship`;
+    /// `--discuss` defaults them (`DISCUSS_MODEL`, `DISCUSS_EFFORT`).
     pub model: Option<String>,
     pub effort: Option<Effort>,
     pub brief: Option<String>,
@@ -72,6 +77,22 @@ fn below_ship_floor(model: &str) -> bool {
     model.to_ascii_lowercase().contains("haiku")
 }
 
+/// What a `--discuss` child runs on when nothing is asked: it explores and judges, and
+/// it is the ship child later — the rubric's "normal feature" row.
+pub const DISCUSS_MODEL: &str = "fable";
+pub const DISCUSS_EFFORT: Effort = Effort::Low;
+
+impl SpawnArgs {
+    /// The mode the child starts in. clap refuses `--ship` with `--discuss`.
+    pub fn mode(&self) -> Option<Mode> {
+        match (self.ship, self.discuss) {
+            (true, _) => Some(Mode::Ship),
+            (_, true) => Some(Mode::Discuss),
+            _ => None,
+        }
+    }
+}
+
 fn floor_refusal(model: &str, from_project: bool) -> anyhow::Error {
     let whose = if from_project {
         format!("the project's startup command runs `--model {model}`, and ")
@@ -79,23 +100,25 @@ fn floor_refusal(model: &str, from_project: bool) -> anyhow::Error {
         String::new()
     };
     anyhow!(
-        "{whose}haiku can't run a ship child: the child is the judgment layer (it decides \
+        "{whose}haiku can't run a ship child (or a discuss child, which becomes one): \
+         the child is the judgment layer (it decides \
          minor vs escalate and judges review findings) — the floor is sonnet. Give haiku \
          the mechanical work the child delegates.\n\n{SHIP_TIER_RUBRIC}"
     )
 }
 
 /// The model a spawn asks for, checked (the effort is already one clap accepted):
-/// `--ship` needs both and refuses haiku; any spawn refuses an empty model or one that
-/// can't be a model name. Otherwise passed through — an alias or a full id (Bedrock and
+/// `--ship` needs both and refuses haiku; `--discuss` refuses haiku too (it ships
+/// later) but needs neither — `discuss_defaults` fills them in; any spawn refuses an
+/// empty model or one that can't be a model name. Otherwise passed through — an alias or a full id (Bedrock and
 /// Vertex ids carry `:`, `@`, `/`); `claude` decides.
 pub(crate) fn check_tier(
-    ship: bool,
+    mode: Option<Mode>,
     model: Option<&str>,
     effort: Option<Effort>,
 ) -> Result<Option<String>> {
     let model = model.map(str::trim);
-    if ship && (model.is_none() || effort.is_none()) {
+    if mode == Some(Mode::Ship) && (model.is_none() || effort.is_none()) {
         bail!(
             "a ship child needs an explicit model and effort — add --model <m> --effort <e>, \
              picked for the feature:\n\n{SHIP_TIER_RUBRIC}"
@@ -113,16 +136,39 @@ pub(crate) fn check_tier(
     {
         bail!("--model '{m}' is not a model name or id");
     }
-    if ship && below_ship_floor(m) {
+    if floored(mode) && below_ship_floor(m) {
         return Err(floor_refusal(m, false));
     }
     Ok(Some(m.to_string()))
 }
 
+/// The sonnet floor holds for a child that ships, now or after the discussion.
+fn floored(mode: Option<Mode>) -> bool {
+    matches!(mode, Some(Mode::Ship | Mode::Discuss))
+}
+
+/// A discuss child's tier: what was asked, else fable + low.
+fn discuss_defaults(
+    model: Option<String>,
+    effort: Option<Effort>,
+) -> (Option<String>, Option<Effort>) {
+    (
+        model.or_else(|| Some(DISCUSS_MODEL.to_string())),
+        effort.or(Some(DISCUSS_EFFORT)),
+    )
+}
+
 pub fn run_spawn(mut args: SpawnArgs) -> Result<()> {
     // First, before anything is looked up: the refusal is the rubric, and it must reach
     // whoever wrote the command whatever else is wrong with it.
-    args.model = check_tier(args.ship, args.model.as_deref(), args.effort)?;
+    if args.ship && args.discuss {
+        bail!("--ship and --discuss exclude each other: a discuss child switches itself to ship once the human agrees on the plan");
+    }
+    let mode = args.mode();
+    args.model = check_tier(mode, args.model.as_deref(), args.effort)?;
+    if mode == Some(Mode::Discuss) {
+        (args.model, args.effort) = discuss_defaults(args.model.take(), args.effort);
+    }
     // Resolved like every other id argument: the 8-char form is what hive prints, and
     // a prefix stored as `reports_to` would be a link nothing can follow.
     let manager = resolve_id(args.from.clone(), "--from")?;
@@ -149,7 +195,7 @@ pub fn run_spawn(mut args: SpawnArgs) -> Result<()> {
     let startup = config.startup_command.clone();
     // The floor holds for what RUNS: a project whose startup command sets its own
     // `--model` wins over the one asked for. Checked before the worktree exists.
-    if args.ship {
+    if floored(mode) {
         if let Some(m) = resolve_tier(startup.as_deref(), tier_of(&args)).model {
             if below_ship_floor(&m) {
                 return Err(floor_refusal(&m, true));
@@ -215,7 +261,10 @@ pub fn run_spawn(mut args: SpawnArgs) -> Result<()> {
     println!("Spawned {} → reports to {}", short(&id), short(&manager));
     println!("  running in '{}'", dst.session);
     println!("  at {}", dst.cwd);
-    if args.ship {
+    if args.discuss {
+        println!("  discuss mode: talk the feature through in its window; it offers to switch");
+        println!("  to ship mode when the plan is agreed, and ships only on your yes");
+    } else if args.ship {
         println!("  ship mode: it builds, opens and reviews a PR, reports, then removes itself;");
         println!("  questions arrive as `[hive msg]` — answer with `hive msg --reply-to <id>`");
     } else {
@@ -245,12 +294,12 @@ fn start_child(
     dst.session = session.to_string();
     dst.fresh_session = true;
 
-    let prompt = reports::brief(manager, &dst.cwd, &args.branch, task, args.ship);
+    let prompt = reports::brief(manager, &dst.cwd, &args.branch, task, args.mode());
     let launch_cmd = spawn_command(
         startup,
         id,
         &park_prompt(id, &prompt),
-        args.ship,
+        args.mode().is_some(),
         tier_of(args),
     );
     let command = &launch_cmd.command;
@@ -284,8 +333,8 @@ fn start_child(
         });
         o.spawned_at = Some(chrono::Utc::now().to_rfc3339());
         // Before Claude starts: its first hook injects the protocol.
-        if args.ship {
-            o.mode = Some(crate::common::modes::Mode::Ship);
+        if let Some(m) = args.mode() {
+            o.mode = Some(m);
             o.mode_injected = None;
         }
         // What it actually runs on: the project's own flag when that won.
@@ -467,7 +516,7 @@ fn spawn_command(
     startup: Option<&str>,
     id: &str,
     prompt_word: &str,
-    ship: bool,
+    auto: bool,
     tier: Tier,
 ) -> SpawnCommand {
     let words = usable_startup(startup);
@@ -482,8 +531,9 @@ fn spawn_command(
         None => "claude".to_string(),
     };
     let words = words.unwrap_or_default();
-    // Ship runs without asking: auto mode, unless the project already picks a mode.
-    if ship && !sets_flag(&words, "--permission-mode") {
+    // Ship runs without asking, and discuss explores and tries things freely: auto
+    // mode, unless the project already picks a mode.
+    if auto && !sets_flag(&words, "--permission-mode") {
         claude.push_str(" --permission-mode auto");
     }
     let resolved = resolve_tier(startup, tier);
@@ -1275,7 +1325,7 @@ mod tests {
             (Some("sonnet"), None),
             (None, Some(Effort::High)),
         ] {
-            let err = check_tier(true, m, e).unwrap_err().to_string();
+            let err = check_tier(Some(Mode::Ship), m, e).unwrap_err().to_string();
             assert!(err.contains("--model") && err.contains("--effort"), "{err}");
             assert!(
                 err.contains("normal feature") && err.contains("fable, low"),
@@ -1283,9 +1333,9 @@ mod tests {
             );
         }
         // Not ship: both optional.
-        assert_eq!(check_tier(false, None, None).unwrap(), None);
+        assert_eq!(check_tier(None, None, None).unwrap(), None);
         assert_eq!(
-            check_tier(true, Some(" fable "), Some(Effort::High)).unwrap(),
+            check_tier(Some(Mode::Ship), Some(" fable "), Some(Effort::High)).unwrap(),
             Some("fable".into())
         );
         // Bedrock / Vertex ids.
@@ -1296,7 +1346,7 @@ mod tests {
             "arn:aws:bedrock:us-east-1::foundation-model/x",
         ] {
             assert!(
-                check_tier(true, Some(m), Some(Effort::Xhigh)).is_ok(),
+                check_tier(Some(Mode::Ship), Some(m), Some(Effort::Xhigh)).is_ok(),
                 "{m}"
             );
         }
@@ -1305,18 +1355,92 @@ mod tests {
     #[test]
     fn haiku_is_below_the_ship_floor_and_bad_values_are_refused() {
         for m in ["haiku", "claude-haiku-5-5", "Haiku"] {
-            let err = check_tier(true, Some(m), Some(Effort::Low))
+            let err = check_tier(Some(Mode::Ship), Some(m), Some(Effort::Low))
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("floor is sonnet"), "{err}");
         }
         // Haiku is fine for a child that isn't shipping.
-        assert!(check_tier(false, Some("haiku"), Some(Effort::Low)).is_ok());
-        assert!(check_tier(false, Some(""), None).is_err());
-        assert!(check_tier(true, Some("  "), Some(Effort::Low)).is_err());
-        assert!(check_tier(false, Some("x; rm -rf ~"), None).is_err());
+        assert!(check_tier(None, Some("haiku"), Some(Effort::Low)).is_ok());
+        assert!(check_tier(None, Some(""), None).is_err());
+        assert!(check_tier(Some(Mode::Ship), Some("  "), Some(Effort::Low)).is_err());
+        assert!(check_tier(None, Some("x; rm -rf ~"), None).is_err());
         // Read by `claude` as an option.
-        assert!(check_tier(false, Some("-p"), None).is_err());
+        assert!(check_tier(None, Some("-p"), None).is_err());
+    }
+
+    #[test]
+    fn a_discuss_child_runs_in_auto_mode_on_fable_low_unless_told_otherwise() {
+        // Neither flag is needed, and what was asked wins over the default.
+        assert_eq!(check_tier(Some(Mode::Discuss), None, None).unwrap(), None);
+        let (m, e) = discuss_defaults(None, None);
+        assert_eq!((m.as_deref(), e), (Some("fable"), Some(Effort::Low)));
+        let (m, e) = discuss_defaults(Some("sonnet".into()), None);
+        assert_eq!((m.as_deref(), e), (Some("sonnet"), Some(Effort::Low)));
+        let (m, e) = discuss_defaults(None, Some(Effort::High));
+        assert_eq!((m.as_deref(), e), (Some("fable"), Some(Effort::High)));
+
+        let args = |ship, discuss| SpawnArgs {
+            project: "hive".into(),
+            branch: "x".into(),
+            base: None,
+            from: None,
+            switch: false,
+            ship,
+            discuss,
+            model: None,
+            effort: None,
+            brief: None,
+        };
+        assert_eq!(args(false, true).mode(), Some(Mode::Discuss));
+        assert_eq!(args(true, false).mode(), Some(Mode::Ship));
+        assert_eq!(args(false, false).mode(), None);
+
+        let (m, e) = discuss_defaults(None, None);
+        let c = spawn_command(
+            None,
+            ID,
+            "'x'",
+            args(false, true).mode().is_some(),
+            Tier {
+                model: m.as_deref(),
+                effort: e,
+            },
+        );
+        assert_eq!(
+            c.command,
+            format!(
+                "claude --permission-mode auto --model fable --effort low --session-id {ID} 'x'"
+            )
+        );
+        // Recorded for `hive children` and replayed on resume, like a ship child's.
+        assert_eq!(c.tier.model.as_deref(), Some("fable"));
+        assert_eq!(c.tier.effort.as_deref(), Some("low"));
+        // The project's permission mode is kept.
+        assert_eq!(
+            spawn_command(
+                Some("claude --permission-mode plan"),
+                ID,
+                "'x'",
+                true,
+                Tier::default()
+            )
+            .command,
+            format!("claude --permission-mode plan --session-id {ID} 'x'")
+        );
+    }
+
+    #[test]
+    fn the_ship_floor_holds_for_a_discuss_child() {
+        for m in ["haiku", "claude-haiku-5-5"] {
+            let err = check_tier(Some(Mode::Discuss), Some(m), None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("floor is sonnet"), "{m}: {err}");
+            assert!(err.contains("discuss child"), "{m}: {err}");
+        }
+        assert!(check_tier(Some(Mode::Discuss), Some("sonnet"), None).is_ok());
+        assert!(check_tier(Some(Mode::Discuss), Some("x; rm -rf ~"), None).is_err());
     }
 
     #[test]

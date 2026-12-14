@@ -1,6 +1,6 @@
 ---
-description: Turn this conversation's hive mode on or off — orchestrator (hand features to shipping children) or ship (build to a reviewed PR, autonomously)
-argument-hint: "orchestrator | ship | off"
+description: Turn this conversation's hive mode on or off — orchestrator (hand features to shipping children), discuss (talk a feature through with the human, then offer to ship it) or ship (build to a reviewed PR, autonomously)
+argument-hint: "orchestrator | discuss | ship | off"
 allowed-tools: Bash(hive mode:*)
 ---
 
@@ -14,6 +14,7 @@ Run ONE command with Bash, once:
 
 ```bash
 hive mode orchestrator   # features we discuss go to `hive spawn … --ship` children
+hive mode discuss        # talk the feature through here; offer ship mode when the plan is agreed
 hive mode ship           # build → test → PR → review → report → remove yourself
 hive mode off            # stop following a mode's protocol
 ```
@@ -26,5 +27,6 @@ No argument → `hive mode off` is NOT assumed: ask which mode in one line inste
   reminds you of it on every prompt, and injects it again after a compact.
 - Turning it OFF: stop that protocol and wait for instructions.
 - Ship mode does not change Claude's permission mode by itself (that is Shift+Tab);
-  `hive spawn --ship` starts a child in auto mode.
+  `hive spawn --ship` / `--discuss` start a child in auto mode.
+- In discuss mode, `hive mode ship` is run only after the human said yes to shipping.
 - If it fails, show the error.

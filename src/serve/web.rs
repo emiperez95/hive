@@ -789,7 +789,7 @@ pub fn run_web_server(
             }
 
             // Set a conversation's mode (`hive mode`): `{"id", "mode": "orchestrator" |
-            // "ship" | "off"}`. Like `/api/stage`, only for a conversation hive lists.
+            // "discuss" | "ship" | "off"}`. Like `/api/stage`, only for a conversation hive lists.
             // Its hook injects the protocol at the next prompt.
             (Method::Post, "/api/mode") => {
                 let body = read_body(&mut request, &mut prebody);
