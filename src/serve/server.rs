@@ -166,6 +166,7 @@ pub(crate) fn build_board(
                 auth_profile: c.auth_profile.clone(),
                 note: c.note.clone(),
                 frozen_note: c.frozen_note.clone(),
+                mode: overlay.and_then(|o| o.mode),
             })
         })
         .collect();
@@ -1156,11 +1157,15 @@ mod tests {
             ConversationOverlay {
                 stage: Some(Stage::Waiting),
                 stage_note: Some("creds".into()),
+                mode: Some(crate::common::modes::Mode::Ship),
                 ..Default::default()
             },
         );
         let cards = build_board(&convs, &active, &sc);
         assert_eq!(cards[0].id, "y");
+        // The mode rides on the card (the `⇡` before its title); unset is absent.
+        assert_eq!(cards[1].mode, Some(crate::common::modes::Mode::Ship));
+        assert_eq!(cards[0].mode, None);
         // Never placed → Now; there is no Unsorted column.
         assert_eq!(cards[0].stage, Stage::Now);
         assert_eq!(cards[1].stage, Stage::Waiting);

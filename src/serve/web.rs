@@ -2534,6 +2534,8 @@ mod tests {
             refused(r#"{"id":"remote-id","stage":"done"}"#),
             Some(("remote-i".into(), "mini".into()))
         );
+        // Setting a mode names the conversation by id.
+        assert!(refused(r#"{"id":"remote-id","mode":"ship"}"#).is_some());
         // … thaw / discard-frozen (`key`), freeze (`session_id`).
         assert!(refused(r#"{"key":"remote-id"}"#).is_some());
         assert!(refused(r#"{"session":"🐝 hive","session_id":"remote-id"}"#).is_some());
@@ -2611,6 +2613,8 @@ mod tests {
             "/api/close-window",
             "/api/fork",
             "/api/stage",
+            // An overlay write: another machine's mode is set there, not from here.
+            "/api/mode",
         ] {
             assert!(!PROXIED_POSTS.contains(&path), "{path}");
         }

@@ -1989,6 +1989,16 @@
   .stat-total b { font-size: 26px; font-weight: 700; }
   .stat-total span, .stat-note { font-size: 12px; color: var(--on-surface-variant); }
   .stat-row { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 4px 0; }
+  /* The mode icon before a title (◆ orchestrator, ⇡ ship) and the info sheet's Mode control. */
+  .mode-ic { display: inline-block; margin-right: 5px; font-weight: 700; color: var(--on-surface-variant); }
+  .mode-ic.ship { color: var(--primary); }
+  .mode-seg { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+  .mode-seg button {
+    min-height: 36px; padding: 0 12px; border: 1px solid var(--outline); border-radius: 9999px; cursor: pointer;
+    background: var(--surface-container-lowest); color: var(--on-surface); font-family: inherit; font-size: 12px; font-weight: 600;
+  }
+  .mode-seg button.on { background: var(--primary); border-color: var(--primary); color: #fff; }
+  .mode-seg button:disabled { cursor: default; opacity: 0.6; }
   .stat-row .m { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .stat-row .t { color: var(--on-surface-variant); }
   .stat-row .c { width: 56px; text-align: right; font-weight: 700; }
@@ -2865,7 +2875,7 @@ function renderSessionItem(s, isSkipped) {
       <div class="emoji-box">${displayEmoji}</div>
       <div class="info">
         <div class="name-row">
-          <div class="name">${esc(displayName)}</div>
+          <div class="name">${windows.length === 1 ? modeMark(modeOf(windows[0])) : ''}${esc(displayName)}</div>
           ${!isSkipped ? `<div class="status-indicator">
             <span class="status-dot" style="background:${si.dotColor}"></span>
             <span class="status-label" style="color:${si.color}">${si.label}</span>
@@ -2887,7 +2897,7 @@ function renderWindowRow(s, w) {
   const meta = [cpu].filter(Boolean).join(' · ');
   return `<div class="window-item" onclick="selectWindow('${encodeURIComponent(s.name)}','${encodeURIComponent(w.pane_id)}')">
     <span class="w-dot" style="background:${si.dotColor}"></span>
-    <span class="w-name">${esc(label)}</span>
+    <span class="w-name">${modeMark(modeOf(w))}${esc(label)}</span>
     ${meta ? `<span class="w-meta">${esc(meta)}</span>` : ''}
     <span class="w-status" style="color:${si.color}">${si.label}</span>
   </div>`;
@@ -2927,7 +2937,7 @@ function renderFrozenItem(f) {
   return `<div class="frozen-item" onclick="thawFrozen('${key}')">
     <div class="frozen-emoji">\u{1F4A4}</div>
     <div class="frozen-info">
-      <div class="frozen-name">${esc(rest || f.session_name)}${win}</div>
+      <div class="frozen-name">${modeMark(modeOf(f))}${esc(rest || f.session_name)}${win}</div>
       <div class="frozen-note">${note}</div>
     </div>
     <div class="frozen-time">${esc(f.relative || '')}</div>
@@ -3368,6 +3378,7 @@ async function fetchSessions() {
     if (listTab !== 'resume' && (json !== lastSessionsJson || frJson !== lastFrozenJson)) {
       renderList();
     }
+    if (json !== lastSessionsJson) refreshInfoMode();
     checkPendingOpen();
     if (auxTick++ % 3 === 0) fetchAux();
     lastSessionsJson = json;
@@ -4201,6 +4212,19 @@ function fmtSecs(n) {
   if (n < 86400) return Math.floor(n / 3600) + 'h';
   return Math.floor(n / 86400) + 'd';
 }
+// The hive mode of a conversation, as the server's marks say (`/api/active`, `/api/frozen`).
+const MODES = [
+  { key: null, label: 'None' },
+  { key: 'orchestrator', icon: '◆', label: 'Orchestrator' },
+  { key: 'ship', icon: '⇡', label: 'Ship' },
+];
+function modeOf(x) { return (x && x.marks && x.marks.mode) || null; }
+// The icon drawn before a title — the same mark as the terminal sidebar and the board card.
+function modeMark(mode) {
+  const m = MODES.find(m => m.key === mode);
+  if (!m || !m.icon) return '';
+  return `<span class="mode-ic ${mode}" title="${m.label} mode" aria-label="${m.label} mode">${m.icon}</span>`;
+}
 function convTitle(s, w) {
   const card = w.session_id && boardById[w.session_id];
   if (card && card.title) return card.title;
@@ -4229,7 +4253,7 @@ function renderConvRow(s, w, place) {
       <div class="emoji-box">${emoji || '\u{1F4BB}'}${ping}</div>
       <div class="info">
         <div class="name-row">
-          <div class="name">${esc(convTitle(s, w))}</div>
+          <div class="name">${modeMark(modeOf(w))}${esc(convTitle(s, w))}</div>
           <div class="status-indicator">
             <span class="status-dot" style="background:${si.dotColor}"></span>
             <span class="status-label" style="color:${si.color}">${si.label}</span>
@@ -4623,6 +4647,7 @@ function renderConvExtras() {
     const note = card.stage_note ? ' · ' + esc(card.stage_note) : '';
     h += `<div class="stat-row"><span class="m" style="font-weight:400;color:var(--on-surface-variant)">Board column</span><a class="link-btn" style="display:flex;align-items:center;text-decoration:none" href="/board">${stage}${since}${note}</a></div>`;
   }
+  h += `<div class="stat-row" id="infoMode">${renderModeRow(c)}</div><div class="stat-note" id="infoModeErr" role="status"></div>`;
   h += '</div>';
   h += `<div class="info-section"><label class="info-section-title" for="infoNotes" style="display:block">Notes</label>
     <textarea id="infoNotes" class="nc-input" rows="3" placeholder="Notes for this conversation" oninput="scheduleNotesSave()"></textarea>
@@ -4631,6 +4656,43 @@ function renderConvExtras() {
   // absent when it has nothing to show.
   h += '<div id="infoWork"></div>';
   return h;
+}
+// The info sheet's Mode control: the current mode, and the three choices. Its hook
+// tells the conversation at its next prompt (`POST /api/mode`). A conversation on
+// another machine is set there: shown, not offered.
+function renderModeRow(c) {
+  const cur = modeOf(c.w);
+  const remote = !!c.s.host;
+  const btns = MODES.map(m => {
+    const on = m.key === cur;
+    return `<button type="button" class="${on ? 'on' : ''}" aria-pressed="${on}" ${remote ? 'disabled' : ''}
+      onclick="setMode('${encodeURIComponent(c.id)}', ${m.key ? `'${m.key}'` : 'null'})">${m.icon ? m.icon + ' ' : ''}${m.label}</button>`;
+  }).join('');
+  return `<span class="m" style="font-weight:400;color:var(--on-surface-variant)" title="${remote ? 'Set on ' + esc(c.s.host) : 'hive mode — its protocol reaches the conversation at its next prompt'}">Mode</span><div class="mode-seg" role="group" aria-label="Mode">${btns}</div>`;
+}
+function refreshInfoMode() {
+  const el = document.getElementById('infoMode');
+  const c = infoConv();
+  if (el && c) el.innerHTML = renderModeRow(c);
+  const err = document.getElementById('infoModeErr');
+  if (err) err.textContent = '';
+}
+async function setMode(encId, mode) {
+  const id = decodeURIComponent(encId);
+  const c = infoConv();
+  if (!c || c.id !== id || modeOf(c.w) === mode) return;
+  let r;
+  try { r = await postJson('/api/mode', { id, mode: mode || 'off' }); } catch (e) { r = { error: 'Could not reach hive.' }; }
+  if (!r.ok) {
+    const el = document.getElementById('infoModeErr');
+    if (el) el.textContent = r.error === 'invalid request' ? 'hive does not list this conversation any more.' : (r.error || 'Could not set the mode.');
+    return;
+  }
+  // Show it now; the next poll brings the server's marks, which say the same.
+  c.w.marks = Object.assign({}, c.w.marks, { mode: mode || undefined });
+  refreshInfoMode();
+  lastSessionsJson = '';
+  renderList();
 }
 async function loadConvExtras() {
   const c = infoConv();

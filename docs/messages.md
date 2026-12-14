@@ -234,10 +234,16 @@ returned the **same session_id**, answered "kiwi", and appended to the **same .j
   prompt). A plain child's brief now also says how to ask (`hive msg parent --wait`).
 - **TUI `o`** is on the Active list (and footer); in the conversation detail `o` already
   focuses Chrome tabs, so it is not rebound there.
-- **Web / board**: `POST /api/mode` exists (the sidebar's Details line uses it), but
-  the phone page's info-sheet toggle and the board's "Mode ▸" menu are NOT built.
-- **TUI and web marks** (`↳`, `◆`/`⇡`, `? ✉ ⧗`) are NOT drawn outside the sidebar yet;
-  `/api/active` and `/api/frozen` carry them (`marks`) for whoever draws them next.
+- **Web / board**: both set the mode through `POST /api/mode` (an overlay write: the
+  gate refuses it for a conversation on another machine, like `/api/stage`). The phone
+  page's info sheet has a `Mode  None | ◆ Orchestrator | ⇡ Ship` row (read-only for a
+  remote row); the board card's menu has `Mode ▸`, which opens the three choices in
+  place of the menu, the current one checked. `/api/board` cards carry `mode`.
+- **The mode icon** (`◆` / `⇡`) is drawn before the title on every surface but the TUI:
+  the sidebar, the board card, and the phone's Attention, Live (session and window
+  rows, frozen items) and Projects rows. The other marks (`↳`, `? ✉ ⧗`) are still
+  sidebar-only; `/api/active` and `/api/frozen` carry them (`marks`) for whoever draws
+  them next.
 - **Sidebar**: children nest in the Live view (frozen children pulled out of the Frozen
   fold); the Projects view does not nest, and a child in another project is drawn under
   its manager without `↰ <parent>` on its own project's list.
