@@ -270,6 +270,9 @@ pub struct BoardCard {
     pub note: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_note: Option<String>,
+    /// The conversation's hive mode (`◆` orchestrator / `⇡` ship), from its overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::common::modes::Mode>,
 }
 
 /// Where a live conversation currently runs, for routing send/switch/freeze.

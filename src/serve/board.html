@@ -9,6 +9,9 @@
   /* Conversation-board only; the rest is in board-common.css. */
   .card.frozen { opacity: .78; }
   .card .title.untitled { color: var(--faint); font-style: italic; }
+  /* hive mode before the title: ◆ orchestrator, ⇡ ship (blue, as in the sidebar). */
+  .mode-ic { margin-right: 5px; font-weight: 700; font-style: normal; color: var(--muted); }
+  .mode-ic.ship { color: var(--accent); }
   .card .reason {
     font-size: 12px; color: var(--s-blocked); background: color-mix(in srgb, var(--s-blocked) 10%, transparent);
     border-radius: 4px; padding: 3px 6px; line-height: 1.35;
@@ -163,6 +166,22 @@ function matches(c) {
   return query.split(/\s+/).every(t => hay.includes(t));
 }
 
+// hive modes (`hive mode`): the icon before a card's title, and the menu's "Mode ▸".
+// Keys and icons are the Rust `Mode` enum's (`common/modes.rs`); web.html carries the same table.
+const MODES = [
+  { key: null, label: 'None' },
+  { key: 'orchestrator', icon: '◆', label: 'Orchestrator' },
+  { key: 'ship', icon: '⇡', label: 'Ship' },
+];
+// The entry for a mode; an unknown or missing one reads as None.
+const modeInfo = mode => MODES.find(m => m.key === (mode || null)) || MODES[0];
+function modeMark(mode) {
+  const m = modeInfo(mode);
+  return m.icon ? `<span class="mode-ic ${mode}" title="${m.label} mode">${m.icon}</span>` : '';
+}
+// The card as the latest poll has it: the menu's copy is from when it opened.
+const latest = c => cards.find(x => x.id === c.id) || c;
+
 function cardHtml(c) {
   const rt = runtime(c);
   const stageAge = c.stage_at ? ago(since(c.stage_at)) : '';
@@ -183,7 +202,7 @@ function cardHtml(c) {
       <span class="place" title="${esc(c.parent || '')}">${esc(placeLabel(c))}</span>
       <span class="rt ${c.unseen ? 'pulse' : ''}" style="--rt:var(${rt.v})"><i></i>${rt.label}</span>
     </div>
-    <div class="title ${c.title ? '' : 'untitled'}">${esc(c.title || '(untitled)')}</div>
+    <div class="title ${c.title ? '' : 'untitled'}">${modeMark(c.mode)}${esc(c.title || '(untitled)')}</div>
     ${c.stage === 'waiting' && c.stage_note ? `<div class="reason">⏳ ${esc(c.stage_note)}</div>` : ''}
     ${note ? `<div class="note">📝 ${esc(note)}</div>` : ''}
     <div class="foot">
@@ -514,6 +533,20 @@ let menuCard = null;
 menu.onClose = () => { menuCard = null; };
 function closeMenu() { menu.close(); }
 
+// "Mode ▸" opens its three choices in place of the menu, the current one checked.
+function openModeMenu(c) {
+  const cur = latest(c).mode || null;
+  const parts = [`<div class="who">${esc(c.title || c.short_id)}</div>`,
+    '<button role="menuitem" data-act="back"><span class="ic">‹</span>Back</button>',
+    '<hr><div class="sec">Mode</div>'];
+  for (const m of MODES) {
+    parts.push(`<button role="menuitem" data-act="mode" data-mode="${m.key ?? ''}" class="${cur === m.key ? 'cur' : ''}">
+      <span class="ic">${m.icon || ''}</span>${m.label}${cur === m.key ? '<span class="check">✓</span>' : ''}</button>`);
+  }
+  const r = menu.el.getBoundingClientRect();
+  menu.open(parts.join(''), r.left, r.top);
+}
+
 function openMenu(c, x, y) {
   menuCard = c;
   const live = c.kind !== 'frozen' && !!c.placement;
@@ -529,6 +562,9 @@ function openMenu(c, x, y) {
     parts.push(`<button role="menuitem" data-act="stage" data-stage="${s.key ?? ''}" class="${cur === s.key ? 'cur' : ''}">
       <span class="dot" style="background:${stageVar(s.key)}"></span>${s.label}${cur === s.key ? '<span class="check">✓</span>' : ''}</button>`);
   }
+  parts.push('<hr>');
+  const curMode = modeInfo(latest(c).mode);
+  parts.push(`<button role="menuitem" data-act="modes" aria-haspopup="menu"><span class="ic">${curMode.icon || '○'}</span>Mode<span class="sub">${curMode.label} ▸</span></button>`);
   parts.push('<hr>');
   if (live) {
     parts.push(item('freeze', '💤', 'Freeze…'));
@@ -554,6 +590,9 @@ menu.el.addEventListener('click', async e => {
   const btn = e.target.closest('button[data-act]');
   const c = menuCard;
   if (!btn || !c) return;
+  // Drilling into "Mode ▸" (and back) keeps the menu open.
+  if (btn.dataset.act === 'modes') { openModeMenu(c); return; }
+  if (btn.dataset.act === 'back') { const r = menu.el.getBoundingClientRect(); openMenu(c, r.left, r.top); return; }
   closeMenu();
   const label = c.title || c.short_id;
   const refresh = () => { lastJson = ''; setTimeout(load, 600); };
@@ -566,6 +605,17 @@ menu.el.addEventListener('click', async e => {
     case 'thaw': await thawCard(c); break;
     case 'resume': moveCard(c, 'now'); break;
     case 'stage': moveCard(c, btn.dataset.stage || null); break;
+    case 'mode': {
+      // Sent even when it matches what the menu showed: that may be a poll old.
+      const mode = btn.dataset.mode || null;
+      let res;
+      try { res = await post('/api/mode', { id: c.id, mode: mode || 'off' }); }
+      catch (err) { res = { error: 'Could not reach hive' }; }
+      const name = modeInfo(mode).label.toLowerCase();
+      toast(res.ok ? (mode ? `${label}: ${name} mode — it takes effect at its next prompt` : `${label}: mode off`) : (res.error || 'Could not set the mode'));
+      refresh();
+      break;
+    }
     case 'freeze': {
       const note = await ask({ title: 'Freeze this conversation?', sub: label,
         placeholder: 'Why are you parking it? (optional)', value: c.stage === 'waiting' && c.stage_note ? 'Waiting: ' + c.stage_note : '',

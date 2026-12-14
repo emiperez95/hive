@@ -302,6 +302,7 @@
   .menu button .dot { width: 8px; height: 8px; border-radius: 50%; margin: 0 4px; flex-shrink: 0; }
   .menu button .check { margin-left: auto; color: var(--accent); font-weight: 700; }
   .menu button.cur { font-weight: 600; }
+  .menu button .sub { margin-left: auto; color: var(--faint); font-size: .92em; }
   .menu button.danger { color: var(--s-blocked); }
   .menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
   .menu .who {

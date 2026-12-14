@@ -158,6 +158,18 @@ pub fn hook_context(id: &str, fresh_context: bool) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// web.html and board.html carry these names and icons in their own `MODES` table:
+    /// a change here must be made there too.
+    #[test]
+    fn the_wire_names_and_icons_the_pages_copy() {
+        assert_eq!(
+            serde_json::to_string(&Mode::Orchestrator).unwrap(),
+            "\"orchestrator\""
+        );
+        assert_eq!(serde_json::to_string(&Mode::Ship).unwrap(), "\"ship\"");
+        assert_eq!((Mode::Orchestrator.icon(), Mode::Ship.icon()), ("◆", "⇡"));
+    }
+
     #[test]
     fn a_mode_is_injected_whole_once_then_reminded() {
         assert_eq!(

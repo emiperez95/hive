@@ -109,8 +109,10 @@ see the `spawned_at` gotcha in CLAUDE.md.
 2. Decide reversible technical questions yourself. Ask the parent (`--reply-needed
    --wait`) for product decisions, irreversible steps and anything with a cost.
 3. Test it (`cargo test`, clippy, fmt for hive; the project's own checks elsewhere).
-4. Commit, push the branch, open a PR. Screenshots when the change is visible: commit
-   them under `docs/pr-assets/<branch>/` and reference the raw URLs (gh cannot upload).
+4. Commit, push the branch, open a PR. Screenshots when the change is visible go in
+   the PR description, never in the repo: uploaded through the PR page's comment box in
+   Chrome (claude-in-chrome `file_upload`), the `user-attachments` URLs copied into the
+   body with `gh pr edit`, the comment box cleared unposted.
 5. Review with the athena-pr-reviewer-workflow skill; fix what you agree with, say why
    for what you don't; push.
 6. `hive report -- PR #N: <one line> …`.
@@ -234,10 +236,17 @@ returned the **same session_id**, answered "kiwi", and appended to the **same .j
   prompt). A plain child's brief now also says how to ask (`hive msg parent --wait`).
 - **TUI `o`** is on the Active list (and footer); in the conversation detail `o` already
   focuses Chrome tabs, so it is not rebound there.
-- **Web / board**: `POST /api/mode` exists (the sidebar's Details line uses it), but
-  the phone page's info-sheet toggle and the board's "Mode ▸" menu are NOT built.
-- **TUI and web marks** (`↳`, `◆`/`⇡`, `? ✉ ⧗`) are NOT drawn outside the sidebar yet;
-  `/api/active` and `/api/frozen` carry them (`marks`) for whoever draws them next.
+- **Web / board**: both set the mode through `POST /api/mode` (an overlay write: the
+  gate refuses it for a conversation on another machine, like `/api/stage`). The phone
+  page's info sheet has a `Mode  None | ◆ Orchestrator | ⇡ Ship` row; for a remote row
+  it is disabled and marks no choice, since another machine's mode is not on the wire
+  (its marks are computed there, and `/api/board` gives a remote card none). The board card's menu has `Mode ▸`, which opens the three choices in
+  place of the menu, the current one checked. `/api/board` cards carry `mode`.
+- **The mode icon** (`◆` / `⇡`) is drawn before the title on every surface but the TUI:
+  the sidebar, the board card, and the phone's Attention, Live (session and window
+  rows, frozen items) and Projects rows. The other marks (`↳`, `? ✉ ⧗`) are still
+  sidebar-only; `/api/active` and `/api/frozen` carry them (`marks`) for whoever draws
+  them next.
 - **Sidebar**: children nest in the Live view (frozen children pulled out of the Frozen
   fold); the Projects view does not nest, and a child in another project is drawn under
   its manager without `↰ <parent>` on its own project's list.

@@ -486,8 +486,11 @@ Claude's own `SendMessage` reaches only live sessions of one profile and fails h
 a closed one, so it is no transport for hive; `claude --resume <id> -p` appends to the
 same conversation.
 
-Not built in v1: the phone / board mode toggles, marks in the TUI and web lists, nesting
-in the sidebar's Projects view, and everything the doc lists as v2.
+The phone page sets the mode from the info sheet (`Mode` row) and the board from the
+card menu (`Mode ▸`), both through `POST /api/mode`; both draw `◆` / `⇡` before the
+title (`/api/board` cards carry `mode`). Not built: the other marks (`↳`, `? ✉ ⧗`) in
+the TUI and web lists, nesting in the sidebar's Projects view, and everything the doc
+lists as v2.
 
 ## Acting on yourself — `hive stage` / `freeze` / `close` (`/hive:stage`, `/hive:freeze`, `/hive:close`)
 

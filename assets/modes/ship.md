@@ -20,9 +20,12 @@ ship`, and injects this text again after a compact or resume. If you are told
 3. **Test it** with the project's own checks (for hive: `cargo fmt`, `cargo clippy
    --all-targets -- -D warnings`, `cargo test`). Fix what fails.
 4. **Commit, push the branch, open a PR** against the base you were started from
-   (`gh pr create`). When the change is visible, take screenshots, commit them under
-   `docs/pr-assets/<branch>/` and reference their raw URLs in the PR body (gh cannot
-   upload images).
+   (`gh pr create`). When the change is visible, take screenshots (keep them in your
+   scratchpad, never in the repo) and put them in the PR DESCRIPTION: open the PR in
+   Chrome (claude-in-chrome), `file_upload` them into the comment box's file input,
+   read the `github.com/user-attachments/…` URLs GitHub writes into the textarea, clear
+   the textarea WITHOUT posting, then `gh pr edit <n> --body-file …` with those URLs.
+   No browser available: describe the change in words and say so in the report.
 5. **Review it** with the athena-pr-reviewer-workflow skill. Fix what you agree with,
    say why in the PR for what you don't, and push.
 6. **Report**: `hive report -- 'PR #<n>: <one line> — <how it was verified, what the
