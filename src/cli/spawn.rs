@@ -27,10 +27,75 @@ pub struct SpawnArgs {
     pub from: Option<String>,
     pub switch: bool,
     pub ship: bool,
+    /// `--model` / `--effort` for the child's `claude`. Required with `--ship`.
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub brief: Option<String>,
 }
 
-pub fn run_spawn(args: SpawnArgs) -> Result<()> {
+/// The efforts `claude --effort` takes.
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Which model and effort a ship child should run on — the error that refuses a
+/// spawn without them is where an orchestrator learns it, like the workflow tiering
+/// hook's denial. Kept in step with `assets/modes/orchestrator.md`.
+pub const SHIP_TIER_RUBRIC: &str = "\
+| Feature                                                    | Child         | It delegates to |
+| small / mechanical (copy, a flag, a one-file fix, config)  | sonnet, high  | haiku, low      |
+| normal feature                                             | fable, low    | haiku or sonnet |
+| hardest (concurrency, state/data migrations, irreversible) | fable, high   | haiku or sonnet |
+
+The floor is sonnet: a ship child is the judgment layer (minor fix or escalate, which
+review findings are real), so haiku is for the work it hands down, never for the child.";
+
+/// The model and effort a spawn asks for, checked: `--ship` needs both and refuses
+/// haiku; any spawn refuses an empty model or an effort `claude` doesn't take. The
+/// model is otherwise passed through — an alias or a full id, `claude` decides.
+pub(crate) fn check_tier(
+    ship: bool,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(Option<String>, Option<String>)> {
+    let model = model.map(str::trim);
+    let effort = effort.map(|e| e.trim().to_ascii_lowercase());
+    if ship && (model.is_none() || effort.is_none()) {
+        bail!(
+            "a ship child needs an explicit model and effort — add --model <m> --effort <e>, \
+             picked for the feature:\n\n{SHIP_TIER_RUBRIC}"
+        );
+    }
+    if model == Some("") {
+        bail!("--model is empty — name a model `claude --model` takes (sonnet, fable, a full id)");
+    }
+    if let Some(m) = model {
+        // It is typed into a shell: an id or an alias is letters, digits and `-._[]`.
+        if !m
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._[]".contains(c))
+        {
+            bail!("--model '{m}' is not a model name or id");
+        }
+        if ship && m.to_ascii_lowercase().contains("haiku") {
+            bail!(
+                "haiku can't run a ship child: the child is the judgment layer (it decides \
+                 minor vs escalate and judges review findings) — the floor is sonnet. Give \
+                 haiku the mechanical work the child delegates.\n\n{SHIP_TIER_RUBRIC}"
+            );
+        }
+    }
+    if let Some(e) = &effort {
+        if !EFFORTS.contains(&e.as_str()) {
+            bail!("--effort '{e}' — use one of {}", EFFORTS.join(", "));
+        }
+    }
+    Ok((model.map(str::to_string), effort))
+}
+
+pub fn run_spawn(mut args: SpawnArgs) -> Result<()> {
+    // First, before anything is looked up: the refusal is the rubric, and it must reach
+    // whoever wrote the command whatever else is wrong with it.
+    (args.model, args.effort) =
+        check_tier(args.ship, args.model.as_deref(), args.effort.as_deref())?;
     // Resolved like every other id argument: the 8-char form is what hive prints, and
     // a prefix stored as `reports_to` would be a link nothing can follow.
     let manager = resolve_id(args.from.clone(), "--from")?;
@@ -145,7 +210,14 @@ fn start_child(
     dst.fresh_session = true;
 
     let prompt = reports::brief(manager, &dst.cwd, &args.branch, task, args.ship);
-    let command = spawn_command(startup, id, &park_prompt(id, &prompt), args.ship);
+    let tier = Tier {
+        model: args.model.as_deref(),
+        effort: args.effort.as_deref(),
+    };
+    let (command, kept) = spawn_command(startup, id, &park_prompt(id, &prompt), args.ship, tier);
+    for flag in &kept {
+        println!("  the project's startup command sets {flag}: kept the project's, not the one asked for");
+    }
     // Measured on the command itself — startup flags, id and all — not on the prompt
     // plus a guess: past the limit the line is cut and nothing runs.
     if command.len() > TYPED_COMMAND_MAX {
@@ -177,6 +249,9 @@ fn start_child(
             o.mode = Some(crate::common::modes::Mode::Ship);
             o.mode_injected = None;
         }
+        // What it actually runs on: the project's own flag when that won.
+        o.model = launched_value(&command, "--model");
+        o.effort = launched_value(&command, "--effort");
     })?;
     launch(&dst, &command)?;
     Ok(dst)
@@ -211,34 +286,90 @@ const NOT_A_FRESH_CONVERSATION: &[&str] = &[
     "--print",
 ];
 
+/// The model and effort asked for (checked by `check_tier`).
+#[derive(Clone, Copy, Default)]
+struct Tier<'a> {
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+}
+
+/// The value a `claude` command line gives `flag` (`--flag v` or `--flag=v`), up to the
+/// prompt — which is always the last word and may be a whole quoted brief.
+fn launched_value(command: &str, flag: &str) -> Option<String> {
+    let mut toks = command.split_whitespace();
+    while let Some(t) = toks.next() {
+        if t == "--session-id" {
+            return None;
+        }
+        if t == flag {
+            return toks.next().map(|v| v.trim_matches('\'').to_string());
+        }
+        if let Some(v) = t.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+            return Some(v.trim_matches('\'').to_string());
+        }
+    }
+    None
+}
+
 /// The command typed into the new worktree's shell. The project's startup command is
 /// kept when it is a `claude` invocation (its flags are how that project runs Claude),
 /// minus `-c` / `--continue` — there is nothing to continue. One that names another
 /// conversation or runs non-interactively is not kept at all, and neither is anything
 /// that isn't `claude` (an editor, a server): a spawned conversation is plain `claude`.
-fn spawn_command(startup: Option<&str>, id: &str, prompt_word: &str, ship: bool) -> String {
+/// `--model` / `--effort` are added when asked for, unless the kept command already
+/// sets them; those flags come back as the second value, to be said out loud.
+fn spawn_command(
+    startup: Option<&str>,
+    id: &str,
+    prompt_word: &str,
+    ship: bool,
+    tier: Tier,
+) -> (String, Vec<&'static str>) {
     let toks: Vec<&str> = startup.unwrap_or("").split_whitespace().collect();
     let flag_of = |t: &str| t.split('=').next().unwrap_or(t).to_string();
     let usable = toks.first() == Some(&"claude")
         && !toks
             .iter()
             .any(|t| NOT_A_FRESH_CONVERSATION.contains(&flag_of(t).as_str()));
-    let claude = if usable {
+    let kept: Vec<&str> = if usable {
         toks.iter()
             .filter(|t| !["-c", "--continue"].contains(*t))
             .copied()
-            .collect::<Vec<_>>()
-            .join(" ")
+            .collect()
     } else {
-        "claude".to_string()
+        vec!["claude"]
     };
+    let sets = |flag: &str| kept.iter().any(|t| flag_of(t) == flag);
+    let mut claude = kept.join(" ");
     // Ship runs without asking: auto mode, unless the project already picks a mode.
-    let auto = if ship && !claude.contains("--permission-mode") {
-        " --permission-mode auto"
+    if ship && !sets("--permission-mode") {
+        claude.push_str(" --permission-mode auto");
+    }
+    let mut overridden = Vec::new();
+    for (flag, value) in [("--model", tier.model), ("--effort", tier.effort)] {
+        let Some(v) = value else { continue };
+        if sets(flag) {
+            overridden.push(flag);
+        } else {
+            claude.push_str(&format!(" {flag} {}", shell_word(v)));
+        }
+    }
+    (
+        format!("{claude} --session-id {id} {prompt_word}"),
+        overridden,
+    )
+}
+
+/// A checked model or effort as a shell word: quoted only when it has to be (`[1m]`
+/// is a glob to zsh).
+fn shell_word(v: &str) -> String {
+    if v.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+    {
+        v.to_string()
     } else {
-        ""
-    };
-    format!("{claude}{auto} --session-id {id} {prompt_word}")
+        sh_quote(v)
+    }
 }
 
 pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
@@ -759,9 +890,10 @@ pub fn run_children(id: Option<String>) -> Result<()> {
             .or_else(|| o.parent.clone())
             .unwrap_or_else(|| "(no project)".into());
         println!(
-            "{}  {:<28}  {}",
+            "{}  {:<28}  {:<12}  {}",
             short(id),
             place,
+            tier_label(o.model.as_deref(), o.effort.as_deref()),
             child_state(
                 child_run(conv),
                 o.reported_at
@@ -789,6 +921,14 @@ pub fn run_children(id: Option<String>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `fable/low` for `hive children`; `-` when it was started on the defaults.
+fn tier_label(model: Option<&str>, effort: Option<&str>) -> String {
+    match (model, effort) {
+        (None, None) => "-".into(),
+        (m, e) => format!("{}/{}", m.unwrap_or("default"), e.unwrap_or("default")),
+    }
 }
 
 /// The conversation a command is about: the id given with `flag` (full, or a prefix of
@@ -842,7 +982,7 @@ mod tests {
 
     #[test]
     fn a_spawn_starts_a_fresh_conversation_under_the_minted_id() {
-        let cmd = spawn_command(None, ID, "'do it'", false);
+        let cmd = spawn_command(None, ID, "'do it'", false, Tier::default()).0;
         assert_eq!(cmd, format!("claude --session-id {ID} 'do it'"));
         // Not a fork: nothing is resumed.
         assert!(!cmd.contains("--resume") && !cmd.contains("--fork-session"));
@@ -856,18 +996,125 @@ mod tests {
     #[test]
     fn a_ship_child_runs_in_auto_mode_unless_the_project_picks_one() {
         assert_eq!(
-            spawn_command(None, ID, "'x'", true),
+            spawn_command(None, ID, "'x'", true, Tier::default()).0,
             format!("claude --permission-mode auto --session-id {ID} 'x'")
         );
         assert_eq!(
-            spawn_command(Some("claude --permission-mode plan"), ID, "'x'", true),
+            spawn_command(
+                Some("claude --permission-mode plan"),
+                ID,
+                "'x'",
+                true,
+                Tier::default()
+            )
+            .0,
             format!("claude --permission-mode plan --session-id {ID} 'x'")
         );
     }
 
     #[test]
+    fn model_and_effort_are_passed_unless_the_project_sets_them() {
+        let tier = Tier {
+            model: Some("fable"),
+            effort: Some("low"),
+        };
+        let (cmd, kept) = spawn_command(None, ID, "'x'", true, tier);
+        assert_eq!(
+            cmd,
+            format!(
+                "claude --permission-mode auto --model fable --effort low --session-id {ID} 'x'"
+            )
+        );
+        assert!(kept.is_empty());
+        assert_eq!(launched_value(&cmd, "--model").as_deref(), Some("fable"));
+        assert_eq!(launched_value(&cmd, "--effort").as_deref(), Some("low"));
+
+        // The project's own flags win, in either spelling, and are named.
+        let (cmd, kept) = spawn_command(
+            Some("claude --model=opus --effort high"),
+            ID,
+            "'x'",
+            false,
+            tier,
+        );
+        assert_eq!(
+            cmd,
+            format!("claude --model=opus --effort high --session-id {ID} 'x'")
+        );
+        assert_eq!(kept, vec!["--model", "--effort"]);
+        assert_eq!(launched_value(&cmd, "--model").as_deref(), Some("opus"));
+
+        // A startup that isn't reused doesn't block them.
+        let (cmd, kept) = spawn_command(Some("claude --model x -p"), ID, "'x'", false, tier);
+        assert!(cmd.starts_with("claude --model fable --effort low --session-id"));
+        assert!(kept.is_empty());
+
+        // A model with shell characters is quoted; a brief naming a flag is not read.
+        let (cmd, _) = spawn_command(
+            None,
+            ID,
+            "'use --model haiku'",
+            false,
+            Tier {
+                model: Some("claude-opus-5-5[1m]"),
+                effort: None,
+            },
+        );
+        assert!(cmd.contains("--model 'claude-opus-5-5[1m]' --session-id"));
+        assert_eq!(
+            launched_value(&cmd, "--model").as_deref(),
+            Some("claude-opus-5-5[1m]")
+        );
+        assert_eq!(
+            launched_value(
+                &format!("claude --session-id {ID} 'use --model haiku'"),
+                "--model"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_ship_spawn_needs_a_model_and_effort_and_teaches_the_rubric() {
+        for (m, e) in [(None, None), (Some("sonnet"), None), (None, Some("high"))] {
+            let err = check_tier(true, m, e).unwrap_err().to_string();
+            assert!(err.contains("--model") && err.contains("--effort"), "{err}");
+            assert!(
+                err.contains("normal feature") && err.contains("fable, low"),
+                "{err}"
+            );
+        }
+        // Not ship: both optional.
+        assert_eq!(check_tier(false, None, None).unwrap(), (None, None));
+        assert_eq!(
+            check_tier(true, Some(" fable "), Some("HIGH")).unwrap(),
+            (Some("fable".into()), Some("high".into()))
+        );
+        assert!(check_tier(true, Some("claude-sonnet-5-5"), Some("xhigh")).is_ok());
+    }
+
+    #[test]
+    fn haiku_is_below_the_ship_floor_and_bad_values_are_refused() {
+        for m in ["haiku", "claude-haiku-5-5", "Haiku"] {
+            let err = check_tier(true, Some(m), Some("low"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("floor is sonnet"), "{err}");
+        }
+        // Haiku is fine for a child that isn't shipping.
+        assert!(check_tier(false, Some("haiku"), Some("low")).is_ok());
+        assert!(check_tier(false, Some(""), None).is_err());
+        assert!(check_tier(true, Some("  "), Some("low")).is_err());
+        assert!(check_tier(false, Some("x; rm -rf ~"), None).is_err());
+        let err = check_tier(false, None, Some("huge"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("low, medium, high, xhigh, max"), "{err}");
+    }
+
+    #[test]
     fn the_projects_claude_flags_are_kept_and_a_non_claude_startup_is_not() {
-        let with = |s| spawn_command(Some(s), ID, "'x'", false);
+        let with = |s| spawn_command(Some(s), ID, "'x'", false, Tier::default()).0;
         assert_eq!(
             with("claude -c --permission-mode auto"),
             format!("claude --permission-mode auto --session-id {ID} 'x'")
@@ -892,7 +1139,7 @@ mod tests {
             "claude -p",
             "claude --print --model x",
         ] {
-            let cmd = spawn_command(Some(bad), ID, "'x'", false);
+            let cmd = spawn_command(Some(bad), ID, "'x'", false, Tier::default()).0;
             assert_eq!(cmd, format!("claude --session-id {ID} 'x'"), "{bad}");
         }
     }
@@ -904,7 +1151,9 @@ mod tests {
             ID,
             "'never run claude --resume 41ba8d5c-93d7-4545-9b49-784a401ec8d6 here'",
             false,
-        );
+            Tier::default(),
+        )
+        .0;
         assert_eq!(
             crate::common::process::parse_resume_id(&cmd).as_deref(),
             Some(ID)

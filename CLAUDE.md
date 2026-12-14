@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 715 tests (674 unit + 38 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 720 tests (678 unit + 39 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1191 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 674 unit + 38 smoke + 3 remote-view.
+> `cargo test` prints 1197 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 678 unit + 39 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -89,7 +89,7 @@ hive report -- <summary>                    # (the spawned conversation) tell th
 hive inbox [--all] [--peek]                 # read the reports and messages sent to it, and the replies it owes
 hive children                               # (the manager) what it spawned and where each stands, incl. idle-but-unreported
 hive wait --all | --any                     # (the manager) freeze until its children report or end; woken when they do
-hive spawn <project> <branch> --ship -- <brief>  # …a child in SHIP mode: PR, review, report, remove itself (auto mode)
+hive spawn <project> <branch> --ship --model <m> --effort <e> -- <brief>  # …a child in SHIP mode: PR, review, report, remove itself (auto mode); model/effort required, haiku refused
 hive msg <to> [--reply-needed] [--wait] [--thread <id>] -- <text>  # message a conversation (id, `parent`, `child:<branch>`); prints m_…
 hive msg --reply-to <id> [--wait] -- <text> # answer a message in your inbox (goes to its sender)
 hive wait --reply <id>                      # freeze until the reply to message <id> arrives
@@ -468,7 +468,15 @@ registered by `hive setup`) re-injects it whole after `compact` / `resume`. The 
 path costs one file read and a substring check. `hive mode` run from inside the
 conversation prints the protocol itself and records it as injected. `hive spawn --ship`
 sets `mode: ship` before Claude starts and adds `--permission-mode auto` unless the
-project's startup command picks a mode.
+project's startup command picks a mode. **`--ship` requires `--model` and `--effort`**
+(`check_tier`; optional on a plain spawn): without them it refuses and the error carries
+the tier rubric (`SHIP_TIER_RUBRIC`, also in `assets/modes/orchestrator.md`) — the
+refusal teaches, like the workflow-model-tiering hook. Haiku is refused for a ship child
+(the floor is sonnet: the child judges; it delegates the mechanical work down, which
+`ship.md` now says, along with scaling the athena review to the diff). A `--model` /
+`--effort` the project's startup command sets wins and is named. What ran is recorded
+as top-level `model` / `effort` overlay fields before Claude starts; `hive children`
+prints it (`fable/low`).
 
 **Marks** are computed server-side (`reports::conv_marks` → `WindowView.marks`, and
 `marks` on `/api/frozen` rows): mode, `reports_to`, depth, ONE message mark (`?` owes >
@@ -738,7 +746,7 @@ src/
 │   ├── web.html            embedded mobile-first SPA (HTML/CSS/JS)
 │   └── web_types.rs        SessionView, ProcessView, ConversationMessage, ToolSummary (web JSON)
 └── tests/
-    ├── cli_smoke.rs        38 integration tests: CLI arg parsing, read-only commands, todo roundtrip
+    ├── cli_smoke.rs        39 integration tests: CLI arg parsing, read-only commands, todo roundtrip
     └── remote_view.rs      the two-home test: two $HOMEs, two private tmux servers, two `hive web`s
 ```
 
@@ -2626,13 +2634,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-715 distinct tests. Run with `cargo test`.
+720 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1191 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 476 · bin 674 (the superset — adds cli/daemon/serve)
-> · smoke 38 · remote-view 3.
+> `cargo test` prints 1197 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 477 · bin 678 (the superset — adds cli/daemon/serve)
+> · smoke 39 · remote-view 3.
 
-**Unit tests (674)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (678)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -2739,6 +2747,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   `from` / `body`; owed = a question with no reply in the outbox; a message's pointer quotes it
   on one line, mixed batches count what needs a reply; the mark is owed > unread > waiting;
   message ids are minted and validated; a `--reply` wait is never decided by the children
+- `cli/spawn.rs` (tiers): `check_tier` — ship needs both, haiku is below the floor, empty or shell-unsafe models and unknown efforts refused; `--model` / `--effort` reach the command unless the project sets them (then named); `launched_value` never reads the brief
 - `common/modes.rs`: a mode is injected whole once, then reminded, whole again after a compact
   or a change; turning it off is said once; modes parse and cycle
 - `cli/msg.rs`: `depth` counts `reports_to` hops and ends on a loop; `cli/spawn.rs`: a ship
@@ -2782,7 +2791,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   blocked-vs-working split, closed convs contributing no status/resources, auth-profile
   defaulting, payload-free status labels)
 
-**Integration tests (38)** — `tests/cli_smoke.rs`, run the actual binary:
+**Integration tests (39)** — `tests/cli_smoke.rs`, run the actual binary:
 - `--version`, `--help`, all subcommand help pages
 - Read-only commands exit 0 (project list, wt list, todo list, conversations)
 - Invalid args exit non-zero
@@ -2797,6 +2806,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 - `task set --help` lists `--append` / `--body`; `task set` with nothing to set fails, and `--body` excludes `--append`
 - `wt prune --dry-run` over an empty registry is a no-op (isolated `$HOME`)
 - `msg` / `mode` / `close --delete-worktree` / `wait --reply` / `spawn --ship` help; a question is owed until answered and the answer reaches the sender (isolated `$HOME`, the real binary)
+- `spawn --ship` without `--model` / `--effort` refuses with the rubric, and `--model haiku` with "floor is sonnet", before anything is looked up
 
 **The two-home test (3)** — `tests/remote_view.rs`. Two `$HOME`s stand in for two machines:
 each has a private tmux server (`TMUX_TMPDIR`, `$TMUX` removed — hive spawns a bare `tmux`, so

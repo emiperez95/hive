@@ -205,9 +205,18 @@ pub enum Command {
         switch: bool,
         /// Ship mode: the child builds, tests, opens and reviews a PR, reports and
         /// removes itself, asking only for product / irreversible / costly decisions.
-        /// Started with `--permission-mode auto`.
+        /// Started with `--permission-mode auto`. Needs --model and --effort.
         #[arg(long)]
         ship: bool,
+        /// Model the child's `claude` runs on (an alias like sonnet / fable, or a full
+        /// id). Required with --ship, where haiku is refused: the floor is sonnet.
+        /// A model the project's startup command already sets is kept.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Effort for the child's `claude`: low, medium, high, xhigh or max.
+        /// Required with --ship
+        #[arg(long, value_name = "EFFORT")]
+        effort: Option<String>,
         /// The brief — the new conversation's first message (`-` reads stdin)
         #[arg(trailing_var_arg = true)]
         brief: Vec<String>,

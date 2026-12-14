@@ -65,6 +65,8 @@ fn main() -> Result<()> {
             from,
             switch,
             ship,
+            model,
+            effort,
             brief,
         }) => cli::spawn::run_spawn(cli::spawn::SpawnArgs {
             project,
@@ -73,6 +75,8 @@ fn main() -> Result<()> {
             from,
             switch,
             ship,
+            model,
+            effort,
             brief: (!brief.is_empty()).then(|| brief.join(" ")),
         }),
         Some(Command::Report { id, summary }) => {

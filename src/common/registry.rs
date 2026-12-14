@@ -317,6 +317,14 @@ pub struct ConversationOverlay {
     /// prompt from injecting it again (see `common/modes.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_injected: Option<String>,
+    /// The `--model` a spawned conversation was started with (`hive spawn --model`, or
+    /// the project's own flag when that won). Written before Claude starts; shown by
+    /// `hive children`. Top-level, like `mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The `--effort` it was started with, the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Where this conversation's WORK stands on the board (`/board`), set by hand.
     /// Distinct from `status`, which is what the Claude process is doing right now:
     /// an idle conversation may be done, blocked on someone else, or not started.

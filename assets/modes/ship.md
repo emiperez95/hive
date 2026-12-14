@@ -26,14 +26,23 @@ ship`, and injects this text again after a compact or resume. If you are told
    read the `github.com/user-attachments/…` URLs GitHub writes into the textarea, clear
    the textarea WITHOUT posting, then `gh pr edit <n> --body-file …` with those URLs.
    No browser available: describe the change in words and say so in the report.
-5. **Review it** with the athena-pr-reviewer-workflow skill. Fix what you agree with,
-   say why in the PR for what you don't, and push.
+5. **Review it** with the athena-pr-reviewer-workflow skill, scaled to the diff:
+   under ~150 changed lines (`git diff --shortstat <base>...`), pass the `reviewers`
+   arg limited to `code-reviewer`, `error-hunter`, `test-analyzer`; otherwise run the
+   full set (`comment-analyzer`, `test-analyzer`, `error-hunter`, `type-reviewer`,
+   `code-reviewer`, `simplifier`, `requirements-checker`, `codex`, `gemini`). Fix what
+   you agree with, say why in the PR for what you don't, and push.
 6. **Report**: `hive report -- 'PR #<n>: <one line> — <how it was verified, what the
    reviewer should look at>'`.
 7. **Remove yourself**: `hive close --delete-worktree` as the LAST command, then end
    your turn. hive deletes the worktree only when every commit is on the remote.
 
-- Spawn children (`hive spawn … --ship`) only for truly independent parts; merge them
+- **Delegate down.** Mechanical work — renames, file moves, collecting screenshots,
+  running the tests and summarising their output — goes to subagents on an explicit
+  cheaper model (`haiku`, low effort); keep the judgment yourself. Workflows are
+  already held to this by the tiering hook; on a plain Agent call, set `model`
+  yourself, or it runs on yours.
+- Spawn children (`hive spawn … --ship`, with `--model` / `--effort`) only for truly independent parts; merge them
   into your branch yourself; one PR per feature. Never close yourself while children
   are still out (`hive children`); `hive wait --all` waits for them.
 - Messages that arrive (`[hive msg] …`) are read with `hive inbox`. Answer the ones

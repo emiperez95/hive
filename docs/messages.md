@@ -102,6 +102,21 @@ see the `spawned_at` gotcha in CLAUDE.md.
 - `hive spawn --ship` sets `mode: ship` before Claude starts and launches with
   `--permission-mode auto`. Turning ship off does not leave auto mode (that is Claude's
   Shift+Tab).
+- `hive spawn --ship` **requires `--model` and `--effort`** (optional without `--ship`).
+  Without them it refuses, and the error carries the rubric — the refusal is the
+  teaching channel, as in the workflow-model-tiering hook's denial. Effort is one of
+  `low | medium | high | xhigh | max`; the model is any non-empty name `claude --model`
+  takes, except that a ship child refuses haiku: the child is the judgment layer
+  (minor vs escalate, which review findings are real), so the floor is sonnet. Both are
+  passed to `claude`; a `--model` / `--effort` the project's startup command already
+  sets is kept, and `hive spawn` says so. The choice that ran is recorded as top-level
+  `model` / `effort` overlay fields before Claude starts; `hive children` shows it.
+
+  | Feature | Child | It delegates to |
+  |---|---|---|
+  | small / mechanical (copy, a flag, a one-file fix, config) | sonnet, high | haiku, low |
+  | normal feature | fable, low | haiku or sonnet |
+  | hardest (concurrency, state/data migrations, anything irreversible) | fable, high | haiku or sonnet |
 
 ### ship.md — the protocol (draft; the build writes the final text)
 
@@ -113,16 +128,21 @@ see the `spawned_at` gotcha in CLAUDE.md.
    the PR description, never in the repo: uploaded through the PR page's comment box in
    Chrome (claude-in-chrome `file_upload`), the `user-attachments` URLs copied into the
    body with `gh pr edit`, the comment box cleared unposted.
-5. Review with the athena-pr-reviewer-workflow skill; fix what you agree with, say why
-   for what you don't; push.
+5. Review with the athena-pr-reviewer-workflow skill, scaled to the diff: under ~150
+   changed lines, `reviewers` limited to code-reviewer, error-hunter, test-analyzer;
+   otherwise the full set. Fix what you agree with, say why for what you don't; push.
 6. `hive report -- PR #N: <one line> …`.
 7. `hive close --delete-worktree`.
+- Delegate down: mechanical work (renames, file moves, screenshots, running and
+  summarising tests) goes to subagents with an explicit cheaper `model` (haiku, low);
+  the judgment stays with the child.
 - Spawn children only for truly independent parts; merge them into your branch yourself;
   one PR per feature. Never remove yourself while your children are out.
 
 ### orchestrator.md (draft)
 
-Features we have discussed go to `hive spawn <project> <branch> --ship -- <brief>`; the
+Features we have discussed go to `hive spawn <project> <branch> --ship --model <m>
+--effort <e> -- <brief>`, the model and effort picked from the rubric above; the
 brief carries everything from the discussion the child needs. Answer children's questions
 from what you know; ask the human when you can't. Use `hive wait --any` when there is
 nothing else to do. Review and merge reported PRs only when the human says so.

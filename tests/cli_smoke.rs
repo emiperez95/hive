@@ -544,7 +544,12 @@ fn project_add_persists_auth_profile() {
 #[test]
 fn spawn_report_inbox_children_help_list_their_flags() {
     for (cmd, flags) in [
-        ("spawn", &["--base", "--from", "--switch"][..]),
+        (
+            "spawn",
+            &[
+                "--base", "--from", "--switch", "--ship", "--model", "--effort",
+            ][..],
+        ),
         ("report", &["--id"][..]),
         ("inbox", &["--id", "--all", "--peek"][..]),
         ("children", &["--id"][..]),
@@ -609,6 +614,36 @@ fn a_conversation_nobody_spawned_cannot_report() {
     // …and nothing was filed anywhere.
     assert!(!home.join(".hive/cache/inbox").exists());
     std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn a_ship_spawn_without_a_model_refuses_with_the_rubric() {
+    // Refused before anything else is looked up — no conversation, no project needed.
+    for args in [
+        &["spawn", "hive", "x", "--ship", "--", "do it"][..],
+        &[
+            "spawn", "hive", "x", "--ship", "--effort", "low", "--", "do it",
+        ][..],
+    ] {
+        let output = hive_cmd()
+            .args(args)
+            .env_remove("CLAUDE_PID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?} should fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--model"), "{args:?}: {stderr}");
+        assert!(stderr.contains("fable, low"), "no rubric: {stderr}");
+    }
+    let output = hive_cmd()
+        .args([
+            "spawn", "hive", "x", "--ship", "--model", "haiku", "--effort", "low", "--", "do it",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("floor is sonnet"));
 }
 
 // --- Messages and modes ---
