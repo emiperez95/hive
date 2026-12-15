@@ -232,7 +232,7 @@ child; that child needs no brief beyond the seed of what was said so far.
   `⎇` stays for one-conversation worktrees nobody spawned.
 - **Left icon = mode**: `◆` orchestrator, `✎` discuss (magenta), `⇡` ship (blue), blank otherwise.
 - **One message mark, fixed column before the age**, priority `?` > `✉` > `⧗`:
-  `?` yellow owes a reply · `✉` unread · `⧗` dim frozen waiting on a reply. A frozen
+  `?` yellow owes a reply · `✉` unread · `⧗` dim frozen by its own armed wait (`--reply`, `--any` or `--all`). A frozen
   waiting child shows its question as the note.
 - **A conversation frozen by its own wait stays where it was** (`marks.waiting`: `any` /
   `all` / `reply`, armed waits only): in the Live list, in its project group, children

@@ -139,7 +139,7 @@ fn msg_mark(
             let fg = match m {
                 MsgMark::Owes => t.attention,
                 MsgMark::Unread => t.text,
-                MsgMark::WaitingReply => t.faint,
+                MsgMark::Waiting => t.faint,
             };
             Span::styled(format!("{} ", m.glyph()), card.fg(fg))
         }
@@ -609,11 +609,16 @@ impl App {
                 let marks = fz.marks.as_ref();
                 // Frozen by its own `hive wait`: asleep, not parked. It sits where
                 // its live row was, so it is named like one (dimmed, `⧗` for the
-                // 💤) and says what it waits for on a second line. Nested under its
-                // spawner it stays one line: the question is the headline there.
+                // 💤) and says what it waits for on a second line. A child nested
+                // under its spawner and waiting for a REPLY stays one line: the
+                // question is the headline there. A nested manager keeps its name.
                 let waiting = fz.waiting();
-                let own_row = waiting && *tree == 0;
-                let reason = marks.and_then(|m| m.waiting_for.clone()).unwrap_or(title);
+                let reply =
+                    marks.and_then(|m| m.waiting) == Some(crate::common::reports::WaitMode::Reply);
+                let own_row = waiting && (*tree == 0 || !reply);
+                let question = marks.and_then(|m| m.waiting_for.clone());
+                // The second line: never the name again when there is no reason.
+                let reason = question.clone().unwrap_or_else(|| fz.note.clone());
                 let title = if own_row {
                     [&fz.window_label, &fz.session_name]
                         .into_iter()
@@ -621,7 +626,7 @@ impl App {
                         .cloned()
                         .unwrap_or_default()
                 } else {
-                    reason.clone()
+                    question.unwrap_or(title)
                 };
                 let lead = lead_marks(*tree, marks, card, &t);
                 let lead_w: usize = lead.iter().map(|sp| width(&sp.content)).sum();
@@ -634,10 +639,10 @@ impl App {
                     Some(b) if own_row => (String::new(), format!("⎇ {b}")),
                     _ => (branch_tag(branch.as_deref(), title_w), title),
                 };
-                let title_w = title_w - width(&tag);
+                let title_w = title_w.saturating_sub(width(&tag));
                 // The `⧗` is already at the head of the row: not twice.
                 let mark = match marks.and_then(|m| m.mark) {
-                    Some(crate::common::reports::MsgMark::WaitingReply) if waiting => {
+                    Some(crate::common::reports::MsgMark::Waiting) if waiting => {
                         Span::styled("  ", card)
                     }
                     _ => msg_mark(marks, card, &t),

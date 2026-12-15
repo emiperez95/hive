@@ -507,13 +507,14 @@ pub fn build_items(
                 .filter(|(_, f)| f.waiting())
                 .map(|(i, f)| (i, place_of(&f.session_name, projects)))
                 .collect();
+            // `Row::Waiting` indexes `waiting`, which holds the frozen index and the place.
             let place = |r: Row| match r {
                 Row::Live(i) => &convs[i].place,
-                Row::Waiting(i) => &waiting.iter().find(|(n, _)| *n == i).unwrap().1,
+                Row::Waiting(w) => &waiting[w].1,
             };
             let session = |r: Row| match r {
                 Row::Live(i) => convs[i].session.as_str(),
-                Row::Waiting(i) => frozen[i].session_name.as_str(),
+                Row::Waiting(w) => frozen[waiting[w].0].session_name.as_str(),
             };
             let item = |r: Row, branch: Option<String>| match r {
                 Row::Live(idx) => Item::Conv {
@@ -523,8 +524,8 @@ pub fn build_items(
                     branch,
                     tree: 0,
                 },
-                Row::Waiting(idx) => Item::Frozen {
-                    idx,
+                Row::Waiting(w) => Item::Frozen {
+                    idx: waiting[w].0,
                     indent: 1,
                     branch,
                     tree: 0,
@@ -534,7 +535,7 @@ pub fn build_items(
                 .filter(|&i| !convs[i].skipped)
                 .map(Row::Live)
                 .collect();
-            live.extend(waiting.iter().map(|(i, _)| Row::Waiting(*i)));
+            live.extend((0..waiting.len()).map(Row::Waiting));
             pulled.extend(waiting.iter().map(|(i, _)| *i));
             // Stable, so a session's windows (and sessions of one project) stay together.
             live.sort_by_cached_key(|&r| project_order(projects, place(r)));
@@ -591,19 +592,32 @@ pub fn build_items(
                     head(&mut items, &p.emoji, &p.label, &p.key);
                     items.extend(under.into_iter().map(|r| item(r, place(r).branch.clone())));
                 }
-                let mut last: Option<&str> = None;
-                for r in mine {
-                    let p = place(r);
-                    if p.branch.is_none() || coupled(p) {
-                        continue;
+                // The worktrees with several rows, one group per session in first-seen
+                // order. A waiting row is listed after the live ones, so its session
+                // is not contiguous: gather by session, don't walk.
+                let rest: Vec<Row> = mine
+                    .into_iter()
+                    .filter(|&r| place(r).branch.is_some() && !coupled(place(r)))
+                    .collect();
+                let mut sessions: Vec<&str> = Vec::new();
+                for &r in &rest {
+                    if !sessions.contains(&session(r)) {
+                        sessions.push(session(r));
                     }
-                    if last != Some(session(r)) {
-                        let (emoji, rest) = split_emoji(session(r));
-                        let label = if rest.is_empty() { session(r) } else { rest };
-                        head(&mut items, emoji, label, &p.key);
-                        last = Some(session(r));
-                    }
-                    items.push(item(r, None));
+                }
+                for name in sessions {
+                    let (emoji, tail) = split_emoji(name);
+                    head(
+                        &mut items,
+                        emoji,
+                        if tail.is_empty() { name } else { tail },
+                        key,
+                    );
+                    items.extend(
+                        rest.iter()
+                            .filter(|&&r| session(r) == name)
+                            .map(|&r| item(r, None)),
+                    );
                 }
             }
         }
@@ -1322,6 +1336,37 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_row_joins_its_worktree_group_without_repeating_headings() {
+        let p = Projects::new(vec![]);
+        let w = |i: &str| win(i, "c", 2, Some(0), SessionStatus::Waiting);
+        let convs = conv_rows(
+            &[
+                session("🐝 [hive] a", false, vec![w("1")]),
+                session("🐝 [hive] b", false, vec![w("1"), w("2")]),
+            ],
+            &p,
+            now(),
+        );
+        // Worktree a: one live + one waiting = a group of its own, listed once.
+        let fz = [waiting_manager("🐝 [hive] a", "mgr")];
+        let items = build_items(&live_state(), &convs, &fz, &p);
+        let heads: Vec<&str> = items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Group { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(heads, ["[hive] a", "[hive] b"], "{items:?}");
+        let a = items
+            .iter()
+            .position(|it| matches!(it, Item::Group { label, .. } if label == "[hive] a"))
+            .unwrap();
+        assert!(matches!(items[a + 1], Item::Conv { idx: 0, .. }));
+        assert!(matches!(items[a + 2], Item::Frozen { idx: 0, .. }));
+    }
+
+    #[test]
     fn a_waiting_manager_alone_is_not_no_live_conversations_and_leaves_no_fold() {
         let p = Projects::new(vec![]);
         let fz = [waiting_manager("🐝 [hive] feat", "mgr")];
@@ -1345,11 +1390,36 @@ mod tests {
         // Attention ranks live rows only; the fold below it keeps the row reachable.
         let fold = items
             .iter()
-            .position(|it| matches!(it, Item::Section { .. }))
+            .position(|it| {
+                matches!(
+                    it,
+                    Item::Section {
+                        sect: Sect::Frozen,
+                        n: 1,
+                        ..
+                    }
+                )
+            })
             .unwrap();
         assert!(!items[..fold]
             .iter()
             .any(|it| matches!(it, Item::Frozen { .. })));
+        assert!(items[fold..]
+            .iter()
+            .any(|it| matches!(it, Item::Frozen { idx: 0, .. })));
+        // Projects merges every frozen row: listed once, under its project.
+        let open: HashSet<String> = ["🐝 hive".to_string()].into();
+        let st = ListState {
+            view: View::Projects,
+            expanded: &open,
+            ..live_state()
+        };
+        let items = build_items(&st, &[], &fz, &p);
+        let n = items
+            .iter()
+            .filter(|it| matches!(it, Item::Frozen { idx: 0, .. }))
+            .count();
+        assert_eq!(n, 1, "{items:?}");
         // By hand (no armed wait): the Live list does not take it.
         let fz = [frozen("🐝 hive", "by hand")];
         let items = build_items(&live_state(), &[], &fz, &p);
