@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 739 tests (696 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 742 tests (699 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1220 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 696 unit + 40 smoke + 3 remote-view.
+> `cargo test` prints 1226 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 699 unit + 40 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -1223,6 +1223,25 @@ hold the jsonl open). Exact wherever argv has `--resume`.
 changed ones. Warm gather **0.43s → 0.07s (~6x)**. The list auto-refreshes on a 2s idle tick,
 preserving selection by conversation id.
 
+**A headless run is not a conversation.** `claude -p` and SDK calls each leave a transcript,
+and hive used to list every transcript as resumable: one automation on the home server
+(`claude -p` from `/tmp/kingshot-claude`, once per decision) put 660 rows in this machine's
+set-aside list. The marker is on every entry line: `"entrypoint":"sdk-cli"`, against `"cli"`
+for an interactive one (the only two values across this machine's transcripts, 2026-12-15;
+metadata lines carry none). The scan records `DiskConversation.headless` when `sdk-cli` was
+seen and **nothing else** was — a mix (`claude --resume <id> -p` appends to an interactive
+conversation; 2 here), an unknown value or no marker counts as a conversation, so the wrong
+direction is "still listed". It is read off the same head and tail lines as the cwd and
+titles — about the first 40 lines once the cwd is known, and the last 64KB — so an interactive
+stretch only between the two is the one mix it cannot see. The recency fill never offers a
+headless transcript to a plain `claude` window: an automation in that directory writes the
+newest file there, and the window would be listed as that run. `ConversationRegistry::drop_headless` (the gather, after `apply_frozen`)
+leaves a headless one out unless it runs in a window right now, is frozen, or its overlay
+holds anything besides the cached `parent`, which the gather writes itself
+(`ConversationOverlay::only_cached_parent` — a new field hive writes on its own for every
+conversation must be exempted there). hive's own
+headless call (the branch namer) passes `--no-session-persistence` and leaves no transcript.
+
 The cache also carries a **`SCAN_PARSER_VERSION`**; a mismatch discards it wholesale. The
 mtime key answers "did the file change?", not "did our *reading* of it change?" — so without
 this, a parser fix stays invisible on exactly the conversations it repairs. Bump it whenever
@@ -1372,6 +1391,12 @@ hive web ── GET /api/registry ───────────▶  poller t
 - **Running and frozen rows always, closed ones for 14 days.** The reporting machine applies
   `[web] export_closed_days` before sending. The receiving one applies its own value again,
   because the `hive-boxes` build still on the server sends its whole registry.
+- **A closed row no project claims is not listed**, unless it is pinned or frozen
+  (`merge_remote`). Those are one-shot headless runs: 660 of the home server's 667 rows on
+  2026-12-15, leaving 4. A machine on this build no longer reports them (its registry drops
+  headless transcripts, so there is no wire field), but an older build sends its whole
+  registry and the row carries no marker, so the receiving side judges by what it has.
+  A *running* row with no project still gets its `(unassigned) @host` group.
 - **A conversation running here beats a claim for the same id** (the same transcript can be on
   two disks, from a copied project), and one frozen here beats a remote that merely has it
   closed. A plain closed local copy yields.
@@ -2680,17 +2705,18 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-739 distinct tests. Run with `cargo test`.
+742 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1220 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 481 · bin 696 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1226 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 484 · bin 699 (the superset — adds cli/daemon/serve)
 > · smoke 40 · remote-view 3.
 
-**Unit tests (696)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (699)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
-  and recent closed are listed; local live / local frozen win; a third machine's row and a
+  and recent closed are listed; an unparented closed row is dropped unless pinned or frozen;
+  `drop_headless` keeps a headless run only when running, frozen or touched; local live / local frozen win; a third machine's row and a
   non-plain id are dropped; an overlay with the old `location` loads and keeps it),
   `common/config.rs` (a config written by the earlier build loads whole; removing a remote
   leaves every other line), `serve/server.rs` (the export is local rows only and bounded; two

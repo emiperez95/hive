@@ -63,6 +63,13 @@ fn gather_conversations_inner(stats: Option<&mut System>) -> ConversationRegistr
     let disk = jsonl::scan_all_disk_conversations_cached();
     let disk_ids: Vec<String> = disk.iter().map(|d| d.id.clone()).collect();
     let sidecar = ConversationSidecar::load();
+    // One-shot headless runs (`claude -p`, SDK calls): never guessed as a window's
+    // conversation below, and left out of the registry further down.
+    let headless: std::collections::HashSet<&str> = disk
+        .iter()
+        .filter(|d| d.headless)
+        .map(|d| d.id.as_str())
+        .collect();
 
     // Live placements: every currently-running Claude instance we can tie to a
     // conversation id becomes the SOLE Live discriminator for that id. `id_pids`
@@ -134,14 +141,14 @@ fn gather_conversations_inner(stats: Option<&mut System>) -> ConversationRegistr
         if sid.is_some() {
             continue;
         }
-        let candidate = if inst.cwd_shared {
-            jsonl::list_jsonls_for_cwd_by_recency(&inst.cwd)
-                .into_iter()
-                .find(|id| !claimed.contains(id))
-        } else {
-            jsonl::find_latest_jsonl_for_cwd(&inst.cwd)
-                .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
-        };
+        // Never a headless run's transcript: an automation calling `claude -p` in this
+        // directory writes the newest file there, and the window would be listed as
+        // that run while the conversation it really holds reads as closed.
+        let candidate = jsonl::list_jsonls_for_cwd_by_recency(&inst.cwd)
+            .into_iter()
+            .find(|id| {
+                !headless.contains(id.as_str()) && !(inst.cwd_shared && claimed.contains(id))
+            });
         if let Some(c) = candidate {
             claimed.insert(c.clone());
             *sid = Some(c);
@@ -253,6 +260,10 @@ fn gather_conversations_inner(stats: Option<&mut System>) -> ConversationRegistr
     // conversation, and settling is what gives it a project from its frozen cwd.
     // Run after, it stayed parentless and showed as `(unassigned)`.
     reg.apply_frozen(&FrozenState::load());
+
+    // One-shot headless runs are not conversations (see `drop_headless`). After the
+    // frozen overlay, which is one of the things that keeps one.
+    reg.drop_headless(&headless, &sidecar);
 
     // Settle each conversation's parent against the one cached in the overlay (see
     // `registry::settle_parent`): a cached parent is never re-derived from a shifting cwd.

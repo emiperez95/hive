@@ -574,6 +574,14 @@ impl ConversationRegistry {
                 // "Live" with nowhere to run is not a state: list it as closed.
                 c.mark_closed();
             }
+            // A closed row no project claims, that nobody pinned or froze, is not listed.
+            // In practice it is a one-shot headless run (`claude -p` from a scratch
+            // directory): 660 of one server's 667 rows on 2026-12-15. A build that
+            // knows `headless` no longer reports those, but an older one sends its
+            // whole registry and the row carries no marker, so this is judged here.
+            if !running && !c.is_frozen() && !c.pinned && c.parent.is_none() {
+                continue;
+            }
             if !running && !c.is_frozen() {
                 let recent = c
                     .last_activity
@@ -613,6 +621,31 @@ impl ConversationRegistry {
             c.host_unreachable = unreachable;
             self.conversations.insert(c.id.as_str().to_string(), c);
         }
+    }
+
+    /// Leave out one-shot headless runs (`claude -p`, SDK calls — `headless` ids, from
+    /// the scan): each leaves a transcript, and an automation calling Claude once per
+    /// decision leaves hundreds, none of which is a conversation to resume.
+    ///
+    /// One is kept when it is running in a window right now, frozen, or carries
+    /// anything in its overlay besides the cached `parent` (a pin, a note, a stage, a
+    /// link to a manager…) — the gather writes the parent itself, so that alone is not
+    /// someone having touched it. Run after `apply_frozen`.
+    pub fn drop_headless(
+        &mut self,
+        headless: &std::collections::HashSet<&str>,
+        sidecar: &ConversationSidecar,
+    ) {
+        self.conversations.retain(|id, c| {
+            if !headless.contains(id.as_str()) || c.lifecycle.is_actionable_here() || c.is_frozen()
+            {
+                return true;
+            }
+            sidecar
+                .conversations
+                .get(id)
+                .is_some_and(|o| !o.only_cached_parent())
+        });
     }
 
     pub fn from_shadow(
@@ -750,6 +783,21 @@ impl ConversationRegistry {
                 }
             }
         }
+    }
+}
+
+impl ConversationOverlay {
+    /// Nothing here but the `parent` the gather caches by itself — so nobody (a person,
+    /// `hive spawn`, the board) has touched this conversation. Every other field counts
+    /// as touched, unknown ones in `extra` included: the wrong direction is then "a
+    /// headless run is still listed" (`drop_headless`). Adding a field that hive writes
+    /// on its own for EVERY conversation? Exempt it here, or those runs all come back.
+    pub fn only_cached_parent(&self) -> bool {
+        *self
+            == ConversationOverlay {
+                parent: self.parent.clone(),
+                ..Default::default()
+            }
     }
 }
 
@@ -1949,7 +1997,7 @@ mod tests {
 
     fn wire_conv(id: &str, live: bool, session: &str, frozen: bool) -> Conversation {
         let mut v = serde_json::json!({
-            "id": id, "cwd": "/p",
+            "id": id, "cwd": "/p", "parent": "proj",
             "lifecycle": if live { "Live" } else { "Closed" },
             "last_activity": "2026-11-27T00:00:00Z",
         });
@@ -2032,6 +2080,73 @@ mod tests {
         // registry, so the 14 days are applied on arrival too.
         assert_eq!(ids, vec!["closed", "live", "old-frozen", "parked"]);
         assert!(reg.conversations.values().all(|c| c.host.is_some()));
+    }
+
+    /// One server sent 667 rows, 660 of them `claude -p` runs from a scratch directory:
+    /// closed, no project. An older build sends them with no marker to tell by.
+    #[test]
+    fn a_closed_row_no_project_claims_is_not_listed_unless_pinned_or_frozen() {
+        let unparented = |id: &str, live: bool, frozen: bool| {
+            let mut c = wire_conv(id, live, "s", frozen);
+            c.parent = None;
+            c
+        };
+        let mut pinned = unparented("pinned", false, false);
+        pinned.pinned = true;
+        let mut stale_live = unparented("live-nowhere", true, false);
+        stale_live.placement = None;
+        let reg = merged(
+            "mini",
+            vec![
+                unparented("one-shot", false, false),
+                stale_live,
+                unparented("running", true, false),
+                unparented("frozen", false, true),
+                pinned,
+                wire_conv("parented", false, "", false),
+            ],
+        );
+        let mut ids: Vec<&str> = reg.conversations.keys().map(String::as_str).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["frozen", "parented", "pinned", "running"]);
+    }
+
+    #[test]
+    fn headless_runs_are_left_out_unless_running_frozen_or_touched() {
+        let ids = ["closed", "live", "frozen", "noted", "parent-only", "chat"];
+        let disk: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        let mut live = HashMap::new();
+        live.insert(
+            "live".to_string(),
+            TmuxPlacement {
+                session_name: "s".into(),
+                window_index: "1".into(),
+                window_name: "w".into(),
+                pane_id: None,
+            },
+        );
+        let mut sidecar = ConversationSidecar::default();
+        sidecar
+            .conversations
+            .insert("noted".into(), overlay("keep this", false, Some("hive")));
+        sidecar
+            .conversations
+            .insert("parent-only".into(), overlay("", false, Some("hive")));
+        let mut reg =
+            ConversationRegistry::from_shadow(&HookState::default(), &disk, &live, &sidecar);
+        reg.conversations.get_mut("frozen").unwrap().frozen = Some(FrozenInfo {
+            note: String::new(),
+            pinned: true,
+            frozen_at: "2026-12-01T00:00:00Z".into(),
+        });
+        // Every one but "chat" is a headless transcript.
+        let headless: std::collections::HashSet<&str> =
+            ids.iter().copied().filter(|i| *i != "chat").collect();
+        reg.drop_headless(&headless, &sidecar);
+        let mut kept: Vec<&str> = reg.conversations.keys().map(String::as_str).collect();
+        kept.sort();
+        // The cached parent is written by the gather itself: alone it keeps nothing.
+        assert_eq!(kept, vec!["chat", "frozen", "live", "noted"]);
     }
 
     #[test]
@@ -2135,7 +2250,9 @@ mod tests {
 
     #[test]
     fn a_remote_row_without_a_project_gets_a_group_of_its_own() {
-        let reg = merged("mini", vec![wire_conv("x", false, "", false)]);
+        let mut c = wire_conv("x", true, "s", false);
+        c.parent = None;
+        let reg = merged("mini", vec![c]);
         assert_eq!(
             reg.conversations["x"].parent.as_deref(),
             Some("(unassigned) @mini"),
