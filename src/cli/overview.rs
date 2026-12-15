@@ -2,9 +2,9 @@
 //! as compact text for a manager conversation to read (`--json` for the same as data).
 //!
 //! Read-only, and a one-shot: it runs the plain gather and adds the other machines' rows
-//! from their saved snapshots. Everything slow that is not the gather (git in each working
-//! tree, Reminders for each task board) runs beside it under a deadline, and what does not
-//! answer in time becomes a note in the output.
+//! from their saved snapshots. Two things can be slow or hang, so each runs on threads under a
+//! deadline: Reminders, beside the gather, and git, after it (the gather says which working
+//! trees to ask). What does not answer in time becomes a line in the output.
 //!
 //! [`build`] decides what is listed and in what order, [`render`] writes the text; both are
 //! pure. Titles, notes, todos and task titles are other conversations' text, so each is
@@ -20,10 +20,10 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::cli::read::{one_line, print_text};
-use crate::common::conversations::gather_conversations;
+use crate::common::conversations::gather_conversations_since;
 use crate::common::federation;
 use crate::common::frozen::relative_time;
-use crate::common::projects::{ProjectRegistry, TasksConfig};
+use crate::common::projects::{abbrev_home, ProjectRegistry, TasksConfig};
 use crate::common::registry::{
     bare_session_name, Conversation, ConversationRegistry, ConversationSidecar, Stage,
 };
@@ -89,12 +89,43 @@ struct Place {
     conversations: Vec<Row>,
 }
 
+/// Declared in the order rows are listed: what waits for the human, what is in flight,
+/// what is free, then what was set aside and what is over. (The sidebar's attention order
+/// puts working last; this is read top to bottom, as "what is going on".)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    NeedsYou,
+    Working,
+    /// It has a window, but nothing says what it is doing.
+    Running,
+    Idle,
+    Frozen,
+    Closed,
+}
+
+impl State {
+    fn label(self) -> &'static str {
+        match self {
+            State::NeedsYou => "needs you",
+            State::Working => "working",
+            State::Running => "running",
+            State::Idle => "idle",
+            State::Frozen => "frozen",
+            State::Closed => "closed",
+        }
+    }
+
+    fn is_live(self) -> bool {
+        self < State::Frozen
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct Row {
     id: String,
     title: String,
-    /// `needs you` | `working` | `idle` | `running` | `frozen` | `closed`
-    state: &'static str,
+    state: State,
     /// What it needs, or what runs in the background.
     detail: Option<String>,
     /// When it entered that state, for a running one Claude keeps a record of.
@@ -162,11 +193,11 @@ impl Filter {
 
     /// A project's own things (todos, tasks), as opposed to a conversation in it.
     fn wants_own(&self, key: &str, projects: &ProjectRegistry) -> bool {
-        let profile = projects
-            .projects
-            .get(key)
-            .and_then(|p| p.auth_profile.as_deref());
-        self.wants_project(key) && self.wants_profile(profile)
+        let project = projects.projects.get(key);
+        // An archived project's are set aside with it, unless it is asked for.
+        let set_aside = project.is_some_and(|p| p.archived) && self.projects.is_empty();
+        let profile = project.and_then(|p| p.auth_profile.as_deref());
+        !set_aside && self.wants_project(key) && self.wants_profile(profile)
     }
 }
 
@@ -174,53 +205,42 @@ fn parse_time(t: Option<&str>) -> Option<DateTime<Utc>> {
     Some(DateTime::parse_from_rfc3339(t?).ok()?.with_timezone(&Utc))
 }
 
-/// Claude's status in a word, and what it is about.
-fn state_of(c: &Conversation) -> (&'static str, Option<String>) {
-    if c.is_frozen() {
-        return ("frozen", None);
-    }
+/// What a conversation is doing, and what that is about.
+fn state_of(c: &Conversation) -> (State, Option<String>) {
     if !c.lifecycle.is_actionable_here() {
-        return ("closed", None);
+        let state = if c.is_frozen() {
+            State::Frozen
+        } else {
+            State::Closed
+        };
+        return (state, None);
     }
     let Some(status) = c.status.as_ref().map(|s| &s.status) else {
-        return ("running", None);
+        return (State::Running, None);
     };
-    let detail = match status {
+    let needs = |what: String| (State::NeedsYou, Some(what));
+    match status {
         SessionStatus::NeedsPermission {
             tool_name,
-            description,
-        } => Some(match description {
-            Some(d) => format!("permission for {tool_name}: {d}"),
-            None => format!("permission for {tool_name}"),
-        }),
-        SessionStatus::EditApproval { filename } => Some(format!("approve an edit to {filename}")),
-        SessionStatus::PlanReview => Some("review its plan".into()),
-        SessionStatus::QuestionAsked => Some("answer its question".into()),
-        SessionStatus::NeedsInput { reason } => {
-            Some(reason.clone().unwrap_or_else(|| "an open prompt".into()))
+            description: Some(d),
+        } => needs(format!("permission for {tool_name}: {d}")),
+        SessionStatus::NeedsPermission { tool_name, .. } => {
+            needs(format!("permission for {tool_name}"))
         }
-        SessionStatus::RunningWorkflow { summary } => Some(format!("in the background: {summary}")),
-        SessionStatus::Waiting | SessionStatus::Working | SessionStatus::Unknown => None,
-    };
-    let state = match status {
-        s if s.blocks_human() => "needs you",
-        SessionStatus::Working | SessionStatus::RunningWorkflow { .. } => "working",
-        SessionStatus::Waiting => "idle",
-        _ => "running",
-    };
-    (state, detail)
-}
-
-/// Running ones by how much they want you, then what was set aside, then what is over.
-fn state_rank(state: &str) -> usize {
-    ["needs you", "working", "running", "idle", "frozen"]
-        .iter()
-        .position(|s| *s == state)
-        .unwrap_or(5)
-}
-
-fn live_state(state: &str) -> bool {
-    !matches!(state, "frozen" | "closed")
+        SessionStatus::EditApproval { filename } => needs(format!("approve an edit to {filename}")),
+        SessionStatus::PlanReview => needs("review its plan".into()),
+        SessionStatus::QuestionAsked => needs("answer its question".into()),
+        SessionStatus::NeedsInput { reason } => {
+            needs(reason.clone().unwrap_or_else(|| "an open prompt".into()))
+        }
+        SessionStatus::RunningWorkflow { summary } => (
+            State::Working,
+            Some(format!("in the background: {summary}")),
+        ),
+        SessionStatus::Working => (State::Working, None),
+        SessionStatus::Waiting => (State::Idle, None),
+        SessionStatus::Unknown => (State::Running, None),
+    }
 }
 
 fn row(c: &Conversation, sidecar: &ConversationSidecar, me: Option<&str>) -> Row {
@@ -281,6 +301,15 @@ fn home_of(c: &Conversation) -> (String, Option<String>, Option<String>) {
     }
 }
 
+/// The project's key as its own machine has it: what `--project` is compared with.
+fn bare_project(c: &Conversation) -> String {
+    let (key, ..) = home_of(c);
+    match &c.host {
+        Some(h) => bare_session_name(&key, h).to_string(),
+        None => key,
+    }
+}
+
 /// What is listed and in what order, from what was gathered. Git and tasks are added after.
 fn build(
     reg: &ConversationRegistry,
@@ -291,17 +320,14 @@ fn build(
     me: Option<&str>,
     now: DateTime<Utc>,
 ) -> Overview {
+    // The flag is bounded (`MAX_SINCE_DAYS`), so this stays a date.
     let since = now - chrono::Duration::days(i64::from(filter.since_days));
     let (mut live, mut frozen) = (0, 0);
     let mut closed: HashMap<String, Vec<&Conversation>> = HashMap::new();
     let mut listed: Vec<&Conversation> = Vec::new();
     for c in reg.conversations.values() {
         let (key, ..) = home_of(c);
-        let bare = match &c.host {
-            Some(h) => bare_session_name(&key, h).to_string(),
-            None => key.clone(),
-        };
-        if !filter.wants_project(&bare) || !filter.wants_profile(c.auth_profile()) {
+        if !filter.wants_project(&bare_project(c)) || !filter.wants_profile(c.auth_profile()) {
             continue;
         }
         if c.lifecycle.is_actionable_here() {
@@ -348,9 +374,7 @@ fn build(
     for g in todos {
         let key = match &g.project {
             Some(p) => {
-                let archived = projects.projects.get(p).is_some_and(|c| c.archived);
-                // An archived project's todos are set aside with it, unless it is asked for.
-                if !filter.wants_own(p, projects) || (archived && filter.projects.is_empty()) {
+                if !filter.wants_own(p, projects) {
                     continue;
                 }
                 p.clone()
@@ -377,7 +401,7 @@ fn build(
             for place in &mut p.places {
                 place.conversations.sort_by_key(|r| {
                     (
-                        state_rank(r.state),
+                        r.state,
                         std::cmp::Reverse(parse_time(r.last_activity.as_deref())),
                         r.id.clone(),
                     )
@@ -578,26 +602,9 @@ fn git_line(h: &WorktreeHealth, branch: Option<&str>, name_tree: bool) -> String
         let _ = write!(line, ", on {}", one_line(&h.branch, 60));
     }
     if name_tree {
-        let _ = write!(line, ", in {}", tilde(&h.root));
+        let _ = write!(line, ", in {}", abbrev_home(&h.root));
     }
     line
-}
-
-fn tilde(path: &str) -> String {
-    let home = dirs::home_dir().unwrap_or_default();
-    match path.strip_prefix(&*home.to_string_lossy()) {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
-        _ => path.to_string(),
-    }
-}
-
-fn stage_name(s: Stage) -> &'static str {
-    match s {
-        Stage::Now => "Now",
-        Stage::Waiting => "Waiting",
-        Stage::Later => "Later",
-        Stage::Done => "Done",
-    }
 }
 
 /// Moving a card to Waiting writes its reason in both places: the freeze note is then
@@ -609,7 +616,7 @@ fn repeats_stage(note: &str, r: &Row) -> bool {
         .unwrap_or(note)
         .trim();
     r.stage_note.as_deref().is_some_and(|s| s.trim() == bare)
-        || r.stage.is_some_and(|s| stage_name(s) == bare)
+        || r.stage.is_some_and(|s| s.name() == bare)
 }
 
 /// Is the display name just the key, spelled for people (`My App` for `my-app`)?
@@ -628,16 +635,16 @@ fn row_line(r: &Row) -> String {
         "- {} \"{}\": {}",
         short(&r.id),
         one_line(&r.title, 80),
-        r.state
+        r.state.label()
     );
     if let Some(d) = &r.detail {
-        let sep = if r.state == "needs you" { ":" } else { "" };
+        let sep = if r.state == State::NeedsYou { ":" } else { "" };
         let _ = write!(line, "{sep} {}", one_line(d, 100));
     }
-    if r.stale && live_state(r.state) {
+    if r.stale && r.state.is_live() {
         line.push_str(" when last seen");
     }
-    if matches!(r.state, "needs you" | "working") {
+    if matches!(r.state, State::NeedsYou | State::Working) {
         // Held since, not last used: a tool call a second ago says nothing about how
         // long it has been at it.
         if let Some(t) = r.state_since.as_deref() {
@@ -648,8 +655,7 @@ fn row_line(r: &Row) -> String {
         let _ = write!(line, "; used {}", relative_time(t));
     }
     if let Some(stage) = r.stage.filter(|s| *s != Stage::Now) {
-        let name = stage_name(stage);
-        let _ = write!(line, "; board: {name}");
+        let _ = write!(line, "; board: {}", stage.name());
         if let Some(n) = r.stage_note.as_deref() {
             let _ = write!(line, " ({})", one_line(n, 160));
         }
@@ -691,7 +697,7 @@ fn render(o: &Overview) -> String {
                     let _ = writeln!(out, "worktree {}:", one_line(b, 80));
                 }
                 (None, Some(d)) => {
-                    let _ = writeln!(out, "{}:", one_line(&tilde(d), 100));
+                    let _ = writeln!(out, "{}:", one_line(&abbrev_home(d), 100));
                 }
                 (None, None) => {}
             }
@@ -757,11 +763,6 @@ fn render(o: &Overview) -> String {
 
 pub fn run_overview(args: OverviewArgs) -> Result<()> {
     let projects = ProjectRegistry::load();
-    for p in &args.projects {
-        if !projects.projects.contains_key(p) {
-            bail!("no project '{p}' (see `hive project list --all`)");
-        }
-    }
     let filter = Filter {
         projects: args.projects.into_iter().collect(),
         profile: args.profile,
@@ -772,15 +773,16 @@ pub fn run_overview(args: OverviewArgs) -> Result<()> {
     let boards: Vec<(String, TasksConfig)> = tasks::boards(&projects)
         .into_iter()
         .filter(|(k, _)| filter.wants_own(k, &projects))
-        .filter(|(k, _)| !filter.projects.is_empty() || !projects.projects[k].archived)
         .collect();
     let board_keys: Vec<String> = boards.iter().map(|(k, _)| k.clone()).collect();
     let tasks_by = Instant::now() + TASKS_DEADLINE;
     let cards = start(boards, open_cards);
 
     let now = Utc::now();
-    let mut reg = gather_conversations();
-    let remotes = federation::merge_snapshots(&mut reg, i64::from(filter.since_days), now);
+    let days = i64::from(filter.since_days);
+    let mut reg = gather_conversations_since(days);
+    let remotes = federation::merge_snapshots(&mut reg, days, now);
+    check_projects(&filter, &projects, &reg)?;
     check_profile(&filter, &projects, &reg)?;
 
     let mut o = build(
@@ -799,11 +801,21 @@ pub fn run_overview(args: OverviewArgs) -> Result<()> {
         .flat_map(|p| &p.conversations)
         .filter_map(|r| r.host.clone())
         .collect();
-    for (name, at) in remotes.into_iter().filter(|(n, _)| hosts.contains(n)) {
-        o.notes.push(format!(
-            "@{name} is another machine, as last seen {}",
-            relative_time(&at)
-        ));
+    match remotes {
+        None => o
+            .notes
+            .push("config.toml can't be read: other machines are not listed".into()),
+        Some(remotes) => {
+            for (name, at) in remotes {
+                match at {
+                    Some(at) if hosts.contains(&name) => o.notes.push(remote_note(&name, &at)),
+                    Some(_) => {}
+                    None => o.notes.push(format!(
+                        "@{name}: nothing saved from that machine, its conversations are not listed"
+                    )),
+                }
+            }
+        }
     }
     let dirs = local_dirs(&o);
     let asked = dirs.len();
@@ -820,6 +832,30 @@ pub fn run_overview(args: OverviewArgs) -> Result<()> {
         return print_text(&format!("{}\n", serde_json::to_string_pretty(&o)?));
     }
     print_text(&render(&o))
+}
+
+/// How old another machine's rows are. It also decides how far back its closed ones go.
+fn remote_note(name: &str, at: &str) -> String {
+    let seen = match relative_time(at) {
+        t if t.is_empty() => "at an unknown time".to_string(),
+        t => t,
+    };
+    format!("@{name} is another machine, as last seen {seen}, with the closed ones it reports")
+}
+
+/// A project may be registered only on another machine: its rows here name it.
+fn check_projects(
+    filter: &Filter,
+    projects: &ProjectRegistry,
+    reg: &ConversationRegistry,
+) -> Result<()> {
+    for want in &filter.projects {
+        let listed = || reg.conversations.values().any(|c| bare_project(c) == *want);
+        if !projects.projects.contains_key(want) && !listed() {
+            bail!("no project '{want}' (see `hive project list --all`)");
+        }
+    }
+    Ok(())
 }
 
 /// A mistyped profile would otherwise read as "nothing is going on".
@@ -1185,6 +1221,57 @@ mod tests {
             text.contains("note: old: tasks not read: Reminders did not answer"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn every_status_is_said_in_words() {
+        let say = |status: SessionStatus| {
+            let mut c = conv("a", Some("net"), 1, Some("Waiting"));
+            c.status.as_mut().unwrap().status = status;
+            c.status_since_ms = Some(Utc::now().timestamp_millis() - 7_200_000);
+            let line = row_line(&row(&c, &ConversationSidecar::default(), None));
+            let line = line.split_once("\": ").unwrap().1.to_string();
+            line.split(';').next().unwrap().to_string()
+        };
+        use SessionStatus as S;
+        assert_eq!(
+            say(S::EditApproval {
+                filename: "a.rs".into()
+            }),
+            "needs you: approve an edit to a.rs, since 2h ago"
+        );
+        assert_eq!(
+            say(S::QuestionAsked),
+            "needs you: answer its question, since 2h ago"
+        );
+        assert_eq!(
+            say(S::NeedsInput { reason: None }),
+            "needs you: an open prompt, since 2h ago"
+        );
+        assert_eq!(
+            say(S::RunningWorkflow {
+                summary: "tests".into()
+            }),
+            "working in the background: tests, since 2h ago"
+        );
+        assert_eq!(say(S::Working), "working, since 2h ago");
+        assert_eq!(say(S::Waiting), "idle");
+        assert_eq!(say(S::Unknown), "running");
+    }
+
+    #[test]
+    fn a_project_known_only_from_another_machine_can_be_asked_for() {
+        let mut there = conv("r", Some("attic @pc"), 1, Some("Waiting"));
+        there.host = Some("pc".into());
+        let reg = reg(vec![there]);
+        let check = |p: &str| {
+            let f = Filter {
+                projects: HashSet::from([p.to_string()]),
+                ..filter()
+            };
+            check_projects(&f, &projects(), &reg).is_ok()
+        };
+        assert!(check("attic") && check("net") && !check("cellar"));
     }
 
     #[test]

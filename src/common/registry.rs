@@ -423,6 +423,18 @@ pub enum Stage {
     Done,
 }
 
+impl Stage {
+    /// The column's heading.
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Now => "Now",
+            Stage::Waiting => "Waiting",
+            Stage::Later => "Later",
+            Stage::Done => "Done",
+        }
+    }
+}
+
 /// An unknown mode (a newer build's) is no mode, not a parse error for the whole file.
 pub(crate) fn lenient_mode<'de, D: serde::Deserializer<'de>>(
     d: D,

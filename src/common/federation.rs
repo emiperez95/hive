@@ -16,7 +16,8 @@
 //! `gather_conversations_federated`). A one-shot command that ACTS (`hive freeze`, `close`,
 //! `stage`, `fork`) uses the plain gather and so cannot pick a remote row by accident;
 //! [`host_of`] lets one say *why* an id is not here. The cycle keys read the dashboard's
-//! merged list instead, and open a remote row rather than act on it.
+//! merged list instead, and open a remote row rather than act on it. One that only lists
+//! (`hive overview`) adds the saved rows with [`merge_snapshots`].
 //!
 //! The wire is the registry's own [`Conversation`], not the web views: those are
 //! projections for a page (no parent, no placement). What arrives is data — see
@@ -464,26 +465,36 @@ pub fn merge_into(reg: &mut ConversationRegistry) {
 }
 
 /// [`merge_into`] for a one-shot command that only LISTS: the rows of the snapshots on
-/// disk, with no poller and no network. Returns each remote that had one and when it was
-/// taken. A snapshot older than [`SNAPSHOT_STALE`] marks its rows unreachable: either that
-/// machine is silent, or nothing here has been polling it.
+/// disk, with no poller and no network. Returns each polled remote with when its snapshot
+/// was taken (`None`: there is none to read), or `None` when the config can't be read. A
+/// snapshot that is not [`fresh`] marks its rows unreachable: either that machine is
+/// silent, or nothing here has been polling it.
 pub fn merge_snapshots(
     reg: &mut ConversationRegistry,
     closed_days: i64,
     now: chrono::DateTime<chrono::Utc>,
-) -> Vec<(String, String)> {
+) -> Option<Vec<(String, Option<String>)>> {
     let mut seen = Vec::new();
-    for r in HiveConfig::load_quiet().unwrap_or_default().remotes {
-        let Some(state) = load_snapshot(&r.name) else {
+    for r in HiveConfig::load_quiet()?.remotes {
+        // Without an `api` it lists nothing, by choice.
+        if r.api.is_none() {
             continue;
-        };
-        let at = state.fetched_at.unwrap_or_default();
-        let fresh = chrono::DateTime::parse_from_rfc3339(&at)
-            .is_ok_and(|t| now - t.with_timezone(&chrono::Utc) < SNAPSHOT_STALE);
-        reg.merge_remote(&r.name, state.conversations, !fresh, closed_days, now);
+        }
+        let at = load_snapshot(&r.name).map(|state| {
+            let at = state.fetched_at.unwrap_or_default();
+            let down = !fresh(&at, now);
+            reg.merge_remote(&r.name, state.conversations, down, closed_days, now);
+            at
+        });
         seen.push((r.name, at));
     }
-    seen
+    Some(seen)
+}
+
+/// Is a snapshot taken at `at` still the present?
+fn fresh(at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .is_ok_and(|t| now - t.with_timezone(&chrono::Utc) < SNAPSHOT_STALE)
 }
 
 /// The remotes that are not answering, with when each last did: the title bar's
@@ -594,6 +605,15 @@ pub fn elsewhere_note(id: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn a_snapshot_is_the_present_for_two_minutes() {
+        let now = chrono::Utc::now();
+        let at = |secs| (now - chrono::Duration::seconds(secs)).to_rfc3339();
+        assert!(fresh(&at(119), now));
+        assert!(!fresh(&at(121), now));
+        assert!(!fresh("", now), "unreadable is not fresh");
+    }
 
     #[test]
     fn api_urls_split_into_host_and_port() {

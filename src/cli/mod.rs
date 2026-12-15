@@ -25,6 +25,9 @@ pub mod worktree;
 
 use clap::{Parser, Subcommand};
 
+/// `hive overview --since`: ten years, well inside what a date can hold.
+const MAX_SINCE_DAYS: i64 = 3650;
+
 /// Top-level CLI arguments for hive.
 #[derive(Parser, Debug)]
 #[command(name = "hive")]
@@ -402,7 +405,8 @@ pub enum Command {
         #[arg(long)]
         profile: Option<String>,
         /// List closed conversations used in the last N days
-        #[arg(long, default_value = "7", value_name = "DAYS")]
+        #[arg(long, default_value = "7", value_name = "DAYS",
+              value_parser = clap::value_parser!(u32).range(..=MAX_SINCE_DAYS))]
         since: u32,
         /// The same as JSON
         #[arg(long)]

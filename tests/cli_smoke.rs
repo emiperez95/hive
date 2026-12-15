@@ -843,12 +843,26 @@ fn overview_and_read_show_a_conversation_and_change_nothing() {
         format!(r#"{{"conversations":{{"{ID}":{{"stage":"waiting","stage_note":"the rain"}}}}}}"#);
     std::fs::write(cache.join("conversations.json"), &overlay).unwrap();
 
+    // A Reminders CLI that answers with a board, in an order that is not the one shown.
+    let fake = home.join("reminders");
+    let card = |title: &str, status: &str| {
+        serde_json::json!({"id": title, "title": title, "completed": false,
+            "notes": format!("status: {status}")})
+    };
+    let board = serde_json::json!({"ok": true, "reminders": [
+        card("Rake", "todo"), card("Hose", "blocked"), card("Pump", "doing"),
+        card("Fence", "done")]});
+    std::fs::write(&fake, format!("#!/bin/sh\ncat <<'X'\n{board}\nX\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let reminders = std::cell::RefCell::new("/nonexistent".to_string());
     let run = |args: &[&str]| {
         let out = hive_cmd()
             .args(args)
             .env("HOME", &home)
             .env("TMUX_TMPDIR", &tmux)
-            .env("HIVE_REMINDERS_CMD", "/nonexistent")
+            .env("HIVE_REMINDERS_CMD", &*reminders.borrow())
             .env_remove("TMUX")
             .env_remove("CLAUDE_PID")
             .env_remove("CLAUDE_CODE_SESSION_ID")
@@ -872,6 +886,14 @@ fn overview_and_read_show_a_conversation_and_change_nothing() {
     ] {
         assert!(out.contains(want), "no {want:?} in: {out}");
     }
+    *reminders.borrow_mut() = fake.to_string_lossy().into_owned();
+    let (_, out) = run(&["overview"]);
+    assert!(
+        out.contains(
+            "tasks (3 open: 1 doing, 1 blocked, 1 todo):\n- [doing] Pump\n- [blocked] Hose\n- [todo] Rake\n"
+        ),
+        "{out}"
+    );
     let (ok, out) = run(&["overview", "--json", "--profile", "work"]);
     let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
     assert!(ok);
@@ -879,6 +901,8 @@ fn overview_and_read_show_a_conversation_and_change_nothing() {
     let (ok, out) = run(&["overview", "--profile", "default"]);
     assert!(ok && out.contains("Nothing to show"), "{out}");
     assert!(!run(&["overview", "--project", "nope"]).0);
+    assert!(!run(&["overview", "--since", "4000000000"]).0);
+    assert!(run(&["overview", "--since", "3650"]).0);
 
     let (ok, out) = run(&["read", "1111"]);
     assert!(ok, "{out}");

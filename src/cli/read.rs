@@ -4,7 +4,7 @@
 //! What it prints was written by, or to, some other Claude. The header says so, and every
 //! quoted line is indented, so nothing in a transcript can pass for hive's own output.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::common::frozen::relative_time;
 use crate::common::jsonl::{self, ConversationMessage, DiskConversation};
@@ -21,9 +21,12 @@ const MAX_MESSAGE: usize = 3_000;
 const MAX_TOOL_RUN: usize = 8;
 
 pub fn run_read(id: &str, last: usize, full: bool) -> Result<()> {
-    let conv = find(id)?;
-    let messages =
-        jsonl::get_conversation_messages_for(conv.cwd.as_deref().unwrap_or(""), Some(&conv.id));
+    let id = find(id)?;
+    let Some((path, conv)) = jsonl::latest_transcript(&id) else {
+        bail!("the transcript of {id} is gone");
+    };
+    let messages = jsonl::read_conversation_messages(&path)
+        .with_context(|| format!("can't read the transcript {}", path.display()))?;
     let place = conv
         .cwd
         .as_deref()
@@ -55,29 +58,42 @@ pub fn run_read(id: &str, last: usize, full: bool) -> Result<()> {
 /// The machine that reports this same conversation as used later than the copy here: a
 /// conversation moved to another machine leaves its old transcript behind.
 fn newer_elsewhere(c: &DiskConversation) -> Option<String> {
-    let time = |t: Option<&str>| chrono::DateTime::parse_from_rfc3339(t?).ok();
     let (there, host) = crate::common::federation::reported(&c.id)?;
-    (time(there.last_activity.as_deref())? > time(c.last_activity())?).then_some(host)
+    later(there.last_activity.as_deref(), c.last_activity()).then_some(host)
+}
+
+/// Is `a` after `b`? No, when either is missing or can't be read.
+fn later(a: Option<&str>, b: Option<&str>) -> bool {
+    let time = |t: Option<&str>| chrono::DateTime::parse_from_rfc3339(t?).ok();
+    matches!((time(a), time(b)), (Some(a), Some(b)) if a > b)
 }
 
 /// The transcript `wanted` names: a conversation id or an unambiguous prefix of one, in
 /// any auth profile. Looked up on disk, not in the registry, which leaves out old
 /// conversations no project claims.
-fn find(wanted: &str) -> Result<DiskConversation> {
+fn find(wanted: &str) -> Result<String> {
     let wanted = wanted.trim().to_ascii_lowercase();
     if wanted.is_empty() || !wanted.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         bail!("'{wanted}' is not a conversation id (give a uuid or a prefix of one)");
     }
     match pick(jsonl::scan_all_disk_conversations_cached(), &wanted) {
-        Ok(Some(c)) => Ok(c),
+        Ok(Some(id)) => Ok(id),
         Ok(None) => match crate::common::federation::elsewhere_note(&wanted) {
             Some(note) => bail!("{note}: read it there"),
             None => bail!("no conversation '{wanted}' with a transcript on this machine"),
         },
-        Err(ids) => bail!(
-            "'{wanted}' matches several conversations: {}",
-            ids.join(", ")
-        ),
+        Err(ids) => {
+            let more = ids.len().saturating_sub(5);
+            bail!(
+                "'{wanted}' matches several conversations: {}{}",
+                ids[..ids.len() - more].join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            )
+        }
     }
 }
 
@@ -86,19 +102,18 @@ fn find(wanted: &str) -> Result<DiskConversation> {
 fn pick(
     all: Vec<DiskConversation>,
     wanted: &str,
-) -> std::result::Result<Option<DiskConversation>, Vec<String>> {
+) -> std::result::Result<Option<String>, Vec<String>> {
     let (headless, held): (Vec<_>, Vec<_>) = all
         .into_iter()
         .filter(|c| c.id.starts_with(wanted))
         .partition(|c| c.headless);
-    let mut hits = if held.is_empty() { headless } else { held };
-    if hits.len() > 1 {
-        let mut ids: Vec<String> = hits.into_iter().map(|c| c.id).collect();
+    let hits = if held.is_empty() { headless } else { held };
+    let mut ids: Vec<String> = hits.into_iter().map(|c| c.id).collect();
+    if ids.len() > 1 {
         ids.sort();
-        ids.truncate(5);
         return Err(ids);
     }
-    Ok(hits.pop())
+    Ok(ids.pop())
 }
 
 /// The last `last` exchanges as text. An exchange is something said to the conversation
@@ -112,13 +127,17 @@ fn transcript(messages: &[ConversationMessage], last: usize, full: bool) -> Stri
     let starts: Vec<usize> = said
         .iter()
         .enumerate()
-        .filter(|(_, m)| m.role == "user" && !m.text.trim().is_empty())
+        .filter(|(_, m)| m.role == "user" && starts_exchange(&m.text))
         .map(|(i, _)| i)
         .collect();
     let skipped = starts.len().saturating_sub(last.max(1));
     let from = if skipped == 0 { 0 } else { starts[skipped] };
 
     let blocks = blocks(&said[from..], full);
+    // Messages of nothing but whitespace make none.
+    if blocks.is_empty() {
+        return "(no messages)\n".into();
+    }
     let mut keep = 0;
     if !full {
         let mut size = 0;
@@ -150,6 +169,15 @@ fn transcript(messages: &[ConversationMessage], last: usize, full: bool) -> Stri
     }
     out.push_str(&blocks[keep..].join("\n"));
     out
+}
+
+/// Was this said to Claude, rather than written by Claude Code as a user entry? A slash
+/// command's output and an interruption are shown, but nobody is asking anything.
+fn starts_exchange(text: &str) -> bool {
+    let t = text.trim();
+    !t.is_empty()
+        && !t.starts_with("<local-command-stdout>")
+        && !t.starts_with("[Request interrupted")
 }
 
 /// One text block per message, with an unbroken run of tool calls gathered into one.
@@ -189,7 +217,7 @@ fn blocks(messages: &[&ConversationMessage], full: bool) -> Vec<String> {
             out.push(format!(
                 "[background task {}]\n{}",
                 one_line(&t.status, 20),
-                quoted(&one_line(&t.summary, 200), full)
+                quoted(&t.summary, full)
             ));
         }
         for t in &m.tools {
@@ -208,8 +236,8 @@ fn blocks(messages: &[&ConversationMessage], full: bool) -> Vec<String> {
     out
 }
 
-/// A message's text, indented, cut in the middle of nothing: the start is kept and the
-/// rest counted.
+/// A message's text, indented and without control characters. Unless `full`, only the
+/// first [`MAX_MESSAGE`] characters are kept and the rest are counted.
 fn quoted(text: &str, full: bool) -> String {
     let total = text.chars().count();
     let shown: String = if full {
@@ -388,6 +416,8 @@ mod tests {
     #[test]
     fn an_empty_conversation_is_said() {
         assert_eq!(transcript(&[], 10, false), "(no messages)\n");
+        let blank = lines(&[user(" \n")]);
+        assert_eq!(transcript(&blank, 10, false), "(no messages)\n");
     }
 
     #[test]
@@ -400,10 +430,32 @@ mod tests {
                 disk("ffff", true),
             ]
         };
-        assert_eq!(pick(all(), "abc").unwrap().unwrap().id, "abc1");
-        assert_eq!(pick(all(), "ff").unwrap().unwrap().id, "ffff");
+        assert_eq!(pick(all(), "abc").unwrap().unwrap(), "abc1");
+        assert_eq!(pick(all(), "ff").unwrap().unwrap(), "ffff");
         assert_eq!(pick(all(), "ab").unwrap_err(), ["abc1", "abd1"]);
         assert!(pick(all(), "0").unwrap().is_none());
+    }
+
+    #[test]
+    fn what_claude_code_writes_as_the_user_is_not_an_exchange() {
+        let m = lines(&[
+            user("real"),
+            claude("working on it"),
+            user("[Request interrupted by user]"),
+            user("<local-command-stdout>Set model</local-command-stdout>"),
+        ]);
+        let out = transcript(&m, 1, false);
+        assert!(
+            out.contains("  real\n") && out.contains("interrupted"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_copy_is_old_only_when_the_other_is_known_to_be_later() {
+        let (a, b) = (Some("2026-01-01T00:00:00Z"), Some("2026-01-02T00:00:00Z"));
+        assert!(later(b, a));
+        assert!(!later(a, b) && !later(a, a) && !later(None, a) && !later(b, None));
     }
 
     #[test]

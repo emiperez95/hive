@@ -593,6 +593,7 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
         text.contains(" @b\n") && text.contains("note: @b is another machine"),
         "{text}"
     );
+    assert!(!text.contains("when last seen"), "B answers: {text}");
 
     // Nothing moved on either machine, and A recorded nothing about B's conversations.
     std::thread::sleep(Duration::from_millis(500));

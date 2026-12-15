@@ -288,6 +288,19 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// The inverse of [`expand_tilde`], for display: the home directory as `~`.
+pub fn abbrev_home(path: &str) -> String {
+    let home = dirs::home_dir().unwrap_or_default();
+    let home = home.to_string_lossy();
+    match path.strip_prefix(&*home) {
+        // `/Users/bobby` is not under `/Users/bob`.
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            format!("~{rest}")
+        }
+        _ => path.to_string(),
+    }
+}
+
 impl ProjectRegistry {
     /// Load the project registry from disk. Returns empty registry on any error.
     pub fn load() -> Self {

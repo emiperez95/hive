@@ -292,15 +292,6 @@ pub fn state_word(st: &Option<SessionStatus>) -> &'static str {
     }
 }
 
-pub fn stage_name(s: Stage) -> &'static str {
-    match s {
-        Stage::Now => "Now",
-        Stage::Waiting => "Waiting",
-        Stage::Later => "Later",
-        Stage::Done => "Done",
-    }
-}
-
 /// What a card's conversation is doing: its word and the status that colours it.
 /// A frozen or closed card has no process, so whatever status the transcript last
 /// showed says nothing about it.

@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 784 tests (740 unit + 41 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 791 tests (747 unit + 41 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1289 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 740 unit + 41 smoke + 3 remote-view.
+> `cargo test` prints 1299 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 747 unit + 41 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -569,16 +569,22 @@ rewritten, as by any gather). `src/cli/overview.rs`, `src/cli/read.rs`.
   error, since an empty answer would read as "nothing going on".
 - **Remote rows come from the snapshots on disk** (`federation::merge_snapshots`: no poller,
   no network) under `"<project> @<host>"`. One older than 2 minutes reads `when last seen`.
-- **Nothing slow can fail it.** Git (5s) and Reminders (8s, `tasks::fetch_open`, one call
-  per board) run on threads beside the gather; what does not answer becomes a line.
+- **Nothing slow can fail it.** Reminders (8s, `tasks::fetch_open`, one call per board) runs
+  on threads beside the gather, git (5s) after it, a thread per folder the gather named; what
+  does not answer becomes a line, and so does a remote with no readable snapshot.
+- `--since` past 14 days widens the gather's own bound (`gather_conversations_since`). It
+  can't widen what another machine reports (its `export_closed_days`).
 - Measured 2026-12-15 on 25 running and 22 frozen conversations, 5 boards: 11 KB, 2 s.
 
-**`hive read`**: `jsonl::get_conversation_messages_for`, the extraction behind
+**`hive read`**: `jsonl::extract_conversation_messages`, the extraction behind
 `/api/messages`, which now also carries each message's time and whether the harness
 injected it (skill text, compact summary, sidechain: not shown, not an exchange).
 - An exchange is something said to the conversation and all it did until the next. Default
   10; bounded at 3,000 characters a message, 8 tool calls per unbroken run and 24,000
-  characters in all, oldest first. Each cut says so; `--full` lifts them all.
+  characters in all, oldest first. Each cut says so; `--full` lifts them all (a tool call
+  stays one line).
+- A transcript that can't be read is an error, never an empty conversation. With the same id
+  in two auth profiles, the copy used last is read (`jsonl::latest_transcript`).
 - The id is looked up **on disk**, not in the registry, which leaves out old conversations
   no project claims. A headless run never makes a prefix ambiguous.
 - One that is only on another machine: `runs on pc, not here: read it there`. One moved
@@ -1551,6 +1557,8 @@ A remote machine's project (`"hive @pc"`) opens a detail with `remote: Some(host
 > **Gotcha — only the two long-running loops merge.** `gather_conversations_federated` is for
 > the TUI loop and the web data thread. `gather_conversations` / `_stats` stay local, and
 > `hive cycle-free` reads the dashboard's list instead (see **Keys**), and `_stats` without it.
+> The exception is a one-shot that only LISTS: `hive overview` adds the saved rows with
+> `federation::merge_snapshots`. One that acts must not.
 
 > **Gotcha — the pollers follow `config.toml` without a restart**, re-reading it every 3 s. A
 > config that cannot be parsed at that moment (saved half-written) changes nothing: read as
@@ -2814,13 +2822,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-784 distinct tests. Run with `cargo test`.
+791 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1289 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 505 · bin 740 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1299 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 508 · bin 747 (the superset — adds cli/daemon/serve)
 > · smoke 41 · remote-view 3.
 
-**Unit tests (740)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (747)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
