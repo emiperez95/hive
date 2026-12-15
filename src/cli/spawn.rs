@@ -345,8 +345,6 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
 
     let id = new_uuid()?;
     let prompt = reports::ask_brief(&manager, &dst.cwd, &args.key, &task);
-    // Starting work in a project un-archives it, as everywhere else.
-    crate::common::projects::activate_project(&args.key);
     // Two asks into a project with no session yet would both try to create it.
     let lock = crate::common::persistence::lock_cache_file("ask.lock", Duration::from_secs(20));
     let pane = start_in(NewChild {
@@ -372,6 +370,8 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
         forget(&id);
         e.context(format!("no conversation was started in '{}'", args.key))
     })?;
+    // Starting work in a project un-archives it, as everywhere else.
+    crate::common::projects::activate_project(&args.key);
     drop(lock);
 
     println!(
@@ -468,7 +468,12 @@ fn start_in(child: NewChild) -> Result<Option<String>> {
         mode.is_some(),
         child.tier,
     );
-    let command = &launch_cmd.command;
+    let command = if dst.env.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR") {
+        launch_cmd.command.clone()
+    } else {
+        let undo = crate::common::frozen::default_profile_prefix(&dst.session);
+        format!("{undo}{}", launch_cmd.command)
+    };
     for flag in launch_cmd
         .tier
         .project_wins
@@ -513,7 +518,7 @@ fn start_in(child: NewChild) -> Result<Option<String>> {
         o.effort = launch_cmd.tier.effort.clone();
         o.permission_mode = launch_cmd.permission_mode.clone();
     })?;
-    launch(dst, command)
+    launch(dst, &command)
 }
 
 /// The prompt as one shell word: read back from `prompts/<id>.txt` (typed input is cut

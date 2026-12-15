@@ -73,10 +73,15 @@ impl ForkSource {
 
     /// The `CLAUDE_CONFIG_DIR` it runs under; `None` for the default profile.
     pub fn config_dir(&self) -> Option<String> {
-        self.profile_dir()
-            .filter(|p| Some(p.as_path()) != default_profile().as_deref())
-            .map(|p| p.to_string_lossy().into_owned())
+        config_dir_of(&self.transcript)
     }
+}
+
+/// The `CLAUDE_CONFIG_DIR` a transcript belongs to; `None` for the default profile.
+pub(crate) fn config_dir_of(transcript: &Path) -> Option<String> {
+    profile_of(transcript)
+        .filter(|p| Some(p.as_path()) != default_profile().as_deref())
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 fn profile_of(transcript: &Path) -> Option<PathBuf> {

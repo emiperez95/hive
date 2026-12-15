@@ -341,7 +341,22 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
 /// linked worktree's `.git` is a file; a main checkout's is a directory.
 fn is_main_checkout(path: &std::path::Path, projects: &ProjectRegistry) -> bool {
     let real = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    path.join(".git").is_dir()
+    // Asked of git too: a submodule's or a `--separate-git-dir` checkout's `.git` is a
+    // file as well, but only a linked worktree has a git dir apart from the common one.
+    let git_dirs = crate::common::gitcmd::read_only(
+        &path.to_string_lossy(),
+        &["rev-parse", "--git-dir", "--git-common-dir"],
+    )
+    .output()
+    .ok()
+    .filter(|o| path.join(".git").exists() && o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let own_git_dir = git_dirs.is_some_and(|s| {
+        let mut l = s.lines().map(|l| real(&path.join(l)));
+        l.next() == l.next()
+    });
+    own_git_dir
+        || path.join(".git").is_dir()
         || projects
             .projects
             .values()

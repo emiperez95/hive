@@ -377,12 +377,12 @@ pub struct ConversationOverlay {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// What `hive spawn` knew when it started a conversation. Recorded then because
+/// What `hive spawn` (or `hive ask`, whose `base` and `start` are unset) knew when it started a conversation. Recorded then because
 /// nothing later can recover it: the transcript's cwd may not be found from another
 /// profile, and "the base branch" is a name that keeps moving.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SpawnInfo {
-    /// The worktree it was started in.
+    /// The worktree it was started in, or the shared checkout of an asked one.
     pub cwd: String,
     /// The base branch the worktree was created from — the SAME name `wt new` was
     /// given, so the report can't compare against a different default.
@@ -475,10 +475,14 @@ impl ConversationSidecar {
     /// Held across a load-modify-save of the file. `None` after 2s: going on unlocked is
     /// what every build before this one did.
     pub(crate) fn write_lock() -> Option<std::fs::File> {
-        crate::common::persistence::lock_cache_file(
+        let lock = crate::common::persistence::lock_cache_file(
             "conversations.lock",
             std::time::Duration::from_secs(2),
-        )
+        );
+        if lock.is_none() {
+            crate::common::debug::debug_log("conversations.lock not taken: writing without it");
+        }
+        lock
     }
 
     /// New derived file `~/.hive/cache/conversations.json`. Never repurposes existing

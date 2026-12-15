@@ -143,6 +143,17 @@ pub fn resolve_address(addr: &str, me: &str) -> Result<String> {
                 })
                 .map(|(id, _)| id)
                 .collect();
+            // One project is asked many times: the one still at work is meant, not
+            // those that reported and closed.
+            let active: Vec<&String> = hits
+                .iter()
+                .copied()
+                .filter(|id| {
+                    let o = &sidecar.conversations[*id];
+                    o.reported_at.is_none() && o.ended_at.is_none()
+                })
+                .collect();
+            let hits = if active.len() == 1 { active } else { hits };
             match hits.as_slice() {
                 [one] => Ok((*one).clone()),
                 [] => bail!(

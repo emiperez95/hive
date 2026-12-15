@@ -680,6 +680,17 @@ pub fn find_jsonl_by_session_id_anywhere(session_id: &str) -> Option<PathBuf> {
     find_jsonl_by_session_id_in(&claude_slug_dirs(), session_id)
 }
 
+/// Every `<session_id>.jsonl` under `~/.claude*/projects/`: more than one when a fork
+/// into another profile left a copy there.
+pub fn transcripts_of(session_id: &str) -> Vec<PathBuf> {
+    let filename = format!("{session_id}.jsonl");
+    claude_slug_dirs()
+        .iter()
+        .map(|dir| dir.join(&filename))
+        .filter(|p| p.is_file())
+        .collect()
+}
+
 /// Resolve the jsonl path for a conversation.
 ///
 /// With a known `session_id`: the cwd's own profile dirs first (the common case, one stat),

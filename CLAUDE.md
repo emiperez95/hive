@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 770 tests (725 unit + 40 CLI smoke + 2 ask + 3 remote-view; the last two need tmux)
+cargo test                # 772 tests (726 unit + 40 CLI smoke + 3 ask + 3 remote-view; the last two need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1278 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 725 unit + 40 smoke + 2 ask + 3 remote-view.
+> `cargo test` prints 1280 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 726 unit + 40 smoke + 3 ask + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -353,7 +353,7 @@ appended to it (not guarded — detecting a draft means scraping the pane); a pr
 in the milliseconds between the status check and the keys. One waiter per manager is an
 `flock` on `<manager>.lock`, a file that is never removed — the kernel frees it with its
 holder (a pid in a `create_new` file was empty until written, so it read as abandoned). The
-`reports_to` write itself is still the unlocked load-modify-save every overlay field uses. Not shown in the TUI or
+`reports_to` write goes through `ConversationSidecar::edit`, under `conversations.lock`. Not shown in the TUI or
 the web yet — `hive children` is the only view of the link.
 
 ## Asking another project — `hive ask` (`/hive:ask`), `coordinator` and `task` modes
@@ -378,7 +378,7 @@ after "which directory" is spawn's own code (`start_in`), so `report`, `inbox`, 
   --delete-worktree` always refuses. Independently, `run_wt_delete` refuses a path that is a
   main checkout or any project's root, before its hooks and its session kill run.
 - **`parent` is written at launch** (the launch dir's owner), so `child:<project>` is an address
-  at once. Two children in one project need an id; `hive ask` prints it in full because the
+  at once; it means the one still at work, and two of those need an id. `hive ask` prints it in full because the
   short form is looked up among transcripts and a starting conversation has none.
 - **`task` mode** is the child's protocol, **`coordinator`** the manager's (route by the project's
   own map, ask in parallel, one combined answer). Neither names a project: any project can be
@@ -393,7 +393,9 @@ after "which directory" is spawn's own code (`start_in`), so `report`, `inbox`, 
 > permission mode, so it woke in the default mode and stopped at the first prompt with nobody
 > looking. `permission_mode` is recorded with the tier and `registry::tier_flags` replays it.
 > Its profile was read from the SESSION's environment, while ask sets it per window:
-> `freeze_window` now takes it from where the transcript is.
+> `freeze_window` now takes it from where the transcript is (the session's, when a cross-profile
+> fork left copies in both). A default-profile child in a session that carries another profile's
+> `CLAUDE_CONFIG_DIR` is started with `env -u` (`default_profile_prefix`), also on thaw and resume.
 
 > **Gotcha — parallel asks race on `conversations.json`.** They write their links in the same
 > millisecond (a spawn's are seconds apart) and the later save dropped the other's `reports_to`.
@@ -1726,7 +1728,7 @@ Freeze** are two distinct ways to set work aside:
 Freeze works because Claude persists every conversation to JSONL on disk.
 
 - **Freeze** (`freeze_window`): captures the window's Claude `session_id`, cwd, window name,
-  and `CLAUDE_CONFIG_DIR` (from `tmux show-environment`) into a `FrozenEntry` keyed by the
+  and `CLAUDE_CONFIG_DIR` (from where its transcript is, else `tmux show-environment`) into a `FrozenEntry` keyed by the
   conversation id, then `tmux kill-window` on just that window. The session and its other
   windows keep running; freezing the last window lets tmux drop the empty session. Worktree
   dirs and conversation history on disk are untouched.
@@ -2819,13 +2821,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-770 distinct tests. Run with `cargo test`.
+772 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1278 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 508 · bin 725 (the superset — adds cli/daemon/serve)
-> · smoke 40 · ask 2 · remote-view 3.
+> `cargo test` prints 1280 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 508 · bin 726 (the superset — adds cli/daemon/serve)
+> · smoke 40 · ask 3 · remote-view 3.
 
-**Unit tests (725)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (726)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -3012,7 +3014,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 - `spawn --ship` without `--model` / `--effort` refuses with the rubric, and `--model haiku` with "floor is sonnet", before anything is looked up
 - `spawn --discuss` needs no tier, keeps the floor, and is refused with `--ship`; `mode discuss` lands in `mode_ext` on disk
 
-**The ask test (2)** — `tests/ask.rs`, the real binary against a private `$HOME` and tmux server with a
+**The ask test (3)** — `tests/ask.rs`, the real binary against a private `$HOME` and tmux server with a
 fake `claude` that logs its argv, cwd and profile: an archived project with no session and its own
 startup flags, two asks at once into another profile, freeze → thaw on the same profile and permission
 mode, the report without git facts, `--delete-worktree` refused (in a registered worktree and with the mode

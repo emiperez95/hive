@@ -377,16 +377,12 @@ impl Inbox {
 /// An exclusive `flock` on `path` (created if missing), held until the returned file
 /// is dropped. `wait`: block for it; otherwise `None` when someone else holds it.
 fn flock(path: &Path, wait: bool) -> Option<std::fs::File> {
-    use std::os::unix::io::AsRawFd;
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .ok()?;
-    let op = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
-    // SAFETY: `file` is an open descriptor we own for the whole call.
-    (unsafe { libc::flock(file.as_raw_fd(), op) } == 0).then_some(file)
+    let max = if wait {
+        std::time::Duration::MAX
+    } else {
+        std::time::Duration::ZERO
+    };
+    crate::common::persistence::lock_file(path, max)
 }
 
 fn append_line(dir: &Path, file: &Path, r: &Report) -> Result<()> {

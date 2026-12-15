@@ -181,6 +181,33 @@ fn asked_id(out: &str) -> String {
         .to_string()
 }
 
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+}
+
+/// Edits of different conversations at the same moment all survive (no `ask.lock` here).
+#[test]
+fn parallel_overlay_edits_do_not_lose_each_other() {
+    let w = World::new("c");
+    std::thread::scope(|s| {
+        for i in 0..24 {
+            let w = &w;
+            s.spawn(move || {
+                let id = format!("{i:08x}-1111-4111-8111-111111111111");
+                w.ok(&["mode", "ship", "--id", &id]);
+            });
+        }
+    });
+    let disk = w.read("home/.hive/cache/conversations.json");
+    assert_eq!(disk.matches("\"mode\": \"ship\"").count(), 24);
+}
+
 const MANAGER: &str = "aaaaaaaa-1111-4111-8111-111111111111";
 
 #[test]
@@ -203,6 +230,30 @@ fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
         .fails(&["ask", "net", "--from", MANAGER])
         .contains("no brief"));
     assert_eq!(w.read("started"), "");
+
+    // A project whose session carries ANOTHER profile, and one whose session carries none.
+    w.cmd("tmux")
+        .args([
+            "new-session",
+            "-d",
+            "-e",
+            "CLAUDE_CONFIG_DIR=/wrong",
+            "-s",
+            "F front",
+        ])
+        .output()
+        .unwrap();
+    let front = asked_id(&w.ok(&["ask", "front", "--from", MANAGER, "--", "x"]));
+    assert!(w.started(&front, 1)[0].starts_with("default|"));
+    w.cmd("tmux")
+        .args(["new-session", "-d", "-s", "B books"])
+        .output()
+        .unwrap();
+    git(&w.root.join("net"), &["init", "-q"]);
+    git(
+        &w.root.join("net"),
+        &["commit", "-q", "--allow-empty", "-m", "x"],
+    );
 
     // ── A project with no session, archived, whose startup command picks the model ──
     let out = w.ok(&[
@@ -233,7 +284,7 @@ fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
     assert_eq!(o["parent"], "net");
     assert_eq!(o["model"], "opus");
 
-    // ── Two at once, into another auth profile and a session that does not exist yet:
+    // ── Two at once, into another auth profile, in a session that does not carry it:
     //    both links survive and both get a window ──
     let (a, b) = std::thread::scope(|s| {
         let ask = || w.ok(&["ask", "books", "--from", MANAGER, "--", "Sum", "up"]);
@@ -246,14 +297,14 @@ fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
         assert!(line.contains("--model sonnet --effort high"), "{line}");
         assert_eq!(w.overlay(id)["reports_to"], MANAGER);
     }
-    assert_eq!(w.windows("B books"), 2);
+    assert_eq!(w.windows("B books"), 3);
 
     // ── Frozen and thawed (what `hive msg parent --wait` does): same profile, same
     //    permission mode, same tier ──
     wait_for("the child to be seen", || {
         w.hive(&["freeze", "--id", &a, "--now"]).0.then_some(())
     });
-    assert_eq!(w.windows("B books"), 1);
+    assert_eq!(w.windows("B books"), 2);
     w.ok(&["stage", "now", "--id", &a]);
     let line = &w.started(&a, 2)[1];
     assert!(
@@ -271,6 +322,8 @@ fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
     for claim in ["NOT CLEAN", "branch", "could not be read"] {
         assert!(!inbox.contains(claim), "'{claim}' in {inbox}");
     }
+    let line = w.read(&format!("home/.hive/cache/inbox/{MANAGER}.jsonl"));
+    assert!(!line.contains("\"git\""), "{line}");
     let kids = w.ok(&["children", "--id", MANAGER]);
     assert!(kids.contains("net") && kids.contains("opus/high"), "{kids}");
 
@@ -296,6 +349,48 @@ fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
         .fails(&["msg", "--id", MANAGER, "child:books", "--", "x"])
         .contains("use an id"));
 
+    // One of the two ended unreported: said without git facts, and the other is now
+    // the one `child:books` means.
+    wait_for("the child to be seen", || {
+        w.hive(&["close", "--id", &a, "--now"]).0.then_some(())
+    });
+    let inbox = w.ok(&["inbox", "--id", MANAGER]);
+    assert!(
+        inbox.contains("NO REPORT") && inbox.contains("look at the project's files"),
+        "{inbox}"
+    );
+    w.ok(&["msg", "--id", MANAGER, "child:books", "--", "hi"]);
+    assert!(w.ok(&["inbox", "--id", &b]).contains("hi"));
+
+    // ── A launch that fails leaves nothing behind ──
+    let tmux = w.root.join("bin/tmux");
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("tmux"))
+        .find(|p| p.is_file())
+        .unwrap();
+    std::fs::write(
+        &tmux,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = send-keys ] && exit 1\nexec '{}' \"$@\"\n",
+            real.display()
+        ),
+    )
+    .unwrap();
+    Command::new("chmod").arg("+x").arg(&tmux).status().unwrap();
+    let before = w
+        .read("home/.hive/cache/conversations.json")
+        .matches(MANAGER)
+        .count();
+    // `net` has no session by now: the path that creates one.
+    let out = w.fails(&["ask", "net", "--from", MANAGER, "--", "x"]);
+    assert!(out.contains("no conversation was started"), "{out}");
+    let after = w
+        .read("home/.hive/cache/conversations.json")
+        .matches(MANAGER)
+        .count();
+    assert_eq!(before, after);
+    std::fs::remove_file(&tmux).unwrap();
+
     // ── manager → area → its child, and no deeper ──
     let grand = asked_id(&w.ok(&["ask", "net", "--from", &b, "--", "x"]));
     assert!(w
@@ -311,15 +406,6 @@ fn a_checkout_that_is_not_the_childs_is_never_deleted() {
         return;
     }
     let w = World::new("b");
-    let git = |dir: &Path, args: &[&str]| {
-        let ok = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap();
-        assert!(ok.status.success(), "{args:?}: {ok:?}");
-    };
     let front = w.root.join("front");
     git(&front, &["init", "-q", "-b", "main"]);
     git(&front, &["commit", "-q", "--allow-empty", "-m", "x"]);
@@ -360,4 +446,7 @@ fn a_checkout_that_is_not_the_childs_is_never_deleted() {
     let out = w.fails(&["wt", "delete", "front", "main", "--force"]);
     assert!(out.contains("main checkout"), "{out}");
     assert!(front.join(".git").is_dir());
+    // A real linked worktree still goes.
+    w.ok(&["wt", "delete", "front", "feat", "--force"]);
+    assert!(!wt.exists());
 }

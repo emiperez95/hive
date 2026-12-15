@@ -731,6 +731,13 @@ pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -
 
     // Exact match — a bare `-t` prefix-matches a longer session name (see `tmux::exact`),
     // which would resume the conversation inside a different project's session.
+    let startup = match &c.auth_config_dir {
+        Some(_) => startup,
+        None => format!(
+            "{}{startup}",
+            crate::common::frozen::default_profile_prefix(&target)
+        ),
+    };
     let tmux_target = crate::common::tmux::exact(&target);
     let alive = Command::new("tmux")
         .args(["has-session", "-t", &tmux_target])
