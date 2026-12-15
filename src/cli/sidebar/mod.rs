@@ -1879,6 +1879,10 @@ mod tests {
             cache: None,
             marks: None,
         }];
+        assert!(
+            !screen(&mut a, 40, 40).contains("Cache  "),
+            "unknown: no line"
+        );
         for (cache, want) in [
             (None, t.faint),
             (in_mins(30), t.faint),
@@ -1890,6 +1894,10 @@ mod tests {
             a.rebuild();
             assert_eq!(colour_of(&mut a, "7h"), want, "{cache:?}");
             assert_eq!(colour_of(&mut a, "9d"), want, "frozen {cache:?}");
+            if cache == in_mins(5) {
+                let s = screen(&mut a, 40, 40);
+                assert!(s.contains("Cache  warm, 5m left"), "{s}");
+            }
         }
         let s = screen(&mut a, 40, 40);
         assert!(s.contains("Cache  cold · 190k tokens to rewrite"), "{s}");
@@ -1899,6 +1907,12 @@ mod tests {
         w.status = Some(SessionStatus::Working);
         w.attention = 3;
         w.state_secs = Some(7 * 3600);
+        a.rebuild();
+        assert_eq!(colour_of(&mut a, "7h"), t.faint);
+
+        // In a skipped session too, whose tier the server leaves at idle.
+        let w = &mut a.sessions[0].windows[0];
+        w.attention = 2;
         a.rebuild();
         assert_eq!(colour_of(&mut a, "7h"), t.faint);
     }

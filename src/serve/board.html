@@ -162,10 +162,11 @@ function tickCache() {
   for (const el of document.querySelectorAll('[data-exp]')) el.dataset.cache = cacheState(+el.dataset.exp, +el.dataset.ttl);
 }
 setInterval(tickCache, 5000);
-// Working and blocked cards get none: their last use is always "now".
+// Working and blocked cards get none: the cache question is about the next message to an
+// idle one. By status, since the server leaves a skipped session's tier at idle.
 function usedAge(c) {
-  const held = (c.kind === 'live' || c.kind === 'skipped') && (c.attention === 0 || c.attention === 3);
-  return held ? '' : cacheAge(ago(since(c.last_activity)), c.cache, 'used');
+  const busy = (c.kind === 'live' || c.kind === 'skipped') && c.status && c.status !== 'Waiting';
+  return busy ? '' : cacheAge(ago(since(c.last_activity)), c.cache, 'used');
 }
 
 function placeLabel(c) {

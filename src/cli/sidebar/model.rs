@@ -61,8 +61,9 @@ pub struct Conv {
     pub rank: Option<u32>,
     pub status: Option<SessionStatus>,
     pub age: String,
-    /// `age` is time held in a state, not time since last use: the cache never colours it.
-    pub held: bool,
+    /// Working or blocked: the cache never colours this row's age. From the status, since
+    /// the server leaves a skipped session's tier at idle.
+    pub busy: bool,
     /// When the prompt cache expires; `None` = unknown.
     pub cache: Option<crate::common::cache_warmth::CacheInfo>,
     pub unseen: bool,
@@ -211,7 +212,7 @@ pub fn conv_rows(
                 rank: None,
                 status: s.status.clone(),
                 age: age_since(s.last_activity.as_deref()),
-                held: false,
+                busy: false,
                 cache: None,
                 unseen: false,
                 skipped: s.skipped,
@@ -253,7 +254,7 @@ pub fn conv_rows(
                 } else {
                     age_since(w.last_activity.as_deref())
                 },
-                held,
+                busy: !matches!(w.status, None | Some(SessionStatus::Waiting)),
                 cache: w.cache,
                 unseen: w.unseen,
                 skipped: s.skipped,

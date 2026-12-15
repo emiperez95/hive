@@ -1102,6 +1102,27 @@ mod tests {
     }
 
     #[test]
+    fn the_cache_clock_reaches_every_view() {
+        let clock = crate::common::cache_warmth::CacheInfo {
+            expires_ms: 7,
+            ttl_secs: 300,
+            tokens: 9,
+        };
+        let c: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "a", "cwd": "/p", "lifecycle": "Closed", "cache": clock,
+        }))
+        .unwrap();
+        assert_eq!(conv_to_window_view(&c, false).cache, Some(clock));
+        let mut v = build_conversation_view(&c, &ProjectRegistry::default());
+        assert_eq!(v.cache, Some(clock));
+        v.frozen = true;
+        v.host = Some("pc".into());
+        let board = build_board(std::slice::from_ref(&v), &[], &Default::default());
+        assert_eq!(board[0].cache, Some(clock));
+        assert_eq!(elsewhere_rows(&[v])[0]["cache"]["expires_ms"], 7);
+    }
+
+    #[test]
     fn board_holds_live_skipped_and_frozen_only() {
         use crate::common::registry::ConversationSidecar;
         let convs = vec![

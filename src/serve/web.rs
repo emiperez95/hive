@@ -1920,9 +1920,17 @@ pub fn run_web_server(
                 use crate::common::frozen::{relative_time, FrozenState};
                 let state = FrozenState::load();
                 let sidecar = crate::common::registry::ConversationSidecar::load();
-                let convs = shared_conversations
+                // What is set aside on OTHER machines (frozen or closed there) goes
+                // below; the caches are for this machine's own rows.
+                let (caches, elsewhere) = shared_conversations
                     .lock()
-                    .map(|c| c.clone())
+                    .map(|convs| {
+                        let caches: std::collections::HashMap<String, _> = convs
+                            .iter()
+                            .filter_map(|c| Some((c.id.clone(), c.cache?)))
+                            .collect();
+                        (caches, crate::serve::server::elsewhere_rows(&convs))
+                    })
                     .unwrap_or_default();
                 let mut list: Vec<serde_json::Value> = state
                     .sorted()
@@ -1935,15 +1943,14 @@ pub fn run_web_server(
                             "note": e.note,
                             "frozen_at": e.frozen_at,
                             "relative": relative_time(&e.frozen_at),
-                            "cache": convs.iter().find(|c| c.id == e.key()).and_then(|c| c.cache),
+                            "cache": caches.get(&e.key()),
                             "marks": e.claude_session_id.as_deref().and_then(|id| {
                                 crate::common::reports::conv_marks(id, &sidecar)
                             }),
                         })
                     })
                     .collect();
-                // Plus what is set aside on OTHER machines: frozen or closed there.
-                list.extend(crate::serve::server::elsewhere_rows(&convs));
+                list.extend(elsewhere);
                 let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
                 let header = Header::from_bytes("Content-Type", "application/json").unwrap();
                 let _ = request.respond(Response::from_string(json).with_header(header));

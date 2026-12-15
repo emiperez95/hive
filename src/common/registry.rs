@@ -104,7 +104,7 @@ pub struct Conversation {
     #[serde(default)]
     pub last_activity: Option<String>,
     /// When its prompt cache expires; `None` = unknown, or a machine that doesn't say.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::common::cache_warmth::lenient")]
     pub cache: Option<crate::common::cache_warmth::CacheInfo>,
     /// Invariant #4 — placement is optional.
     #[serde(default)]
@@ -2013,6 +2013,11 @@ mod tests {
         v["cache"] = serde_json::json!({"expires_ms": 5, "ttl_secs": 300});
         let c: Conversation = serde_json::from_value(v).unwrap();
         assert_eq!(c.cache.unwrap().tokens, 0);
+        // A shape this build can't read costs the clock, not the row.
+        let mut v = serde_json::to_value(&old).unwrap();
+        v["cache"] = serde_json::json!({"expires": "soon"});
+        let c: Conversation = serde_json::from_value(v).unwrap();
+        assert_eq!(c.cache, None);
     }
 
     fn wire_conv(id: &str, live: bool, session: &str, frozen: bool) -> Conversation {

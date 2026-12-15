@@ -51,8 +51,14 @@ impl CacheInfo {
     }
 
     pub fn secs_left(&self, now: DateTime<Utc>) -> u64 {
-        ((self.expires_ms - now.timestamp_millis()).max(0) / 1000) as u64
+        ((self.expires_ms - now.timestamp_millis()).max(0) as u64).div_ceil(1000)
     }
+}
+
+/// For a `cache` field read off the wire: a value this build can't read is unknown, and
+/// must not cost the row it sits on.
+pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<CacheInfo>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
 }
 
 /// Reads the cache clock off transcript lines, fed oldest first (see [`CacheScan::see`]).
@@ -65,7 +71,9 @@ pub struct CacheScan {
     start: Option<DateTime<Utc>>,
     ttl_secs: Option<u32>,
     tokens: u64,
-    /// `start` is the request's, not the arrival of a reply whose prompt was not seen.
+    /// `start` is certainly the request's: its prompt AND an earlier reply were seen. In a
+    /// tail cut mid-reply, a first `user` line may be a tool result that landed between
+    /// two lines of that reply, so a prompt with nothing before it proves nothing.
     anchored: bool,
     compacted: bool,
 }
@@ -117,17 +125,20 @@ impl CacheScan {
             // A tool result can land between two lines of one reply; it belongs to the
             // next request, hence "once per id" and not "the last user line".
             let asked = self.asked.take();
-            self.anchored = asked.is_some() || self.reply.is_some();
+            self.anchored = asked.is_some() && self.reply.is_some();
             self.start = Some(asked.unwrap_or(at));
             self.reply = id.map(str::to_string);
         }
         self.tokens = read + wrote + n("/input_tokens");
         // A mixed write reads as 1h: the longer class always covers the front of the
-        // prompt. No write keeps the class of the entry that was read.
+        // prompt. A pure read keeps the class of the entry that was read; a write whose
+        // class isn't given is unknown, not the previous one's.
         if n("/cache_creation/ephemeral_1h_input_tokens") > 0 {
             self.ttl_secs = Some(HOUR);
         } else if n("/cache_creation/ephemeral_5m_input_tokens") > 0 {
             self.ttl_secs = Some(FIVE_MIN);
+        } else if wrote > 0 {
+            self.ttl_secs = None;
         }
     }
 
@@ -261,13 +272,75 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_whose_prompt_was_not_seen_is_worth_a_wider_read() {
-        let s = scan(&[reply("a", "10:00:30", 0, 100, 0)]);
-        assert!(!s.settled());
-        assert!(
-            s.finish().is_some(),
-            "still an answer if that finds nothing"
+    fn the_clock_starts_again_after_a_compact() {
+        let mut lines = vec![
+            user("10:00:00"),
+            reply("a", "10:00:01", 0, 900, 0),
+            json!({"type": "system", "subtype": "compact_boundary"}),
+            user("10:10:00"),
+            reply("b", "10:10:05", 7, 0, 0),
+        ];
+        assert_eq!(scan(&lines).finish(), None, "the old class is gone");
+        lines.push(user("10:20:00"));
+        lines.push(reply("c", "10:20:05", 7, 0, 30));
+        let c = scan(&lines).finish().unwrap();
+        assert_eq!(
+            (c.expires_ms, c.tokens),
+            (t("10:25:00").timestamp_millis(), 39)
         );
+    }
+
+    #[test]
+    fn a_start_a_cut_tail_cannot_vouch_for_is_worth_a_wider_read() {
+        let full = [
+            user("10:00:00"),
+            reply("a", "10:00:30", 0, 100, 0),
+            user("10:00:40"),
+            reply("a", "10:00:41", 0, 100, 0),
+            reply("b", "10:00:50", 100, 5, 0),
+        ];
+        // Cut between the lines of `a`: before the tool result, then after it.
+        for cut in 2..4 {
+            let s = scan(&full[cut..]);
+            assert!(!s.settled(), "cut at {cut}");
+            assert!(s.finish().is_some(), "still an answer if nothing is wider");
+        }
+        // With a line of `a` ahead of it, the tool result is certainly what asked for `b`.
+        assert!(scan(&full[1..]).settled());
+        assert_eq!(scan(&full[1..]).finish(), scan(&full).finish());
+    }
+
+    #[test]
+    fn a_write_of_both_classes_is_1h_and_one_of_neither_is_unknown() {
+        let both = [user("10:00:00"), reply("a", "10:00:01", 0, 100, 50)];
+        assert_eq!(scan(&both).finish().unwrap().ttl_secs, 3600);
+        let mut untold = reply("b", "10:10:01", 100, 9, 0);
+        untold["message"]["usage"]["cache_creation"] = Value::Null;
+        let lines = [both[0].clone(), both[1].clone(), user("10:10:00"), untold];
+        assert_eq!(scan(&lines).finish(), None);
+    }
+
+    #[test]
+    fn the_last_second_is_not_zero() {
+        let now = t("12:00:00");
+        let c = CacheInfo {
+            expires_ms: now.timestamp_millis() + 500,
+            ttl_secs: 3600,
+            tokens: 0,
+        };
+        assert_eq!((c.warmth(now), c.secs_left(now)), (Warmth::Expiring, 1));
+    }
+
+    #[test]
+    fn both_pages_carry_the_same_rule_as_warmth() {
+        let body = "  const left = expiresMs - Date.now();\n  if (left <= 0) return 'cold';\n  \
+                    return left <= (ttlSecs >= 3600 ? 600 : 60) * 1000 ? 'expiring' : '';\n";
+        for page in [
+            include_str!("../serve/web.html"),
+            include_str!("../serve/board.html"),
+        ] {
+            assert!(page.contains(body), "cacheState differs from `warmth`");
+        }
     }
 
     #[test]

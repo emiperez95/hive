@@ -36,7 +36,7 @@ pub struct FrozenItem {
     #[serde(default)]
     pub relative: String,
     /// When its prompt cache expires; absent = unknown.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::common::cache_warmth::lenient")]
     pub cache: Option<crate::common::cache_warmth::CacheInfo>,
     /// Mode, spawn parent and message mark, as the server computed them.
     #[serde(default)]

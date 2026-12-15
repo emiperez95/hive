@@ -542,7 +542,7 @@ impl App {
                     (Some(b), _) if !*flat => format!("⎇ {b}"),
                     _ => c.title.clone(),
                 };
-                let age_fg = t.age(c.cache.filter(|_| !c.held), chrono::Utc::now());
+                let age_fg = t.age(c.cache.filter(|_| !c.busy), chrono::Utc::now());
                 let mark = msg_mark(marks, card, &t);
                 let place_fg = if current { t.on_current } else { t.faint };
                 let mut spans = vec![
@@ -807,12 +807,12 @@ impl App {
     fn cache_line(&self, conv: &Conv) -> Option<Line<'static>> {
         let now = chrono::Utc::now();
         let c = conv.cache?;
-        let text = match c.warmth(now) {
+        let w = c.warmth(now);
+        let text = match w {
             Warmth::Cold => format!("cold · {} tokens to rewrite", model::fmt_tokens(c.tokens)),
-            // Whole minutes, and never "now left" in the last one.
             _ => format!("warm, {}m left", c.secs_left(now).div_ceil(60)),
         };
-        let style = match c.warmth(now) {
+        let style = match w {
             Warmth::Warm => Style::default(),
             _ => Style::default().fg(self.theme.age(Some(c), now)),
         };

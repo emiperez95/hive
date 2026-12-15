@@ -252,26 +252,20 @@ fn real_entry_time(v: &serde_json::Value) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
-/// The latest [`real_entry_time`] in the last `max_bytes` of a transcript.
-fn last_real_entry_in_tail(path: &Path, max_bytes: u64) -> Option<DateTime<Utc>> {
-    read_tail_lines(&path.to_path_buf(), max_bytes)
+/// One pass over the wide tail: the latest [`real_entry_time`], and the cache clock.
+fn scan_wide_tail(path: &Path) -> (Option<DateTime<Utc>>, CacheScan) {
+    let mut last = None;
+    let mut cache = CacheScan::default();
+    read_tail_lines(&path.to_path_buf(), WIDE_TAIL_BYTES)
         .iter()
         // Cheap reject before a JSON parse: tails hold multi-100KB request blobs.
         .filter(|l| l.contains("\"timestamp\""))
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter_map(|v| real_entry_time(&v))
-        .max()
-}
-
-/// The cache clock over the last `max_bytes` of a transcript.
-fn cache_scan_tail(path: &Path, max_bytes: u64) -> CacheScan {
-    let mut scan = CacheScan::default();
-    read_tail_lines(&path.to_path_buf(), max_bytes)
-        .iter()
-        .filter(|l| l.contains("\"timestamp\""))
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .for_each(|v| scan.see(&v));
-    scan
+        .for_each(|v| {
+            last = last.max(real_entry_time(&v));
+            cache.see(&v);
+        });
+    (last, cache)
 }
 
 /// The `CLAUDE_CONFIG_DIR` for a slug dir `<profile>/projects/<slug>`, or None for
@@ -381,16 +375,15 @@ pub fn read_conversation_meta_full(path: &Path) -> ConversationMeta {
     }
 
     // A tail of nothing but bookkeeping (request blobs run to hundreds of KB): look
-    // once more, further back, before the caller has to fall back to the mtime. Not
-    // for a file the first read already covered whole.
+    // once more, further back, before the caller has to fall back to the mtime. Same for
+    // the cache clock: one large tool result pushes the reply, or the prompt its clock
+    // starts at, out of the 64KB. Not for a file the first read already covered whole.
     let longer = fs::metadata(path).is_ok_and(|m| m.len() > TAIL_BYTES);
-    if last_entry.is_none() && longer {
-        last_entry = last_real_entry_in_tail(path, WIDE_TAIL_BYTES);
-    }
-    // Same for the cache clock: one large tool result pushes the reply, or the prompt
-    // its clock starts at, out of the 64KB.
-    if !cache.settled() && longer {
-        cache = cache_scan_tail(path, WIDE_TAIL_BYTES);
+    let no_clock = !cache.settled() && !entry.headless();
+    if longer && (last_entry.is_none() || no_clock) {
+        let (wide_entry, wide_cache) = scan_wide_tail(path);
+        last_entry = last_entry.or(wide_entry);
+        cache = wide_cache;
     }
 
     // Prefer the user's title; fall back to Claude's auto-generated one.

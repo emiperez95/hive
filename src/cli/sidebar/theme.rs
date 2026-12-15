@@ -87,7 +87,8 @@ impl Theme {
     }
 
     /// A last-used age: yellow when the prompt cache is about to expire, red once it
-    /// has, the usual faint when it is warm or unknown.
+    /// has, the usual faint when it is warm or unknown. A row frozen here shows the time
+    /// since it was frozen; the colour still follows the cache, not that number.
     pub(crate) fn age(
         &self,
         cache: Option<CacheInfo>,

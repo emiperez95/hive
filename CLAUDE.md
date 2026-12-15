@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 760 tests (717 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 765 tests (722 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1261 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 717 unit + 40 smoke + 3 remote-view.
+> `cargo test` prints 1270 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 722 unit + 40 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -1283,7 +1283,7 @@ colours it by its own clock. The rules, from the prompt-caching docs:
   Sidechain, `<synthetic>` and uncached replies move nothing.
 - **The lifetime runs from the START of the request**, so the clock starts at the `user`
   entry (prompt or tool result) before the reply, not at the reply. When the 64KB tail
-  lacks either, the 2MB one is read.
+  can't vouch for that start, the 2MB one is read.
 - Unknown (`None`, never coloured): no usable reply, nothing since a `compact_boundary`,
   headless, an older peer.
 - It is an estimate. A `/model` switch invalidates the cache with no transcript line until the
@@ -2323,10 +2323,11 @@ one it is shows in Details.
 
 **The age number is yellow when the prompt cache is about to expire, red once it has**
 (`Theme::age`; last 10 min of a 1h cache, last minute of a 5m one): the next message there
-rewrites the whole context. Only a last-used age is coloured, frozen rows included; a
-working or blocked row shows time in state (`Conv.held`) and keeps its colour. Details says
+rewrites the whole context. Frozen rows too: a row frozen here shows
+time since it was frozen, and the colour still follows the cache. A working or blocked row is
+never coloured (`Conv.busy`, from the status: a skipped session's tier stays idle). Details says
 it in words (`Cache  cold · 190k tokens to rewrite`). The phone page and the board colour
-the same way (`cacheState`, the JS twin of `CacheInfo::warmth`, in both files; a 5s tick
+the same way (`cacheState`, the JS twin of `CacheInfo::warmth`, in both files, held to it by a test; a 5s tick
 recolours between renders). The board card's last-used age beside the state was added for
 this: the age in its foot is time in the column. Not in the TUI. How it is computed: see
 **Performance**.
@@ -2769,13 +2770,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-760 distinct tests. Run with `cargo test`.
+765 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1261 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 501 · bin 717 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1270 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 505 · bin 722 (the superset — adds cli/daemon/serve)
 > · smoke 40 · remote-view 3.
 
-**Unit tests (717)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (722)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
