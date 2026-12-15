@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 730 tests (687 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 739 tests (696 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1210 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 687 unit + 40 smoke + 3 remote-view.
+> `cargo test` prints 1220 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 696 unit + 40 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -509,8 +509,25 @@ ship → none.
 
 **Marks** are computed server-side (`reports::conv_marks` → `WindowView.marks`, and
 `marks` on `/api/frozen` rows): mode, `reports_to`, depth, ONE message mark (`?` owes >
-`✉` unread > `⧗` frozen waiting on a reply), owed / unread counts, the first owed
-question, children and how many wait on a reply. The sidebar nests a child under its
+`✉` unread > `⧗` frozen by its own armed wait — `--reply`, `--any` or `--all`), owed /
+unread counts, the first owed question, children and how many wait on a reply, and
+`waiting` (`any` | `all` | `reply`, only for an ARMED wait; read leniently).
+
+**A waiting manager stays in its place** (sidebar, Live view). A row of `/api/frozen`
+whose marks carry `waiting` froze ITSELF and hive wakes it, so `model::build_items`
+lists it with the live rows — same project group, same coupling rules, the group header
+drawn even when it is the only row — with its children still nested under it, and leaves
+it out of the Frozen fold and the fold's count. It is drawn asleep: `⧗` in place of the
+💤, dimmed, named like a live row (window name, or `⎇ branch` when coupled), and a second
+dim line says what it waits for (the freeze note, or the question). Details follows the
+window the client is on, which a frozen row is not, so the reason is on the row. Click /
+Enter thaws it like any frozen row, and any thaw ends the wait. A conversation frozen
+by hand has no armed wait and stays in the fold. Attention does not rank it (it needs
+nothing from you), so there it stays in the Frozen fold, counted; Projects lists it
+with the same look. Found 2026-12-15: an orchestrator
+ran `hive wait --any` with a second topic still open, its row moved to the fold, and it
+read as closed — hence also the orchestrator protocol's rule to wait only when every
+topic the human raised is settled or handed off. The sidebar nests a child under its
 parent with `↳` in the Live view (`model::nest_children`; frozen children leave the
 Frozen fold), draws `◆` / `⇡` before the title, the message mark in a fixed column
 before the age, `↰ <parent>` on Attention rows, and Details lines — the Mode line is
@@ -2663,13 +2680,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-730 distinct tests. Run with `cargo test`.
+739 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1210 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 480 · bin 687 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1220 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 481 · bin 696 (the superset — adds cli/daemon/serve)
 > · smoke 40 · remote-view 3.
 
-**Unit tests (687)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (696)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -2786,7 +2803,10 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 - `cli/msg.rs`: `depth` counts `reports_to` hops and ends on a loop; `cli/spawn.rs`: a ship
   child runs in auto mode unless the project picks a mode
 - `cli/sidebar/model.rs`: a spawned child (live, and frozen out of the fold) sits right under
-  its parent and its emptied heading goes
+  its parent and its emptied heading goes; a waiting manager (armed wait) stays in its
+  project group with its children under it and out of the Frozen fold and its count, alone it
+  still gets its header, a hand-frozen one stays folded; `cli/sidebar/mod.rs`: its row draws `⧗`
+  once, no 💤, and what it waits for beneath
 - `common/fork.rs`: the command resumes the source under the minted id (and `parse_resume_id`
   attributes it to the fork), same-profile forks copy nothing even across directories, a
   cross-profile fork copies under the source's slug, the prompt is one quoted shell word with

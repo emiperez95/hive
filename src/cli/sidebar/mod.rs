@@ -1655,6 +1655,104 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_manager_is_drawn_in_place_with_the_hourglass_and_what_it_waits_for() {
+        let mut a = app();
+        a.prefs.view = View::Live;
+        a.frozen = vec![
+            serde_json::from_value(serde_json::json!({
+                "key": "mgr", "session_name": "🐝 hive", "window_label": "Orchestrator",
+                "note": "Waiting: hive/a", "relative": "5m ago",
+                "marks": { "mode": "orchestrator", "waiting": "any", "mark": "waiting_reply" },
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "key": "hand", "session_name": "🐝 hive", "window_label": "w",
+                "note": "parked by hand", "relative": "4d ago",
+            }))
+            .unwrap(),
+        ];
+        let s = screen(&mut a, 40, 40);
+        let lines: Vec<&str> = s.lines().collect();
+        let row = lines
+            .iter()
+            .position(|l| l.contains("Orchestrator"))
+            .unwrap_or_else(|| panic!("{s}"));
+        // In the Live list, above the Frozen fold, which counts only the other one.
+        let fold = lines.iter().position(|l| l.contains("FROZEN")).unwrap();
+        assert!(row < fold, "{s}");
+        assert!(lines[fold].contains('1'), "{s}");
+        assert!(lines[row].contains("◆ ⧗ Orchestrator"), "{s}");
+        assert_eq!(lines[row].matches('⧗').count(), 1, "{s}");
+        assert!(!lines[row].contains("💤"), "{s}");
+        assert!(lines[row + 1].contains("Waiting: hive/a"), "{s}");
+    }
+
+    #[test]
+    fn a_waiting_row_names_its_branch_keeps_other_marks_and_never_repeats_its_name() {
+        let mut a = app();
+        a.prefs.view = View::Live;
+        a.frozen = vec![
+            // Coupled worktree, owes a reply, no note: one line, `?` kept.
+            serde_json::from_value(serde_json::json!({
+                "key": "m1", "session_name": "🐝 [hive] feat", "window_label": "Lead",
+                "note": "", "relative": "5m ago",
+                "marks": { "waiting": "all", "mark": "owes", "owed": 1 },
+            }))
+            .unwrap(),
+            // No window name: the session stands in, the question is the reason.
+            serde_json::from_value(serde_json::json!({
+                "key": "m2", "session_name": "📁 other", "window_label": "",
+                "note": "Waiting: x", "relative": "1m ago",
+                "marks": { "waiting": "reply", "mark": "waiting_reply",
+                           "waiting_for": "v1 API?" },
+            }))
+            .unwrap(),
+        ];
+        let s = screen(&mut a, 40, 60);
+        let lines: Vec<&str> = s.lines().collect();
+        let row = lines.iter().position(|l| l.contains("⧗ ⎇ feat")).unwrap();
+        assert!(lines[row].contains('?'), "{s}");
+        assert!(!lines[row + 1].contains("Lead"), "{s}");
+        assert!(!lines[row + 1].contains("feat"), "{s}");
+        let row = lines
+            .iter()
+            .position(|l| l.contains("⧗") && l.contains("other"))
+            .unwrap_or_else(|| panic!("{s}"));
+        assert!(lines[row + 1].contains("v1 API?"), "{s}");
+        for w in [4, 12, 20] {
+            screen(&mut a, w, 20);
+        }
+    }
+
+    #[test]
+    fn a_nested_waiting_manager_keeps_its_name() {
+        let mut a = app();
+        a.prefs.view = View::Live;
+        a.frozen = vec![serde_json::from_value(serde_json::json!({
+            "key": "mid", "session_name": "🐝 [hive] mid", "window_label": "Mid manager",
+            "note": "Waiting: hive/leaf", "relative": "5m ago",
+            "marks": { "waiting": "any", "mark": "waiting_reply", "reports_to": "abc" },
+        }))
+        .unwrap()];
+        let s = screen(&mut a, 40, 40);
+        let lines: Vec<&str> = s.lines().collect();
+        let row = lines
+            .iter()
+            .position(|l| l.contains("↳ ⧗ Mid manager"))
+            .unwrap_or_else(|| panic!("{s}"));
+        assert!(lines[row + 1].contains("Waiting: hive/leaf"), "{s}");
+    }
+
+    #[test]
+    fn marks_from_a_newer_server_with_an_unknown_wait_still_load() {
+        let m: crate::common::reports::ConvMarks =
+            serde_json::from_value(serde_json::json!({ "waiting": "someday", "children": 2 }))
+                .unwrap();
+        assert_eq!(m.waiting, None);
+        assert_eq!(m.children, 2);
+    }
+
+    #[test]
     fn draws_list_and_all_three_panes() {
         let mut a = app();
         let s = screen(&mut a, 40, 40);

@@ -40,6 +40,14 @@ pub struct FrozenItem {
     pub marks: Option<crate::common::reports::ConvMarks>,
 }
 
+impl FrozenItem {
+    /// It froze ITSELF to wait and hive wakes it (`hive wait`, `hive msg --wait`):
+    /// drawn where its live row was, not in the Frozen fold.
+    pub fn waiting(&self) -> bool {
+        self.marks.as_ref().is_some_and(|m| m.waiting.is_some())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct ProjectItem {
     pub key: String,
