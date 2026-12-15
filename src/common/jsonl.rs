@@ -163,6 +163,45 @@ pub struct DiskConversation {
     pub title: Option<String>,
     /// CLAUDE_CONFIG_DIR (auth profile) the transcript lives under; None = default `~/.claude`.
     pub config_dir: Option<String>,
+    /// A one-shot headless run (`claude -p`, an SDK call), not a conversation anyone
+    /// held: every entry seen says `"entrypoint":"sdk-cli"` (see [`Entrypoints`]).
+    #[serde(default)]
+    pub headless: bool,
+}
+
+/// Which `entrypoint` values a transcript's entries carry. Measured over this machine's
+/// transcripts (2026-12-15): only `cli` (interactive) and `sdk-cli` (`claude -p`, the
+/// SDK) occur; metadata lines (`queue-operation`, snapshots) carry none.
+///
+/// Headless = `sdk-cli` was seen and NOTHING else was. A value this build has no name
+/// for, a mix (`claude --resume <id> -p` appends to an interactive conversation), or no
+/// marker at all counts as a conversation: wrong in that direction is "still listed".
+#[derive(Default)]
+struct Entrypoints {
+    sdk: bool,
+    other: bool,
+}
+
+impl Entrypoints {
+    fn see(&mut self, v: &serde_json::Value) {
+        match v.get("entrypoint").and_then(|e| e.as_str()) {
+            Some("sdk-cli") => self.sdk = true,
+            Some(_) => self.other = true,
+            None => {}
+        }
+    }
+
+    fn headless(&self) -> bool {
+        self.sdk && !self.other
+    }
+}
+
+/// What one bounded read of a transcript yields (see [`read_conversation_meta_full`]).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ConversationMeta {
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub headless: bool,
 }
 
 /// The `CLAUDE_CONFIG_DIR` for a slug dir `<profile>/projects/<slug>`, or None for
@@ -183,7 +222,17 @@ fn profile_config_dir(slug_dir: &Path) -> Option<String> {
 /// recent title wins. Title prefers the user's `custom-title`, falling back to
 /// Claude's auto-generated `ai-title`. Bounded reads keep it cheap.
 pub fn read_conversation_meta(path: &Path) -> (Option<String>, Option<String>) {
+    let m = read_conversation_meta_full(path);
+    (m.cwd, m.title)
+}
+
+/// [`read_conversation_meta`] plus whether the transcript is a headless run. The
+/// entrypoint is read from the same lines as the cwd and the titles (head and tail), so
+/// it costs no extra I/O; an interactive stretch that sits only in the unread middle of
+/// a long transcript is the one mix this cannot see.
+pub fn read_conversation_meta_full(path: &Path) -> ConversationMeta {
     let mut cwd = None;
+    let mut entry = Entrypoints::default();
     let mut custom = None; // user-set `custom-title`
     let mut ai = None; // Claude's auto-generated `ai-title`
 
@@ -215,6 +264,7 @@ pub fn read_conversation_meta(path: &Path) -> (Option<String>, Option<String>) {
             // which puts the conversation under "(unassigned)" AND makes it
             // unrecoverable, since there is nothing to `-c` into.
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                entry.see(&v);
                 if cwd.is_none() {
                     if let Some(c) = v.get("cwd").and_then(|c| c.as_str()) {
                         cwd = Some(c.to_string());
@@ -243,6 +293,7 @@ pub fn read_conversation_meta(path: &Path) -> (Option<String>, Option<String>) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
+        entry.see(&v);
         if let Some(t) = title_field(&v, "custom-title", "customTitle") {
             custom = Some(t);
         }
@@ -252,7 +303,11 @@ pub fn read_conversation_meta(path: &Path) -> (Option<String>, Option<String>) {
     }
 
     // Prefer the user's title; fall back to Claude's auto-generated one.
-    (cwd, custom.or(ai))
+    ConversationMeta {
+        cwd,
+        title: custom.or(ai),
+        headless: entry.headless(),
+    }
 }
 
 /// The non-empty title string carried by an entry of the given `entry_type`
@@ -301,13 +356,14 @@ pub fn scan_disk_conversations_in(dirs: &[PathBuf]) -> Vec<DiskConversation> {
                 .and_then(|m| m.modified())
                 .ok()
                 .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
-            let (cwd, title) = read_conversation_meta(&path);
+            let m = read_conversation_meta_full(&path);
             out.push(DiskConversation {
                 id,
-                cwd,
+                cwd: m.cwd,
                 last_activity,
-                title,
+                title: m.title,
                 config_dir: config_dir.clone(),
+                headless: m.headless,
             });
         }
     }
@@ -327,7 +383,9 @@ pub fn scan_all_disk_conversations() -> Vec<DiskConversation> {
 /// (v2: the head scan is byte-bounded, so a cwd behind a long metadata preamble is found.)
 /// (v3: the byte budget is spent AFTER reading a line, so a single line larger than the
 /// budget is no longer skipped whole — one transcript's cwd sits on a 576KB line 4.)
-const SCAN_PARSER_VERSION: u32 = 3;
+/// (v4: the scan records `headless` — every entry says `sdk-cli` — which an unchanged
+/// transcript scanned before would never gain.)
+const SCAN_PARSER_VERSION: u32 = 4;
 
 /// The on-disk scan cache: id → last scan result. Keyed reuse hinges on `mtime`
 /// (== `last_activity`), so an unchanged transcript is never re-parsed.
@@ -422,13 +480,14 @@ pub fn scan_all_disk_conversations_cached() -> Vec<DiskConversation> {
                     ..c.clone()
                 },
                 None => {
-                    let (cwd, title) = read_conversation_meta(&path);
+                    let m = read_conversation_meta_full(&path);
                     DiskConversation {
                         id: id.clone(),
-                        cwd,
+                        cwd: m.cwd,
                         last_activity: mtime.clone(),
-                        title,
+                        title: m.title,
                         config_dir: config_dir.clone(),
+                        headless: m.headless,
                     }
                 }
             };
@@ -1888,6 +1947,37 @@ mod tests {
         assert_eq!(sessions[0].cwd.as_deref(), Some("/home/u/hive"));
         assert_eq!(sessions[0].title.as_deref(), Some("My Task"));
         assert!(sessions[0].last_activity.is_some()); // file mtime → RFC3339
+    }
+
+    #[test]
+    fn only_a_transcript_whose_every_entry_is_sdk_cli_is_headless() {
+        let dir = std::env::temp_dir().join(format!("hive-headless-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            read_conversation_meta_full(&path)
+        };
+        // As measured: two metadata lines with no entrypoint, then `sdk-cli` entries.
+        let pre = "{\"type\":\"api-request-route\"}\n{\"type\":\"queue-operation\"}\n";
+        let sdk = "{\"type\":\"user\",\"cwd\":\"/tmp/k\",\"entrypoint\":\"sdk-cli\"}\n";
+        let cli = "{\"type\":\"user\",\"cwd\":\"/tmp/k\",\"entrypoint\":\"cli\"}\n";
+        let unmarked = "{\"type\":\"user\",\"cwd\":\"/tmp/k\"}\n";
+        let unknown = "{\"type\":\"user\",\"cwd\":\"/tmp/k\",\"entrypoint\":\"desktop\"}\n";
+
+        let headless = read("sdk.jsonl", &format!("{pre}{sdk}{sdk}"));
+        assert!(headless.headless);
+        assert_eq!(headless.cwd.as_deref(), Some("/tmp/k"));
+
+        assert!(!read("cli.jsonl", &format!("{pre}{cli}{cli}")).headless);
+        assert!(!read("unmarked.jsonl", &format!("{pre}{unmarked}")).headless);
+        assert!(!read("unknown.jsonl", &format!("{sdk}{unknown}")).headless);
+        // `claude --resume <id> -p` appended to an interactive conversation…
+        assert!(!read("mixed.jsonl", &format!("{cli}{sdk}{sdk}")).headless);
+        // …and a headless run picked up interactively, far past the head window.
+        let late = format!("{}{cli}", sdk.repeat(200));
+        assert!(!read("late.jsonl", &late).headless);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

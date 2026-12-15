@@ -254,6 +254,15 @@ fn gather_conversations_inner(stats: Option<&mut System>) -> ConversationRegistr
     // Run after, it stayed parentless and showed as `(unassigned)`.
     reg.apply_frozen(&FrozenState::load());
 
+    // One-shot headless runs are not conversations (see `drop_headless`). After the
+    // frozen overlay, which is one of the things that keeps one.
+    let headless: std::collections::HashSet<&str> = disk
+        .iter()
+        .filter(|d| d.headless)
+        .map(|d| d.id.as_str())
+        .collect();
+    reg.drop_headless(&headless, &sidecar);
+
     // Settle each conversation's parent against the one cached in the overlay (see
     // `registry::settle_parent`): a cached parent is never re-derived from a shifting cwd.
     // New or refined parents are only RECORDED here — the gather stays read-only — and
