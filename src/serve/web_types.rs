@@ -94,6 +94,13 @@ pub struct WindowView {
     pub cwd: Option<String>,
     /// Last activity timestamp (ISO 8601) for this window.
     pub last_activity: Option<String>,
+    /// When the prompt cache expires (see `common/cache_warmth.rs`); absent = unknown.
+    #[serde(
+        default,
+        deserialize_with = "crate::common::cache_warmth::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache: Option<crate::common::cache_warmth::CacheInfo>,
     /// (session, window, pane) for routing send-keys to this window.
     pub pane: Option<(String, String, String)>,
     /// Attention tier: 0 blocked · 1 ready for review · 2 idle · 3 working.
@@ -171,6 +178,13 @@ pub struct ConversationView {
     /// Last activity timestamp (ISO 8601).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity: Option<String>,
+    /// When the prompt cache expires (see `common/cache_warmth.rs`); absent = unknown.
+    #[serde(
+        default,
+        deserialize_with = "crate::common::cache_warmth::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache: Option<crate::common::cache_warmth::CacheInfo>,
     /// Where it currently runs (live only) — session/window/pane for routing actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<PlacementView>,
@@ -251,6 +265,13 @@ pub struct BoardCard {
     pub state_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity: Option<String>,
+    /// When the prompt cache expires (see `common/cache_warmth.rs`); absent = unknown.
+    #[serde(
+        default,
+        deserialize_with = "crate::common::cache_warmth::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache: Option<crate::common::cache_warmth::CacheInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<PlacementView>,
     /// Working directory — what `/api/freeze` records for the thaw.

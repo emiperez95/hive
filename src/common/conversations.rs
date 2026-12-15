@@ -187,6 +187,7 @@ fn gather_conversations_inner(stats: Option<&mut System>) -> ConversationRegistr
                 c.last_activity.take(),
                 d.mtime.as_deref(),
             );
+            c.cache = d.cache;
             if c.title.is_none() {
                 c.title = d.title.clone();
             }

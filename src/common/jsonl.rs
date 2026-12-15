@@ -1,5 +1,6 @@
 //! JSONL parsing for Claude status detection.
 
+use crate::common::cache_warmth::{CacheInfo, CacheScan};
 use crate::common::debug::{debug_log, is_debug_enabled};
 use crate::common::types::{truncate_command, ClaudeStatus};
 use chrono::{DateTime, Utc};
@@ -173,6 +174,9 @@ pub struct DiskConversation {
     /// held: every entry seen says `"entrypoint":"sdk-cli"` (see [`Entrypoints`]).
     #[serde(default)]
     pub headless: bool,
+    /// When its prompt cache expires; `None` = unknown (see [`crate::common::cache_warmth`]).
+    #[serde(default)]
+    pub cache: Option<CacheInfo>,
 }
 
 impl DiskConversation {
@@ -220,6 +224,7 @@ pub struct ConversationMeta {
     pub headless: bool,
     /// Timestamp (RFC 3339, UTC) of the last real entry in the tail, if any.
     pub last_entry: Option<String>,
+    pub cache: Option<CacheInfo>,
 }
 
 /// The timestamp of a transcript line that is real activity: a `user` or `assistant`
@@ -247,15 +252,20 @@ fn real_entry_time(v: &serde_json::Value) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
-/// The latest [`real_entry_time`] in the last `max_bytes` of a transcript.
-fn last_real_entry_in_tail(path: &Path, max_bytes: u64) -> Option<DateTime<Utc>> {
-    read_tail_lines(&path.to_path_buf(), max_bytes)
+/// One pass over the wide tail: the latest [`real_entry_time`], and the cache clock.
+fn scan_wide_tail(path: &Path) -> (Option<DateTime<Utc>>, CacheScan) {
+    let mut last = None;
+    let mut cache = CacheScan::default();
+    read_tail_lines(&path.to_path_buf(), WIDE_TAIL_BYTES)
         .iter()
         // Cheap reject before a JSON parse: tails hold multi-100KB request blobs.
         .filter(|l| l.contains("\"timestamp\""))
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter_map(|v| real_entry_time(&v))
-        .max()
+        .for_each(|v| {
+            last = last.max(real_entry_time(&v));
+            cache.see(&v);
+        });
+    (last, cache)
 }
 
 /// The `CLAUDE_CONFIG_DIR` for a slug dir `<profile>/projects/<slug>`, or None for
@@ -346,11 +356,13 @@ pub fn read_conversation_meta_full(path: &Path) -> ConversationMeta {
     // head window — scan the tail so the most recent one wins. The same lines give
     // the last real entry's time.
     let mut last_entry: Option<DateTime<Utc>> = None;
+    let mut cache = CacheScan::default();
     for line in read_tail_lines(&path.to_path_buf(), TAIL_BYTES) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
         entry.see(&v);
+        cache.see(&v);
         if let Some(t) = real_entry_time(&v) {
             last_entry = last_entry.max(Some(t));
         }
@@ -363,11 +375,15 @@ pub fn read_conversation_meta_full(path: &Path) -> ConversationMeta {
     }
 
     // A tail of nothing but bookkeeping (request blobs run to hundreds of KB): look
-    // once more, further back, before the caller has to fall back to the mtime. Not
-    // for a file the first read already covered whole.
+    // once more, further back, before the caller has to fall back to the mtime. Same for
+    // the cache clock: one large tool result pushes the reply, or the prompt its clock
+    // starts at, out of the 64KB. Not for a file the first read already covered whole.
     let longer = fs::metadata(path).is_ok_and(|m| m.len() > TAIL_BYTES);
-    if last_entry.is_none() && longer {
-        last_entry = last_real_entry_in_tail(path, WIDE_TAIL_BYTES);
+    let no_clock = !cache.settled() && !entry.headless();
+    if longer && (last_entry.is_none() || no_clock) {
+        let (wide_entry, wide_cache) = scan_wide_tail(path);
+        last_entry = last_entry.or(wide_entry);
+        cache = wide_cache;
     }
 
     // Prefer the user's title; fall back to Claude's auto-generated one.
@@ -376,6 +392,8 @@ pub fn read_conversation_meta_full(path: &Path) -> ConversationMeta {
         title: custom.or(ai),
         headless: entry.headless(),
         last_entry: last_entry.map(|t| t.to_rfc3339()),
+        // A one-shot run has no next message to warn about.
+        cache: cache.finish().filter(|_| !entry.headless()),
     }
 }
 
@@ -435,6 +453,7 @@ pub(crate) fn scan_one(
         title: m.title,
         config_dir,
         headless: m.headless,
+        cache: m.cache,
     }
 }
 
@@ -486,7 +505,8 @@ pub fn scan_all_disk_conversations() -> Vec<DiskConversation> {
 /// transcript scanned before would never gain.)
 /// (v5: the scan records `last_entry`, the last real entry's time, and the mtime is
 /// its own `mtime` field, the reuse key only.)
-const SCAN_PARSER_VERSION: u32 = 5;
+/// (v6: the scan records `cache`, when the prompt cache expires.)
+const SCAN_PARSER_VERSION: u32 = 6;
 
 /// The on-disk scan cache: id → last scan result. Keyed reuse hinges on each entry's
 /// `mtime`, so an unchanged transcript is never re-parsed.
@@ -2854,5 +2874,31 @@ mod tests {
         let d = scan_one(&path, "a".into(), None, Some(&before));
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
         assert_eq!(d.last_activity(), Some("2026-12-04T16:39:47.501+00:00"));
+    }
+
+    #[test]
+    fn the_cache_clock_is_read_behind_a_tool_result_larger_than_the_tail() {
+        let reply = r#"{"type":"assistant","cwd":"/p","timestamp":"2026-12-04T16:00:09Z","message":{"id":"m","usage":{"input_tokens":2,"cache_read_input_tokens":10,"cache_creation_input_tokens":5,"cache_creation":{"ephemeral_1h_input_tokens":5,"ephemeral_5m_input_tokens":0}}}}"#;
+        let body = format!(
+            "{{\"type\":\"user\",\"timestamp\":\"2026-12-04T16:00:00Z\",\"message\":{{\"content\":\"{}\"}}}}\n{reply}\n",
+            "x".repeat(100_000)
+        );
+        let path = transcript_touched_at("cache", &body, DEC_15);
+        let d = scan_one(&path, "a".into(), None, None);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        let c = d.cache.unwrap();
+        let end: DateTime<Utc> = "2026-12-04T17:00:00Z".parse().unwrap();
+        assert_eq!(c.expires_ms, end.timestamp_millis(), "from the request");
+        assert_eq!((c.ttl_secs, c.tokens), (3600, 17));
+    }
+
+    #[test]
+    fn a_headless_run_has_no_cache_clock() {
+        let body = r#"{"type":"assistant","entrypoint":"sdk-cli","cwd":"/p","timestamp":"2026-12-04T16:00:09Z","message":{"id":"m","usage":{"cache_creation_input_tokens":5,"cache_creation":{"ephemeral_1h_input_tokens":5}}}}"#;
+        let path = transcript_touched_at("cache-sdk", body, DEC_15);
+        let d = scan_one(&path, "a".into(), None, None);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        assert!(d.headless);
+        assert_eq!(d.cache, None);
     }
 }

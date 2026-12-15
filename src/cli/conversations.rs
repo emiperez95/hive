@@ -7487,6 +7487,7 @@ mod tests {
             ports: Vec::new(),
             pids: Vec::new(),
             status_since_ms: None,
+            cache: None,
             host: None,
             host_unreachable: false,
         }
