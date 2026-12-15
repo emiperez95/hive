@@ -92,20 +92,6 @@ impl Mode {
         matches!(self, Mode::Orchestrator | Mode::Ship)
     }
 
-    /// none → orchestrator → coordinator → discuss → ship → none: the TUI's `o`, the
-    /// sidebar's Mode line. Discuss sits before ship because that is the way a
-    /// conversation moves. `task` is never reached by cycling (only `hive ask` starts
-    /// it); cycling a task child turns its mode off.
-    pub fn cycle(m: Option<Mode>) -> Option<Mode> {
-        match m {
-            None => Some(Mode::Orchestrator),
-            Some(Mode::Orchestrator) => Some(Mode::Coordinator),
-            Some(Mode::Coordinator) => Some(Mode::Discuss),
-            Some(Mode::Discuss) => Some(Mode::Ship),
-            Some(Mode::Ship | Mode::Task) => None,
-        }
-    }
-
     fn embedded(self) -> &'static str {
         match self {
             Mode::Orchestrator => ORCHESTRATOR_MD,
@@ -124,6 +110,56 @@ impl Mode {
             .and_then(|f| std::fs::read_to_string(f).ok())
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| self.embedded().to_string())
+    }
+}
+
+/// What a human picks from, in this order: discuss sits before ship because that is the
+/// way a conversation moves. The selectors (sidebar, TUI) list these; web.html and
+/// board.html copy them in their `MODES` table, held to it by a test below.
+pub const CHOICES: [Option<Mode>; 5] = [
+    None,
+    Some(Mode::Orchestrator),
+    Some(Mode::Coordinator),
+    Some(Mode::Discuss),
+    Some(Mode::Ship),
+];
+
+/// `CHOICES`, plus the current mode when it is one only hive sets (`task`): shown as
+/// what it is, and left by picking another.
+pub fn choices(current: Option<Mode>) -> Vec<Option<Mode>> {
+    let mut v = CHOICES.to_vec();
+    if !v.contains(&current) {
+        v.push(current);
+    }
+    v
+}
+
+/// The selectors' name for a mode, or for having none.
+pub fn label(m: Option<Mode>) -> &'static str {
+    match m {
+        None => "None",
+        Some(Mode::Orchestrator) => "Orchestrator",
+        Some(Mode::Coordinator) => "Coordinator",
+        Some(Mode::Discuss) => "Discuss",
+        Some(Mode::Ship) => "Ship",
+        Some(Mode::Task) => "Task",
+    }
+}
+
+pub fn icon(m: Option<Mode>) -> Option<&'static str> {
+    m.map(Mode::icon)
+}
+
+/// What it does, in at most 18 cells: the sidebar is 40 columns wide and the name
+/// stands before it.
+pub fn about(m: Option<Mode>) -> &'static str {
+    match m {
+        None => "plain conversation",
+        Some(Mode::Orchestrator) => "delegates features",
+        Some(Mode::Coordinator) => "routes to projects",
+        Some(Mode::Discuss) => "plans it with you",
+        Some(Mode::Ship) => "builds a PR alone",
+        Some(Mode::Task) => "one job, reports",
     }
 }
 
@@ -206,8 +242,8 @@ pub fn hook_context(id: &str, fresh_context: bool) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// web.html and board.html carry these names and icons in their own `MODES` table:
-    /// a change here must be made there too.
+    /// web.html and board.html carry the names, icons, labels and descriptions in their
+    /// own `MODES` table: a change here must be made there too.
     #[test]
     fn the_wire_names_and_icons_the_pages_copy() {
         assert_eq!(
@@ -238,15 +274,42 @@ mod tests {
         ] {
             assert_eq!(unicode_width::UnicodeWidthStr::width(m.icon()), 1);
         }
+        for m in CHOICES {
+            assert!(unicode_width::UnicodeWidthStr::width(about(m)) <= 18);
+        }
+        // Each page's table is this one, whole and in order.
+        let mut table = String::from("const MODES = [\n");
+        for m in choices(Some(Mode::Task)) {
+            let key = m.map_or("null".into(), |m| format!("'{}'", m.name()));
+            let auto = if CHOICES.contains(&m) {
+                ""
+            } else {
+                ", auto: true"
+            };
+            table += &format!(
+                "  {{ key: {key}, icon: '{}', label: '{}', about: '{}'{auto} }},\n",
+                icon(m).unwrap_or(""),
+                label(m),
+                about(m)
+            );
+        }
+        table += "];\n";
         for page in [
             include_str!("../serve/web.html"),
             include_str!("../serve/board.html"),
         ] {
-            assert!(page.contains("{ key: 'discuss', icon: '✎', label: 'Discuss' }"));
-            assert!(page.contains("{ key: 'coordinator', icon: '❖', label: 'Coordinator' }"));
-            // Drawn, but only offered where it is already on.
-            assert!(page.contains("{ key: 'task', icon: '⚑', label: 'Task', auto: true }"));
+            assert!(page.contains(&table), "MODES must read:\n{table}");
         }
+    }
+
+    #[test]
+    fn task_is_listed_only_where_it_is_on() {
+        for m in CHOICES {
+            assert_eq!(choices(m), CHOICES);
+        }
+        let on = choices(Some(Mode::Task));
+        assert_eq!(on[..5], CHOICES);
+        assert_eq!(on[5..], [Some(Mode::Task)]);
     }
 
     #[test]
@@ -284,20 +347,12 @@ mod tests {
     }
 
     #[test]
-    fn modes_parse_cycle_and_carry_their_protocol() {
+    fn modes_parse_and_carry_their_protocol() {
         assert_eq!(Mode::parse("Ship"), Some(Mode::Ship));
         assert_eq!(Mode::parse("orchestrator"), Some(Mode::Orchestrator));
         assert_eq!(Mode::parse("off"), None);
-        assert_eq!(Mode::cycle(None), Some(Mode::Orchestrator));
         assert_eq!(Mode::parse("discuss"), Some(Mode::Discuss));
         assert_eq!(Mode::parse(Mode::Discuss.name()), Some(Mode::Discuss));
-        assert_eq!(
-            Mode::cycle(Some(Mode::Orchestrator)),
-            Some(Mode::Coordinator)
-        );
-        assert_eq!(Mode::cycle(Some(Mode::Coordinator)), Some(Mode::Discuss));
-        assert_eq!(Mode::cycle(Some(Mode::Discuss)), Some(Mode::Ship));
-        assert_eq!(Mode::cycle(Some(Mode::Ship)), None);
         assert!(SHIP_MD.contains("hive close --delete-worktree"));
         assert!(SHIP_MD.contains("hive msg parent --wait"));
         assert!(ORCHESTRATOR_MD.contains("--ship"));
@@ -306,14 +361,6 @@ mod tests {
         assert!(DISCUSS_MD.contains("hive mode ship"));
         assert!(DISCUSS_MD.contains("explicit yes"));
         assert!(BUNDLED.iter().any(|(f, _)| *f == "discuss.md"));
-        // Task is `hive ask`'s: parsed and drawn, never reached by cycling.
-        let mut m = None;
-        for _ in 0..5 {
-            m = Mode::cycle(m);
-            assert_ne!(m, Some(Mode::Task));
-        }
-        assert_eq!(m, None, "five steps are the whole cycle");
-        assert_eq!(Mode::cycle(Some(Mode::Task)), None);
         for m in [Mode::Coordinator, Mode::Task] {
             assert_eq!(Mode::parse(m.name()), Some(m));
             assert_eq!(Mode::from_wire(m.name()), Some(m));

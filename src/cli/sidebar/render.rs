@@ -201,6 +201,7 @@ impl App {
         if self.dialog.is_some() {
             self.draw_dialog(f, area, w);
         }
+        self.draw_mode_picker(f, area);
     }
 
     /// Copy region hits into the screen-row map.
@@ -326,8 +327,7 @@ impl App {
         let mut sel_lines = (0, 0);
         for (i, item) in items.iter().enumerate() {
             let first = out.lines.len();
-            let selected =
-                Some(i) == sel && self.key_focus == KeyFocus::List && self.dialog.is_none();
+            let selected = Some(i) == sel && self.key_focus == KeyFocus::List && !self.overlaid();
             let row_y = |n: usize| r.y as usize + n.saturating_sub(self.list_scroll);
             let hovered = hover_row.is_some_and(|y| y as usize == row_y(first));
             self.render_item(&mut out, i, item, selected, hovered, w);
@@ -948,7 +948,7 @@ impl App {
         ));
         lines.extend(self.column_lines(conv.session_id.as_deref(), w));
         lines.extend(self.cache_line(&conv));
-        // Mode, messages and children. The mode line is clickable: it cycles the mode.
+        // Mode, messages and children. The mode line is clickable: it opens the selector.
         let mode_row = lines.len();
         lines.extend(self.mode_lines(&conv, w));
         if let Some(id) = conv.session_id.clone() {
@@ -1249,6 +1249,34 @@ impl App {
                     r.x + col.min(w.saturating_sub(1)) as u16,
                     r.y + (line - scroll) as u16,
                 ));
+            }
+        }
+    }
+
+    fn draw_mode_picker(&mut self, f: &mut Frame, area: Rect) {
+        let Some(p) = self.mode_picker.as_mut() else {
+            return;
+        };
+        // Follow a change made elsewhere; a conversation that left the list keeps the
+        // mode it was last seen with.
+        if let Some(c) = self
+            .convs
+            .iter()
+            .find(|c| c.session_id.as_ref() == Some(&p.picker.id))
+        {
+            p.picker.current = super::conv_mode(c);
+        }
+        let drawn = p.picker.draw(f, area, self.theme.primary, self.theme.dim());
+        // Inside the box nothing falls through to what's drawn underneath.
+        let b = drawn.area;
+        for y in b.y..b.y + b.height {
+            if let Some(row) = self.hits.get_mut(y as usize) {
+                *row = vec![(b.x, b.x + b.width, Hit::ModeBox)];
+            }
+        }
+        for (r, i) in drawn.rows {
+            if let Some(row) = self.hits.get_mut(r.y as usize) {
+                row.insert(0, (r.x, r.x + r.width, Hit::ModeOption(i)));
             }
         }
     }

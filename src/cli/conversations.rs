@@ -22,6 +22,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use crate::cli::mode_picker::{ModePicker, Picked};
 use crate::common::activity::OpenWindowsState;
 use crate::common::chrome::{
     focus_all_matched_tabs, get_chrome_tabs, match_tabs_to_ports, ChromeTab,
@@ -450,17 +451,19 @@ fn edit_overlay(id: &str, f: impl FnOnce(&mut ConversationOverlay)) {
     let _ = ConversationSidecar::edit(id, f);
 }
 
-/// The TUI's `o`: the next mode in `Mode::cycle`. Returns the footer's notice.
-fn cycle_mode(id: &str) -> String {
-    use crate::common::modes::Mode;
-    let now = ConversationSidecar::load()
+/// The mode on record, read afresh: the conversation may have changed its own.
+fn mode_of(id: &str) -> Option<crate::common::modes::Mode> {
+    ConversationSidecar::load()
         .conversations
         .get(id)
-        .and_then(|o| o.mode);
-    let next = Mode::cycle(now);
+        .and_then(|o| o.mode)
+}
+
+/// What the TUI's mode selector (`o`) picked. Returns the footer's notice.
+fn set_mode(id: &str, mode: Option<crate::common::modes::Mode>) -> String {
     let short = id.get(..8).unwrap_or(id);
-    match crate::cli::msg::set_mode(id, next, false) {
-        Ok(()) => match next {
+    match crate::cli::msg::set_mode(id, mode, false) {
+        Ok(()) => match mode {
             Some(m) => format!(
                 "{short} → {} {} mode (told at its next prompt)",
                 m.icon(),
@@ -2325,6 +2328,8 @@ fn conversations_loop(
     let mut notice: Option<(String, Instant)> = None;
     // Spread prompt (`L` with ≤1 terminal pane): typing a digit spreads N sessions.
     let mut spreading = false;
+    // The mode selector (`o`), over the list.
+    let mut mode_picker: Option<ModePicker> = None;
     // New-project wizard (`N`): Some while stepping through key → emoji → path.
     let mut wizard: Option<NewProject> = None;
     let (mut groups, mut convs, mut collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
@@ -3341,6 +3346,9 @@ fn conversations_loop(
             format!(" new project — {label}: {val}")
         });
         let wiz_error = wizard.as_ref().and_then(|w| w.error.clone());
+        if let Some(p) = mode_picker.as_mut() {
+            p.current = mode_of(&p.id);
+        }
         terminal.draw(|frame| {
             draw(
                 frame,
@@ -3365,7 +3373,11 @@ fn conversations_loop(
                     .as_ref()
                     .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
                     .map(|(m, _)| m.as_str()),
-            )
+            );
+            if let Some(p) = mode_picker.as_mut() {
+                let dim = Style::default().fg(Color::DarkGray);
+                p.draw(frame, frame.area(), Color::Cyan, dim);
+            }
         })?;
 
         if !event::poll(Duration::from_millis(250))? {
@@ -3401,6 +3413,18 @@ fn conversations_loop(
             continue;
         };
         if key.kind != KeyEventKind::Press {
+            continue;
+        }
+
+        if let Some(p) = mode_picker.as_mut() {
+            match p.key(key.code) {
+                Picked::Set(mode) => {
+                    notice = Some((set_mode(&p.id, mode), Instant::now()));
+                    mode_picker = None;
+                }
+                Picked::Cancel => mode_picker = None,
+                Picked::Open => {}
+            }
             continue;
         }
 
@@ -3928,11 +3952,14 @@ fn conversations_loop(
                     return Ok(Action::Fork(Box::new(c)));
                 }
             }
-            // `o` cycles the selected conversation's mode: none → orchestrator → coordinator → discuss →
-            // ship → none (`hive mode`). Its hook injects the protocol at its next prompt.
+            // `o` opens the mode selector on the selected conversation (`hive mode`).
+            // Its hook injects the protocol at its next prompt.
             KeyCode::Char('o') => {
                 if let Some(c) = selected_conv(&rows, &convs) {
-                    notice = Some((cycle_mode(c.id.as_str()), Instant::now()));
+                    let id = c.id.as_str().to_string();
+                    let title = c.title.clone().unwrap_or_else(|| short_id(&id));
+                    let now = mode_of(&id);
+                    mode_picker = Some(ModePicker::new(id, title, now));
                 }
             }
             // `P` pins/unpins the selected conversation (persisted overlay). A pinned
@@ -5700,6 +5727,7 @@ fn help_lines() -> Vec<Line<'static>> {
             "P",
             "Pin/unpin a conversation (sorts to top, survives bounding)",
         ),
+        key("o", "Choose a conversation's mode (orchestrator, discuss, ship …)"),
         key("e", "Edit a conversation's note (in its detail)"),
         key(
             "! / s",
