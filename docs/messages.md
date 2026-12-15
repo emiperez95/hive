@@ -183,8 +183,8 @@ answer back, with no branch or worktree: for areas that are files and notes, not
 - **The report has no git facts**: the checkout is shared and what is dirty there may be
   someone else's. The inbox says so instead.
 - `hive close --delete-worktree` refuses for such a child, whatever its mode.
-- Icons `❖` coordinator, `⚑` task. `task` is not in the cycle and the pages offer it only
-  where it is already on. Both are written as `mode_ext`, like discuss.
+- Icons `❖` coordinator, `⚑` task. `task` is not a choice in the mode selector, which lists it
+  only for a conversation already in it. Both are written as `mode_ext`, like discuss.
 
 ### ship.md — the protocol (draft; the build writes the final text)
 

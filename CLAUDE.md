@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 781 tests (735 unit + 40 CLI smoke + 3 ask + 3 remote-view; the last two need tmux)
+cargo test                # 783 tests (737 unit + 40 CLI smoke + 3 ask + 3 remote-view; the last two need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1290 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 735 unit + 40 smoke + 3 ask + 3 remote-view.
+> `cargo test` prints 1292 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 737 unit + 40 smoke + 3 ask + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -550,7 +550,7 @@ row) and the TUI (`o`) share `cli/mode_picker.rs`: options, keys, drawing (40 co
 a short height loses the hint, then the border, then scrolls). The pages copy the list as
 `MODES`, and a test compares the whole table. The selector holds the conversation's **id**
 from when it opened, so a tmux switch, a refresh or a `/clear` behind it changes nothing. A
-remote conversation is refused before it opens. In the sidebar, clicks in the first 300ms
+remote conversation is refused before it opens. A waiting manager's row takes `o` too. In the sidebar, clicks in the first 300ms
 are ignored: the second half of a double click on the Mode line would land on an option.
 
 > **Gotcha — a new mode must not be written under `mode`.** A build that can't name the
@@ -2832,13 +2832,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-781 distinct tests. Run with `cargo test`.
+783 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1290 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 509 · bin 735 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1292 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 509 · bin 737 (the superset — adds cli/daemon/serve)
 > · smoke 40 · ask 3 · remote-view 3.
 
-**Unit tests (735)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (737)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen

@@ -41,6 +41,9 @@ pub struct FrozenItem {
     /// Mode, spawn parent and message mark, as the server computed them.
     #[serde(default)]
     pub marks: Option<crate::common::reports::ConvMarks>,
+    /// The machine it is set aside on, when not this one.
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 impl FrozenItem {
@@ -314,10 +317,17 @@ impl Api {
                 "id": id,
                 "mode": mode.map_or("off", |m| m.name()),
             });
-            let v = post(p, "/api/mode", &body).and_then(|b| json(&b));
-            Some(Msg::Refresh(
-                v.and_then(|v| v["error"].as_str().map(str::to_string)),
-            ))
+            let err = match post(p, "/api/mode", &body).and_then(|b| json(&b)) {
+                Some(v) if v["ok"] == true => None,
+                Some(v) => Some(
+                    v["error"]
+                        .as_str()
+                        .unwrap_or("couldn't set the mode")
+                        .to_string(),
+                ),
+                None => Some("couldn't reach hive".into()),
+            };
+            Some(Msg::Refresh(err))
         });
     }
 

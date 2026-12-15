@@ -3347,7 +3347,7 @@ fn conversations_loop(
         });
         let wiz_error = wizard.as_ref().and_then(|w| w.error.clone());
         if let Some(p) = mode_picker.as_mut() {
-            p.current = mode_of(&p.id);
+            p.set_current(mode_of(&p.id));
         }
         terminal.draw(|frame| {
             draw(

@@ -1167,6 +1167,7 @@ mod tests {
             relative: "4d ago".into(),
             cache: None,
             marks: None,
+            host: None,
         }
     }
 

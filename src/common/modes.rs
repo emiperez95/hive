@@ -146,10 +146,6 @@ pub fn label(m: Option<Mode>) -> &'static str {
     }
 }
 
-pub fn icon(m: Option<Mode>) -> Option<&'static str> {
-    m.map(Mode::icon)
-}
-
 /// What it does, in at most 18 cells: the sidebar is 40 columns wide and the name
 /// stands before it.
 pub fn about(m: Option<Mode>) -> &'static str {
@@ -264,22 +260,13 @@ mod tests {
             ("◆", "✎", "⇡")
         );
         assert_eq!((Mode::Coordinator.icon(), Mode::Task.icon()), ("❖", "⚑"));
-        // One cell each: the lists pad by display width.
-        for m in [
-            Mode::Orchestrator,
-            Mode::Coordinator,
-            Mode::Discuss,
-            Mode::Ship,
-            Mode::Task,
-        ] {
-            assert_eq!(unicode_width::UnicodeWidthStr::width(m.icon()), 1);
-        }
-        for m in CHOICES {
-            assert!(unicode_width::UnicodeWidthStr::width(about(m)) <= 18);
-        }
         // Each page's table is this one, whole and in order.
         let mut table = String::from("const MODES = [\n");
         for m in choices(Some(Mode::Task)) {
+            // The lists pad by display width, and the sidebar has 18 cells for `about`.
+            let width = unicode_width::UnicodeWidthStr::width;
+            assert!(m.is_none_or(|m| width(m.icon()) == 1));
+            assert!(width(about(m)) <= 18);
             let key = m.map_or("null".into(), |m| format!("'{}'", m.name()));
             let auto = if CHOICES.contains(&m) {
                 ""
@@ -288,7 +275,7 @@ mod tests {
             };
             table += &format!(
                 "  {{ key: {key}, icon: '{}', label: '{}', about: '{}'{auto} }},\n",
-                icon(m).unwrap_or(""),
+                m.map_or("", Mode::icon),
                 label(m),
                 about(m)
             );

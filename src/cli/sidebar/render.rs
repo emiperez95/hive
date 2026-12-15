@@ -1259,12 +1259,8 @@ impl App {
         };
         // Follow a change made elsewhere; a conversation that left the list keeps the
         // mode it was last seen with.
-        if let Some(c) = self
-            .convs
-            .iter()
-            .find(|c| c.session_id.as_ref() == Some(&p.picker.id))
-        {
-            p.picker.current = super::conv_mode(c);
+        if let Some(t) = super::mode_target(&self.convs, &self.frozen, &p.picker.id) {
+            p.picker.set_current(t.mode);
         }
         let drawn = p.picker.draw(f, area, self.theme.primary, self.theme.dim());
         // Inside the box nothing falls through to what's drawn underneath.

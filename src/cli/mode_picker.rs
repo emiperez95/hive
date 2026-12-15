@@ -17,10 +17,10 @@ use crate::common::modes::{self, Mode};
 pub struct ModePicker {
     pub id: String,
     title: String,
-    /// The mode the conversation has now: marked, and refreshed by the owner.
-    pub current: Option<Mode>,
+    /// The mode the conversation has now: the marked option.
+    current: Option<Mode>,
     options: Vec<Option<Mode>>,
-    pub sel: usize,
+    sel: usize,
     scroll: usize,
 }
 
@@ -52,28 +52,44 @@ impl ModePicker {
         }
     }
 
-    pub fn option(&self, i: usize) -> Option<Option<Mode>> {
-        self.options.get(i).copied()
+    /// Follow a change made elsewhere while it is open (the conversation may set its
+    /// own mode): `task` comes and goes with being the current one, always last.
+    pub fn set_current(&mut self, current: Option<Mode>) {
+        if current != self.current {
+            self.current = current;
+            self.options = modes::choices(current);
+            self.select(self.sel);
+        }
+    }
+
+    pub fn select(&mut self, i: usize) {
+        self.sel = i.min(self.options.len() - 1);
+    }
+
+    /// Choosing the `i`-th option; `Open` when there is none.
+    pub fn pick(&self, i: usize) -> Picked {
+        self.options
+            .get(i)
+            .map_or(Picked::Open, |m| Picked::Set(*m))
     }
 
     pub fn step(&mut self, down: bool) {
-        self.sel = if down {
-            (self.sel + 1).min(self.options.len() - 1)
+        self.select(if down {
+            self.sel + 1
         } else {
             self.sel.saturating_sub(1)
-        };
+        });
     }
 
     pub fn key(&mut self, code: KeyCode) -> Picked {
         match code {
             KeyCode::Down | KeyCode::Char('j') => self.step(true),
             KeyCode::Up | KeyCode::Char('k') => self.step(false),
-            KeyCode::Enter => return Picked::Set(self.options[self.sel]),
+            KeyCode::Enter => return self.pick(self.sel),
             KeyCode::Esc | KeyCode::Char('q') => return Picked::Cancel,
             KeyCode::Char(c) => {
-                let nth = c.to_digit(10).and_then(|d| (d as usize).checked_sub(1));
-                if let Some(m) = nth.and_then(|i| self.option(i)) {
-                    return Picked::Set(m);
+                if let Some(i) = c.to_digit(10).and_then(|d| (d as usize).checked_sub(1)) {
+                    return self.pick(i);
                 }
             }
             _ => {}
@@ -127,7 +143,7 @@ impl ModePicker {
             .take(visible)
         {
             let on = *m == self.current;
-            let name = format!("{} {}", modes::icon(*m).unwrap_or(" "), modes::label(*m));
+            let name = format!("{} {}", m.map_or(" ", Mode::icon), modes::label(*m));
             // `fit_cells` pads as well as cuts. 15 = the icon, the longest name, a gap.
             let name_w = width.saturating_sub(4).min(15);
             let name = fit_cells(&name, name_w);
@@ -215,6 +231,17 @@ mod tests {
             assert!(line.contains(modes::about(m)), "{s}");
             assert_eq!(line.contains('✓'), m == Some(Mode::Task), "{s}");
         }
+    }
+
+    #[test]
+    fn task_comes_and_goes_with_the_current_mode_while_open() {
+        let mut p = ModePicker::new("id".into(), "t".into(), Some(Mode::Task));
+        p.set_current(Some(Mode::Ship));
+        assert_eq!(p.key(KeyCode::Char('6')), Picked::Open);
+        assert_eq!(p.key(KeyCode::Enter), Picked::Set(Some(Mode::Ship)));
+        p.set_current(Some(Mode::Task));
+        assert_eq!(p.key(KeyCode::Char('6')), Picked::Set(Some(Mode::Task)));
+        assert!(draw(&mut p, 40, 20).0.contains("⚑ Task"));
     }
 
     #[test]

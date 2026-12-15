@@ -1172,21 +1172,17 @@ impl App {
     // ── mode selector ───────────────────────────────────────────────────────
 
     fn open_mode_picker(&mut self, id: String, by_click: bool) {
-        let Some(c) = self
-            .convs
-            .iter()
-            .find(|c| c.session_id.as_deref() == Some(id.as_str()))
-        else {
+        let Some(t) = mode_target(&self.convs, &self.frozen, &id) else {
             return;
         };
         // Another machine's mode is set there; hive's API refuses it the same way.
-        if let Some(host) = &c.host {
+        if let Some(host) = &t.host {
             let short: String = id.chars().take(8).collect();
             let why = format!("{short} runs on {host}, not here");
             self.flash = Some((why, Instant::now()));
             return;
         }
-        let picker = ModePicker::new(id, c.title.clone(), conv_mode(c));
+        let picker = ModePicker::new(id, t.title, t.mode);
         self.mode_picker = Some(OpenPicker {
             picker,
             by_click,
@@ -1194,12 +1190,16 @@ impl App {
         });
     }
 
-    /// `Some` sets the mode, on the conversation the selector was opened on.
-    fn close_mode_picker(&mut self, set: Option<Option<Mode>>) {
+    /// Act on what the selector answered; a mode goes to the conversation it was
+    /// opened on.
+    fn mode_picked(&mut self, picked: Picked) {
+        if picked == Picked::Open {
+            return;
+        }
         let Some(p) = self.mode_picker.take() else {
             return;
         };
-        if let Some(mode) = set {
+        if let Picked::Set(mode) = picked {
             self.api.set_mode(p.picker.id, mode);
         }
         if p.by_click {
@@ -1239,7 +1239,7 @@ impl App {
                     self.hover = Some((m.column, m.row, Instant::now()));
                     if let Some(Hit::ModeOption(i)) = self.hit_at(m.column, m.row) {
                         if let Some(p) = self.mode_picker.as_mut() {
-                            p.picker.sel = i;
+                            p.picker.select(i);
                         }
                     }
                     // Selection follows the pointer over list rows, like hover.
@@ -1338,9 +1338,9 @@ impl App {
                 return;
             }
             match hit {
-                Some(Hit::ModeOption(i)) => self.close_mode_picker(p.picker.option(i)),
+                Some(Hit::ModeOption(i)) => self.mode_picked(p.picker.pick(i)),
                 Some(Hit::ModeBox) => {}
-                _ => self.close_mode_picker(None),
+                _ => self.mode_picked(Picked::Cancel),
             }
             return;
         }
@@ -1470,11 +1470,8 @@ impl App {
             return;
         }
         if let Some(p) = self.mode_picker.as_mut() {
-            match p.picker.key(k.code) {
-                Picked::Set(mode) => self.close_mode_picker(Some(mode)),
-                Picked::Cancel => self.close_mode_picker(None),
-                Picked::Open => {}
-            }
+            let picked = p.picker.key(k.code);
+            self.mode_picked(picked);
             return;
         }
         if k.code == KeyCode::Tab {
@@ -1513,13 +1510,16 @@ impl App {
             // The selected row's mode, as in the TUI.
             KeyCode::Char('o') => {
                 let items = self.items();
-                if let Some(Item::Conv { idx, .. }) =
-                    self.sel_index(&items).and_then(|i| items.get(i))
-                {
-                    let id = self.convs.get(*idx).and_then(|c| c.session_id.clone());
-                    if let Some(id) = id {
-                        self.open_mode_picker(id, false);
+                let id = match self.sel_index(&items).and_then(|i| items.get(i)) {
+                    Some(Item::Conv { idx, .. }) => {
+                        self.convs.get(*idx).and_then(|c| c.session_id.clone())
                     }
+                    // A waiting manager sits in the list too, with its mode drawn.
+                    Some(Item::Frozen { idx, .. }) => self.frozen.get(*idx).map(|f| f.key.clone()),
+                    _ => None,
+                };
+                if let Some(id) = id {
+                    self.open_mode_picker(id, false);
                 }
             }
             KeyCode::Char('M') => {
@@ -1657,8 +1657,30 @@ impl App {
     }
 }
 
-fn conv_mode(c: &Conv) -> Option<Mode> {
-    c.marks.as_ref().and_then(|m| m.mode)
+/// What the mode selector needs of a listed conversation, running or frozen.
+pub(crate) struct ModeTarget {
+    title: String,
+    pub(crate) mode: Option<Mode>,
+    host: Option<String>,
+}
+
+pub(crate) fn mode_target(convs: &[Conv], frozen: &[FrozenItem], id: &str) -> Option<ModeTarget> {
+    if let Some(c) = convs.iter().find(|c| c.session_id.as_deref() == Some(id)) {
+        return Some(ModeTarget {
+            title: c.title.clone(),
+            mode: c.marks.as_ref().and_then(|m| m.mode),
+            host: c.host.clone(),
+        });
+    }
+    frozen.iter().find(|f| f.key == id).map(|f| ModeTarget {
+        title: if f.window_label.is_empty() {
+            f.session_name.clone()
+        } else {
+            f.window_label.clone()
+        },
+        mode: f.marks.as_ref().and_then(|m| m.mode),
+        host: f.host.clone(),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1975,7 +1997,17 @@ mod tests {
     /// The next `POST /api/mode`'s body.
     fn posted_mode(l: &std::net::TcpListener) -> Value {
         use std::io::{Read, Write};
-        let (mut s, _) = l.accept().unwrap();
+        // Bounded: a request that never comes must fail the test, not hang it.
+        l.set_nonblocking(true).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut s = loop {
+            match l.accept() {
+                Ok((s, _)) => break s,
+                Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => panic!("no POST /api/mode: {e}"),
+            }
+        };
+        s.set_nonblocking(false).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut got = String::new();
         let mut buf = [0; 1024];
@@ -2020,6 +2052,7 @@ mod tests {
         a.click(x, y);
         screen(&mut a, 40, 40);
         let (x, y) = spot(&a, &Hit::ModeOption(1));
+        a.mode_picker.as_mut().unwrap().at = Instant::now();
         a.click(x, y);
         assert!(a.mode_picker.is_some());
         // Its border is not a choice, `q` closes it and not the sidebar, and a click
@@ -2066,12 +2099,32 @@ mod tests {
         let s = screen(&mut a, 40, 40);
         let line = s.lines().find(|l| l.contains("6 ⚑ Task")).unwrap();
         assert!(line.contains('✓'), "{s}");
-        assert_eq!(a.mode_picker.as_ref().unwrap().picker.option(0), Some(None));
+        let p = &a.mode_picker.as_ref().unwrap().picker;
+        assert_eq!(p.pick(0), Picked::Set(None));
         // The mark follows a change made elsewhere.
         a.convs[0].marks.as_mut().unwrap().mode = Some(Mode::Ship);
         let s = screen(&mut a, 40, 40);
         let line = s.lines().find(|l| l.contains("⇡ Ship")).unwrap();
         assert!(line.contains('✓'), "{s}");
+    }
+
+    #[test]
+    fn a_waiting_managers_mode_can_be_chosen_from_its_row() {
+        let mut a = app();
+        a.frozen = vec![serde_json::from_value(serde_json::json!({
+            "key": "mgr", "session_name": "🐝 hive", "window_label": "Lead",
+            "note": "Waiting: hive/a", "relative": "5m ago",
+            "marks": { "mode": "orchestrator", "waiting": "any" },
+        }))
+        .unwrap()];
+        let items = a.items();
+        let at = items.iter().position(|i| matches!(i, Item::Frozen { .. }));
+        a.select(&items, at.unwrap());
+        a.on_key(KeyCode::Char('o').into());
+        assert_eq!(a.mode_picker.as_ref().unwrap().picker.id, "mgr");
+        let s = screen(&mut a, 40, 40);
+        let line = s.lines().find(|l| l.contains("2 ◆ Orchestrator")).unwrap();
+        assert!(s.contains("Mode · Lead") && line.contains('✓'), "{s}");
     }
 
     #[test]
@@ -2153,6 +2206,7 @@ mod tests {
             relative: "9d ago".into(),
             cache: None,
             marks: None,
+            host: None,
         }];
         assert!(
             !screen(&mut a, 40, 40).contains("Cache  "),
@@ -2204,6 +2258,7 @@ mod tests {
             relative: "2d ago".into(),
             cache: None,
             marks: None,
+            host: None,
         }];
         screen(&mut a, 40, 40);
         let items = a.items();
