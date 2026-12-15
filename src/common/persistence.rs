@@ -42,6 +42,36 @@ pub(crate) fn cache_dir() -> Option<PathBuf> {
     hive_home().map(|p| p.join("cache"))
 }
 
+/// An exclusive `flock` on `<cache>/<name>` (created if missing), held until the returned
+/// file is dropped; the kernel frees it with its holder. Waits at most `max`, then
+/// `None`: every caller would rather go on unlocked than hang on a stuck holder.
+pub(crate) fn lock_cache_file(name: &str, max: std::time::Duration) -> Option<std::fs::File> {
+    let dir = cache_dir()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    lock_file(&dir.join(name), max)
+}
+
+pub(crate) fn lock_file(path: &std::path::Path, max: std::time::Duration) -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        // SAFETY: `file` is an open descriptor we own for the whole call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some(file);
+        }
+        if start.elapsed() >= max {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Get the path to the favorites file
 pub fn get_favorites_file_path() -> Option<PathBuf> {
     cache_dir().map(|p| p.join("favorites.txt"))

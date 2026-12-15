@@ -1,5 +1,5 @@
-//! `hive msg` and `hive mode`: messages between conversations, and the orchestrator / discuss /
-//! ship modes. The spec is `docs/messages.md`; the inbox, its locks and the delivery
+//! `hive msg` and `hive mode`: messages between conversations, and the conversation
+//! modes. The spec is `docs/messages.md`; the inbox, its locks and the delivery
 //! are `common/reports.rs`' — a message travels exactly like a report (inbox line,
 //! then the `hive deliver` waiter types a pointer when that is safe).
 
@@ -72,6 +72,7 @@ pub fn run_msg(args: MsgArgs) -> Result<()> {
         parent: place_of(&me),
         cwd: String::new(),
         git: None,
+        shared: false,
         ended: None,
     };
     Inbox::of(&to)?.append(&msg)?;
@@ -113,7 +114,8 @@ fn place_of(id: &str) -> Option<String> {
 }
 
 /// An address, as a full conversation id: a full id, an 8-char (or any unambiguous)
-/// prefix, `parent` (who spawned `me`) or `child:<branch>` (what `me` spawned there).
+/// prefix, `parent` (who spawned `me`), `child:<branch>` (what `me` spawned there) or
+/// `child:<project>` (what `me` asked there).
 pub fn resolve_address(addr: &str, me: &str) -> Result<String> {
     let sidecar = ConversationSidecar::load();
     match addr.trim() {
@@ -132,7 +134,7 @@ pub fn resolve_address(addr: &str, me: &str) -> Result<String> {
                 .filter(|(_, o)| {
                     o.parent
                         .as_deref()
-                        .is_some_and(|p| p.ends_with(&format!("/{branch}")))
+                        .is_some_and(|p| p == branch || p.ends_with(&format!("/{branch}")))
                         || o.spawn.as_ref().is_some_and(|s| {
                             std::path::Path::new(&s.cwd)
                                 .file_name()
@@ -141,10 +143,21 @@ pub fn resolve_address(addr: &str, me: &str) -> Result<String> {
                 })
                 .map(|(id, _)| id)
                 .collect();
+            // One project is asked many times: the one still at work is meant, not
+            // those that reported and closed.
+            let active: Vec<&String> = hits
+                .iter()
+                .copied()
+                .filter(|id| {
+                    let o = &sidecar.conversations[*id];
+                    o.reported_at.is_none() && o.ended_at.is_none()
+                })
+                .collect();
+            let hits = if active.len() == 1 { active } else { hits };
             match hits.as_slice() {
                 [one] => Ok((*one).clone()),
                 [] => bail!(
-                    "{} spawned nothing on branch '{branch}' (`hive children`)",
+                    "{} spawned nothing on '{branch}' (`hive children`)",
                     short(me)
                 ),
                 _ => bail!(
@@ -160,13 +173,12 @@ pub fn resolve_address(addr: &str, me: &str) -> Result<String> {
 pub use crate::common::reports::{depth, MAX_DEPTH};
 
 pub fn run_mode(mode: &str, id: Option<String>) -> Result<()> {
-    let wanted =
-        match mode.trim().to_ascii_lowercase().as_str() {
-            "off" | "none" => None,
-            m => Some(Mode::parse(m).ok_or_else(|| {
-                anyhow!("unknown mode '{m}' — orchestrator, discuss, ship or off")
-            })?),
-        };
+    let wanted = match mode.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => None,
+        m => Some(Mode::parse(m).ok_or_else(|| {
+            anyhow!("unknown mode '{m}' — orchestrator, coordinator, discuss, ship, task or off")
+        })?),
+    };
     let target = resolve_id(id, "--id")?;
     let running = crate::cli::fork::running_conversation_id();
     let inside = running.as_deref() == Some(target.as_str());

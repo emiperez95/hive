@@ -1,5 +1,6 @@
-//! Conversation modes: `orchestrator`, `discuss` and `ship` (`hive mode`, `hive spawn
-//! --ship` / `--discuss`, `/hive:mode`, the TUI's `o`). A mode is the TOP-LEVEL overlay field `mode`; its
+//! Conversation modes: `orchestrator`, `coordinator`, `discuss`, `ship` and `task`
+//! (`hive mode`, `hive spawn --ship` / `--discuss`, `hive ask`, `/hive:mode`, the TUI's
+//! `o`). A mode is the TOP-LEVEL overlay field `mode`; its
 //! protocol is plain text, `~/.hive/modes/<mode>.md` (installed by `hive setup`,
 //! source in `assets/modes/`), injected by hive's own hooks as `additionalContext`:
 //!
@@ -19,45 +20,62 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Orchestrator,
+    /// The front door to other projects: routes each request to the project that owns
+    /// it (`hive ask`) and combines what comes back.
+    Coordinator,
     /// Talk a feature through with the human in this window; becomes `Ship` when the
     /// human agrees (the conversation runs `hive mode ship` itself).
     Discuss,
     Ship,
+    /// One piece of work for another conversation, in a project's own (shared)
+    /// checkout: set by `hive ask`, not offered to the human.
+    Task,
 }
 
 pub const SHIP_MD: &str = include_str!("../../assets/modes/ship.md");
 pub const ORCHESTRATOR_MD: &str = include_str!("../../assets/modes/orchestrator.md");
 pub const DISCUSS_MD: &str = include_str!("../../assets/modes/discuss.md");
+pub const COORDINATOR_MD: &str = include_str!("../../assets/modes/coordinator.md");
+pub const TASK_MD: &str = include_str!("../../assets/modes/task.md");
 
 /// Files `hive setup` installs into `~/.hive/modes/`.
 pub const BUNDLED: &[(&str, &str)] = &[
     ("ship.md", SHIP_MD),
     ("orchestrator.md", ORCHESTRATOR_MD),
     ("discuss.md", DISCUSS_MD),
+    ("coordinator.md", COORDINATOR_MD),
+    ("task.md", TASK_MD),
 ];
 
 impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::Orchestrator => "orchestrator",
+            Mode::Coordinator => "coordinator",
             Mode::Discuss => "discuss",
             Mode::Ship => "ship",
+            Mode::Task => "task",
         }
     }
 
-    /// The row's left icon: `◆` orchestrator, `✎` discuss, `⇡` ship.
+    /// The row's left icon: `◆` orchestrator, `❖` coordinator, `✎` discuss,
+    /// `⇡` ship, `⚑` task.
     pub fn icon(self) -> &'static str {
         match self {
             Mode::Orchestrator => "◆",
+            Mode::Coordinator => "❖",
             Mode::Discuss => "✎",
             Mode::Ship => "⇡",
+            Mode::Task => "⚑",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "orchestrator" | "orch" => Some(Mode::Orchestrator),
+            "coordinator" | "coord" => Some(Mode::Coordinator),
             "discuss" => Some(Mode::Discuss),
+            "task" => Some(Mode::Task),
             "ship" => Some(Mode::Ship),
             _ => None,
         }
@@ -74,20 +92,25 @@ impl Mode {
         matches!(self, Mode::Orchestrator | Mode::Ship)
     }
 
-    /// none → orchestrator → discuss → ship → none: the TUI's `o`, the sidebar's Mode
-    /// line. Discuss sits before ship because that is the way a conversation moves.
+    /// none → orchestrator → coordinator → discuss → ship → none: the TUI's `o`, the
+    /// sidebar's Mode line. Discuss sits before ship because that is the way a
+    /// conversation moves. `task` is never reached by cycling (only `hive ask` starts
+    /// it); cycling a task child turns its mode off.
     pub fn cycle(m: Option<Mode>) -> Option<Mode> {
         match m {
             None => Some(Mode::Orchestrator),
-            Some(Mode::Orchestrator) => Some(Mode::Discuss),
+            Some(Mode::Orchestrator) => Some(Mode::Coordinator),
+            Some(Mode::Coordinator) => Some(Mode::Discuss),
             Some(Mode::Discuss) => Some(Mode::Ship),
-            Some(Mode::Ship) => None,
+            Some(Mode::Ship | Mode::Task) => None,
         }
     }
 
     fn embedded(self) -> &'static str {
         match self {
             Mode::Orchestrator => ORCHESTRATOR_MD,
+            Mode::Coordinator => COORDINATOR_MD,
+            Mode::Task => TASK_MD,
             Mode::Discuss => DISCUSS_MD,
             Mode::Ship => SHIP_MD,
         }
@@ -204,8 +227,15 @@ mod tests {
             ),
             ("◆", "✎", "⇡")
         );
+        assert_eq!((Mode::Coordinator.icon(), Mode::Task.icon()), ("❖", "⚑"));
         // One cell each: the lists pad by display width.
-        for m in [Mode::Orchestrator, Mode::Discuss, Mode::Ship] {
+        for m in [
+            Mode::Orchestrator,
+            Mode::Coordinator,
+            Mode::Discuss,
+            Mode::Ship,
+            Mode::Task,
+        ] {
             assert_eq!(unicode_width::UnicodeWidthStr::width(m.icon()), 1);
         }
         for page in [
@@ -213,6 +243,9 @@ mod tests {
             include_str!("../serve/board.html"),
         ] {
             assert!(page.contains("{ key: 'discuss', icon: '✎', label: 'Discuss' }"));
+            assert!(page.contains("{ key: 'coordinator', icon: '❖', label: 'Coordinator' }"));
+            // Drawn, but only offered where it is already on.
+            assert!(page.contains("{ key: 'task', icon: '⚑', label: 'Task', auto: true }"));
         }
     }
 
@@ -258,7 +291,11 @@ mod tests {
         assert_eq!(Mode::cycle(None), Some(Mode::Orchestrator));
         assert_eq!(Mode::parse("discuss"), Some(Mode::Discuss));
         assert_eq!(Mode::parse(Mode::Discuss.name()), Some(Mode::Discuss));
-        assert_eq!(Mode::cycle(Some(Mode::Orchestrator)), Some(Mode::Discuss));
+        assert_eq!(
+            Mode::cycle(Some(Mode::Orchestrator)),
+            Some(Mode::Coordinator)
+        );
+        assert_eq!(Mode::cycle(Some(Mode::Coordinator)), Some(Mode::Discuss));
         assert_eq!(Mode::cycle(Some(Mode::Discuss)), Some(Mode::Ship));
         assert_eq!(Mode::cycle(Some(Mode::Ship)), None);
         assert!(SHIP_MD.contains("hive close --delete-worktree"));
@@ -269,6 +306,22 @@ mod tests {
         assert!(DISCUSS_MD.contains("hive mode ship"));
         assert!(DISCUSS_MD.contains("explicit yes"));
         assert!(BUNDLED.iter().any(|(f, _)| *f == "discuss.md"));
+        // Task is `hive ask`'s: parsed and drawn, never reached by cycling.
+        let mut m = None;
+        for _ in 0..5 {
+            m = Mode::cycle(m);
+            assert_ne!(m, Some(Mode::Task));
+        }
+        assert_eq!(m, None, "five steps are the whole cycle");
+        assert_eq!(Mode::cycle(Some(Mode::Task)), None);
+        for m in [Mode::Coordinator, Mode::Task] {
+            assert_eq!(Mode::parse(m.name()), Some(m));
+            assert_eq!(Mode::from_wire(m.name()), Some(m));
+            assert!(!m.read_by_older_builds());
+            assert!(BUNDLED
+                .iter()
+                .any(|(f, _)| *f == format!("{}.md", m.name())));
+        }
         // Leaving discuss for ship injects ship whole, not a reminder.
         assert_eq!(
             decide(Some(Mode::Ship), Some("discuss"), false),
@@ -276,5 +329,33 @@ mod tests {
         );
         let json = serde_json::to_string(&Mode::Ship).unwrap();
         assert_eq!(json, "\"ship\"");
+    }
+
+    /// What an area may do alone and what needs the human is in BOTH protocols: the
+    /// child must know to ask, and the manager must know not to say yes itself.
+    #[test]
+    fn both_sides_of_an_ask_carry_the_same_limits() {
+        // The files are hard-wrapped.
+        let flat = |md: &str| {
+            let md = md.replace("**", "");
+            md.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let (task, coordinator) = (flat(TASK_MD), flat(COORDINATOR_MD));
+        for md in [&task, &coordinator] {
+            for limit in ["leaves the machine", "spends money", "deletes"] {
+                assert!(md.contains(limit), "missing '{limit}'");
+            }
+        }
+        assert!(task.contains("hive msg parent --wait"));
+        assert!(coordinator.contains("never give that yes yourself"));
+        assert!(task.contains("hive report"));
+        assert!(task.contains("Never with `--delete-worktree`"));
+        for cmd in ["hive ask", "hive overview", "hive read", "hive wait --any"] {
+            assert!(coordinator.contains(cmd), "missing '{cmd}'");
+        }
+        // Any project of this shape can be the front door.
+        for md in [TASK_MD, COORDINATOR_MD] {
+            assert!(!md.to_lowercase().contains("secretary"));
+        }
     }
 }

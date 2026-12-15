@@ -1655,6 +1655,31 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_task_child_says_which_project_it_works_in() {
+        let mut a = app();
+        a.prefs.view = View::Live;
+        a.convs.push(a.convs[0].clone());
+        a.convs[0].session_id = Some("mgr".into());
+        let kid = &mut a.convs[1];
+        kid.session_id = Some("kid".into());
+        kid.title = "NAS".into();
+        kid.place.emoji = "N".into();
+        kid.place.label = "net".into();
+        kid.place.branch = None;
+        kid.marks = Some(crate::common::reports::ConvMarks {
+            mode: Some(crate::common::modes::Mode::Task),
+            reports_to: Some("mgr".into()),
+            ..Default::default()
+        });
+        let s = screen(&mut a, 40, 40);
+        assert!(s.contains("↳ ⚑ N net · NAS"), "{s}");
+        // On its own it sits under its project's heading: the title is enough.
+        a.convs[1].marks.as_mut().unwrap().reports_to = None;
+        let s = screen(&mut a, 40, 40);
+        assert!(s.contains("⚑ NAS") && !s.contains("net · NAS"), "{s}");
+    }
+
+    #[test]
     fn a_waiting_manager_is_drawn_in_place_with_the_hourglass_and_what_it_waits_for() {
         let mut a = app();
         a.prefs.view = View::Live;

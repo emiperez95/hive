@@ -232,8 +232,33 @@ pub enum Command {
         #[arg(trailing_var_arg = true)]
         brief: Vec<String>,
     },
+    /// Hand a piece of work to a FRESH conversation in ANOTHER PROJECT's own checkout —
+    /// no worktree, no branch — and get its answer back as a report (`/hive:ask`). It
+    /// runs under that project's auth profile, in auto permission mode, sonnet + high
+    /// unless told otherwise. Moves no tmux client.
+    Ask {
+        /// Registered project, or a registered worktree of one (`project/branch`)
+        project: String,
+        /// The manager it reports to (default: the Claude conversation running this)
+        #[arg(long, value_name = "ID")]
+        from: Option<String>,
+        /// Switch the tmux client to the new conversation (default: stay)
+        #[arg(long)]
+        switch: bool,
+        /// Model it runs on (default: sonnet). A model the project's startup command
+        /// already sets is kept.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Effort it runs on (default: high)
+        #[arg(long, value_enum, ignore_case = true)]
+        effort: Option<crate::cli::spawn::Effort>,
+        /// The brief — the new conversation's first message (`-` reads stdin)
+        #[arg(trailing_var_arg = true)]
+        brief: Vec<String>,
+    },
     /// Report finished work back to the manager that spawned this conversation. hive
-    /// attaches the branch, commits ahead and whether the tree is clean.
+    /// attaches the branch, commits ahead and whether the tree is clean (not after
+    /// `hive ask`, whose checkout is shared).
     Report {
         /// Reporting conversation (default: the Claude conversation running this command)
         #[arg(long)]
@@ -268,10 +293,10 @@ pub enum Command {
         #[arg(trailing_var_arg = true)]
         text: Vec<String>,
     },
-    /// Set a conversation's mode: orchestrator, discuss, ship or off. hive's prompt hook
+    /// Set a conversation's mode: orchestrator, coordinator, discuss, ship or off. hive's prompt hook
     /// injects the mode's protocol (~/.hive/modes/<mode>.md) at its next prompt.
     Mode {
-        /// orchestrator | discuss | ship | off
+        /// orchestrator | coordinator | discuss | ship | off (`task` is set by `hive ask`)
         mode: String,
         /// Conversation (default: the Claude conversation running this command)
         #[arg(long)]

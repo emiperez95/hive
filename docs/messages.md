@@ -1,4 +1,4 @@
-# Messages between conversations, and the ship / orchestrator / discuss modes
+# Messages between conversations, and the conversation modes
 
 Product decisions taken 2026-12-13/14 in the "Main" manager conversation. This is the
 spec for the `messages` build (v1) and the list of what comes after (v2). The SDK remake
@@ -43,7 +43,8 @@ hive msg <to> [--reply-needed] [--wait] [--thread <id>] -- <text>   # `-` = text
 hive msg --reply-to <id> [--wait] -- <text>                          # to = the original sender
 hive inbox [--all] [--peek]                                          # adds "owed replies" section
 hive wait --reply <id>                                               # new wait mode, beside --all / --any
-hive mode <orchestrator|discuss|ship|off> [--id <conv>]
+hive mode <orchestrator|coordinator|discuss|ship|off> [--id <conv>]
+hive ask <project[/branch]> [--model m] [--effort e] [--from id] [--switch] -- <brief>   # see task / coordinator
 hive close --delete-worktree                                         # deferred like close
 ```
 
@@ -51,7 +52,7 @@ hive close --delete-worktree                                         # deferred 
   (it is `hive wait --reply <id>` deferred, same two-step as `hive wait`).
 - `hive report` stays, as a shorthand: a message to `parent` with the git facts. Its
   observable behaviour must not change (children report exactly as today).
-- **Addresses** (v1): full id, short id, `parent`, `child:<branch>`. Resolved and
+- **Addresses** (v1): full id, short id, `parent`, `child:<branch>`, `child:<project>` (one started by `hive ask`). Resolved and
   validated like every other id (`resolve_id`); the inbox file name is only ever a full id.
 - `hive close --delete-worktree`: after the turn ends, close the window, then
   `hive wt delete` the worktree — **only if every commit on the branch is on a remote**
@@ -87,7 +88,7 @@ v2 adds the `user` address (notification + board Waiting with the question as no
 
 ## Modes
 
-`mode` is a TOP-LEVEL overlay field (`orchestrator | discuss | ship`, absent = none) — not nested,
+`mode` is a TOP-LEVEL overlay field (`orchestrator | coordinator | discuss | ship | task`, absent = none) — not nested,
 see the `spawned_at` gotcha in CLAUDE.md.
 
 - **Loaded by the hook**, for every mode, so they can be toggled: hive's
@@ -160,8 +161,30 @@ context, becomes the ship child.
   that a conversation that came from discuss builds from the agreed plan and asks
   the human in its window.
 - Icon `✎` (one cell; magenta in the sidebar, purple on the pages). Cycle: none →
-  orchestrator → discuss → ship → none, discuss before ship because that is the way a
+  orchestrator → coordinator → discuss → ship → none, discuss before ship because that is the way a
   conversation moves.
+
+### coordinator and task — asking another project (`hive ask`)
+
+A manager conversation sends a request to the project that owns the subject and gets an
+answer back, with no branch or worktree: for areas that are files and notes, not code.
+
+- `hive ask <project>` starts a fresh conversation in the project's own checkout, in `task`
+  mode, reporting to the asker. It runs under the TARGET's auth profile (crossing profiles is
+  allowed on purpose), sonnet + high by default, `--permission-mode auto`.
+- `task.md`: read the project's docs, do the brief, save what lasts in the project's files,
+  report once with the answer itself, `hive close`. Real code changes go to a ship child.
+- `coordinator.md`: route by the map in its own project's CLAUDE.md; answer from an area's
+  files when they already hold it; else `hive ask`, fresh by default, in parallel when
+  independent; one combined answer; `hive wait` only when nothing is open with the human.
+- **The permission limits are in both**: free to look things up and edit the area's own files;
+  the human's yes, through the manager, for what leaves the machine, spends money or deletes.
+  The manager never gives that yes itself.
+- **The report has no git facts**: the checkout is shared and what is dirty there may be
+  someone else's. The inbox says so instead.
+- `hive close --delete-worktree` refuses for such a child, whatever its mode.
+- Icons `❖` coordinator, `⚑` task. `task` is not in the cycle and the pages offer it only
+  where it is already on. Both are written as `mode_ext`, like discuss.
 
 ### ship.md — the protocol (draft; the build writes the final text)
 
@@ -199,9 +222,9 @@ child; that child needs no brief beyond the seed of what was said so far.
 
 | Surface | How |
 |---|---|
-| inside | `/hive:mode orchestrator`, `/hive:mode discuss`, `/hive:mode off` (command installed by `hive setup`) |
+| inside | `/hive:mode orchestrator`, `/hive:mode coordinator`, `/hive:mode discuss`, `/hive:mode off` (command installed by `hive setup`) |
 | CLI | `hive mode <m> [--id]` |
-| TUI | `o` cycles none → orchestrator → discuss → ship → none (not in Browse: letters are query text) |
+| TUI | `o` cycles none → orchestrator → coordinator → discuss → ship → none (not in Browse: letters are query text) |
 | sidebar | click the mode in Details (same cycle) |
 | web / board | info sheet toggle; card menu "Mode ▸" |
 
@@ -230,7 +253,8 @@ child; that child needs no brief beyond the seed of what was said so far.
   lists it with `↰ <parent>`.
 - **Child rows have no `⎇`**: the arrow implies the worktree; the branch is the title.
   `⎇` stays for one-conversation worktrees nobody spawned.
-- **Left icon = mode**: `◆` orchestrator, `✎` discuss (magenta), `⇡` ship (blue), blank otherwise.
+- **Left icon = mode**: `◆` orchestrator, `❖` coordinator, `✎` discuss (magenta), `⇡` ship (blue),
+  `⚑` task (dim), blank otherwise.
 - **One message mark, fixed column before the age**, priority `?` > `✉` > `⧗`:
   `?` yellow owes a reply · `✉` unread · `⧗` dim frozen by its own armed wait (`--reply`, `--any` or `--all`). A frozen
   waiting child shows its question as the note.

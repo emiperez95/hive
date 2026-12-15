@@ -428,7 +428,8 @@ pub fn activate_project(key: &str) {
 /// Ensure a tmux session exists, creating it at the given path if needed.
 /// Optionally runs a startup command in the new session.
 /// `env` is passed via `tmux new-session -e KEY=VAL` so the initial shell inherits it.
-/// Returns true on success, false on failure.
+/// Returns true on success, false on failure — also when the session was made but the
+/// command could not be typed into it.
 pub fn ensure_tmux_session(
     session_name: &str,
     cwd: &str,
@@ -466,7 +467,7 @@ pub fn ensure_tmux_session(
             // Active-pane target, not the bare session target: send-keys can't
             // resolve `=name` (see `tmux::exact_active_pane`), which left every
             // freshly-created session sitting at a shell with no startup command.
-            let _ = Command::new("tmux")
+            let typed = Command::new("tmux")
                 .args([
                     "send-keys",
                     "-t",
@@ -474,7 +475,11 @@ pub fn ensure_tmux_session(
                     startup,
                     "Enter",
                 ])
-                .output();
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !typed {
+                return false;
+            }
         }
     }
 

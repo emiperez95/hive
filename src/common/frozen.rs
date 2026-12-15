@@ -144,25 +144,55 @@ impl FrozenState {
 
 // ─── Lifecycle ───────────────────────────────────────────────────────────────
 
-/// Read `CLAUDE_CONFIG_DIR` from a live tmux session's environment, if set.
-fn capture_config_dir(session_name: &str) -> Option<String> {
+/// `CLAUDE_CONFIG_DIR` in a tmux environment (`scope`: `-t =<session>` or `-g`).
+fn env_config_dir(scope: &[&str]) -> Option<String> {
     let out = Command::new("tmux")
-        .args([
-            "show-environment",
-            "-t",
-            &crate::common::tmux::exact(session_name),
-            "CLAUDE_CONFIG_DIR",
-        ])
+        .arg("show-environment")
+        .args(scope)
+        .arg("CLAUDE_CONFIG_DIR")
         .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
+        .ok()
+        .filter(|o| o.status.success())?;
     let line = String::from_utf8_lossy(&out.stdout);
     // Either "CLAUDE_CONFIG_DIR=/path" or "-CLAUDE_CONFIG_DIR" (unset).
     line.trim()
         .strip_prefix("CLAUDE_CONFIG_DIR=")
         .map(|v| v.to_string())
+}
+
+/// Read `CLAUDE_CONFIG_DIR` from a live tmux session's environment, if set.
+fn capture_config_dir(session_name: &str) -> Option<String> {
+    env_config_dir(&["-t", &crate::common::tmux::exact(session_name)])
+}
+
+/// What to type before `claude` so that it runs under the DEFAULT profile in `session`:
+/// a window inherits the session's `CLAUDE_CONFIG_DIR` (or the server's), and `-e` can
+/// only set one. Empty when there is nothing to undo, so an alias for `claude` still works.
+pub(crate) fn default_profile_prefix(session: &str) -> &'static str {
+    if capture_config_dir(session)
+        .or_else(|| env_config_dir(&["-g"]))
+        .is_some()
+    {
+        "env -u CLAUDE_CONFIG_DIR "
+    } else {
+        ""
+    }
+}
+
+/// The profile (`None` = the default) a conversation runs under, from where its
+/// transcript is. A cross-profile fork leaves a copy under the same id, so with several
+/// the session's own profile wins when it holds one, else the newest copy.
+fn transcript_profile(id: &str, session: Option<String>) -> Option<Option<String>> {
+    let mut copies = crate::common::jsonl::transcripts_of(id);
+    copies.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    let profiles: Vec<Option<String>> = copies
+        .iter()
+        .map(|p| crate::common::fork::config_dir_of(p))
+        .collect();
+    if profiles.contains(&session) {
+        return Some(session);
+    }
+    profiles.last().cloned()
 }
 
 /// What to freeze: a single Claude window identified within its parent session.
@@ -223,7 +253,15 @@ pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
         ));
     }
     // Capture the auth profile before we touch the window.
-    let claude_config_dir = capture_config_dir(&target.session_name);
+    // The transcript's own profile first: a window can run under another one than its
+    // session (`hive ask` / `hive fork` set it per window), and resuming under the
+    // session's then says "No conversation found".
+    let of_session = capture_config_dir(&target.session_name);
+    let claude_config_dir = target
+        .claude_session_id
+        .as_deref()
+        .and_then(|id| transcript_profile(id, of_session.clone()))
+        .unwrap_or(of_session);
 
     let entry = FrozenEntry {
         session_name: target.session_name.clone(),
@@ -348,6 +386,10 @@ pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
             )
         ),
         None => "claude -c".to_string(),
+    };
+    let startup = match &entry.claude_config_dir {
+        Some(_) => startup,
+        None => format!("{}{startup}", default_profile_prefix(&session_name)),
     };
 
     // Exact match — a bare `-t` prefix-matches a longer session name (see `tmux::exact`),

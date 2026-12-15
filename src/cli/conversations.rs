@@ -451,7 +451,7 @@ fn edit_overlay(id: &str, f: impl FnOnce(&mut ConversationOverlay)) {
     let _ = ConversationSidecar::edit(id, f);
 }
 
-/// The TUI's `o`: none → orchestrator → discuss → ship → none. Returns the footer's notice.
+/// The TUI's `o`: the next mode in `Mode::cycle`. Returns the footer's notice.
 fn cycle_mode(id: &str) -> String {
     use crate::common::modes::Mode;
     let now = ConversationSidecar::load()
@@ -3919,7 +3919,7 @@ fn conversations_loop(
                     return Ok(Action::Fork(Box::new(c)));
                 }
             }
-            // `o` cycles the selected conversation's mode: none → orchestrator → discuss →
+            // `o` cycles the selected conversation's mode: none → orchestrator → coordinator → discuss →
             // ship → none (`hive mode`). Its hook injects the protocol at its next prompt.
             KeyCode::Char('o') => {
                 if let Some(c) = selected_conv(&rows, &convs) {
