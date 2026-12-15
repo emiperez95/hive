@@ -581,10 +581,9 @@ fn status_kind(s: Option<&SessionStatus>) -> u8 {
 
 /// How long each conversation has held its current status.
 ///
-/// Nothing in hive records status transitions — `last_activity` is "last hook event
-/// fired", stamped unconditionally, and was measured reporting a `Working`
-/// conversation as 29 minutes inactive. So the web data thread watches for changes
-/// itself. In memory only: this is a sort key, not a fact worth persisting.
+/// Nothing in hive records status transitions — `last_activity` is when the
+/// conversation was last USED (the transcript's last real entry), not when its status
+/// changed. So the web data thread watches for changes itself. In memory only: this is a sort key, not a fact worth persisting.
 #[derive(Default)]
 pub(crate) struct StateAges {
     seen: HashMap<String, (u8, Instant)>,

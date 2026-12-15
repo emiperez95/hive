@@ -11,7 +11,7 @@
 //! - `sessionId` — the conversation UUID, i.e. hive's own key. No resolution needed.
 //! - `status` — `busy | shell | idle | waiting`, decided by Claude's own task table.
 //! - `statusUpdatedAt` — a real status-*transition* timestamp. Nothing else in hive
-//!   records one (`last_activity` is "last hook event fired"; see `StateAges`).
+//!   records one (`last_activity` is the last real transcript entry; see `StateAges`).
 //! - `tmux` — `session:@window.%pane`, exactly the link `instances.rs` reconstructs
 //!   from hook ids, `--resume` argv and a recency guess. Not consumed yet.
 //!

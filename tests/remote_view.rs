@@ -162,8 +162,14 @@ impl Home {
         }
     }
 
-    /// A transcript for `id`, launched in `cwd`.
+    /// A transcript for `id`, launched in `cwd`, last used just now.
     fn transcript(&self, id: &str, cwd: &Path) -> PathBuf {
+        self.transcript_used_at(id, cwd, &chrono::Utc::now().to_rfc3339())
+    }
+
+    /// A transcript whose one entry is stamped `used`: the entry's time, not the
+    /// file's, is what bounds a closed conversation.
+    fn transcript_used_at(&self, id: &str, cwd: &Path, used: &str) -> PathBuf {
         let slug = cwd.to_str().unwrap().replace('/', "-");
         let dir = self.home.join(".claude/projects").join(slug);
         std::fs::create_dir_all(&dir).unwrap();
@@ -172,9 +178,10 @@ impl Home {
             &file,
             format!(
                 "{{\"type\":\"user\",\"cwd\":\"{}\",\"sessionId\":\"{id}\",\
-                 \"timestamp\":\"2026-11-28T10:00:00Z\",\
+                 \"timestamp\":\"{}\",\
                  \"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n",
-                cwd.display()
+                cwd.display(),
+                used
             ),
         )
         .unwrap();
@@ -382,12 +389,8 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
     ]);
     b.transcript(B_FROZEN, &work);
     b.transcript(B_CLOSED, &work);
-    let old = b.transcript(B_OLD, &work);
-    Command::new("touch")
-        .args(["-t", "202601010000"])
-        .arg(&old)
-        .status()
-        .unwrap();
+    // Touched just now, like every transcript Claude re-stamps: the age is the entry's.
+    b.transcript_used_at(B_OLD, &work, "2026-01-01T00:00:00Z");
     let frozen_json = format!(
         "{{\"frozen\":{{\"{B_FROZEN}\":{{\"session_name\":\"{SESSION}\",\"window_name\":\"w\",\
          \"window_index\":\"5\",\"cwd\":\"{}\",\"claude_session_id\":\"{B_FROZEN}\",\

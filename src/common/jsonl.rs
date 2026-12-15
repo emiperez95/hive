@@ -152,13 +152,19 @@ pub fn scan_all_conversation_ids() -> Vec<String> {
 }
 
 /// A conversation discovered on disk, enriched with the cwd (read from the
-/// transcript) and last-activity (the jsonl file mtime) needed to place + bound
-/// a Closed session.
+/// transcript) and the last-activity time needed to place + bound a Closed session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskConversation {
     pub id: String,
     pub cwd: Option<String>,
-    pub last_activity: Option<String>,
+    /// Timestamp of the last real entry (see [`real_entry_time`]), when the bounded
+    /// tail read found one: when the conversation was last USED.
+    #[serde(default)]
+    pub last_entry: Option<String>,
+    /// The file's mtime when it was scanned. The cache's REUSE key ("did the file
+    /// change?") and nothing else: it is not an activity time.
+    #[serde(default)]
+    pub mtime: Option<String>,
     /// Conversation title: the user's `custom-title`, else Claude's `ai-title`.
     pub title: Option<String>,
     /// CLAUDE_CONFIG_DIR (auth profile) the transcript lives under; None = default `~/.claude`.
@@ -167,6 +173,16 @@ pub struct DiskConversation {
     /// held: every entry seen says `"entrypoint":"sdk-cli"` (see [`Entrypoints`]).
     #[serde(default)]
     pub headless: bool,
+}
+
+impl DiskConversation {
+    /// When the conversation was last used: `last_entry`, else the file's mtime. Never
+    /// the mtime when an entry time is known — Claude Code touches the transcript of
+    /// every running session in bulk (measured 2026-12-15: 16 files re-stamped within
+    /// one second, hourly, their last message days old).
+    pub fn last_activity(&self) -> Option<&str> {
+        self.last_entry.as_deref().or(self.mtime.as_deref())
+    }
 }
 
 /// Which `entrypoint` values a transcript's entries carry. Measured over this machine's
@@ -202,6 +218,44 @@ pub struct ConversationMeta {
     pub cwd: Option<String>,
     pub title: Option<String>,
     pub headless: bool,
+    /// Timestamp (RFC 3339, UTC) of the last real entry in the tail, if any.
+    pub last_entry: Option<String>,
+}
+
+/// The timestamp of a transcript line that is real activity: a `user` or `assistant`
+/// entry of the main thread (a prompt, a reply, a tool call or its result).
+///
+/// Everything else is bookkeeping and must not move a conversation's age: `system`
+/// lines (`turn_duration`, `away_summary`, written minutes after the turn),
+/// `queue-operation` (an artifact watch enqueues one hours later), `isMeta` user
+/// lines, sidechain (subagent) entries, and the untimestamped state lines Claude
+/// rewrites at the end of the file (`artifact-autoreact-ledger`, `mode`, …).
+fn real_entry_time(v: &serde_json::Value) -> Option<DateTime<Utc>> {
+    if !matches!(
+        v.get("type").and_then(|t| t.as_str()),
+        Some("user" | "assistant")
+    ) {
+        return None;
+    }
+    let flag = |k: &str| v.get(k).and_then(|b| b.as_bool()).unwrap_or(false);
+    if flag("isMeta") || flag("isSidechain") {
+        return None;
+    }
+    let ts = v.get("timestamp").and_then(|t| t.as_str())?;
+    DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// The latest [`real_entry_time`] in the last `max_bytes` of a transcript.
+fn last_real_entry_in_tail(path: &Path, max_bytes: u64) -> Option<DateTime<Utc>> {
+    read_tail_lines(&path.to_path_buf(), max_bytes)
+        .iter()
+        // Cheap reject before a JSON parse: tails hold multi-100KB request blobs.
+        .filter(|l| l.contains("\"timestamp\""))
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| real_entry_time(&v))
+        .max()
 }
 
 /// The `CLAUDE_CONFIG_DIR` for a slug dir `<profile>/projects/<slug>`, or None for
@@ -289,12 +343,17 @@ pub fn read_conversation_meta_full(path: &Path) -> ConversationMeta {
     }
 
     // Tail: a title set/updated deep in a long conversation lands well past the
-    // head window — scan the tail so the most recent one wins.
-    for line in read_tail_lines(&path.to_path_buf(), 65_536) {
+    // head window — scan the tail so the most recent one wins. The same lines give
+    // the last real entry's time.
+    let mut last_entry: Option<DateTime<Utc>> = None;
+    for line in read_tail_lines(&path.to_path_buf(), TAIL_BYTES) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
         entry.see(&v);
+        if let Some(t) = real_entry_time(&v) {
+            last_entry = last_entry.max(Some(t));
+        }
         if let Some(t) = title_field(&v, "custom-title", "customTitle") {
             custom = Some(t);
         }
@@ -303,13 +362,28 @@ pub fn read_conversation_meta_full(path: &Path) -> ConversationMeta {
         }
     }
 
+    // A tail of nothing but bookkeeping (request blobs run to hundreds of KB): look
+    // once more, further back, before the caller has to fall back to the mtime. Not
+    // for a file the first read already covered whole.
+    let longer = fs::metadata(path).is_ok_and(|m| m.len() > TAIL_BYTES);
+    if last_entry.is_none() && longer {
+        last_entry = last_real_entry_in_tail(path, WIDE_TAIL_BYTES);
+    }
+
     // Prefer the user's title; fall back to Claude's auto-generated one.
     ConversationMeta {
         cwd,
         title: custom.or(ai),
         headless: entry.headless(),
+        last_entry: last_entry.map(|t| t.to_rfc3339()),
     }
 }
+
+/// The tail the scan reads for titles and the last real entry.
+const TAIL_BYTES: u64 = 65_536;
+
+/// How far back the scan looks for a real entry when the usual 64KB tail has none.
+const WIDE_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The non-empty title string carried by an entry of the given `entry_type`
 /// (e.g. `("custom-title", "customTitle")` or `("ai-title", "aiTitle")`).
@@ -328,7 +402,43 @@ pub fn read_cwd_from_jsonl(path: &Path) -> Option<String> {
     read_conversation_meta(path).0
 }
 
-/// Scan the given dirs for `<id>.jsonl` transcripts, capturing id + cwd + mtime.
+/// Scan one transcript, or reuse `cached` when the file has not changed since.
+///
+/// The mtime decides REUSE only. The activity time is the last real entry's, so a
+/// touch that changes no content costs one re-parse and moves no age. When a re-parse
+/// finds no entry (the last one is now behind more than the wide tail), the entry time
+/// of the previous scan is kept: a transcript only grows, so that time is still a
+/// lower bound, and better than an mtime any touch moves.
+pub(crate) fn scan_one(
+    path: &Path,
+    id: String,
+    config_dir: Option<String>,
+    cached: Option<&DiskConversation>,
+) -> DiskConversation {
+    let mtime = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
+    if let Some(c) = cached {
+        if mtime.is_some() && c.mtime == mtime && c.config_dir == config_dir {
+            return DiskConversation { id, ..c.clone() };
+        }
+    }
+    let m = read_conversation_meta_full(path);
+    DiskConversation {
+        id,
+        cwd: m.cwd,
+        last_entry: m
+            .last_entry
+            .or_else(|| cached.and_then(|c| c.last_entry.clone())),
+        mtime,
+        title: m.title,
+        config_dir,
+        headless: m.headless,
+    }
+}
+
+/// Scan the given dirs for `<id>.jsonl` transcripts, capturing id + cwd + activity time.
 pub fn scan_disk_conversations_in(dirs: &[PathBuf]) -> Vec<DiskConversation> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -353,25 +463,13 @@ pub fn scan_disk_conversations_in(dirs: &[PathBuf]) -> Vec<DiskConversation> {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let last_activity = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
-            let m = read_conversation_meta_full(&path);
-            out.push(DiskConversation {
-                id,
-                cwd: m.cwd,
-                last_activity,
-                title: m.title,
-                config_dir: config_dir.clone(),
-                headless: m.headless,
-            });
+            out.push(scan_one(&path, id, config_dir.clone(), None));
         }
     }
     out
 }
 
-/// Like [`scan_all_conversation_ids`] but with cwd + mtime for each conversation.
+/// Like [`scan_all_conversation_ids`] but with cwd + activity time for each conversation.
 pub fn scan_all_disk_conversations() -> Vec<DiskConversation> {
     scan_disk_conversations_in(&claude_slug_dirs())
 }
@@ -386,10 +484,12 @@ pub fn scan_all_disk_conversations() -> Vec<DiskConversation> {
 /// budget is no longer skipped whole — one transcript's cwd sits on a 576KB line 4.)
 /// (v4: the scan records `headless` — every entry says `sdk-cli` — which an unchanged
 /// transcript scanned before would never gain.)
-const SCAN_PARSER_VERSION: u32 = 4;
+/// (v5: the scan records `last_entry`, the last real entry's time, and the mtime is
+/// its own `mtime` field, the reuse key only.)
+const SCAN_PARSER_VERSION: u32 = 5;
 
-/// The on-disk scan cache: id → last scan result. Keyed reuse hinges on `mtime`
-/// (== `last_activity`), so an unchanged transcript is never re-parsed.
+/// The on-disk scan cache: id → last scan result. Keyed reuse hinges on each entry's
+/// `mtime`, so an unchanged transcript is never re-parsed.
 #[derive(Default, Serialize, Deserialize)]
 struct DiskScanCache {
     /// [`SCAN_PARSER_VERSION`] that produced `entries`; a mismatch discards them.
@@ -465,33 +565,13 @@ pub fn scan_all_disk_conversations_cached() -> Vec<DiskConversation> {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let mtime = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
-                .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
-
             // Reuse the cached parse only when the mtime is present and unchanged.
-            let cached = cache.entries.get(&id).filter(|c| {
-                mtime.is_some() && c.last_activity == mtime && c.config_dir == config_dir
-            });
-            let dc = match cached {
-                Some(c) => DiskConversation {
-                    id: id.clone(),
-                    last_activity: mtime.clone(),
-                    ..c.clone()
-                },
-                None => {
-                    let m = read_conversation_meta_full(&path);
-                    DiskConversation {
-                        id: id.clone(),
-                        cwd: m.cwd,
-                        last_activity: mtime.clone(),
-                        title: m.title,
-                        config_dir: config_dir.clone(),
-                        headless: m.headless,
-                    }
-                }
-            };
+            let dc = scan_one(
+                &path,
+                id.clone(),
+                config_dir.clone(),
+                cache.entries.get(&id),
+            );
             next.entries.insert(id, dc.clone());
             out.push(dc);
         }
@@ -1957,7 +2037,10 @@ mod tests {
         assert_eq!(sessions[0].id, "abc-123");
         assert_eq!(sessions[0].cwd.as_deref(), Some("/home/u/hive"));
         assert_eq!(sessions[0].title.as_deref(), Some("My Task"));
-        assert!(sessions[0].last_activity.is_some()); // file mtime → RFC3339
+        // Nothing in it is timestamped: the mtime is the fallback, and marked as one.
+        assert!(sessions[0].last_activity().is_some());
+        assert_eq!(sessions[0].last_activity(), sessions[0].mtime.as_deref());
+        assert!(sessions[0].last_entry.is_none());
     }
 
     #[test]
@@ -2646,5 +2729,130 @@ mod tests {
             }
             _ => panic!("Expected EditApproval, got {:?}", status),
         }
+    }
+    // --- last activity = the last real entry, never the mtime ---
+
+    /// A transcript file in its own temp dir, with the mtime set to `mtime_secs` (epoch).
+    fn transcript_touched_at(tag: &str, body: &str, mtime_secs: u64) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hive-act-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("conv.jsonl");
+        std::fs::write(&path, body).unwrap();
+        touch(&path, mtime_secs);
+        path
+    }
+
+    fn touch(path: &Path, mtime_secs: u64) {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
+    /// The shape measured on a live transcript: the last reply on 4 December, then
+    /// system lines, an untimestamped ledger and a `queue-operation` an hour later.
+    const OLD_TURN_THEN_BOOKKEEPING: &str = concat!(
+        r#"{"type":"user","cwd":"/p","timestamp":"2026-12-04T16:39:19.700Z","message":{"role":"user","content":"hi"}}"#,
+        "\n",
+        r#"{"type":"assistant","timestamp":"2026-12-04T16:39:47.501Z","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}"#,
+        "\n",
+        r#"{"type":"system","subtype":"turn_duration","timestamp":"2026-12-04T16:39:47.607Z"}"#,
+        "\n",
+        r#"{"type":"system","subtype":"away_summary","timestamp":"2026-12-04T16:45:00.000Z"}"#,
+        "\n",
+        r#"{"type":"user","isMeta":true,"timestamp":"2026-12-04T16:50:00.000Z","message":{"role":"user","content":"caveat"}}"#,
+        "\n",
+        r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-12-04T16:55:00.000Z","message":{"role":"assistant","content":[]}}"#,
+        "\n",
+        r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-04T17:36:04.689Z"}"#,
+        "\n",
+        r#"{"type":"artifact-autoreact-ledger","entries":[]}"#,
+        "\n",
+    );
+
+    const DEC_15: u64 = 1_797_324_562; // 2026-12-15, the bulk touch
+
+    #[test]
+    fn last_activity_is_the_last_real_entry_not_the_bookkeeping_after_it() {
+        let path = transcript_touched_at("book", OLD_TURN_THEN_BOOKKEEPING, DEC_15);
+        let d = scan_one(&path, "a".into(), None, None);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        assert_eq!(d.last_activity(), Some("2026-12-04T16:39:47.501+00:00"));
+        assert!(d.mtime.as_deref().unwrap().starts_with("2026-12-15"));
+    }
+
+    #[test]
+    fn a_touch_with_unchanged_content_keeps_the_age() {
+        let path = transcript_touched_at("touch", OLD_TURN_THEN_BOOKKEEPING, DEC_15);
+        let first = scan_one(&path, "a".into(), None, None);
+
+        // Unchanged mtime: the cached entry is handed back as it is.
+        let mut marked = first.clone();
+        marked.title = Some("from the cache".into());
+        let reused = scan_one(&path, "a".into(), None, Some(&marked));
+        assert_eq!(reused.title.as_deref(), Some("from the cache"));
+
+        // An hour later the file is touched: re-parsed, new key, same age.
+        touch(&path, DEC_15 + 3600);
+        let again = scan_one(&path, "a".into(), None, Some(&marked));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        assert_eq!(again.title, None, "a changed mtime re-parses");
+        assert_ne!(again.mtime, first.mtime);
+        assert_eq!(again.last_activity(), first.last_activity());
+    }
+
+    #[test]
+    fn last_activity_falls_back_to_mtime_when_nothing_real_is_timestamped() {
+        let body = concat!(
+            r#"{"type":"user","cwd":"/p","message":{"role":"user","content":"no timestamp"}}"#,
+            "\n",
+            r#"{"type":"system","subtype":"turn_duration","timestamp":"2026-12-04T16:39:47.607Z"}"#,
+            "\n",
+        );
+        let path = transcript_touched_at("fallback", body, DEC_15);
+        let d = scan_one(&path, "a".into(), None, None);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        assert!(d.last_entry.is_none());
+        assert_eq!(d.last_activity(), d.mtime.as_deref());
+        assert!(d.last_activity().unwrap().starts_with("2026-12-15"));
+    }
+
+    #[test]
+    fn a_real_entry_behind_a_tail_of_bookkeeping_is_still_found() {
+        // 100KB of request blob after the reply: past the 64KB tail, inside the wide one.
+        let blob = format!(
+            "{{\"type\":\"api-request-blob\",\"data\":\"{}\"}}\n",
+            "x".repeat(100_000)
+        );
+        let body = format!(
+            "{}{blob}",
+            r#"{"type":"assistant","cwd":"/p","timestamp":"2026-12-04T16:39:47.501Z","message":{"role":"assistant","content":[]}}"#.to_owned() + "\n"
+        );
+        let path = transcript_touched_at("wide", &body, DEC_15);
+        let d = scan_one(&path, "a".into(), None, None);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        assert_eq!(
+            d.last_entry.as_deref(),
+            Some("2026-12-04T16:39:47.501+00:00")
+        );
+    }
+
+    #[test]
+    fn a_re_parse_that_finds_no_entry_keeps_the_one_known_before() {
+        let body = "{\"type\":\"mode\",\"cwd\":\"/p\"}\n";
+        let path = transcript_touched_at("kept", body, DEC_15);
+        let mut before = scan_one(&path, "a".into(), None, None);
+        assert!(before.last_entry.is_none());
+        before.last_entry = Some("2026-12-04T16:39:47.501+00:00".into());
+        touch(&path, DEC_15 + 3600);
+        let d = scan_one(&path, "a".into(), None, Some(&before));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        assert_eq!(d.last_activity(), Some("2026-12-04T16:39:47.501+00:00"));
     }
 }

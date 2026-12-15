@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 742 tests (699 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 749 tests (706 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1226 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 699 unit + 40 smoke + 3 remote-view.
+> `cargo test` prints 1240 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 706 unit + 40 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -1242,6 +1242,38 @@ holds anything besides the cached `parent`, which the gather writes itself
 conversation must be exempted there). hive's own
 headless call (the branch namer) passes `--no-session-persistence` and leaves no transcript.
 
+**"Last used" is the last real entry's timestamp, never the file's mtime.** Claude Code
+re-stamps the transcript of every RUNNING session in bulk: measured 2026-12-15, 16 files got
+an mtime within one second of each other, again exactly an hour later, while their last
+messages were from 4 to 14 December and nothing timestamped had been appended (cause not
+found; several end in untimestamped state lines such as `artifact-autoreact-ledger`). With
+the mtime as `last_activity`, every idle row read "now" each hour, the Attention view's
+oldest-first order in the ready and idle tiers was noise, and a touched closed conversation
+never aged out. So the scan (`jsonl::scan_one`) reads the time off the transcript:
+
+- **Real** = a `user` or `assistant` line of the main thread with a `timestamp`
+  (`real_entry_time`): a prompt, a reply, a tool call, its result. Not `system` lines
+  (`turn_duration`, `away_summary`), not `queue-operation` (an artifact watch enqueues one
+  hours later), not `isMeta` or sidechain lines, not anything untimestamped.
+- Read from the same 64KB tail as the titles; when that holds only bookkeeping (request
+  blobs run to 100s of KB) one 2MB tail read follows. `DiskConversation` stores the two
+  facts, `last_entry` and `mtime`; `last_activity()` is the entry, else the mtime.
+  Measured over the 448 transcripts here: 0 fallbacks. A re-parse that finds no entry
+  keeps the one the previous scan had (a transcript only grows).
+- **The cache is still keyed on the mtime** (`DiskConversation.mtime`, its own field): that
+  answers "did the file change", so a bulk touch costs one re-parse per file and moves no age.
+- **In the gather the entry time beats the hook's stamp** (`settle_last_activity`).
+  The hook writes "now" on every event, a `Notification` included, so an idle row with a
+  fresh hook entry read "now" too. The hook's time is used only when the transcript has no
+  real entry yet.
+- For a live conversation Claude reports `idle`, a time that is only a guess (hook stamp or
+  mtime fallback) is capped at Claude's `statusUpdatedAt` (`cap_at_idle`): nothing real
+  happens after going idle. It is a cap, not the source — a thawed window "went idle" when
+  its process started, long after its last message.
+
+Not changed: `list_jsonls_for_cwd_by_recency` (the recency fill for a plain `claude` window)
+still orders by mtime.
+
 The cache also carries a **`SCAN_PARSER_VERSION`**; a mismatch discards it wholesale. The
 mtime key answers "did the file change?", not "did our *reading* of it change?" — so without
 this, a parser fix stays invisible on exactly the conversations it repairs. Bump it whenever
@@ -2316,10 +2348,10 @@ performance contract rather than a preference. Skipped sessions are never probed
 or ranked — the same rule `cycle-free` follows.
 
 > **Gotcha — nothing in hive records a status transition.** `last_activity` is
-> "last hook event fired", stamped unconditionally at `daemon/hooks.rs`, so it
-> cannot answer "how long has this been blocked". Measured: six live
-> conversations sharing one identical value, and a `Working` conversation
-> reporting 29 minutes of inactivity. `StateAges` therefore watches for changes
+> when the conversation was last USED — the transcript's last real entry, with the
+> hook's stamp and the file's mtime as fallbacks (see **Performance**) — and a
+> blocked conversation's last entry is the tool call it is asking about, not the
+> moment it started waiting. So it cannot answer "how long has this been blocked". `StateAges` therefore watches for changes
 > in the data thread, keyed on a **payload-free** discriminant — a
 > `NeedsPermission` whose tool name changes is one unbroken wait, and resetting
 > its timer would keep it looking perpetually fresh. First sighting yields
@@ -2345,7 +2377,8 @@ reshuffles ties on every poll. Measured 20 samples over 20s with zero reorders.
 Within a tier, **oldest first, in every tier**: blocked and working by how long
 they've held that state (a two-hour wait outranks a ten-second one, a long job is
 likelier wedged), ready and idle by last activity (the one that finished an hour ago
-has waited on you longest).
+has waited on you longest). Last activity is the transcript's last real entry, not its
+mtime, which Claude re-stamps hourly on every running session (see **Performance**).
 
 **Pings stay visible until looked at** (`server::mark_pings`). A turn ending
 (busy → idle) or a conversation starting to wait on a decision marks the row with a
@@ -2705,13 +2738,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-742 distinct tests. Run with `cargo test`.
+749 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1226 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 484 · bin 699 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1240 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 491 · bin 706 (the superset — adds cli/daemon/serve)
 > · smoke 40 · remote-view 3.
 
-**Unit tests (699)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (706)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -2755,6 +2788,12 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   `prunable`, slashed branches), only `.claude/worktrees/` counts as an agent worktree, and the
   keep rules — dirty, unpushed, locked, recently used or unreadable all keep; a branch goes only
   when nothing has it checked out and every commit is on a remote
+- `common/jsonl.rs` (last used): the last real entry's time survives system lines, `isMeta`,
+  sidechain, `queue-operation` and untimestamped lines after it; a touch with unchanged
+  content re-parses and keeps the age; the mtime is the fallback only when nothing real is
+  timestamped; an entry behind 100KB of request blob is still found. `serve/server.rs`: the
+  a re-parse with no entry keeps the previous one. `common/conversations.rs`:
+  `settle_last_activity` (entry, then hook, then mtime) and `cap_at_idle`
 - `common/usage.rs`: `accumulate_line` (per-model accumulation, sidechain kept apart,
   thinking not double-counted, zero-usage `<synthetic>` entries dropped, unlabelled
   model bucketed as `unknown`) and `scan_from` (stops at the last complete line, so a
