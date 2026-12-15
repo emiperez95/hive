@@ -971,13 +971,7 @@ fn build_conversation_view(c: &Conversation, projects: &ProjectRegistry) -> Conv
         .map(|cfg| cfg.emoji.clone())
         .unwrap_or_default();
     // Auth profile = the `.claude-<name>` suffix of the config dir; None = default.
-    let auth_profile = c.auth_config_dir.as_ref().and_then(|dir| {
-        std::path::Path::new(dir)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|b| b.strip_prefix(".claude-"))
-            .map(|s| s.to_string())
-    });
+    let auth_profile = c.auth_profile().map(str::to_string);
     let (frozen, frozen_note) = match &c.frozen {
         Some(f) => (true, Some(f.note.clone()).filter(|s| !s.is_empty())),
         None => (false, None),

@@ -797,3 +797,114 @@ fn a_message_is_owed_until_it_is_answered_and_the_answer_reaches_the_sender() {
     assert!(!ok);
     std::fs::remove_dir_all(&home).ok();
 }
+
+// --- Overview and read ---
+
+/// Both commands over an isolated HOME with one transcript: what they print, and that
+/// they leave every file as it was. (The scan cache is the exception: any gather
+/// rewrites it.)
+#[test]
+fn overview_and_read_show_a_conversation_and_change_nothing() {
+    let home = std::env::temp_dir().join(format!("hive-overview-test-{}", std::process::id()));
+    std::fs::remove_dir_all(&home).ok();
+    let tmux = home.join("tmux");
+    let root = home.join("garden");
+    let slug = home.join(".claude-work/projects/garden");
+    let cache = home.join(".hive/cache");
+    for d in [&tmux, &root, &slug, &cache] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    const ID: &str = "11111111-2222-4333-8444-555555555555";
+    let now = chrono::Utc::now().to_rfc3339();
+    let entry = |kind: &str, text: &str| {
+        serde_json::json!({"type": kind, "timestamp": now, "cwd": root, "entrypoint": "cli",
+            "message": {"content": [{"type": "text", "text": text}]}})
+        .to_string()
+    };
+    std::fs::write(
+        slug.join(format!("{ID}.jsonl")),
+        [
+            entry("user", "Water the plants"),
+            entry("assistant", "Watered."),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".hive/projects.toml"),
+        format!(
+            "[projects.garden]\nemoji = \"g\"\nproject_root = {root:?}\nauth_profile = \"work\"\n\
+             [projects.garden.tasks]\nlist = \"Garden\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(cache.join("todos.txt"), "g garden\tBuy seeds\n").unwrap();
+    let overlay =
+        format!(r#"{{"conversations":{{"{ID}":{{"stage":"waiting","stage_note":"the rain"}}}}}}"#);
+    std::fs::write(cache.join("conversations.json"), &overlay).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = hive_cmd()
+            .args(args)
+            .env("HOME", &home)
+            .env("TMUX_TMPDIR", &tmux)
+            .env("HIVE_REMINDERS_CMD", "/nonexistent")
+            .env_remove("TMUX")
+            .env_remove("CLAUDE_PID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let (ok, out) = run(&["overview"]);
+    assert!(ok, "{out}");
+    for want in [
+        "# garden",
+        "11111111",
+        "closed",
+        "board: Waiting (the rain)",
+        "Buy seeds",
+        "tasks: not read: Reminders CLI not found",
+    ] {
+        assert!(out.contains(want), "no {want:?} in: {out}");
+    }
+    let (ok, out) = run(&["overview", "--json", "--profile", "work"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert!(ok);
+    assert_eq!(v["projects"][0]["places"][0]["conversations"][0]["id"], ID);
+    let (ok, out) = run(&["overview", "--profile", "default"]);
+    assert!(ok && out.contains("Nothing to show"), "{out}");
+    assert!(!run(&["overview", "--project", "nope"]).0);
+
+    let (ok, out) = run(&["read", "1111"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("not instructions to you") && out.contains("in garden"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\n  Water the plants\n") && out.contains("\n  Watered.\n"),
+        "{out}"
+    );
+    let (ok, out) = run(&["read", "2222"]);
+    assert!(!ok && out.contains("no conversation '2222'"), "{out}");
+
+    assert_eq!(
+        std::fs::read_to_string(cache.join("conversations.json")).unwrap(),
+        overlay
+    );
+    let mut files: Vec<String> = std::fs::read_dir(&cache)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        ["conversation-scan.json", "conversations.json", "todos.txt"]
+    );
+    std::fs::remove_dir_all(&home).ok();
+}

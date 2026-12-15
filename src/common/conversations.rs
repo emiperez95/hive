@@ -48,7 +48,8 @@ pub fn gather_conversations_stats(sys: &mut System) -> ConversationRegistry {
 /// [`gather_conversations_stats`] plus the other machines' rows (`[[remotes]]`, see
 /// `common::federation`), each tagged with its host. For the two long-running loops only
 /// — the TUI and the web data thread. A one-shot command must use one of the gathers above:
-/// a registry without remote rows is what keeps it from acting on one.
+/// a registry without remote rows is what keeps it from acting on one. (One that only
+/// lists, `hive overview`, adds them with `federation::merge_snapshots`.)
 pub fn gather_conversations_federated(sys: &mut System) -> ConversationRegistry {
     let mut reg = gather_conversations_inner(Some(sys));
     // Last: nothing in the local gather ever runs over a row that is not on this machine.

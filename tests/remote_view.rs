@@ -572,6 +572,7 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
         vec!["stage", "done", "--now", "--id", B_LIVE],
         vec!["stage", "later", "--id", B_FROZEN],
         vec!["fork", "--id", B_LIVE],
+        vec!["read", B_LIVE],
     ] {
         let (ok, out) = a.hive(&args);
         assert!(!ok, "hive {args:?} succeeded: {out}");
@@ -581,6 +582,16 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
     assert!(
         !listing.contains("bbbbbbbb"),
         "a one-shot lists this machine only"
+    );
+
+    // The overview only lists, so it does show them, from A's saved snapshot.
+    let (ok, text) = a.hive(&["overview"]);
+    assert!(ok, "{text}");
+    let rows = text.matches("- bbbbbbbb ").count();
+    assert_eq!(rows, 3, "running, frozen and closed: {text}");
+    assert!(
+        text.contains(" @b\n") && text.contains("note: @b is another machine"),
+        "{text}"
     );
 
     // Nothing moved on either machine, and A recorded nothing about B's conversations.

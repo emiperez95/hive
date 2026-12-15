@@ -20,6 +20,15 @@ pub struct JsonlEntry {
     pub message: Option<JsonlMessage>,
     #[serde(default)]
     pub data: Option<JsonlProgressData>,
+    /// Injected by the harness (a skill's text, a caveat), not typed by anyone.
+    #[serde(default, rename = "isMeta")]
+    pub is_meta: bool,
+    /// The summary a compact leaves at the top of the new context.
+    #[serde(default, rename = "isCompactSummary")]
+    pub is_compact_summary: bool,
+    /// A subagent's message, in transcripts that carry them inline.
+    #[serde(default, rename = "isSidechain")]
+    pub is_sidechain: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -889,6 +898,11 @@ pub struct ConversationMessage {
     /// background launch's outcome. The raw XML is stripped from `text` — it is ~10KB
     /// of markup per notification and unreadable as a chat bubble.
     pub task: Option<TaskNotification>,
+    /// When the entry was written (RFC3339), as the transcript has it.
+    pub at: Option<String>,
+    /// Not part of what the human and Claude said to each other: text the harness
+    /// injected, a compact summary, a subagent's message.
+    pub injected: bool,
 }
 
 /// Compact summary of a tool use.
@@ -1287,6 +1301,7 @@ pub fn extract_conversation_messages(
             continue;
         }
 
+        let injected = entry.is_meta || entry.is_compact_summary || entry.is_sidechain;
         let content = match entry.message.and_then(|m| m.content) {
             Some(c) => c,
             None => continue,
@@ -1357,6 +1372,8 @@ pub fn extract_conversation_messages(
             text,
             tools,
             task,
+            at: entry.timestamp,
+            injected,
         });
     }
 

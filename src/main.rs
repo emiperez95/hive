@@ -173,6 +173,18 @@ fn main() -> Result<()> {
             dry_run,
             dedupe,
         }) => cli::open::run_open(&urls, dry_run, dedupe),
+        Some(Command::Overview {
+            project,
+            profile,
+            since,
+            json,
+        }) => cli::overview::run_overview(cli::overview::OverviewArgs {
+            projects: project,
+            profile,
+            since,
+            json,
+        }),
+        Some(Command::Read { id, last, full }) => cli::read::run_read(&id, last, full),
         Some(Command::Stats { days }) => cli::stats::run_stats(days),
         Some(Command::Conversations { list }) => {
             cli::conversations::run_conversations(conv_opts(&args, list))

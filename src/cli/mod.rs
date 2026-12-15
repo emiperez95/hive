@@ -8,7 +8,9 @@ pub mod fork;
 pub mod hook;
 pub mod msg;
 pub mod open;
+pub mod overview;
 pub mod project;
+pub mod read;
 pub mod remote;
 pub mod session;
 pub mod setup;
@@ -389,6 +391,34 @@ pub enum Command {
         /// Only collapse duplicate tabs of the URL (used by the publish hook)
         #[arg(long, hide = true, conflicts_with = "dry_run")]
         dedupe: bool,
+    },
+    /// What every conversation is doing and what is left to do, per project: compact text
+    /// for a conversation to read. Changes nothing.
+    Overview {
+        /// Only this project (repeatable)
+        #[arg(short, long)]
+        project: Vec<String>,
+        /// Only this auth profile: `default`, or the name in `~/.claude-<name>`
+        #[arg(long)]
+        profile: Option<String>,
+        /// List closed conversations used in the last N days
+        #[arg(long, default_value = "7", value_name = "DAYS")]
+        since: u32,
+        /// The same as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// The recent messages of one conversation as plain text, running or not. Opens and
+    /// wakes nothing.
+    Read {
+        /// Conversation id, or a prefix of one
+        id: String,
+        /// How many exchanges, counted from the end
+        #[arg(long, default_value = "10", value_name = "N")]
+        last: usize,
+        /// Don't cut long messages, runs of tool calls, or the whole
+        #[arg(long)]
+        full: bool,
     },
     /// Show usage stats from the activity log
     Stats {
