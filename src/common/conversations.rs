@@ -182,14 +182,11 @@ fn gather_conversations_inner(stats: Option<&mut System>) -> ConversationRegistr
     for (id, c) in reg.conversations.iter_mut() {
         if let Some(d) = disk_map.get(id.as_str()) {
             c.cwd = registry::home_cwd(&c.cwd, d.cwd.as_deref()).to_string();
-            // The transcript's last real entry is the one honest "last used": it beats
-            // the hook's stamp (every hook event, a Notification included, writes "now")
-            // and the file's mtime, which is only what `d.last_activity` falls back to.
-            if d.last_entry.is_some() {
-                c.last_activity = d.last_entry.clone();
-            } else if c.last_activity.is_none() {
-                c.last_activity = d.last_activity.clone();
-            }
+            c.last_activity = settle_last_activity(
+                d.last_entry.as_deref(),
+                c.last_activity.take(),
+                d.mtime.as_deref(),
+            );
             if c.title.is_none() {
                 c.title = d.title.clone();
             }
@@ -248,7 +245,8 @@ fn gather_conversations_inner(stats: Option<&mut System>) -> ConversationRegistr
             let from_entry = disk_map
                 .get(sid.as_str())
                 .is_some_and(|d| d.last_entry.is_some());
-            if !from_entry && fp.status == Some(claude_sessions::ClaudeSessionStatus::Idle) {
+            let idle = fp.status == Some(claude_sessions::ClaudeSessionStatus::Idle);
+            if !from_entry && idle {
                 c.last_activity = cap_at_idle(c.last_activity.take(), fp.status_updated_at);
             }
             continue;
@@ -370,6 +368,21 @@ pub(crate) fn convert_claude_to_session_status(status: &ClaudeStatus) -> Session
 /// Delegates to the canonical [`SessionStatus::blocks_human`].
 fn status_needs_attention(s: &SessionStatus) -> bool {
     s.blocks_human()
+}
+
+/// When a conversation was last used, from the three times hive has, best first:
+/// the transcript's last real entry; the hook's stamp (every hook event, a
+/// `Notification` included, writes "now", so it is only right before the transcript
+/// has an entry); the transcript's mtime, which Claude re-stamps on running sessions.
+fn settle_last_activity(
+    entry: Option<&str>,
+    hook: Option<String>,
+    mtime: Option<&str>,
+) -> Option<String> {
+    entry
+        .map(str::to_string)
+        .or(hook)
+        .or_else(|| mtime.map(str::to_string))
 }
 
 /// `last_activity` for a conversation Claude reports idle since `idle_since_ms`, when
@@ -956,6 +969,30 @@ mod tests {
             assert_eq!(target_session(&reg.conversations[id]), None);
         }
     }
+    #[test]
+    fn last_used_is_the_entry_then_the_hook_then_the_mtime() {
+        let (entry, hook, mtime) = (
+            "2026-12-04T16:39:47+00:00",
+            "2026-12-15T09:50:00+00:00",
+            "2026-12-15T09:49:22+00:00",
+        );
+        // A newer hook stamp (a Notification) and a touched file both lose to the entry.
+        assert_eq!(
+            settle_last_activity(Some(entry), Some(hook.into()), Some(mtime)).as_deref(),
+            Some(entry)
+        );
+        // No entry yet: the hook's stamp, and the mtime only when there is no hook.
+        assert_eq!(
+            settle_last_activity(None, Some(hook.into()), Some(mtime)).as_deref(),
+            Some(hook)
+        );
+        assert_eq!(
+            settle_last_activity(None, None, Some(mtime)).as_deref(),
+            Some(mtime)
+        );
+        assert_eq!(settle_last_activity(None, None, None), None);
+    }
+
     #[test]
     fn an_idle_conversation_is_never_newer_than_when_it_went_idle() {
         let idle_ms = chrono::DateTime::parse_from_rfc3339("2026-12-04T16:39:47Z")
