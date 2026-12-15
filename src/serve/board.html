@@ -200,15 +200,15 @@ function matches(c) {
 }
 
 // hive modes (`hive mode`): the icon before a card's title, and the menu's "Mode ▸".
-// Keys and icons are the Rust `Mode` enum's (`common/modes.rs`); web.html carries the same table.
+// The table is `common/modes.rs`'s list, copied here and in web.html; a test there compares them.
+// `auto`: set by `hive ask` on the conversation it starts, so offered only where it is on.
 const MODES = [
-  { key: null, label: 'None' },
-  { key: 'orchestrator', icon: '◆', label: 'Orchestrator' },
-  { key: 'coordinator', icon: '❖', label: 'Coordinator' },
-  { key: 'discuss', icon: '✎', label: 'Discuss' },
-  { key: 'ship', icon: '⇡', label: 'Ship' },
-  // Set by `hive ask` on the conversation it starts: drawn, and offered only where it is on.
-  { key: 'task', icon: '⚑', label: 'Task', auto: true },
+  { key: null, icon: '', label: 'None', about: 'plain conversation' },
+  { key: 'orchestrator', icon: '◆', label: 'Orchestrator', about: 'delegates features' },
+  { key: 'coordinator', icon: '❖', label: 'Coordinator', about: 'routes to projects' },
+  { key: 'discuss', icon: '✎', label: 'Discuss', about: 'plans it with you' },
+  { key: 'ship', icon: '⇡', label: 'Ship', about: 'builds a PR alone' },
+  { key: 'task', icon: '⚑', label: 'Task', about: 'one job, reports', auto: true },
 ];
 // The entry for a mode; an unknown or missing one reads as None.
 const modeInfo = mode => MODES.find(m => m.key === (mode || null)) || MODES[0];
@@ -579,7 +579,7 @@ function openModeMenu(c) {
     '<hr><div class="sec">Mode</div>'];
   for (const m of MODES.filter(m => !m.auto || m.key === cur)) {
     parts.push(`<button role="menuitem" data-act="mode" data-mode="${m.key ?? ''}" class="${cur === m.key ? 'cur' : ''}">
-      <span class="ic">${m.icon || ''}</span>${m.label}${cur === m.key ? '<span class="check">✓</span>' : ''}</button>`);
+      <span class="ic">${m.icon}</span>${m.label}<span class="sub">${m.about}</span>${cur === m.key ? '<span class="check">✓</span>' : ''}</button>`);
   }
   const r = menu.el.getBoundingClientRect();
   menu.open(parts.join(''), r.left, r.top);

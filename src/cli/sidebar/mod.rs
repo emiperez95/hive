@@ -30,7 +30,9 @@ use crossterm::event::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::cli::mode_picker::{ModePicker, Picked};
 use crate::common::config::HiveConfig;
+use crate::common::modes::Mode;
 use crate::common::terminal::{self, SIDEBAR_TITLE};
 use crate::common::tmux;
 use crate::serve::web_types::{BoardCard, SessionView};
@@ -45,6 +47,9 @@ const SIDEBAR_COLS: u16 = 40;
 /// A click this soon after the pointer was over a spot counts as a click there
 /// — see [`App::on_focus_gained`].
 const CLICK_THROUGH: Duration = Duration::from_millis(1500);
+
+/// How long after the mode selector opens a click on it is still part of opening it.
+const DOUBLE_CLICK: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Pane {
@@ -176,8 +181,12 @@ pub(crate) enum Hit {
     DoneToggle,
     Done(usize),
     Dlg(DlgHit),
-    /// The Details pane's mode line: cycle this conversation's mode.
+    /// The Details pane's mode line: open the selector on this conversation.
     Mode(String),
+    /// The n-th option of the mode selector.
+    ModeOption(usize),
+    /// The rest of the selector's box: not a choice, and not outside either.
+    ModeBox,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -226,6 +235,15 @@ struct Dialog {
     msg: Option<(String, bool)>,
     /// A finished worktree's session, offered as "Go".
     landed: Option<String>,
+}
+
+/// The mode selector, with how it was opened.
+struct OpenPicker {
+    picker: ModePicker,
+    /// Opened by a click, which is navigation: the keyboard goes back to the work
+    /// split when it closes.
+    by_click: bool,
+    at: Instant,
 }
 
 struct Drag {
@@ -287,6 +305,7 @@ pub(crate) struct App {
     todos_scroll: usize,
 
     dialog: Option<Dialog>,
+    mode_picker: Option<OpenPicker>,
     drag: Option<Drag>,
     theme: theme::Theme,
     /// The OS appearance the theme was read under; `None` = don't watch it
@@ -522,6 +541,7 @@ impl App {
             todo_sel: 0,
             todos_scroll: 0,
             dialog: None,
+            mode_picker: None,
             theme: theme::Theme::default(),
             os_dark: None,
             os_dark_at: None,
@@ -570,6 +590,11 @@ impl App {
         self.convs
             .iter()
             .find(|c| self.is_current(c) && c.session_id.is_some())
+    }
+
+    /// Whether something is drawn over the list and takes its input.
+    pub(crate) fn overlaid(&self) -> bool {
+        self.dialog.is_some() || self.mode_picker.is_some()
     }
 
     fn is_current(&self, c: &Conv) -> bool {
@@ -1144,6 +1169,45 @@ impl App {
         }
     }
 
+    // ── mode selector ───────────────────────────────────────────────────────
+
+    fn open_mode_picker(&mut self, id: String, by_click: bool) {
+        let Some(t) = mode_target(&self.convs, &self.frozen, &id) else {
+            return;
+        };
+        // Another machine's mode is set there; hive's API refuses it the same way.
+        if let Some(host) = &t.host {
+            let short: String = id.chars().take(8).collect();
+            let why = format!("{short} runs on {host}, not here");
+            self.flash = Some((why, Instant::now()));
+            return;
+        }
+        let picker = ModePicker::new(id, t.title, t.mode);
+        self.mode_picker = Some(OpenPicker {
+            picker,
+            by_click,
+            at: Instant::now(),
+        });
+    }
+
+    /// Act on what the selector answered; a mode goes to the conversation it was
+    /// opened on.
+    fn mode_picked(&mut self, picked: Picked) {
+        if picked == Picked::Open {
+            return;
+        }
+        let Some(p) = self.mode_picker.take() else {
+            return;
+        };
+        if let Picked::Set(mode) = picked {
+            self.api.set_mode(p.picker.id, mode);
+        }
+        if p.by_click {
+            self.key_focus = KeyFocus::List;
+            terminal::focus_work_split();
+        }
+    }
+
     // ── input ───────────────────────────────────────────────────────────────
 
     /// Returns whether to redraw.
@@ -1173,8 +1237,13 @@ impl App {
                 MouseEventKind::Moved => {
                     let before = self.hover.map(|(x, y, _)| (x, y));
                     self.hover = Some((m.column, m.row, Instant::now()));
+                    if let Some(Hit::ModeOption(i)) = self.hit_at(m.column, m.row) {
+                        if let Some(p) = self.mode_picker.as_mut() {
+                            p.picker.select(i);
+                        }
+                    }
                     // Selection follows the pointer over list rows, like hover.
-                    if self.key_focus == KeyFocus::List && self.dialog.is_none() {
+                    if self.key_focus == KeyFocus::List && !self.overlaid() {
                         if let Some(Hit::Item(i)) = self.hit_at(m.column, m.row) {
                             let items = self.items();
                             if items.get(i).is_some_and(Item::selectable) {
@@ -1186,6 +1255,10 @@ impl App {
                 }
                 MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                     let down = m.kind == MouseEventKind::ScrollDown;
+                    if let Some(p) = self.mode_picker.as_mut() {
+                        p.picker.step(down);
+                        return true;
+                    }
                     let step = |v: &mut usize| {
                         *v = if down { *v + 2 } else { v.saturating_sub(2) };
                     };
@@ -1258,6 +1331,19 @@ impl App {
             }
             return;
         }
+        if let Some(p) = &self.mode_picker {
+            // The second click of a double click on the Mode line lands wherever the
+            // selector opened: it must not choose.
+            if p.at.elapsed() < DOUBLE_CLICK {
+                return;
+            }
+            match hit {
+                Some(Hit::ModeOption(i)) => self.mode_picked(p.picker.pick(i)),
+                Some(Hit::ModeBox) => {}
+                _ => self.mode_picked(Picked::Cancel),
+            }
+            return;
+        }
         let Some(hit) = hit else { return };
         // Clicks in the header and list are navigation: hand the keyboard back
         // to the work split afterwards, or the next thing typed (a `q`) lands
@@ -1273,14 +1359,9 @@ impl App {
             Hit::Ctl(Ctl::Mute) => self.api.toggle_mute(),
             Hit::Mute(key) => self.api.toggle_project_mute(key),
             Hit::Mode(id) => {
-                let now = self
-                    .convs
-                    .iter()
-                    .find(|c| c.session_id.as_deref() == Some(id.as_str()))
-                    .and_then(|c| c.marks.as_ref())
-                    .and_then(|m| m.mode);
-                self.api
-                    .set_mode(id, crate::common::modes::Mode::cycle(now));
+                self.open_mode_picker(id, true);
+                // Its keys (arrows, Enter, Esc) need the keyboard here.
+                refocus = self.mode_picker.is_none();
             }
             Hit::Item(i) => {
                 let items = self.items();
@@ -1334,7 +1415,7 @@ impl App {
                 self.todo_act("reopen", serde_json::json!({ "index": i }));
                 refocus = false;
             }
-            Hit::Dlg(_) => {}
+            Hit::Dlg(_) | Hit::ModeOption(_) | Hit::ModeBox => {}
         }
         if refocus {
             self.key_focus = KeyFocus::List;
@@ -1343,6 +1424,9 @@ impl App {
     }
 
     fn on_paste(&mut self, s: &str) {
+        if self.mode_picker.is_some() {
+            return;
+        }
         if let Some(d) = self.dialog.as_mut() {
             if d.wt_open {
                 d.branch.insert_str(&s.replace(['\n', '\r'], ""));
@@ -1385,6 +1469,11 @@ impl App {
             self.dialog_key(k);
             return;
         }
+        if let Some(p) = self.mode_picker.as_mut() {
+            let picked = p.picker.key(k.code);
+            self.mode_picked(picked);
+            return;
+        }
         if k.code == KeyCode::Tab {
             self.next_pane();
             return;
@@ -1418,6 +1507,21 @@ impl App {
                 self.prefs.save();
             }
             KeyCode::Char('m') => self.api.toggle_mute(),
+            // The selected row's mode, as in the TUI.
+            KeyCode::Char('o') => {
+                let items = self.items();
+                let id = match self.sel_index(&items).and_then(|i| items.get(i)) {
+                    Some(Item::Conv { idx, .. }) => {
+                        self.convs.get(*idx).and_then(|c| c.session_id.clone())
+                    }
+                    // A waiting manager sits in the list too, with its mode drawn.
+                    Some(Item::Frozen { idx, .. }) => self.frozen.get(*idx).map(|f| f.key.clone()),
+                    _ => None,
+                };
+                if let Some(id) = id {
+                    self.open_mode_picker(id, false);
+                }
+            }
             KeyCode::Char('M') => {
                 if let Some(key) = self.selected_project() {
                     self.api.toggle_project_mute(key);
@@ -1551,6 +1655,32 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// What the mode selector needs of a listed conversation, running or frozen.
+pub(crate) struct ModeTarget {
+    title: String,
+    pub(crate) mode: Option<Mode>,
+    host: Option<String>,
+}
+
+pub(crate) fn mode_target(convs: &[Conv], frozen: &[FrozenItem], id: &str) -> Option<ModeTarget> {
+    if let Some(c) = convs.iter().find(|c| c.session_id.as_deref() == Some(id)) {
+        return Some(ModeTarget {
+            title: c.title.clone(),
+            mode: c.marks.as_ref().and_then(|m| m.mode),
+            host: c.host.clone(),
+        });
+    }
+    frozen.iter().find(|f| f.key == id).map(|f| ModeTarget {
+        title: if f.window_label.is_empty() {
+            f.session_name.clone()
+        } else {
+            f.window_label.clone()
+        },
+        mode: f.marks.as_ref().and_then(|m| m.mode),
+        host: f.host.clone(),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1835,6 +1965,177 @@ mod tests {
         assert!(create);
     }
 
+    /// Open the selector on the focused conversation by clicking its Mode line.
+    fn open_by_click(a: &mut App, w: u16, h: u16) {
+        screen(a, w, h);
+        let (x, y) = spot(a, &Hit::Mode("abc".into()));
+        a.click(x, y);
+        let p = a.mode_picker.as_mut().expect("opened");
+        assert_eq!(p.picker.id, "abc");
+        // As if the double-click window had passed.
+        p.at -= DOUBLE_CLICK;
+        screen(a, w, h);
+    }
+
+    fn spot(a: &App, hit: &Hit) -> (u16, u16) {
+        a.hits
+            .iter()
+            .enumerate()
+            .find_map(|(y, r)| r.iter().find(|s| s.2 == *hit).map(|s| (s.0, y as u16)))
+            .unwrap_or_else(|| panic!("{hit:?} is not on screen"))
+    }
+
+    /// An app whose requests can be read back: `set_mode` posts to a local listener.
+    fn app_with_server() -> (App, std::net::TcpListener) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut a = app();
+        let (tx, _rx) = mpsc::channel();
+        a.api = Api::new(l.local_addr().unwrap().port(), tx);
+        (a, l)
+    }
+
+    /// The next `POST /api/mode`'s body.
+    fn posted_mode(l: &std::net::TcpListener) -> Value {
+        use std::io::{Read, Write};
+        // Bounded: a request that never comes must fail the test, not hang it.
+        l.set_nonblocking(true).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut s = loop {
+            match l.accept() {
+                Ok((s, _)) => break s,
+                Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => panic!("no POST /api/mode: {e}"),
+            }
+        };
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut got = String::new();
+        let mut buf = [0; 1024];
+        while !got.ends_with('}') {
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "{got}");
+            got.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+        }
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}");
+        assert!(got.starts_with("POST /api/mode "), "{got}");
+        serde_json::from_str(got.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_click_on_the_mode_line_opens_the_selector_and_a_click_picks() {
+        let (mut a, l) = app_with_server();
+        open_by_click(&mut a, 40, 40);
+        let s = screen(&mut a, 40, 40);
+        for m in crate::common::modes::CHOICES {
+            assert!(s.contains(crate::common::modes::label(m)), "{s}");
+        }
+        assert!(!s.contains("Task"), "{s}");
+        // The client moves on and the conversation leaves the list: the mode still
+        // goes to the one the selector was opened on.
+        a.focus.window_index = Some("9".into());
+        a.convs[0].session_id = Some("other".into());
+        screen(&mut a, 40, 40);
+        let (x, y) = spot(&a, &Hit::ModeOption(4));
+        a.click(x, y);
+        assert!(a.mode_picker.is_none());
+        let body = posted_mode(&l);
+        assert_eq!(body, serde_json::json!({ "id": "abc", "mode": "ship" }));
+    }
+
+    #[test]
+    fn the_mode_selector_owns_input_and_cancels_without_setting_anything() {
+        let (mut a, l) = app_with_server();
+        l.set_nonblocking(true).unwrap();
+        // The second click of a double click does not choose.
+        screen(&mut a, 40, 40);
+        let (x, y) = spot(&a, &Hit::Mode("abc".into()));
+        a.click(x, y);
+        screen(&mut a, 40, 40);
+        let (x, y) = spot(&a, &Hit::ModeOption(1));
+        a.mode_picker.as_mut().unwrap().at = Instant::now();
+        a.click(x, y);
+        assert!(a.mode_picker.is_some());
+        // Its border is not a choice, `q` closes it and not the sidebar, and a click
+        // outside only closes it.
+        a.mode_picker.as_mut().unwrap().at -= DOUBLE_CLICK;
+        let (x, y) = spot(&a, &Hit::ModeBox);
+        a.click(x, y);
+        assert!(a.mode_picker.is_some());
+        a.on_key(KeyCode::Char('q').into());
+        assert!(a.mode_picker.is_none() && !a.quit);
+        open_by_click(&mut a, 40, 40);
+        a.click(0, 0);
+        assert!(a.mode_picker.is_none());
+        open_by_click(&mut a, 40, 40);
+        a.on_key(KeyCode::Esc.into());
+        assert!(a.mode_picker.is_none());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(l.accept().is_err(), "nothing was posted");
+    }
+
+    #[test]
+    fn the_keyboard_opens_the_selector_on_the_selected_row_and_picks() {
+        let (mut a, l) = app_with_server();
+        a.on_key(KeyCode::Char('o').into());
+        let p = a.mode_picker.as_ref().unwrap();
+        assert!(!p.by_click);
+        a.on_key(KeyCode::Down.into());
+        a.on_key(KeyCode::Enter.into());
+        let body = posted_mode(&l);
+        assert_eq!(
+            body,
+            serde_json::json!({ "id": "abc", "mode": "orchestrator" })
+        );
+    }
+
+    #[test]
+    fn a_task_child_shows_task_and_can_leave_it() {
+        let mut a = app();
+        a.convs[0].marks = Some(crate::common::reports::ConvMarks {
+            mode: Some(Mode::Task),
+            ..Default::default()
+        });
+        open_by_click(&mut a, 40, 40);
+        let s = screen(&mut a, 40, 40);
+        let line = s.lines().find(|l| l.contains("6 ⚑ Task")).unwrap();
+        assert!(line.contains('✓'), "{s}");
+        let p = &a.mode_picker.as_ref().unwrap().picker;
+        assert_eq!(p.pick(0), Picked::Set(None));
+        // The mark follows a change made elsewhere.
+        a.convs[0].marks.as_mut().unwrap().mode = Some(Mode::Ship);
+        let s = screen(&mut a, 40, 40);
+        let line = s.lines().find(|l| l.contains("⇡ Ship")).unwrap();
+        assert!(line.contains('✓'), "{s}");
+    }
+
+    #[test]
+    fn a_waiting_managers_mode_can_be_chosen_from_its_row() {
+        let mut a = app();
+        a.frozen = vec![serde_json::from_value(serde_json::json!({
+            "key": "mgr", "session_name": "🐝 hive", "window_label": "Lead",
+            "note": "Waiting: hive/a", "relative": "5m ago",
+            "marks": { "mode": "orchestrator", "waiting": "any" },
+        }))
+        .unwrap()];
+        let items = a.items();
+        let at = items.iter().position(|i| matches!(i, Item::Frozen { .. }));
+        a.select(&items, at.unwrap());
+        a.on_key(KeyCode::Char('o').into());
+        assert_eq!(a.mode_picker.as_ref().unwrap().picker.id, "mgr");
+        let s = screen(&mut a, 40, 40);
+        let line = s.lines().find(|l| l.contains("2 ◆ Orchestrator")).unwrap();
+        assert!(s.contains("Mode · Lead") && line.contains('✓'), "{s}");
+    }
+
+    #[test]
+    fn another_machines_mode_is_refused_before_the_selector_opens() {
+        let mut a = app();
+        a.convs[0].host = Some("pc".into());
+        a.open_mode_picker("abc".into(), true);
+        assert!(a.mode_picker.is_none());
+        assert!(a.flash.unwrap().0.contains("runs on pc, not here"));
+    }
+
     #[test]
     fn todo_lines_map_done_items_newest_first() {
         let mut a = app();
@@ -1859,6 +2160,8 @@ mod tests {
             a.open_dialog(0);
             screen(&mut a, w, h);
             a.dialog = None;
+            screen(&mut a, w, h);
+            a.open_mode_picker("abc".into(), false);
             screen(&mut a, w, h);
         }
     }
@@ -1903,6 +2206,7 @@ mod tests {
             relative: "9d ago".into(),
             cache: None,
             marks: None,
+            host: None,
         }];
         assert!(
             !screen(&mut a, 40, 40).contains("Cache  "),
@@ -1954,6 +2258,7 @@ mod tests {
             relative: "2d ago".into(),
             cache: None,
             marks: None,
+            host: None,
         }];
         screen(&mut a, 40, 40);
         let items = a.items();

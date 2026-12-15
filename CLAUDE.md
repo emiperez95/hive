@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 798 tests (751 unit + 41 CLI smoke + 3 ask + 3 remote-view; the last two need tmux)
+cargo test                # 809 tests (762 unit + 41 CLI smoke + 3 ask + 3 remote-view; the last two need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1309 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 751 unit + 41 smoke + 3 ask + 3 remote-view.
+> `cargo test` prints 1321 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 762 unit + 41 smoke + 3 ask + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -542,8 +542,18 @@ what it leaves out, a child that held the discussion does not. It starts in auto
 later), and its brief footer sends it to the human in its window, not to its parent.
 **The switch is the child's own `hive mode ship`, run only after it offered and the
 human said yes** (`assets/modes/discuss.md`); nothing in hive switches it. `--ship` and
-`--discuss` exclude each other. The cycle everywhere is none → orchestrator → coordinator → discuss →
-ship → none (`task` is drawn, never cycled to).
+`--discuss` exclude each other.
+
+**Choosing a mode** is a selector on every surface, never a cycle (a cycle really set every
+mode passed on the way). One list, `modes::CHOICES` with `label` / `icon` / `about`: none,
+orchestrator, coordinator, discuss, ship. `task` is added only for a conversation that is in
+it, so it shows as current and can be left. The sidebar (click the Mode line, or `o` on a
+row) and the TUI (`o`) share `cli/mode_picker.rs`: options, keys, drawing (40 columns whole;
+a short height loses the hint, then the border, then scrolls). The pages copy the list as
+`MODES`, and a test compares the whole table. The selector holds the conversation's **id**
+from when it opened, so a tmux switch, a refresh or a `/clear` behind it changes nothing. A
+remote conversation is refused before it opens. A waiting manager's row takes `o` too. In the sidebar, clicks in the first 300ms
+are ignored: the second half of a double click on the Mode line would land on an option.
 
 > **Gotcha — a new mode must not be written under `mode`.** A build that can't name the
 > variant (an older `hive web` still running) fails the whole of `conversations.json`,
@@ -583,7 +593,7 @@ topic the human raised is settled or handed off. The sidebar nests a child under
 parent with `↳` in the Live view (`model::nest_children`; frozen children leave the
 Frozen fold), draws `◆` / `⇡` before the title, the message mark in a fixed column
 before the age, `↰ <parent>` on Attention rows, and Details lines — the Mode line is
-clickable and cycles it through `POST /api/mode`.
+clickable and opens the mode selector (`POST /api/mode`).
 
 Measured for the next steps (Claude Code 2.1.346; full notes in the doc): a Stop hook's
 `decision: block` reason is the model's next input in the same turn and does not loop
@@ -592,7 +602,7 @@ Claude's own `SendMessage` reaches only live sessions of one profile and fails h
 a closed one, so it is no transport for hive; `claude --resume <id> -p` appends to the
 same conversation.
 
-The phone page sets the mode from the info sheet (`Mode` row) and the board from the
+The phone page sets the mode from the info sheet (the `Mode` row opens the shared sheet on top) and the board from the
 card menu (`Mode ▸`), both through `POST /api/mode`; both draw the mode's icon before the
 title (`/api/board` cards carry `mode`). Not built: the other marks (`↳`, `? ✉ ⧗`) in
 the TUI and web lists, nesting in the sidebar's Projects view, and everything the doc
@@ -831,6 +841,7 @@ src/
 │   │                         render (draw + click map) · editor (notes text editor) · mod (state, input)
 │   ├── fork.rs             run_fork(): `hive fork` — source from $CLAUDE_PID, target beside / --wt / --to
 │   ├── spawn.rs            `hive spawn` / `ask` / `report` / `inbox` / `children` / (hidden) `deliver` — manager ⇄ child
+│   ├── mode_picker.rs      the mode selector the sidebar and the TUI share (options, keys, drawing)
 │   ├── msg.rs              `hive msg` (addresses, replies, `--wait`) and `hive mode`
 │   ├── overview.rs         `hive overview`: every project's conversations, todos and open tasks as text / JSON
 │   ├── read.rs             `hive read`: one conversation's recent messages as text
@@ -1152,7 +1163,7 @@ the cwd's shared-prefix remainder just restates the project).
 | `Enter`/`→` on a worktree row | project detail: open that worktree's own detail (`Esc` pops back) |
 | `v` `m` `s` `!` | favorite · mute · skip · auto-approve (session-level) |
 | `M` | mute override 🔔 (per conversation) · `G` global mute · `P` pin conversation · `e` edit note |
-| `o` | Active list: cycle the conversation's mode — none → orchestrator → coordinator → discuss → ship → none |
+| `o` | Active list: the mode selector for the conversation — arrows + Enter or `1`-`5`, Esc cancels |
 | `F` | fork the conversation — same history, new window beside it, and land there (see **Forking**). In the conversation detail plain `f` works too (no hint-jump there) |
 | `z`/`Z` | freeze a Claude window (prompts for a note) |
 | `t` | todos screen — every project's todos in one list (see below) |
@@ -2873,13 +2884,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-798 distinct tests. Run with `cargo test`.
+809 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1309 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 511 · bin 751 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1321 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 512 · bin 762 (the superset — adds cli/daemon/serve)
 > · smoke 41 · ask 3 · remote-view 3.
 
-**Unit tests (751)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (762)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -2999,11 +3010,15 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   message ids are minted and validated; a `--reply` wait is never decided by the children
 - `cli/spawn.rs` (tiers): `check_tier` — ship needs both, haiku is below the floor (also when the project's startup sets it), empty, option-like or shell-unsafe models refused, Bedrock/Vertex ids accepted; `--model` / `--effort` reach the command unless the project sets them (then named and recorded); `shell_split` follows quotes, so flag text inside a quoted value is not that flag; the rubric matches `orchestrator.md`; `registry::tier_flags` replays the tier on resume
 - `common/modes.rs`: a mode is injected whole once, then reminded, whole again after a compact
-  or a change (discuss → ship included); turning it off is said once; modes parse and cycle
-  through discuss; the pages' `MODES` tables carry it; `common/registry.rs`: discuss is written
+  or a change (discuss → ship included); turning it off is said once; `task` is a
+  choice only where it is on; the pages' `MODES` tables are the Rust list whole; `common/registry.rs`: discuss is written
   as `mode_ext`, read back as `mode`, and an unknown mode costs that value, not the file;
   `cli/spawn.rs`: a discuss child gets auto mode and fable/low unless told otherwise, and the
   ship floor; `common/reports.rs`: its brief sends it to the human and never to a PR unasked
+- `cli/mode_picker.rs`: opens on the current mode, one key picks, 40 columns show every option whole,
+  a short one scrolls; `cli/sidebar/mod.rs`: a click opens it and a click picks (the request read back
+  from a local listener) for the conversation it was opened on, cancelling posts nothing, a double click
+  does not choose, a remote row is refused
 - `cli/msg.rs`: `depth` counts `reports_to` hops and ends on a loop; `cli/spawn.rs`: a ship
   child runs in auto mode unless the project picks a mode
 - `cli/sidebar/model.rs`: a spawned child (live, and frozen out of the fold) sits right under

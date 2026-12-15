@@ -296,6 +296,10 @@ pub fn resize_sidebar_split(_points: i32) -> bool {
 /// in the sidebar doesn't leave every keystroke going to the sidebar.
 #[cfg(target_os = "macos")]
 pub fn focus_work_split() -> bool {
+    // Unit tests click through the sidebar; the developer's own Ghostty must not move.
+    if cfg!(test) {
+        return false;
+    }
     let script = format!(
         r#"
 tell application "Ghostty"

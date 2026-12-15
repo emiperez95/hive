@@ -1992,17 +1992,17 @@
   .stat-total b { font-size: 26px; font-weight: 700; }
   .stat-total span, .stat-note { font-size: 12px; color: var(--on-surface-variant); }
   .stat-row { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 4px 0; }
-  /* The mode icon before a title (◆ orchestrator, ❖ coordinator, ✎ discuss, ⇡ ship, ⚑ task) and the info sheet's Mode control. */
+  /* The mode icon before a title (◆ orchestrator, ❖ coordinator, ✎ discuss, ⇡ ship, ⚑ task) and the Mode selector. */
   .mode-ic { display: inline-block; margin-right: 5px; font-weight: 700; color: var(--on-surface-variant); }
   .mode-ic.ship { color: var(--primary); }
   .mode-ic.discuss { color: #8f7ee7; }
-  .mode-seg { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
-  .mode-seg button {
-    min-height: 36px; padding: 0 12px; border: 1px solid var(--outline); border-radius: 9999px; cursor: pointer;
-    background: var(--surface-container-lowest); color: var(--on-surface); font-family: inherit; font-size: 12px; font-weight: 600;
-  }
-  .mode-seg button.on { background: var(--primary); border-color: var(--primary); color: #fff; }
-  .mode-seg button:disabled { cursor: default; opacity: 0.6; }
+  .mode-opt { display: flex; align-items: center; gap: 12px; }
+  .mode-opt i { width: 18px; text-align: center; font-style: normal; font-weight: 700; }
+  .mode-opt div { flex: 1; }
+  .mode-opt span { margin-top: 1px; }
+  .mode-opt em { font-style: normal; font-weight: 700; color: var(--primary); }
+  .mode-opt.on { border: 2px solid var(--primary); padding: 11px 13px; }
+  .link-btn:disabled { color: var(--on-surface-variant); cursor: default; }
   .stat-row .m { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .stat-row .t { color: var(--on-surface-variant); }
   .stat-row .c { width: 56px; text-align: right; font-weight: 700; }
@@ -4239,16 +4239,15 @@ setInterval(() => {
   if (c) el.innerHTML = renderCacheRow(c.w.cache);
 }, 5000);
 // The hive mode of a conversation, as the server's marks say (`/api/active`, `/api/frozen`).
-// Keys and icons are the Rust `Mode` enum's (`common/modes.rs`: serde names, `Mode::icon`);
-// board.html carries the same table.
+// The table is `common/modes.rs`'s list, copied here and in board.html; a test there compares them.
+// `auto`: set by `hive ask` on the conversation it starts, so offered only where it is on.
 const MODES = [
-  { key: null, label: 'None' },
-  { key: 'orchestrator', icon: '◆', label: 'Orchestrator' },
-  { key: 'coordinator', icon: '❖', label: 'Coordinator' },
-  { key: 'discuss', icon: '✎', label: 'Discuss' },
-  { key: 'ship', icon: '⇡', label: 'Ship' },
-  // Set by `hive ask` on the conversation it starts: drawn, and offered only where it is on.
-  { key: 'task', icon: '⚑', label: 'Task', auto: true },
+  { key: null, icon: '', label: 'None', about: 'plain conversation' },
+  { key: 'orchestrator', icon: '◆', label: 'Orchestrator', about: 'delegates features' },
+  { key: 'coordinator', icon: '❖', label: 'Coordinator', about: 'routes to projects' },
+  { key: 'discuss', icon: '✎', label: 'Discuss', about: 'plans it with you' },
+  { key: 'ship', icon: '⇡', label: 'Ship', about: 'builds a PR alone' },
+  { key: 'task', icon: '⚑', label: 'Task', about: 'one job, reports', auto: true },
 ];
 // A mode set from this page, shown until the server's marks agree: they come from the
 // data thread's 1s gather, so the first polls after a write can still carry the old one.
@@ -4711,35 +4710,61 @@ function renderConvExtras() {
   h += '<div id="infoWork"></div>';
   return h;
 }
-// The info sheet's Mode control: the current mode, and the choices. Its hook
-// tells the conversation at its next prompt (`POST /api/mode`). A conversation on
-// another machine is set there: shown, not offered.
+// The info sheet's Mode row: the current mode, and the button that opens the selector
+// (the shared sheet, on top). A conversation on another machine is set there: shown,
+// not offered.
 function renderModeRow(c) {
   // Another machine's mode is not on the wire (its marks are computed there), so a
-  // remote row marks no choice rather than claim "None".
+  // remote row says where it is set rather than claim "None".
   const remote = !!c.s.host;
-  const cur = remote ? undefined : modeOf(c.w);
+  const m = MODES.find(m => m.key === modeOf(c.w)) || MODES[0];
   const busy = !!(modePending[c.id] && modePending[c.id].busy);
-  const btns = MODES.filter(m => !m.auto || m.key === cur).map(m => {
-    const on = m.key === cur;
-    return `<button type="button" class="${on ? 'on' : ''}" aria-pressed="${on}" ${remote || busy ? 'disabled' : ''}
-      onclick="setMode('${encodeURIComponent(c.id)}', ${m.key ? `'${m.key}'` : 'null'})">${m.icon ? m.icon + ' ' : ''}${m.label}</button>`;
-  }).join('');
-  return `<span class="m" style="font-weight:400;color:var(--on-surface-variant)" title="${remote ? 'Set on ' + esc(c.s.host) : 'hive mode — its protocol reaches the conversation at its next prompt'}">Mode</span><div class="mode-seg" role="group" aria-label="Mode">${btns}</div>`;
+  const text = remote ? 'Set on ' + esc(c.s.host) : `${m.icon ? m.icon + ' ' : ''}${m.label} · Change`;
+  return `<span class="m" style="font-weight:400;color:var(--on-surface-variant)">Mode</span><button type="button" class="link-btn" aria-haspopup="dialog" ${remote || busy ? 'disabled' : ''} onclick="openModePicker()">${text}</button>`;
 }
 function refreshInfoMode() {
   const el = document.getElementById('infoMode');
   const c = infoConv();
   if (el && c) el.innerHTML = renderModeRow(c);
+  if (document.getElementById('modePick') && document.getElementById('sheetModal').classList.contains('active')) renderModePick();
 }
-async function setMode(encId, mode) {
-  const id = decodeURIComponent(encId);
+// The conversation the selector was opened on. Kept by id: the window behind it can be
+// showing another one by the time a mode is tapped (a `/clear`, a tmux switch).
+let modePick = null;   // { id, title, mode }
+function openModePicker() {
   const c = infoConv();
-  if (!c || c.id !== id || c.s.host || (modePending[id] && modePending[id].busy)) return;
-  if (modeOf(c.w) === mode) return;
+  if (!c || c.s.host) return;
+  modePick = { id: c.id, title: convTitle(c.s, c.w), mode: modeOf(c.w) };
+  renderModePick();
+  openSheet('Mode');
+}
+function renderModePick() {
+  const w = sessions.flatMap(s => s.windows || []).find(w => w.session_id === modePick.id);
+  const cur = w ? modeOf(w) : modePick.mode;
+  let h = `<div class="ts-text">${esc(modePick.title)}</div><div id="modePick" role="group" aria-label="Mode">`;
+  for (const m of MODES.filter(m => !m.auto || m.key === cur)) {
+    const on = m.key === cur;
+    h += `<button type="button" class="ts-opt mode-opt${on ? ' on' : ''}" aria-pressed="${on}" onclick="pickMode(${m.key ? `'${m.key}'` : 'null'})">
+      <i aria-hidden="true">${m.icon}</i><div><b>${m.label}</b><span>${m.about}</span></div>${on ? '<em aria-hidden="true">✓</em>' : ''}</button>`;
+  }
+  const html = h + '</div><div class="nc-hint">The conversation is told at its next prompt.</div>';
+  const el = document.getElementById('sheetContent');
+  // Only on a change: a redraw under a finger loses the tap.
+  if (!document.getElementById('modePick') || el.dataset.modeHtml !== html) { el.innerHTML = html; el.dataset.modeHtml = html; }
+}
+function pickMode(mode) {
+  // `modePick` stays: browser Forward brings this sheet back, and it must still work.
+  // A double tap must not go back twice, though: `history.back()` is not immediate.
+  if (Date.now() - (modePick.pickedAt || 0) < 500) return;
+  modePick.pickedAt = Date.now();
+  closeOverlay('sheetModal');
+  setMode(modePick.id, mode, modePick.title);
+}
+async function setMode(id, mode, title) {
+  if (modePending[id] && modePending[id].busy) return;
   const err = document.getElementById('infoModeErr');
   if (err) err.textContent = '';
-  // Shown at once, buttons held until the write settles.
+  // Shown at once, the button held until the write settles.
   modePending[id] = { mode, busy: true, until: 0 };
   refreshInfoMode();
   renderList();
@@ -4752,11 +4777,11 @@ async function setMode(encId, mode) {
   }
   refreshInfoMode();
   renderList();
-  // The sheet may show another conversation by now: its error is not this one's.
-  const cur = infoConv();
-  if (!r.ok && cur && cur.id === id) {
-    const el = document.getElementById('infoModeErr');
-    if (el) el.textContent = r.error === 'invalid request' ? 'hive does not list this conversation any more.' : (r.error || 'Could not set the mode.');
+  const el = document.getElementById('infoModeErr');
+  if (!r.ok && el) {
+    // The sheet may show another conversation by now: then say whose error it is.
+    const cur = infoConv();
+    el.textContent = (cur && cur.id === id ? '' : title + ': ') + (r.error === 'invalid request' ? 'hive does not list this conversation any more.' : (r.error || 'Could not set the mode.'));
   }
 }
 async function loadConvExtras() {

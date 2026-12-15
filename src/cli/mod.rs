@@ -6,6 +6,7 @@
 pub mod conversations;
 pub mod fork;
 pub mod hook;
+pub mod mode_picker;
 pub mod msg;
 pub mod open;
 pub mod overview;

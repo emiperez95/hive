@@ -183,8 +183,8 @@ answer back, with no branch or worktree: for areas that are files and notes, not
 - **The report has no git facts**: the checkout is shared and what is dirty there may be
   someone else's. The inbox says so instead.
 - `hive close --delete-worktree` refuses for such a child, whatever its mode.
-- Icons `❖` coordinator, `⚑` task. `task` is not in the cycle and the pages offer it only
-  where it is already on. Both are written as `mode_ext`, like discuss.
+- Icons `❖` coordinator, `⚑` task. `task` is not a choice in the mode selector, which lists it
+  only for a conversation already in it. Both are written as `mode_ext`, like discuss.
 
 ### ship.md — the protocol (draft; the build writes the final text)
 
@@ -224,9 +224,9 @@ child; that child needs no brief beyond the seed of what was said so far.
 |---|---|
 | inside | `/hive:mode orchestrator`, `/hive:mode coordinator`, `/hive:mode discuss`, `/hive:mode off` (command installed by `hive setup`) |
 | CLI | `hive mode <m> [--id]` |
-| TUI | `o` cycles none → orchestrator → coordinator → discuss → ship → none (not in Browse: letters are query text) |
-| sidebar | click the mode in Details (same cycle) |
-| web / board | info sheet toggle; card menu "Mode ▸" |
+| TUI | `o` opens the mode selector (not in Browse: letters are query text) |
+| sidebar | click the mode in Details, or `o` on a row (same selector) |
+| web / board | info sheet, Mode row (same choices); card menu "Mode ▸" |
 
 ## Nesting
 
