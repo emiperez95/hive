@@ -1519,6 +1519,42 @@ mod tests {
     }
 
     #[test]
+    fn idle_order_follows_the_last_entry_not_the_files_mtime() {
+        use crate::common::jsonl::{scan_one, tests::transcript_touched_at};
+        let turn = |ts: &str| {
+            format!(
+                "{{\"type\":\"assistant\",\"cwd\":\"/p\",\"timestamp\":\"{ts}\",\"message\":{{}}}}\n{{\"type\":\"artifact-autoreact-ledger\"}}\n"
+            )
+        };
+        // `stale` was last used on 4 December and touched LAST; `recent` on 14 December.
+        let stale = transcript_touched_at(
+            "rank-stale",
+            &turn("2026-12-04T16:39:47.501Z"),
+            1_797_328_162,
+        );
+        let recent = transcript_touched_at(
+            "rank-recent",
+            &turn("2026-12-14T08:00:00.000Z"),
+            1_797_324_562,
+        );
+        let mut old = win("old", Some(SessionStatus::Waiting), "");
+        old.last_activity = scan_one(&stale, "old".into(), None, None).last_activity;
+        let mut new = win("new", Some(SessionStatus::Waiting), "");
+        new.last_activity = scan_one(&recent, "new".into(), None, None).last_activity;
+        for p in [&stale, &recent] {
+            std::fs::remove_dir_all(p.parent().unwrap()).ok();
+        }
+        let mut views = vec![
+            session("a", false, vec![new]),
+            session("b", false, vec![old]),
+        ];
+        let mut ages = StateAges::default();
+        annotate_attention(&mut views, &mut ages, &mut |_| false, Instant::now());
+        assert_eq!(views[1].windows[0].attention_rank, Some(0));
+        assert_eq!(views[0].windows[0].attention_rank, Some(1));
+    }
+
+    #[test]
     fn claude_timestamp_seeds_a_first_sighting() {
         let mut ages = StateAges::default();
         let t0 = Instant::now() + Duration::from_secs(10_000);
