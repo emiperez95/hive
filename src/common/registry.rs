@@ -212,6 +212,15 @@ impl Conversation {
         Some(format!("{short} runs on {host}, not here: {what} it there"))
     }
 
+    /// The auth profile it runs under: the `<name>` of `~/.claude-<name>`, or `None` for
+    /// the default `~/.claude`.
+    pub fn auth_profile(&self) -> Option<&str> {
+        Path::new(self.auth_config_dir.as_deref()?)
+            .file_name()?
+            .to_str()?
+            .strip_prefix(".claude-")
+    }
+
     pub fn is_frozen(&self) -> bool {
         self.frozen.is_some()
     }
@@ -412,6 +421,18 @@ pub enum Stage {
     #[serde(alias = "planning")]
     Later,
     Done,
+}
+
+impl Stage {
+    /// The column's heading.
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Now => "Now",
+            Stage::Waiting => "Waiting",
+            Stage::Later => "Later",
+            Stage::Done => "Done",
+        }
+    }
 }
 
 /// An unknown mode (a newer build's) is no mode, not a parse error for the whole file.

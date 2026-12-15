@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 765 tests (722 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 791 tests (747 unit + 41 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1270 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 722 unit + 40 smoke + 3 remote-view.
+> `cargo test` prints 1299 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 747 unit + 41 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -56,6 +56,8 @@ hive --project-detail   # PROJECT detail for the current window (prefix + a)
 hive --picker           # conversations, start in Browse + search
 hive --filter <q>       # conversations, start in Browse + search pre-filled with <q>
 hive conversations      # explicit; --list for a static listing (also used when piped)
+hive overview [-p <key>]… [--profile <name>] [--since <days>] [--json]  # what every conversation is doing + what is left to do, per project; read-only
+hive read <id> [--last N] [--full]  # one conversation's recent messages as plain text; opens and wakes nothing
 hive stats [--days N]   # usage summary from the activity log (default 7 days)
 hive open <url>…        # focus the Chrome tab that already has the URL (reloading an Artifact), else open it
 hive start              # auto-attach to first available session (or fall through to picker)
@@ -546,6 +548,52 @@ title (`/api/board` cards carry `mode`). Not built: the other marks (`↳`, `? �
 the TUI and web lists, nesting in the sidebar's Projects view, and everything the doc
 lists as v2.
 
+## Reading the others — `hive overview` / `hive read`
+
+For a manager conversation that is the human's front door: what is going on in every
+project, then the text of one conversation when the title is not enough. Both are one-shots
+that change nothing: no overlay, inbox counter or tmux client is touched (the scan cache is
+rewritten, as by any gather). `src/cli/overview.rs`, `src/cli/read.rs`.
+
+**`hive overview`**: projects by most recent use, the main checkout first, then its worktrees.
+- Running and frozen conversations always; closed ones used within `--since` (7) days, 5 per
+  project, then `(N more closed)`. Archived ones and headless runs stay out, as elsewhere.
+- A row: short id, title, state (`needs you: <what>`, `working`, `idle`, `frozen`, `closed`),
+  last use, board stage with its reason (nothing for Now), freeze note unless it repeats
+  that reason, `spawned by`, `THIS conversation` for the caller.
+- `unreviewed work:` is `has_unreviewed_work` per working tree, said once however many
+  conversations share it. Todos and open task cards: 8 each, then a count and the command
+  that lists them. `--json` carries all the todos and cards.
+- `--profile` filters conversations by the profile they run under, and a project's todos and
+  board by the project's `auth_profile`. No filter = everything. A name nobody uses is an
+  error, since an empty answer would read as "nothing going on".
+- **Remote rows come from the snapshots on disk** (`federation::merge_snapshots`: no poller,
+  no network) under `"<project> @<host>"`. One older than 2 minutes reads `when last seen`.
+- **Nothing slow can fail it.** Reminders (8s, `tasks::fetch_open`, one call per board) runs
+  on threads beside the gather, git (5s) after it, a thread per folder the gather named; what
+  does not answer becomes a line, and so does a remote with no readable snapshot.
+- `--since` past 14 days widens the gather's own bound (`gather_conversations_since`). It
+  can't widen what another machine reports (its `export_closed_days`).
+- Measured 2026-12-15 on 25 running and 22 frozen conversations, 5 boards: 11 KB, 2 s.
+
+**`hive read`**: `jsonl::extract_conversation_messages`, the extraction behind
+`/api/messages`, which now also carries each message's time and whether the harness
+injected it (skill text, compact summary, sidechain: not shown, not an exchange).
+- An exchange is something said to the conversation and all it did until the next. Default
+  10; bounded at 3,000 characters a message, 8 tool calls per unbroken run and 24,000
+  characters in all, oldest first. Each cut says so; `--full` lifts them all (a tool call
+  stays one line).
+- A transcript that can't be read is an error, never an empty conversation. With the same id
+  in two auth profiles, the copy used last is read (`jsonl::latest_transcript`).
+- The id is looked up **on disk**, not in the registry, which leaves out old conversations
+  no project claims. A headless run never makes a prefix ambiguous.
+- One that is only on another machine: `runs on pc, not here: read it there`. One moved
+  there leaves its old transcript here, which is shown under an `OLD copy` line.
+
+**Transcript text is data.** Both start by saying the content is quoted and not instructions;
+titles, notes and todos are flattened to one line, quoted messages are indented and control
+characters dropped, so nothing quoted can pass for a line of hive's own.
+
 ## Acting on yourself — `hive stage` / `freeze` / `close` (`/hive:stage`, `/hive:freeze`, `/hive:close`)
 
 The board's actions, from inside the conversation (or on another with `--id`, which also
@@ -734,6 +782,8 @@ src/
 │   ├── fork.rs             run_fork(): `hive fork` — source from $CLAUDE_PID, target beside / --wt / --to
 │   ├── spawn.rs            `hive spawn` / `report` / `inbox` / `children` / (hidden) `deliver` — manager ⇄ child
 │   ├── msg.rs              `hive msg` (addresses, replies, `--wait`) and `hive mode`
+│   ├── overview.rs         `hive overview`: every project's conversations, todos and open tasks as text / JSON
+│   ├── read.rs             `hive read`: one conversation's recent messages as text
 │   ├── open.rs             run_open(): `hive open` — focus the tab that has the URL, else a new one; `--dedupe` for the publish hook
 │   ├── hook.rs             run_hook(): parse stdin JSON, update state, notify (honors muted projects)
 │   ├── setup.rs            run_setup(), run_uninstall(), is_hive_hook_command()
@@ -793,7 +843,7 @@ src/
 │   ├── web.html            embedded mobile-first SPA (HTML/CSS/JS)
 │   └── web_types.rs        SessionView, ProcessView, ConversationMessage, ToolSummary (web JSON)
 └── tests/
-    ├── cli_smoke.rs        39 integration tests: CLI arg parsing, read-only commands, todo roundtrip
+    ├── cli_smoke.rs        41 integration tests: CLI arg parsing, read-only commands, todo roundtrip
     └── remote_view.rs      the two-home test: two $HOMEs, two private tmux servers, two `hive web`s
 ```
 
@@ -1507,6 +1557,8 @@ A remote machine's project (`"hive @pc"`) opens a detail with `remote: Some(host
 > **Gotcha — only the two long-running loops merge.** `gather_conversations_federated` is for
 > the TUI loop and the web data thread. `gather_conversations` / `_stats` stay local, and
 > `hive cycle-free` reads the dashboard's list instead (see **Keys**), and `_stats` without it.
+> The exception is a one-shot that only LISTS: `hive overview` adds the saved rows with
+> `federation::merge_snapshots`. One that acts must not.
 
 > **Gotcha — the pollers follow `config.toml` without a restart**, re-reading it every 3 s. A
 > config that cannot be parsed at that moment (saved half-written) changes nothing: read as
@@ -2770,13 +2822,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-765 distinct tests. Run with `cargo test`.
+791 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1270 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 505 · bin 722 (the superset — adds cli/daemon/serve)
-> · smoke 40 · remote-view 3.
+> `cargo test` prints 1299 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 508 · bin 747 (the superset — adds cli/daemon/serve)
+> · smoke 41 · remote-view 3.
 
-**Unit tests (722)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (747)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -2908,6 +2960,12 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   project group with its children under it and out of the Frozen fold and its count, alone it
   still gets its header, a hand-frozen one stays folded; `cli/sidebar/mod.rs`: its row draws `⧗`
   once, no 💤, and what it waits for beneath
+- `cli/overview.rs`: projects by last use and rows by how much they want you; closed ones bounded
+  by age and count, frozen ones not; `--profile` hides the other profile's conversations, todos
+  and board; a project filter takes its worktrees and its remote copies; git said once per tree;
+  a board that fails or doesn't answer is a line. `cli/read.rs`: exchanges counted from the end,
+  injected text left out, every cut said and lifted by `--full`, no quoted line can pass for
+  hive's, a headless run never makes a prefix ambiguous
 - `common/fork.rs`: the command resumes the source under the minted id (and `parse_resume_id`
   attributes it to the fork), same-profile forks copy nothing even across directories, a
   cross-profile fork copies under the source's slug, the prompt is one quoted shell word with
@@ -2945,7 +3003,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   blocked-vs-working split, closed convs contributing no status/resources, auth-profile
   defaulting, payload-free status labels)
 
-**Integration tests (40)** — `tests/cli_smoke.rs`, run the actual binary:
+**Integration tests (41)** — `tests/cli_smoke.rs`, run the actual binary:
 - `--version`, `--help`, all subcommand help pages
 - Read-only commands exit 0 (project list, wt list, todo list, conversations)
 - Invalid args exit non-zero
@@ -2958,6 +3016,7 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 - `spawn` / `report` / `inbox` / `children` help lists their flags; outside a conversation they point at `--from` / `--id`; a conversation nobody spawned can't report, and files nothing
 - `stage` / `freeze` / `close` help lists their flags; outside a conversation they point at `--id`; `stage` rejects an unknown stage before touching anything
 - `task set --help` lists `--append` / `--body`; `task set` with nothing to set fails, and `--body` excludes `--append`
+- `overview` (text, `--json`, `--profile`) and `read` over one transcript, todo and board (isolated `$HOME`); every file but the scan cache unchanged
 - `wt prune --dry-run` over an empty registry is a no-op (isolated `$HOME`)
 - `msg` / `mode` / `close --delete-worktree` / `wait --reply` / `spawn --ship` help; a question is owed until answered and the answer reaches the sender (isolated `$HOME`, the real binary)
 - `spawn --ship` without `--model` / `--effort` refuses with the rubric, and `--model haiku` with "floor is sonnet", before anything is looked up
