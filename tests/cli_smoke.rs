@@ -852,9 +852,17 @@ fn overview_and_read_show_a_conversation_and_change_nothing() {
     let board = serde_json::json!({"ok": true, "reminders": [
         card("Rake", "todo"), card("Hose", "blocked"), card("Pump", "doing"),
         card("Fence", "done")]});
-    std::fs::write(&fake, format!("#!/bin/sh\ncat <<'X'\n{board}\nX\n")).unwrap();
+    // Made executable as a copy: a process another test forks while this one holds the
+    // script open for writing would make running it fail with "text file busy".
+    let text = home.join("reminders.sh");
+    std::fs::write(&text, format!("#!/bin/sh\ncat <<'X'\n{board}\nX\n")).unwrap();
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&text, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(Command::new("cp")
+        .args([&text, &fake])
+        .status()
+        .unwrap()
+        .success());
 
     let reminders = std::cell::RefCell::new("/nonexistent".to_string());
     let run = |args: &[&str]| {
