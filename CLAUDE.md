@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 730 tests (687 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 733 tests (690 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1210 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 687 unit + 40 smoke + 3 remote-view.
+> `cargo test` prints 1216 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 690 unit + 40 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -1215,10 +1215,14 @@ metadata lines carry none). The scan records `DiskConversation.headless` when `s
 seen and **nothing else** was — a mix (`claude --resume <id> -p` appends to an interactive
 conversation; 2 here), an unknown value or no marker counts as a conversation, so the wrong
 direction is "still listed". It is read off the same head and tail lines as the cwd and
-titles; an interactive stretch only in the unread middle of a long transcript is the one mix
-it cannot see. `ConversationRegistry::drop_headless` (the gather, after `apply_frozen`)
+titles — about the first 40 lines once the cwd is known, and the last 64KB — so an interactive
+stretch only between the two is the one mix it cannot see. The recency fill never offers a
+headless transcript to a plain `claude` window: an automation in that directory writes the
+newest file there, and the window would be listed as that run. `ConversationRegistry::drop_headless` (the gather, after `apply_frozen`)
 leaves a headless one out unless it runs in a window right now, is frozen, or its overlay
-holds anything besides the cached `parent` (which the gather writes itself). hive's own
+holds anything besides the cached `parent`, which the gather writes itself
+(`ConversationOverlay::only_cached_parent` — a new field hive writes on its own for every
+conversation must be exempted there). hive's own
 headless call (the branch namer) passes `--no-session-persistence` and leaves no transcript.
 
 The cache also carries a **`SCAN_PARSER_VERSION`**; a mismatch discards it wholesale. The
@@ -2684,13 +2688,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-730 distinct tests. Run with `cargo test`.
+733 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1210 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 480 · bin 687 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1216 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 483 · bin 690 (the superset — adds cli/daemon/serve)
 > · smoke 40 · remote-view 3.
 
-**Unit tests (687)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (690)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen

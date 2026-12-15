@@ -5,7 +5,7 @@ use crate::common::types::{truncate_command, ClaudeStatus};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Partial structure for parsing jsonl entries - we only need specific fields
@@ -227,9 +227,10 @@ pub fn read_conversation_meta(path: &Path) -> (Option<String>, Option<String>) {
 }
 
 /// [`read_conversation_meta`] plus whether the transcript is a headless run. The
-/// entrypoint is read from the same lines as the cwd and the titles (head and tail), so
-/// it costs no extra I/O; an interactive stretch that sits only in the unread middle of
-/// a long transcript is the one mix this cannot see.
+/// entrypoint is read from the same lines as the cwd and the titles, so it costs no
+/// extra I/O. That window is the head — about the first 40 lines once the cwd is known —
+/// and the last 64KB; an interactive stretch that sits only between the two is the one
+/// mix this cannot see.
 pub fn read_conversation_meta_full(path: &Path) -> ConversationMeta {
     let mut cwd = None;
     let mut entry = Entrypoints::default();
@@ -757,15 +758,25 @@ fn read_tail_lines(path: &PathBuf, max_bytes: u64) -> Vec<String> {
         return Vec::new();
     }
 
-    let reader = BufReader::new(file);
-    let mut lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
-
-    // Skip the first partial line if we didn't start at the beginning
-    if seek_pos > 0 && !lines.is_empty() {
-        lines.remove(0);
+    // Bytes first, text second. The seek lands anywhere, a multibyte character
+    // included; decoding line by line then failed on that first partial line and
+    // `map_while` dropped every complete line after it — the whole tail.
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
     }
-
-    lines
+    let mut rest: &[u8] = &bytes;
+    if seek_pos > 0 {
+        // Skip the first partial line if we didn't start at the beginning
+        match rest.iter().position(|b| *b == b'\n') {
+            Some(nl) => rest = &rest[nl + 1..],
+            None => return Vec::new(),
+        }
+    }
+    String::from_utf8_lossy(rest)
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 /// A message in the conversation (user or assistant).
@@ -1977,6 +1988,18 @@ mod tests {
         // …and a headless run picked up interactively, far past the head window.
         let late = format!("{}{cli}", sdk.repeat(200));
         assert!(!read("late.jsonl", &late).headless);
+        // The same, in a file larger than the 64KB tail, where the seek lands inside a
+        // multibyte character: the tail must survive that.
+        let wide = "{\"type\":\"user\",\"entrypoint\":\"sdk-cli\",\"t\":\"ééééé\"}\n";
+        for pad in 0..2 {
+            let body = format!("{sdk}{}{}{cli}", "x".repeat(pad), wide.repeat(3000));
+            assert!(body.len() > 65_536 + 1024);
+            assert!(!read("wide.jsonl", &body).headless, "pad {pad}");
+        }
+        // KNOWN LIMIT: an interactive stretch only between the head (about 40 lines)
+        // and the last 64KB is not seen.
+        let middle = format!("{}{cli}{}", sdk.repeat(50), sdk.repeat(2000));
+        assert!(read("middle.jsonl", &middle).headless);
         std::fs::remove_dir_all(&dir).ok();
     }
 

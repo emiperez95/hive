@@ -641,12 +641,10 @@ impl ConversationRegistry {
             {
                 return true;
             }
-            sidecar.conversations.get(id).is_some_and(|o| {
-                *o != ConversationOverlay {
-                    parent: o.parent.clone(),
-                    ..Default::default()
-                }
-            })
+            sidecar
+                .conversations
+                .get(id)
+                .is_some_and(|o| !o.only_cached_parent())
         });
     }
 
@@ -785,6 +783,21 @@ impl ConversationRegistry {
                 }
             }
         }
+    }
+}
+
+impl ConversationOverlay {
+    /// Nothing here but the `parent` the gather caches by itself — so nobody (a person,
+    /// `hive spawn`, the board) has touched this conversation. Every other field counts
+    /// as touched, unknown ones in `extra` included: the wrong direction is then "a
+    /// headless run is still listed" (`drop_headless`). Adding a field that hive writes
+    /// on its own for EVERY conversation? Exempt it here, or those runs all come back.
+    pub fn only_cached_parent(&self) -> bool {
+        *self
+            == ConversationOverlay {
+                parent: self.parent.clone(),
+                ..Default::default()
+            }
     }
 }
 
