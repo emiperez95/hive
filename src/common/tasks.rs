@@ -378,9 +378,8 @@ fn reminders_in(v: &Value) -> Vec<&Value> {
         .unwrap_or_default()
 }
 
-/// Fetch a project's tasks straight from Reminders (no cache): every open task, plus
-/// the latest few completed ones when the board has a done column.
-pub fn fetch(cfg: &TasksConfig) -> Result<Vec<Task>> {
+/// A project's open tasks, straight from Reminders: one CLI call where [`fetch`] makes two.
+pub fn fetch_open(cfg: &TasksConfig) -> Result<Vec<Task>> {
     check_source(cfg)?;
     let open = run(vec![
         s("list"),
@@ -389,11 +388,17 @@ pub fn fetch(cfg: &TasksConfig) -> Result<Vec<Task>> {
         s("--limit"),
         s("500"),
     ])?;
-    let mut tasks: Vec<Task> = reminders_in(&open)
+    Ok(reminders_in(&open)
         .into_iter()
         .filter_map(|r| Task::from_reminder(r, cfg))
         .filter(|t| t.matches(cfg))
-        .collect();
+        .collect())
+}
+
+/// Fetch a project's tasks straight from Reminders (no cache): every open task, plus
+/// the latest few completed ones when the board has a done column.
+pub fn fetch(cfg: &TasksConfig) -> Result<Vec<Task>> {
+    let mut tasks = fetch_open(cfg)?;
     if done_column(&cfg.columns()).is_some() {
         let all = run(vec![
             s("list"),

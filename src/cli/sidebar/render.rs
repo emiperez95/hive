@@ -788,7 +788,7 @@ impl App {
         let mut column = vec![
             Span::styled(" Column ", dim),
             Span::styled(
-                model::stage_name(card.stage),
+                card.stage.name(),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
         ];
@@ -898,7 +898,7 @@ impl App {
         let id = self.focused_conv().and_then(|c| c.session_id.clone());
         let mut lines: Vec<Line<'static>> = Vec::new();
         for (stage, col) in self.project_groups() {
-            let head = format!(" {} {}", model::stage_name(stage).to_uppercase(), col.len());
+            let head = format!(" {} {}", stage.name().to_uppercase(), col.len());
             lines.push(Line::styled(head, t.label()));
             for c in col {
                 let (word, status) = model::card_state(c);

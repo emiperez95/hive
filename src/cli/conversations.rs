@@ -42,6 +42,7 @@ use crate::common::persistence::{
 };
 use crate::common::ports::{get_listening_ports_for_pids, ListeningPort};
 use crate::common::process::get_process_info;
+use crate::common::projects::abbrev_home;
 use crate::common::projects::{
     activate_project, ensure_tmux_session, expand_tilde, ProjectConfig, ProjectRegistry,
 };
@@ -2039,16 +2040,6 @@ fn common_prefix(paths: &[&str]) -> String {
         prefix.truncate(n);
     }
     format!("/{}", prefix.join("/"))
-}
-
-/// Replace the home-dir prefix with `~`.
-fn abbrev_home(path: &str) -> String {
-    if let Some(home) = dirs::home_dir() {
-        if let Some(rest) = path.strip_prefix(home.to_string_lossy().as_ref()) {
-            return format!("~{rest}");
-        }
-    }
-    path.to_string()
 }
 
 /// The part of `cwd` below the group's common `base` (empty when identical) —
@@ -5899,12 +5890,7 @@ fn frozen_note(c: &Conversation) -> String {
 /// The auth-profile label for a conversation: `~/.claude-work` → "work". None ⇒
 /// the default `~/.claude` (personal), which is left untagged.
 fn env_label(c: &Conversation) -> Option<String> {
-    let dir = c.auth_config_dir.as_ref()?;
-    std::path::Path::new(dir)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .and_then(|b| b.strip_prefix(".claude-"))
-        .map(|s| s.to_string())
+    c.auth_profile().map(str::to_string)
 }
 
 /// Whether the conversation's tmux session is skipped (from cycling).

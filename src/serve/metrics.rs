@@ -127,17 +127,7 @@ impl RegistrySnapshot {
                 }
             }
 
-            let profile = c
-                .auth_config_dir
-                .as_deref()
-                .and_then(|dir| {
-                    std::path::Path::new(dir)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .and_then(|b| b.strip_prefix(".claude-"))
-                })
-                .unwrap_or("default")
-                .to_string();
+            let profile = c.auth_profile().unwrap_or("default").to_string();
             *snap.by_auth.entry(profile).or_default() += 1;
 
             *snap.cpu_by_project.entry(project.clone()).or_default() += c.cpu;
