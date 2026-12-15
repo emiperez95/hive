@@ -24,6 +24,13 @@
     border-radius: 4px; padding: 2px 8px;
   }
   .card button.thaw:hover { border-color: var(--accent); color: var(--accent); }
+  /* Last used, coloured by the prompt cache: about to expire, expired. */
+  :root { --cache-warn: #946f00; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --cache-warn: #f5cd47; } }
+  :root[data-theme="dark"] { --cache-warn: #f5cd47; }
+  .card .used { flex-shrink: 0; font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
+  .card .used[data-cache="expiring"] { color: var(--cache-warn); }
+  .card .used[data-cache="cold"] { color: var(--rt-needs); }
   /* ---- project filter ---- */
   .filters {
     display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
@@ -137,6 +144,30 @@ function ago(secs) {
 }
 const since = iso => iso ? (Date.now() - Date.parse(iso)) / 1000 : null;
 
+// Prompt cache: '' (warm or unknown), 'expiring' or 'cold', by this page's clock. The rule is
+// `CacheInfo::warmth` in common/cache_warmth.rs; web.html carries the same one.
+function cacheState(expiresMs, ttlSecs) {
+  const left = expiresMs - Date.now();
+  if (left <= 0) return 'cold';
+  return left <= (ttlSecs >= 3600 ? 600 : 60) * 1000 ? 'expiring' : '';
+}
+// A last-used age. It carries its expiry, so `tickCache` recolours it between renders.
+function cacheAge(text, cache, cls) {
+  if (!text) return '';
+  if (!cache) return `<span class="${cls}">${esc(text)}</span>`;
+  const exp = Number(cache.expires_ms), ttl = Number(cache.ttl_secs);
+  return `<span class="${cls}" data-cache="${cacheState(exp, ttl)}" data-exp="${exp}" data-ttl="${ttl}">${esc(text)}</span>`;
+}
+function tickCache() {
+  for (const el of document.querySelectorAll('[data-exp]')) el.dataset.cache = cacheState(+el.dataset.exp, +el.dataset.ttl);
+}
+setInterval(tickCache, 5000);
+// Working and blocked cards get none: their last use is always "now".
+function usedAge(c) {
+  const held = (c.kind === 'live' || c.kind === 'skipped') && (c.attention === 0 || c.attention === 3);
+  return held ? '' : cacheAge(ago(since(c.last_activity)), c.cache, 'used');
+}
+
 function placeLabel(c) {
   const p = c.parent || c.project_key || '';
   const [proj, ...rest] = p.split('/');
@@ -203,6 +234,7 @@ function cardHtml(c) {
     <div class="top">
       <span class="place" title="${esc(c.parent || '')}">${esc(placeLabel(c))}</span>
       <span class="rt ${c.unseen ? 'pulse' : ''}" style="--rt:var(${rt.v})"><i></i>${rt.label}</span>
+      ${usedAge(c)}
     </div>
     <div class="title ${c.title ? '' : 'untitled'}">${modeMark(c.mode)}${esc(c.title || '(untitled)')}</div>
     ${c.stage === 'waiting' && c.stage_note ? `<div class="reason">⏳ ${esc(c.stage_note)}</div>` : ''}

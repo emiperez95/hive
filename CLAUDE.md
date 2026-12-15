@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 749 tests (706 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
+cargo test                # 760 tests (717 unit + 40 CLI smoke + 3 remote-view; the last need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1240 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 706 unit + 40 smoke + 3 remote-view.
+> `cargo test` prints 1261 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 717 unit + 40 smoke + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -772,6 +772,7 @@ src/
 │   ├── prune.rs            leftover Workflow agent worktrees/branches + the keep/remove rules (`hive wt prune`)
 │   ├── worktree.rs         worktree lifecycle (types, state, git ops, file ops, hooks, memory seed)
 │   ├── worktree_health.rs  git state of ONE working tree (dirty/ahead/behind/merged), mtime-cached
+│   ├── cache_warmth.rs     when a conversation's prompt cache expires, estimated from its transcript's usage
 │   ├── usage.rs            per-conversation token usage, accumulated incrementally from the transcript
 │   ├── federation.rs       the remote view: one poller per `[[remotes]]` entry, the on-disk snapshot, the merge
 │   └── debug.rs            debug logging to cache dir
@@ -1270,6 +1271,26 @@ never aged out. So the scan (`jsonl::scan_one`) reads the time off the transcrip
   mtime fallback) is capped at Claude's `statusUpdatedAt` (`cap_at_idle`): nothing real
   happens after going idle. It is a cap, not the source — a thawed window "went idle" when
   its process started, long after its last message.
+
+**The same tail read yields the prompt-cache clock** (`common/cache_warmth.rs`,
+`DiskConversation.cache` → `Conversation.cache` → `WindowView` / `ConversationView` /
+`BoardCard` / `/api/frozen` rows). What ships is the expiry INSTANT plus the class and the
+tokens a cold cache rewrites, never a state: a cached scan can't go stale and a client
+colours it by its own clock. The rules, from the prompt-caching docs:
+
+- Class (1h / 5m) is the one the last main-thread reply wrote (`usage.cache_creation`); a
+  reply that only read refreshes the class it read, so the last write's class stands.
+  Sidechain, `<synthetic>` and uncached replies move nothing.
+- **The lifetime runs from the START of the request**, so the clock starts at the `user`
+  entry (prompt or tool result) before the reply, not at the reply. When the 64KB tail
+  lacks either, the 2MB one is read.
+- Unknown (`None`, never coloured): no usable reply, nothing since a `compact_boundary`,
+  headless, an older peer.
+- It is an estimate. A `/model` switch invalidates the cache with no transcript line until the
+  next reply, so it reads warm. Checked against what the next reply really read, over this
+  machine's transcripts (2026-12-15): 1h class, 316 of 316 gaps called warm/expiring were
+  reads, 893 of 920 called cold were rewrites. For the 5m class half the "cold" ones still
+  hit (80 of 166): the docs' TTL is a minimum.
 
 Not changed: `list_jsonls_for_cwd_by_recency` (the recency fill for a plain `claude` window)
 still orders by mtime.
@@ -2300,6 +2321,16 @@ is the blue left edge alone, not an edge plus a dot. The cost is deliberate: the
 blocked kinds (`perm` / `plan` / `ask` / `edit`) are one yellow dot in the list, and which
 one it is shows in Details.
 
+**The age number is yellow when the prompt cache is about to expire, red once it has**
+(`Theme::age`; last 10 min of a 1h cache, last minute of a 5m one): the next message there
+rewrites the whole context. Only a last-used age is coloured, frozen rows included; a
+working or blocked row shows time in state (`Conv.held`) and keeps its colour. Details says
+it in words (`Cache  cold · 190k tokens to rewrite`). The phone page and the board colour
+the same way (`cacheState`, the JS twin of `CacheInfo::warmth`, in both files; a 5s tick
+recolours between renders). The board card's last-used age beside the state was added for
+this: the age in its foot is time in the column. Not in the TUI. How it is computed: see
+**Performance**.
+
 **Archived projects** are hidden behind a header toggle (33 of 54 here, so it's the
 difference between a 21- and a 54-row list). `/api/projects` reports `archived` and
 does **not** filter on it — archived is a display preference and each surface
@@ -2738,13 +2769,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-749 distinct tests. Run with `cargo test`.
+760 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1240 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 491 · bin 706 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1261 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 501 · bin 717 (the superset — adds cli/daemon/serve)
 > · smoke 40 · remote-view 3.
 
-**Unit tests (706)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (717)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -2794,6 +2825,10 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
   timestamped; an entry behind 100KB of request blob is still found. `serve/server.rs`: the
   a re-parse with no entry keeps the previous one. `common/conversations.rs`:
   `settle_last_activity` (entry, then hook, then mtime) and `cap_at_idle`
+- `common/cache_warmth.rs`: the clock starts at the request and runs for the last reply's class;
+  a read-only reply refreshes the class it read; sidechain / synthetic / uncached move nothing;
+  unknown before any write and after a compact; the boundaries of both classes. The sidebar's two
+  colours (and none on a working row) are a render test in `cli/sidebar/mod.rs`
 - `common/usage.rs`: `accumulate_line` (per-model accumulation, sidechain kept apart,
   thinking not double-counted, zero-usage `<synthetic>` entries dropped, unlabelled
   model bucketed as `unknown`) and `scan_from` (stops at the last complete line, so a

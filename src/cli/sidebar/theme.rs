@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use ratatui::style::Color;
 
+use crate::common::cache_warmth::{CacheInfo, Warmth};
+
 type Rgb = (u8, u8, u8);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,6 +83,20 @@ impl Theme {
             busy: Color::Red,
             attention: Color::Yellow,
             dark,
+        }
+    }
+
+    /// A last-used age: yellow when the prompt cache is about to expire, red once it
+    /// has, the usual faint when it is warm or unknown.
+    pub(crate) fn age(
+        &self,
+        cache: Option<CacheInfo>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Color {
+        match cache.map(|c| c.warmth(now)) {
+            Some(Warmth::Cold) => self.busy,
+            Some(Warmth::Expiring) => self.attention,
+            Some(Warmth::Warm) | None => self.faint,
         }
     }
 }

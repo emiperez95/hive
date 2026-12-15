@@ -158,6 +158,7 @@ pub(crate) fn build_board(
                 unseen: win.is_some_and(|(w, _)| w.unseen),
                 state_secs: win.and_then(|(w, _)| w.state_secs),
                 last_activity: c.last_activity.clone(),
+                cache: c.cache,
                 placement: c.placement.clone(),
                 cwd: c.cwd.clone(),
                 project_key: c.project_key.clone(),
@@ -481,6 +482,7 @@ fn conv_to_window_view(c: &Conversation, is_auto_approve: bool) -> WindowView {
         ports: c.ports.clone(),
         cwd: (!c.cwd.is_empty()).then(|| c.cwd.clone()),
         last_activity: c.last_activity.clone(),
+        cache: c.cache,
         // For a remote window these are the LISTED names (`"<session> @<host>"`,
         // `"<pane>@<host>"`): nothing local resolves them, and the dashboard's gate sends
         // what is addressed to them to the machine that runs it.
@@ -872,6 +874,7 @@ pub(crate) fn elsewhere_rows(convs: &[ConversationView]) -> Vec<serde_json::Valu
                     .as_deref()
                     .map(crate::common::frozen::relative_time)
                     .unwrap_or_default(),
+                "cache": c.cache,
                 "host": host,
             }))
         })
@@ -1000,6 +1003,7 @@ fn build_conversation_view(c: &Conversation, projects: &ProjectRegistry) -> Conv
         .to_string(),
         status: c.status.as_ref().map(|s| s.status.clone()),
         last_activity: c.last_activity.clone(),
+        cache: c.cache,
         placement,
         parent: c.parent.clone(),
         project_key,
@@ -1043,6 +1047,7 @@ mod tests {
             unseen: false,
             marks: None,
             status_since_ms: None,
+            cache: None,
         }
     }
 
@@ -1079,6 +1084,7 @@ mod tests {
             lifecycle: lifecycle.into(),
             status: None,
             last_activity: None,
+            cache: None,
             placement: None,
             parent: None,
             project_key: None,

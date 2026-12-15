@@ -1855,6 +1855,9 @@
     font-size: 12px; color: var(--on-surface-variant);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
+  /* Last used, coloured by the prompt cache: about to expire, expired. */
+  .cache-age[data-cache="expiring"] { color: #946f00; }
+  .cache-age[data-cache="cold"] { color: var(--error); }
   .frozen-item .frozen-time {
     font-size: 10px; color: var(--outline);
     text-transform: uppercase; font-weight: 700; white-space: nowrap;
@@ -2941,7 +2944,7 @@ function renderFrozenItem(f) {
       <div class="frozen-name">${modeMark(modeOf(f))}${esc(rest || f.session_name)}${win}</div>
       <div class="frozen-note">${note}</div>
     </div>
-    <div class="frozen-time">${esc(f.relative || '')}</div>
+    <div class="frozen-time">${cacheAge(f.relative, f.cache, 'cache-age')}</div>
     <button class="frozen-discard" onclick="event.stopPropagation();discardFrozen('${key}')"><span class="material-symbols-outlined">delete</span></button>
   </div>`;
 }
@@ -2995,7 +2998,7 @@ function renderResumeItem(c) {
     <div class="info">
       <div class="name-row">
         <div class="name">${esc(title)}</div>
-        <span class="resume-time">${esc(rel)}</span>
+        <span class="resume-time">${cacheAge(rel, c.cache, 'cache-age')}</span>
       </div>
       <div class="meta"><span class="mono">${esc(c.short_id)}</span>${profile}</div>
     </div>
@@ -4213,6 +4216,24 @@ function fmtSecs(n) {
   if (n < 86400) return Math.floor(n / 3600) + 'h';
   return Math.floor(n / 86400) + 'd';
 }
+// Prompt cache: '' (warm or unknown), 'expiring' or 'cold', by this page's clock. The rule is
+// `CacheInfo::warmth` in common/cache_warmth.rs; board.html carries the same one.
+function cacheState(expiresMs, ttlSecs) {
+  const left = expiresMs - Date.now();
+  if (left <= 0) return 'cold';
+  return left <= (ttlSecs >= 3600 ? 600 : 60) * 1000 ? 'expiring' : '';
+}
+// A last-used age. It carries its expiry, so `tickCache` recolours it between renders.
+function cacheAge(text, cache, cls) {
+  if (!text) return '';
+  if (!cache) return `<span class="${cls}">${esc(text)}</span>`;
+  const exp = Number(cache.expires_ms), ttl = Number(cache.ttl_secs);
+  return `<span class="${cls}" data-cache="${cacheState(exp, ttl)}" data-exp="${exp}" data-ttl="${ttl}">${esc(text)}</span>`;
+}
+function tickCache() {
+  for (const el of document.querySelectorAll('[data-exp]')) el.dataset.cache = cacheState(+el.dataset.exp, +el.dataset.ttl);
+}
+setInterval(tickCache, 5000);
 // The hive mode of a conversation, as the server's marks say (`/api/active`, `/api/frozen`).
 // Keys and icons are the Rust `Mode` enum's (`common/modes.rs`: serde names, `Mode::icon`);
 // board.html carries the same table.
@@ -4249,10 +4270,20 @@ function convTitle(s, w) {
 // Blocked and working rows show how long they have HELD that state: their
 // last_activity is stamped by every tool call and would always read "now".
 function rowAge(w) {
-  if ((w.attention === 0 || w.attention === 3) && w.state_secs != null) {
-    return (w.attention === 0 ? 'waiting ' : 'for ') + fmtSecs(w.state_secs);
+  const held = w.attention === 0 || w.attention === 3;
+  if (held && w.state_secs != null) {
+    return `<span>${esc((w.attention === 0 ? 'waiting ' : 'for ') + fmtSecs(w.state_secs))}</span>`;
   }
-  return w.last_activity ? relativeTime(w.last_activity) : '';
+  return cacheAge(w.last_activity ? relativeTime(w.last_activity) : '', held ? null : w.cache, 'cache-age');
+}
+// The info sheet's Cache line; nothing when unknown.
+function renderCacheRow(cache) {
+  if (!cache) return '';
+  const state = cacheState(cache.expires_ms, cache.ttl_secs);
+  const text = state === 'cold'
+    ? `cold · ${fmtTokens(cache.tokens)} tokens to rewrite`
+    : `warm, ${Math.ceil((cache.expires_ms - Date.now()) / 60000)}m left`;
+  return `<div class="stat-row"><span class="m" style="font-weight:400;color:var(--on-surface-variant)">Prompt cache</span><span class="cache-age" data-cache="${state}">${text}</span></div>`;
 }
 function renderConvRow(s, w, place) {
   const si = (w.attention === 1)
@@ -4273,7 +4304,7 @@ function renderConvRow(s, w, place) {
             <span class="status-label" style="color:${si.color}">${si.label}</span>
           </div>
         </div>
-        <div class="meta"><span>${esc(place)}</span><span>${esc(rowAge(w))}</span></div>
+        <div class="meta"><span>${esc(place)}</span>${rowAge(w)}</div>
         ${detail ? `<div class="conv-detail">${esc(detail)}</div>` : ''}
       </div>
     </div>
@@ -4653,7 +4684,7 @@ function renderConvExtras() {
   const c = infoConv();
   if (!c) return '';
   const card = boardById[c.id];
-  let h = '<div class="info-section"><div class="info-section-title">Spend</div><div id="infoSpend"><div class="stat-note">Loading…</div></div></div>';
+  let h = '<div class="info-section"><div class="info-section-title">Spend</div><div id="infoSpend"><div class="stat-note">Loading…</div></div>' + renderCacheRow(c.w.cache) + '</div>';
   h += '<div class="info-section"><div class="info-section-title">Work in the tree</div><div id="infoTree"><div class="stat-note">Loading…</div></div>';
   if (card) {
     const stage = { now: 'Now', waiting: 'Waiting', later: 'Later', done: 'Done' }[card.stage] || 'Now';

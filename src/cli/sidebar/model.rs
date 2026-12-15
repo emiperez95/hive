@@ -61,6 +61,10 @@ pub struct Conv {
     pub rank: Option<u32>,
     pub status: Option<SessionStatus>,
     pub age: String,
+    /// `age` is time held in a state, not time since last use: the cache never colours it.
+    pub held: bool,
+    /// When the prompt cache expires; `None` = unknown.
+    pub cache: Option<crate::common::cache_warmth::CacheInfo>,
     pub unseen: bool,
     pub skipped: bool,
     /// The machine it runs on, when that is not this one. A click opens the window
@@ -207,6 +211,8 @@ pub fn conv_rows(
                 rank: None,
                 status: s.status.clone(),
                 age: age_since(s.last_activity.as_deref()),
+                held: false,
+                cache: None,
                 unseen: false,
                 skipped: s.skipped,
                 host: s.host.clone(),
@@ -247,6 +253,8 @@ pub fn conv_rows(
                 } else {
                     age_since(w.last_activity.as_deref())
                 },
+                held,
+                cache: w.cache,
                 unseen: w.unseen,
                 skipped: s.skipped,
                 host: s.host.clone(),
@@ -1156,6 +1164,7 @@ mod tests {
             window_label: "w".into(),
             note: note.into(),
             relative: "4d ago".into(),
+            cache: None,
             marks: None,
         }
     }

@@ -1,6 +1,8 @@
 //! Common types and utilities shared between TUI and hook command.
 
 pub mod activity;
+// Is a conversation's prompt cache still warm? Read from the transcript's usage fields.
+pub mod cache_warmth;
 pub mod chrome;
 // Claude's own per-process session registry — the first-party status source.
 pub mod claude_sessions;

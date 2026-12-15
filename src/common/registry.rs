@@ -103,6 +103,9 @@ pub struct Conversation {
     /// RFC3339; feeds `Project.last_session = max(..)` and Closed-set bounding.
     #[serde(default)]
     pub last_activity: Option<String>,
+    /// When its prompt cache expires; `None` = unknown, or a machine that doesn't say.
+    #[serde(default)]
+    pub cache: Option<crate::common::cache_warmth::CacheInfo>,
     /// Invariant #4 — placement is optional.
     #[serde(default)]
     pub placement: Option<TmuxPlacement>,
@@ -715,6 +718,7 @@ impl ConversationRegistry {
                     ports: Vec::new(),
                     pids: Vec::new(),
                     status_since_ms: None,
+                    cache: None,
                     host: None,
                     host_unreachable: false,
                 },
@@ -776,6 +780,7 @@ impl ConversationRegistry {
                             ports: Vec::new(),
                             pids: Vec::new(),
                             status_since_ms: None,
+                            cache: None,
                             host: None,
                             host_unreachable: false,
                         },
@@ -1117,6 +1122,7 @@ mod tests {
             ports: Vec::new(),
             pids: Vec::new(),
             status_since_ms: None,
+            cache: None,
             host: None,
             host_unreachable: false,
         }
@@ -1555,6 +1561,7 @@ mod tests {
             ports: Vec::new(),
             pids: Vec::new(),
             status_since_ms: None,
+            cache: None,
             host: None,
             host_unreachable: false,
         }
@@ -1994,6 +2001,19 @@ mod tests {
     }
 
     // ── The remote view: merging another machine's rows ──
+
+    #[test]
+    fn a_row_from_a_machine_that_does_not_say_has_no_cache_clock() {
+        let old = wire_conv("a", true, "s", false);
+        assert_eq!(
+            old.cache, None,
+            "the field is absent from an older build's row"
+        );
+        let mut v = serde_json::to_value(&old).unwrap();
+        v["cache"] = serde_json::json!({"expires_ms": 5, "ttl_secs": 300});
+        let c: Conversation = serde_json::from_value(v).unwrap();
+        assert_eq!(c.cache.unwrap().tokens, 0);
+    }
 
     fn wire_conv(id: &str, live: bool, session: &str, frozen: bool) -> Conversation {
         let mut v = serde_json::json!({

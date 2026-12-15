@@ -35,6 +35,9 @@ pub struct FrozenItem {
     pub note: String,
     #[serde(default)]
     pub relative: String,
+    /// When its prompt cache expires; absent = unknown.
+    #[serde(default)]
+    pub cache: Option<crate::common::cache_warmth::CacheInfo>,
     /// Mode, spawn parent and message mark, as the server computed them.
     #[serde(default)]
     pub marks: Option<crate::common::reports::ConvMarks>,

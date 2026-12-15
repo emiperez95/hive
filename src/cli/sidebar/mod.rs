@@ -1838,6 +1838,71 @@ mod tests {
         }
     }
 
+    /// The colour of the first cell of `needle` on screen.
+    fn colour_of(a: &mut App, needle: &str) -> ratatui::style::Color {
+        let (w, h) = (40, 40);
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        for y in 0..h {
+            let row: Vec<&str> = (0..w).map(|x| buf[(x, y)].symbol()).collect();
+            if let Some(x) = (0..row.len()).find(|&x| row[x..].concat().starts_with(needle)) {
+                return buf[(x as u16, y)].fg;
+            }
+        }
+        panic!("{needle:?} is not on screen");
+    }
+
+    #[test]
+    fn the_age_is_yellow_when_the_cache_is_expiring_and_red_once_cold() {
+        use crate::common::cache_warmth::CacheInfo;
+        use crate::ipc::messages::SessionStatus;
+        let mut a = app();
+        let t = a.theme;
+        let now = chrono::Utc::now();
+        let in_mins = |m: i64| {
+            Some(CacheInfo {
+                expires_ms: (now + chrono::Duration::minutes(m)).timestamp_millis(),
+                ttl_secs: 3600,
+                tokens: 190_000,
+            })
+        };
+        a.sessions[0].windows[0].last_activity =
+            Some((now - chrono::Duration::hours(7)).to_rfc3339());
+        a.prefs.frozen_open = true;
+        a.frozen = vec![FrozenItem {
+            key: "k".into(),
+            session_name: "🐝 hive".into(),
+            window_label: "w".into(),
+            note: "parked".into(),
+            relative: "9d ago".into(),
+            cache: None,
+            marks: None,
+        }];
+        for (cache, want) in [
+            (None, t.faint),
+            (in_mins(30), t.faint),
+            (in_mins(5), t.attention),
+            (in_mins(-1), t.busy),
+        ] {
+            a.sessions[0].windows[0].cache = cache;
+            a.frozen[0].cache = cache;
+            a.rebuild();
+            assert_eq!(colour_of(&mut a, "7h"), want, "{cache:?}");
+            assert_eq!(colour_of(&mut a, "9d"), want, "frozen {cache:?}");
+        }
+        let s = screen(&mut a, 40, 40);
+        assert!(s.contains("Cache  cold · 190k tokens to rewrite"), "{s}");
+
+        // A working row's number is time in state: cold or not, it keeps its colour.
+        let w = &mut a.sessions[0].windows[0];
+        w.status = Some(SessionStatus::Working);
+        w.attention = 3;
+        w.state_secs = Some(7 * 3600);
+        a.rebuild();
+        assert_eq!(colour_of(&mut a, "7h"), t.faint);
+    }
+
     #[test]
     fn keyboard_moves_between_selectable_rows_and_panes() {
         let mut a = app();
@@ -1848,6 +1913,7 @@ mod tests {
             window_label: "w".into(),
             note: "parked".into(),
             relative: "2d ago".into(),
+            cache: None,
             marks: None,
         }];
         screen(&mut a, 40, 40);
