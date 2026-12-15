@@ -453,6 +453,8 @@ pub fn build_items(
     projects: &Projects,
 ) -> Vec<Item> {
     let mut items = Vec::new();
+    // Frozen rows the Live list draws itself, so the Frozen fold leaves them out.
+    let mut pulled: HashSet<usize> = HashSet::new();
     match st.view {
         View::Projects => {
             projects_view(&mut items, st, convs, frozen, projects);
@@ -492,30 +494,70 @@ pub fn build_items(
             }
         }
         View::Live => {
-            let mut live: Vec<usize> = (0..convs.len()).filter(|&i| !convs[i].skipped).collect();
+            // A manager that froze itself to wait (`hive wait`) keeps the place its
+            // live row had: it is listed with the live rows, by its session.
+            #[derive(Clone, Copy)]
+            enum Row {
+                Live(usize),
+                Waiting(usize),
+            }
+            let waiting: Vec<(usize, Place)> = frozen
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.waiting())
+                .map(|(i, f)| (i, place_of(&f.session_name, projects)))
+                .collect();
+            let place = |r: Row| match r {
+                Row::Live(i) => &convs[i].place,
+                Row::Waiting(i) => &waiting.iter().find(|(n, _)| *n == i).unwrap().1,
+            };
+            let session = |r: Row| match r {
+                Row::Live(i) => convs[i].session.as_str(),
+                Row::Waiting(i) => frozen[i].session_name.as_str(),
+            };
+            let item = |r: Row, branch: Option<String>| match r {
+                Row::Live(idx) => Item::Conv {
+                    idx,
+                    flat: false,
+                    indent: 1,
+                    branch,
+                    tree: 0,
+                },
+                Row::Waiting(idx) => Item::Frozen {
+                    idx,
+                    indent: 1,
+                    branch,
+                    tree: 0,
+                },
+            };
+            let mut live: Vec<Row> = (0..convs.len())
+                .filter(|&i| !convs[i].skipped)
+                .map(Row::Live)
+                .collect();
+            live.extend(waiting.iter().map(|(i, _)| Row::Waiting(*i)));
+            pulled.extend(waiting.iter().map(|(i, _)| *i));
             // Stable, so a session's windows (and sessions of one project) stay together.
-            live.sort_by_cached_key(|&i| project_order(projects, &convs[i].place));
+            live.sort_by_cached_key(|&r| project_order(projects, place(r)));
             if live.is_empty() {
                 items.push(Item::Note("No live conversations".into()));
             }
             // A worktree session with ONE conversation joins its project's
             // group; one with several keeps a group of its own, as before.
             let mut per: HashMap<(&str, &str), usize> = HashMap::new();
-            for &i in &live {
-                if let Some(b) = &convs[i].place.branch {
-                    *per.entry((&convs[i].place.key, b)).or_default() += 1;
+            for &r in &live {
+                if let Some(b) = &place(r).branch {
+                    *per.entry((&place(r).key, b)).or_default() += 1;
                 }
             }
-            let coupled = |c: &Conv| {
-                c.place
-                    .branch
+            let coupled = |p: &Place| {
+                p.branch
                     .as_deref()
-                    .is_some_and(|b| per[&(c.place.key.as_str(), b)] == 1)
+                    .is_some_and(|b| per[&(p.key.as_str(), b)] == 1)
             };
             let mut keys: Vec<&str> = Vec::new();
-            for &i in &live {
-                if !keys.contains(&convs[i].place.key.as_str()) {
-                    keys.push(&convs[i].place.key);
+            for &r in &live {
+                if !keys.contains(&place(r).key.as_str()) {
+                    keys.push(&place(r).key);
                 }
             }
             // A blank line between groups: without one the list read as cramped.
@@ -532,65 +574,59 @@ pub fn build_items(
                 });
             };
             for key in keys {
-                let mine: Vec<usize> = live
+                let mine: Vec<Row> = live
                     .iter()
                     .copied()
-                    .filter(|&i| convs[i].place.key == key)
+                    .filter(|&r| place(r).key == key)
                     .collect();
                 // The checkout's own rows first, then the coupled worktrees.
-                let mut under: Vec<usize> = mine
+                let mut under: Vec<Row> = mine
                     .iter()
                     .copied()
-                    .filter(|&i| convs[i].place.branch.is_none())
+                    .filter(|&r| place(r).branch.is_none())
                     .collect();
-                under.extend(mine.iter().copied().filter(|&i| coupled(&convs[i])));
+                under.extend(mine.iter().copied().filter(|&r| coupled(place(r))));
                 if let Some(&f) = under.first() {
-                    let p = &convs[f].place;
+                    let p = place(f);
                     head(&mut items, &p.emoji, &p.label, &p.key);
-                    items.extend(under.into_iter().map(|i| Item::Conv {
-                        idx: i,
-                        flat: false,
-                        indent: 1,
-                        branch: convs[i].place.branch.clone(),
-                        tree: 0,
-                    }));
+                    items.extend(under.into_iter().map(|r| item(r, place(r).branch.clone())));
                 }
                 let mut last: Option<&str> = None;
-                for i in mine {
-                    let c = &convs[i];
-                    if c.place.branch.is_none() || coupled(c) {
+                for r in mine {
+                    let p = place(r);
+                    if p.branch.is_none() || coupled(p) {
                         continue;
                     }
-                    if last != Some(c.session.as_str()) {
-                        let (emoji, rest) = split_emoji(&c.session);
-                        let label = if rest.is_empty() { &c.session } else { rest };
-                        head(&mut items, emoji, label, &c.place.key);
-                        last = Some(&c.session);
+                    if last != Some(session(r)) {
+                        let (emoji, rest) = split_emoji(session(r));
+                        let label = if rest.is_empty() { session(r) } else { rest };
+                        head(&mut items, emoji, label, &p.key);
+                        last = Some(session(r));
                     }
-                    items.push(Item::Conv {
-                        idx: i,
-                        flat: false,
-                        indent: 1,
-                        branch: None,
-                        tree: 0,
-                    });
+                    items.push(item(r, None));
                 }
             }
         }
     }
 
     // A spawned conversation sits under the one that spawned it, frozen ones included:
-    // pulled out of the Frozen fold below and nested in the Live list.
-    let mut pulled: HashSet<usize> = HashSet::new();
+    // pulled out of the Frozen fold below and nested in the Live list. The parent may
+    // itself be a waiting manager, already placed above.
     if st.view == View::Live {
-        let live_ids: HashSet<&str> = convs
+        let mut listed: HashSet<&str> = convs
             .iter()
             .filter(|c| !c.skipped)
             .filter_map(|c| c.session_id.as_deref())
             .collect();
+        listed.extend(
+            frozen
+                .iter()
+                .filter(|f| f.waiting())
+                .map(|f| f.key.as_str()),
+        );
         for (i, f) in frozen.iter().enumerate() {
             let parent = f.marks.as_ref().and_then(|m| m.reports_to.as_deref());
-            if parent.is_some_and(|p| live_ids.contains(p)) {
+            if !pulled.contains(&i) && parent.is_some_and(|p| listed.contains(p)) {
                 pulled.insert(i);
                 items.push(Item::Frozen {
                     idx: i,
@@ -1173,6 +1209,158 @@ mod tests {
                 ));
             }
         }
+    }
+
+    fn waiting_manager(session: &str, id: &str) -> FrozenItem {
+        let mut f = frozen(session, "Waiting: hive/a");
+        f.key = id.into();
+        f.marks = Some(crate::common::reports::ConvMarks {
+            waiting: Some(crate::common::reports::WaitMode::Any),
+            ..Default::default()
+        });
+        f
+    }
+
+    fn live_state() -> ListState<'static> {
+        static NONE: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+        ListState {
+            view: View::Live,
+            skipped_open: false,
+            frozen_open: true,
+            show_archived: false,
+            expanded: NONE.get_or_init(HashSet::new),
+        }
+    }
+
+    #[test]
+    fn a_waiting_manager_stays_in_its_group_with_its_children_under_it() {
+        let p = Projects::new(vec![]);
+        let w = |name: &str| win("1", name, 2, Some(0), SessionStatus::Waiting);
+        let mut convs = conv_rows(
+            &[
+                session("📁 other", false, vec![w("Other")]),
+                session("🐝 [hive] feat", false, vec![w("child")]),
+            ],
+            &p,
+            now(),
+        );
+        convs[0].session_id = Some("x".into());
+        convs[1].session_id = Some("child-id".into());
+        convs[1].marks = marked(Some("mgr"));
+        // The manager is the ONLY row of its project: the header is still drawn.
+        let mut kid = frozen("🐝 [hive] old", "set aside");
+        kid.key = "frozen-kid".into();
+        kid.marks = marked(Some("mgr"));
+        let fz = [
+            waiting_manager("🐝 hive", "mgr"),
+            kid,
+            frozen("🐝 hive", "by hand"),
+        ];
+        let items = build_items(&live_state(), &convs, &fz, &p);
+        let at = items
+            .iter()
+            .position(|it| matches!(it, Item::Frozen { idx: 0, .. }))
+            .expect("the waiting manager is listed");
+        assert!(
+            matches!(&items[at - 1], Item::Group { label, .. } if label == "hive"),
+            "{items:?}"
+        );
+        assert!(matches!(
+            items[at],
+            Item::Frozen {
+                tree: 0,
+                indent: 1,
+                ..
+            }
+        ));
+        // Its live child and its frozen one, right under it.
+        assert!(matches!(
+            items[at + 1],
+            Item::Conv {
+                idx: 1,
+                tree: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            items[at + 2],
+            Item::Frozen {
+                idx: 1,
+                tree: 1,
+                ..
+            }
+        ));
+        // The fold holds the hand-frozen one alone, and counts only it.
+        let fold = items
+            .iter()
+            .position(|it| {
+                matches!(
+                    it,
+                    Item::Section {
+                        sect: Sect::Frozen,
+                        n: 1,
+                        ..
+                    }
+                )
+            })
+            .expect("a Frozen fold of one");
+        assert!(fold > at);
+        let folded: Vec<usize> = items[fold..]
+            .iter()
+            .filter_map(|it| match it {
+                Item::Frozen { idx, .. } => Some(*idx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(folded, [2]);
+        // Listed once.
+        let n = items
+            .iter()
+            .filter(|it| matches!(it, Item::Frozen { idx: 0, .. }))
+            .count();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn a_waiting_manager_alone_is_not_no_live_conversations_and_leaves_no_fold() {
+        let p = Projects::new(vec![]);
+        let fz = [waiting_manager("🐝 [hive] feat", "mgr")];
+        let items = build_items(&live_state(), &[], &fz, &p);
+        assert!(!items.iter().any(|it| matches!(it, Item::Note(_))));
+        assert!(!items.iter().any(|it| matches!(it, Item::Section { .. })));
+        // A one-conversation worktree: coupled under its project, named by its branch.
+        assert!(matches!(&items[0], Item::Group { key, .. } if key == "hive"));
+        assert!(matches!(&items[1], Item::Frozen { branch: Some(b), .. } if b == "feat"));
+    }
+
+    #[test]
+    fn a_waiting_manager_is_not_in_attention_and_a_hand_frozen_one_stays_folded() {
+        let p = Projects::new(vec![]);
+        let fz = [waiting_manager("🐝 hive", "mgr")];
+        let st = ListState {
+            view: View::Attention,
+            ..live_state()
+        };
+        let items = build_items(&st, &[], &fz, &p);
+        // Attention ranks live rows only; the fold below it keeps the row reachable.
+        let fold = items
+            .iter()
+            .position(|it| matches!(it, Item::Section { .. }))
+            .unwrap();
+        assert!(!items[..fold]
+            .iter()
+            .any(|it| matches!(it, Item::Frozen { .. })));
+        // By hand (no armed wait): the Live list does not take it.
+        let fz = [frozen("🐝 hive", "by hand")];
+        let items = build_items(&live_state(), &[], &fz, &p);
+        assert!(matches!(items[0], Item::Note(_)));
+        let fold = items
+            .iter()
+            .position(|it| matches!(it, Item::Section { n: 1, .. }))
+            .unwrap();
+        assert!(items[fold..]
+            .iter()
+            .any(|it| matches!(it, Item::Frozen { idx: 0, .. })));
     }
 
     fn now() -> chrono::DateTime<chrono::Utc> {

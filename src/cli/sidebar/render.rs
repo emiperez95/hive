@@ -127,7 +127,7 @@ fn lead_marks(
 }
 
 /// The message column, two cells before the age: `?` owes a reply (yellow), `✉`
-/// unread, `⧗` frozen waiting on a reply (dim); blank otherwise.
+/// unread, `⧗` frozen by its own wait (dim); blank otherwise.
 fn msg_mark(
     marks: Option<&crate::common::reports::ConvMarks>,
     card: Style,
@@ -607,25 +607,70 @@ impl App {
                     t.card
                 });
                 let marks = fz.marks.as_ref();
-                // A child frozen until its question is answered says the question.
-                let title = marks.and_then(|m| m.waiting_for.clone()).unwrap_or(title);
+                // Frozen by its own `hive wait`: asleep, not parked. It sits where
+                // its live row was, so it is named like one (dimmed, `⧗` for the
+                // 💤) and says what it waits for on a second line. Nested under its
+                // spawner it stays one line: the question is the headline there.
+                let waiting = fz.waiting();
+                let own_row = waiting && *tree == 0;
+                let reason = marks.and_then(|m| m.waiting_for.clone()).unwrap_or(title);
+                let title = if own_row {
+                    [&fz.window_label, &fz.session_name]
+                        .into_iter()
+                        .find(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    reason.clone()
+                };
                 let lead = lead_marks(*tree, marks, card, &t);
                 let lead_w: usize = lead.iter().map(|sp| width(&sp.content)).sum();
-                let title_w = w.saturating_sub(gutter.len() + 4 + 1 + width(&age) + 3 + 2 + lead_w);
-                let tag = branch_tag(branch.as_deref(), title_w);
+                let icon = if waiting { "⧗ " } else { "💤 " };
+                let title_w = w.saturating_sub(
+                    gutter.len() + 1 + width(icon) + 1 + width(&age) + 3 + 2 + lead_w,
+                );
+                // A coupled waiting row is named by its branch alone, like a live one.
+                let (tag, title) = match branch {
+                    Some(b) if own_row => (String::new(), format!("⎇ {b}")),
+                    _ => (branch_tag(branch.as_deref(), title_w), title),
+                };
                 let title_w = title_w - width(&tag);
-                let mut spans = vec![Span::raw(gutter), Span::styled(" ", card)];
+                // The `⧗` is already at the head of the row: not twice.
+                let mark = match marks.and_then(|m| m.mark) {
+                    Some(crate::common::reports::MsgMark::WaitingReply) if waiting => {
+                        Span::styled("  ", card)
+                    }
+                    _ => msg_mark(marks, card, &t),
+                };
+                let mut spans = vec![Span::raw(gutter.clone()), Span::styled(" ", card)];
                 spans.extend(lead);
                 spans.extend([
-                    Span::styled("💤 ", card),
+                    Span::styled(icon, card.fg(t.faint)),
                     Span::styled(tag, card.fg(t.faint)),
-                    Span::styled(fit_cells(&title, title_w), card.fg(t.text)),
+                    Span::styled(
+                        fit_cells(&title, title_w),
+                        card.fg(if waiting { t.faint } else { t.text }),
+                    ),
                     Span::styled(" ", card),
-                    msg_mark(marks, card, &t),
+                    mark,
                     Span::styled(format!("{age} "), card.fg(t.faint)),
                     Span::styled(" ", card),
                 ]);
                 out.push(Line::from(spans), whole(w));
+                if own_row && !reason.is_empty() {
+                    out.push(
+                        Line::from(vec![
+                            Span::raw(gutter.clone()),
+                            Span::styled("   ", card),
+                            Span::styled(
+                                fit_cells(&reason, w.saturating_sub(gutter.len() + 4)),
+                                card.fg(t.faint),
+                            ),
+                            Span::styled(" ", card),
+                        ]),
+                        whole(w),
+                    );
+                }
             }
         }
     }

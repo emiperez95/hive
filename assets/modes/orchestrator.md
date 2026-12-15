@@ -42,7 +42,10 @@ protocol and wait for instructions.
   you can't, ask the human here, then answer. If you were spawned yourself and the
   human isn't here, forward up: `hive msg parent --wait --thread <thread> -- …`, and
   reply down when the answer comes.
-- **Nothing else to do?** `hive wait --any` freezes this window until a child reports
-  or asks; `hive children` shows where each one stands.
+- **Wait only when nothing is left to discuss.** `hive wait --any` freezes this window
+  until a child reports or asks. Run it ONLY when every topic the human raised in this
+  conversation is settled or handed to a child, and no question to the human is open.
+  If they raised several things and only some are handed off, stay and continue with
+  the rest. When unsure, do not wait. `hive children` shows where each child stands.
 - **Reports** (`[hive report] …`) name a PR. Review and merge it only when the human
   says so.
