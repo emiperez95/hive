@@ -189,8 +189,9 @@ context, becomes the ship child.
 Features we have discussed go to `hive spawn <project> <branch> --ship --model <m>
 --effort <e> -- <brief>`, the model and effort picked from the rubric above; the
 brief carries everything from the discussion the child needs. Answer children's questions
-from what you know; ask the human when you can't. Use `hive wait --any` when there is
-nothing else to do. Review and merge reported PRs only when the human says so.
+from what you know; ask the human when you can't. Use `hive wait --any` ONLY when every
+topic the human raised here is settled or handed off and no question to them is open;
+when unsure, stay. Review and merge reported PRs only when the human says so.
 `--discuss` instead of `--ship` only when the human asks to talk a feature through in a
 child; that child needs no brief beyond the seed of what was said so far.
 
@@ -231,8 +232,13 @@ child; that child needs no brief beyond the seed of what was said so far.
   `⎇` stays for one-conversation worktrees nobody spawned.
 - **Left icon = mode**: `◆` orchestrator, `✎` discuss (magenta), `⇡` ship (blue), blank otherwise.
 - **One message mark, fixed column before the age**, priority `?` > `✉` > `⧗`:
-  `?` yellow owes a reply · `✉` unread · `⧗` dim frozen waiting on a reply. A frozen
+  `?` yellow owes a reply · `✉` unread · `⧗` dim frozen by its own armed wait (`--reply`, `--any` or `--all`). A frozen
   waiting child shows its question as the note.
+- **A conversation frozen by its own wait stays where it was** (`marks.waiting`: `any` /
+  `all` / `reply`, armed waits only): in the Live list, in its project group, children
+  still under it, not in the Frozen fold. `⧗` replaces the 💤, the row is dimmed, and a
+  second line says what it waits for. Click thaws it, which ends the wait. Frozen by
+  hand → the fold, as before.
 - An owed reply puts the row in the BLOCKED attention tier only when it is owed to the
   human (v2 `user` address). A child's question to its manager is the manager agent's job.
 - Attention view has no tree: the detail line gets `↰ <parent>`.

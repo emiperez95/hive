@@ -942,13 +942,15 @@ pub fn wake_if_due(
 // ── Marks: what the sidebar draws for mode, tree and messages ─────────────────────
 
 /// The one message mark a row carries, by priority: `?` owes a reply > `✉` unread >
-/// `⧗` frozen waiting on a reply.
+/// `⧗` frozen by its own wait (a reply, or `hive wait --any` / `--all`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MsgMark {
     Owes,
     Unread,
-    WaitingReply,
+    /// Wire name kept from when only a reply wait had it.
+    #[serde(rename = "waiting_reply")]
+    Waiting,
 }
 
 impl MsgMark {
@@ -956,7 +958,7 @@ impl MsgMark {
         match self {
             MsgMark::Owes => "?",
             MsgMark::Unread => "✉",
-            MsgMark::WaitingReply => "⧗",
+            MsgMark::Waiting => "⧗",
         }
     }
 }
@@ -996,6 +998,20 @@ pub struct ConvMarks {
     /// Children frozen until a reply reaches them.
     #[serde(default)]
     pub children_waiting: u32,
+    /// It froze itself with `hive wait` / `hive msg --wait` and hive wakes it (an
+    /// ARMED wait): which kind. The sidebar keeps such a row in its place instead of
+    /// the Frozen fold. A wait this build cannot name reads as none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_wait"
+    )]
+    pub waiting: Option<WaitMode>,
+}
+
+fn lenient_wait<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<WaitMode>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 /// How many `reports_to` hops above `id`: 0 for a conversation nobody spawned.
@@ -1021,13 +1037,13 @@ pub fn depth(id: &str, sidecar: &crate::common::registry::ConversationSidecar) -
 pub const MAX_DEPTH: usize = 2;
 
 /// The priority rule, pure.
-pub fn mark_of(owed: usize, unread: usize, waiting_reply: bool) -> Option<MsgMark> {
+pub fn mark_of(owed: usize, unread: usize, waiting: bool) -> Option<MsgMark> {
     if owed > 0 {
         Some(MsgMark::Owes)
     } else if unread > 0 {
         Some(MsgMark::Unread)
-    } else if waiting_reply {
-        Some(MsgMark::WaitingReply)
+    } else if waiting {
+        Some(MsgMark::Waiting)
     } else {
         None
     }
@@ -1037,6 +1053,12 @@ fn waits_for_reply(o: &crate::common::registry::ConversationOverlay) -> bool {
     o.wait
         .as_ref()
         .is_some_and(|w| w.mode == WaitMode::Reply && w.armed)
+}
+
+/// The wait hive will wake it from. An unarmed one is a request whose freeze never ran
+/// (or a leftover on a conversation frozen by hand): not a waiting manager.
+fn armed_wait(o: &crate::common::registry::ConversationOverlay) -> Option<WaitMode> {
+    o.wait.as_ref().filter(|w| w.armed).map(|w| w.mode)
 }
 
 /// The marks of conversation `id`, or `None` when there is nothing to draw.
@@ -1065,6 +1087,7 @@ pub fn conv_marks(
         }
         Err(_) => (0, 0, None),
     };
+    let armed = overlay.and_then(armed_wait);
     let waiting = overlay.is_some_and(waits_for_reply);
     let waiting_for = waiting
         .then(|| {
@@ -1081,13 +1104,14 @@ pub fn conv_marks(
         mode: overlay.and_then(|o| o.mode),
         reports_to: overlay.and_then(|o| o.reports_to.clone()),
         depth: depth(id, sidecar).min(255) as u8,
-        mark: mark_of(owed, unread, waiting),
+        mark: mark_of(owed, unread, armed.is_some()),
         owed: owed as u32,
         unread: unread as u32,
         owed_question: question,
         waiting_for,
         children: kids.len() as u32,
         children_waiting: kids.iter().filter(|o| waits_for_reply(o)).count() as u32,
+        waiting: armed,
     };
     (m != ConvMarks::default()).then_some(m)
 }
@@ -1102,6 +1126,39 @@ pub fn short(id: &str) -> &str {
 mod tests {
     use super::*;
     use crate::ipc::messages::SessionStatus;
+
+    #[test]
+    fn only_an_armed_wait_marks_a_conversation_as_waiting() {
+        use crate::common::registry::{ConversationOverlay, ConversationSidecar};
+        let overlay = |mode, armed| ConversationOverlay {
+            wait: Some(Wait {
+                mode,
+                at: String::new(),
+                baseline: 0,
+                armed,
+                msg: None,
+            }),
+            ..Default::default()
+        };
+        for mode in [WaitMode::Any, WaitMode::All, WaitMode::Reply] {
+            assert_eq!(armed_wait(&overlay(mode, true)), Some(mode));
+            assert_eq!(armed_wait(&overlay(mode, false)), None);
+        }
+        assert_eq!(armed_wait(&ConversationOverlay::default()), None);
+        // Through `conv_marks` (ids with no inbox): the wire carries it, with the mark.
+        let mut sc = ConversationSidecar::default();
+        let id = |n: u8| format!("{n:08x}-0000-4000-8000-00000000fe{n:02x}");
+        sc.conversations.insert(id(1), overlay(WaitMode::Any, true));
+        sc.conversations
+            .insert(id(2), overlay(WaitMode::Any, false));
+        let m = conv_marks(&id(1), &sc).unwrap();
+        assert_eq!(m.waiting, Some(WaitMode::Any));
+        assert_eq!(m.mark, Some(MsgMark::Waiting));
+        assert_eq!(conv_marks(&id(2), &sc), None);
+        let wire = serde_json::to_value(&m).unwrap();
+        assert_eq!(wire["waiting"], "any");
+        assert_eq!(wire["mark"], "waiting_reply");
+    }
 
     fn report(child: &str) -> Report {
         Report {
@@ -1351,7 +1408,7 @@ mod tests {
     fn the_message_mark_is_owed_then_unread_then_waiting() {
         assert_eq!(mark_of(1, 3, true), Some(MsgMark::Owes));
         assert_eq!(mark_of(0, 3, true), Some(MsgMark::Unread));
-        assert_eq!(mark_of(0, 0, true), Some(MsgMark::WaitingReply));
+        assert_eq!(mark_of(0, 0, true), Some(MsgMark::Waiting));
         assert_eq!(mark_of(0, 0, false), None);
         assert_eq!(MsgMark::Owes.glyph(), "?");
     }
