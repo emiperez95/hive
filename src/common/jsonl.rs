@@ -20,6 +20,15 @@ pub struct JsonlEntry {
     pub message: Option<JsonlMessage>,
     #[serde(default)]
     pub data: Option<JsonlProgressData>,
+    /// Injected by the harness (a skill's text, a caveat), not typed by anyone.
+    #[serde(default, rename = "isMeta")]
+    pub is_meta: bool,
+    /// The summary a compact leaves at the top of the new context.
+    #[serde(default, rename = "isCompactSummary")]
+    pub is_compact_summary: bool,
+    /// A subagent's message, in transcripts that carry them inline.
+    #[serde(default, rename = "isSidechain")]
+    pub is_sidechain: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -900,6 +909,11 @@ pub struct ConversationMessage {
     /// background launch's outcome. The raw XML is stripped from `text` — it is ~10KB
     /// of markup per notification and unreadable as a chat bubble.
     pub task: Option<TaskNotification>,
+    /// When the entry was written (RFC3339), as the transcript has it.
+    pub at: Option<String>,
+    /// Not part of what the human and Claude said to each other: text the harness
+    /// injected, a compact summary, a subagent's message.
+    pub injected: bool,
 }
 
 /// Compact summary of a tool use.
@@ -1298,6 +1312,7 @@ pub fn extract_conversation_messages(
             continue;
         }
 
+        let injected = entry.is_meta || entry.is_compact_summary || entry.is_sidechain;
         let content = match entry.message.and_then(|m| m.content) {
             Some(c) => c,
             None => continue,
@@ -1368,6 +1383,8 @@ pub fn extract_conversation_messages(
             text,
             tools,
             task,
+            at: entry.timestamp,
+            injected,
         });
     }
 
@@ -1405,6 +1422,39 @@ pub fn get_conversation_messages_for(
     let reader = BufReader::new(file);
     let lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
     extract_conversation_messages(&lines, usize::MAX)
+}
+
+/// Every message of one transcript file. Unlike [`get_conversation_messages_for`], a file
+/// that can't be read is an error, not an empty conversation, and a line with bytes that
+/// are not UTF-8 costs those bytes, not everything after it.
+pub fn read_conversation_messages(path: &Path) -> std::io::Result<Vec<ConversationMessage>> {
+    let bytes = fs::read(path)?;
+    let lines: Vec<String> = bytes
+        .split(|b| *b == b'\n')
+        .map(|l| String::from_utf8_lossy(l).into_owned())
+        .collect();
+    Ok(extract_conversation_messages(&lines, usize::MAX))
+}
+
+/// The transcript file of `id` with what a scan reads off it. The same id can be in two
+/// auth profiles (a fork across profiles copies it): the one used last is the conversation.
+pub fn latest_transcript(id: &str) -> Option<(PathBuf, DiskConversation)> {
+    latest_transcript_in(&claude_slug_dirs(), id)
+}
+
+fn latest_transcript_in(dirs: &[PathBuf], id: &str) -> Option<(PathBuf, DiskConversation)> {
+    dirs.iter()
+        .filter_map(|dir| {
+            let path = dir.join(format!("{id}.jsonl"));
+            path.is_file().then(|| {
+                let scanned = scan_one(&path, id.to_string(), profile_config_dir(dir), None);
+                (path, scanned)
+            })
+        })
+        .max_by_key(|(_, c)| {
+            c.last_activity()
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        })
 }
 
 /// Parse Claude status from jsonl file.
@@ -2198,6 +2248,50 @@ mod tests {
         // The tail scan picks the title up even though the head budget ran out on the
         // big line, which is exactly the division of labour the two passes are for.
         assert_eq!(title.as_deref(), Some("Message routing"));
+    }
+
+    #[test]
+    fn one_transcript_is_read_past_bad_bytes_and_a_missing_one_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("hive-read-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.jsonl");
+        let line = |t: &str| format!(r#"{{"type":"user","message":{{"content":"{t}"}}}}"#);
+        let mut bytes = line("one").into_bytes();
+        bytes.extend(b"\n\xff\xfe\n");
+        bytes.extend(line("two").into_bytes());
+        fs::write(&file, bytes).unwrap();
+        let texts: Vec<String> = read_conversation_messages(&file)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.text)
+            .collect();
+        assert_eq!(texts, ["one", "two"]);
+        assert!(read_conversation_messages(&dir.join("none.jsonl")).is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn of_two_copies_the_one_used_last_is_the_conversation() {
+        let root = std::env::temp_dir().join(format!("hive-copies-{}", std::process::id()));
+        let dirs: Vec<PathBuf> = [".claude", ".claude-work"]
+            .iter()
+            .map(|p| root.join(p).join("projects/x"))
+            .collect();
+        let write = |dir: &PathBuf, day: u32| {
+            fs::create_dir_all(dir).unwrap();
+            let line = format!(
+                r#"{{"type":"user","cwd":"/x","timestamp":"2026-01-0{day}T00:00:00Z","message":{{"content":"hi"}}}}"#
+            );
+            fs::write(dir.join("a.jsonl"), line).unwrap();
+        };
+        for (first, second, want) in [(2, 1, &dirs[0]), (1, 2, &dirs[1])] {
+            write(&dirs[0], first);
+            write(&dirs[1], second);
+            let (path, _) = latest_transcript_in(&dirs, "a").unwrap();
+            assert_eq!(path.parent().unwrap(), want);
+        }
+        assert!(latest_transcript_in(&dirs, "b").is_none());
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

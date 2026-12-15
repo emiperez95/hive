@@ -31,32 +31,45 @@ use crate::common::types::ClaudeStatus;
 use crate::common::worktree::WorktreeState;
 use crate::ipc::messages::{HookState, SessionStatus};
 
+/// How long a closed conversation that no project claims, and nobody pinned, stays listed.
+const CLOSED_DAYS: i64 = 14;
+
 /// Build the conversation registry from live state (READ-ONLY): hook status +
 /// disk existence + live placements + overlay, with parents resolved, live
 /// status recovered from transcripts, and the Closed set bounded.
 pub fn gather_conversations() -> ConversationRegistry {
-    gather_conversations_inner(None)
+    gather_conversations_inner(None, CLOSED_DAYS)
+}
+
+/// [`gather_conversations`] keeping the closed conversations no project claims for `days`,
+/// when that is longer than usual.
+pub fn gather_conversations_since(days: i64) -> ConversationRegistry {
+    gather_conversations_inner(None, days.max(CLOSED_DAYS))
 }
 
 /// Like [`gather_conversations`], but also samples live CPU/mem/ports into each
 /// live conversation's runtime fields. `sys` must be kept alive across calls so
 /// `cpu_percent` is a real delta (the TUI keeps its `System` alive too).
 pub fn gather_conversations_stats(sys: &mut System) -> ConversationRegistry {
-    gather_conversations_inner(Some(sys))
+    gather_conversations_inner(Some(sys), CLOSED_DAYS)
 }
 
 /// [`gather_conversations_stats`] plus the other machines' rows (`[[remotes]]`, see
 /// `common::federation`), each tagged with its host. For the two long-running loops only
 /// — the TUI and the web data thread. A one-shot command must use one of the gathers above:
-/// a registry without remote rows is what keeps it from acting on one.
+/// a registry without remote rows is what keeps it from acting on one. (One that only
+/// lists, `hive overview`, adds them with `federation::merge_snapshots`.)
 pub fn gather_conversations_federated(sys: &mut System) -> ConversationRegistry {
-    let mut reg = gather_conversations_inner(Some(sys));
+    let mut reg = gather_conversations_inner(Some(sys), CLOSED_DAYS);
     // Last: nothing in the local gather ever runs over a row that is not on this machine.
     crate::common::federation::merge_into(&mut reg);
     reg
 }
 
-fn gather_conversations_inner(stats: Option<&mut System>) -> ConversationRegistry {
+fn gather_conversations_inner(
+    stats: Option<&mut System>,
+    closed_days: i64,
+) -> ConversationRegistry {
     let hook = HookState::load();
     // Cached scan: unchanged transcripts (by mtime) skip the head+tail re-parse,
     // so repeat refreshes and popup re-opens stay snappy.
@@ -314,7 +327,9 @@ fn gather_conversations_inner(stats: Option<&mut System>) -> ConversationRegistr
     // project detail lists them with a reason); hiding them from the default
     // listings is each consumer's call, not the registry's.
     let now = chrono::Utc::now();
-    let cfg = registry::BoundingCfg { max_age_days: 14 };
+    let cfg = registry::BoundingCfg {
+        max_age_days: closed_days,
+    };
     reg.conversations.retain(|_, c| {
         c.lifecycle.is_actionable_here() || registry::should_surface_closed(c, now, &cfg)
     });
