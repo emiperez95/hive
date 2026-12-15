@@ -184,10 +184,20 @@ pub fn run_close(id: Option<String>, now: bool, delete_worktree: bool) -> Result
 /// The hive worktree a conversation runs in: the one `hive spawn` recorded, else the
 /// registered worktree whose path is its cwd. A project's main checkout is not one.
 fn own_worktree(c: &Conversation) -> Result<crate::common::worktree::WorktreeEntry> {
-    let spawn_cwd = ConversationSidecar::load()
+    let overlay = ConversationSidecar::load()
         .conversations
         .get(c.id.as_str())
-        .and_then(|o| o.spawn.as_ref().map(|s| s.cwd.clone()));
+        .cloned()
+        .unwrap_or_default();
+    if overlay.shared_checkout {
+        bail!(
+            "{} was started by `hive ask` in a checkout that is not its own ({}) — it is never \
+             deleted with the conversation; use `hive close`",
+            short(c.id.as_str()),
+            overlay.spawn.map_or_else(|| c.cwd.clone(), |s| s.cwd)
+        );
+    }
+    let spawn_cwd = overlay.spawn.map(|s| s.cwd);
     let cwd = spawn_cwd.unwrap_or_else(|| c.cwd.clone());
     let norm = |p: &str| p.trim_end_matches('/').to_string();
     crate::common::worktree::WorktreeState::load()

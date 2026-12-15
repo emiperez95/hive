@@ -292,6 +292,12 @@ pub struct ConversationOverlay {
     /// Where and off what it was spawned — what its report measures the work against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn: Option<SpawnInfo>,
+    /// It was started by `hive ask` in a checkout that is NOT its own: the project's, or
+    /// a worktree others work in. Its report carries no git facts (they may be someone
+    /// else's changes) and `hive close --delete-worktree` refuses for it. Kept apart
+    /// from `mode`, which anyone can change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_checkout: bool,
     /// When it last ran `hive report` (RFC3339). Unset on a spawned conversation
     /// that has gone idle is "idle but unreported" — a Stop hook can't mean finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,7 +318,7 @@ pub struct ConversationOverlay {
     /// conversation WITHOUT this is never woken by a report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<crate::common::reports::Wait>,
-    /// `orchestrator` / `discuss` / `ship` (`hive mode`). Top-level, like every field
+    /// `orchestrator` / `coordinator` / `discuss` / `ship` / `task` (`hive mode`). Top-level, like every field
     /// added since `extra`: an older running hive only carries unknown fields through
     /// here. A value this build has no name for reads as none, never as a file that
     /// can't be parsed.
@@ -322,7 +328,8 @@ pub struct ConversationOverlay {
         deserialize_with = "lenient_mode"
     )]
     pub mode: Option<crate::common::modes::Mode>,
-    /// ON DISK ONLY: a `mode` that builds before it existed can't name (`discuss`).
+    /// ON DISK ONLY: a `mode` that builds before it existed can't name (`discuss`,
+    /// `coordinator`, `task`).
     /// Such a build fails the whole file on an unknown variant, reads it as empty and
     /// then saves that — every overlay gone — so the value is written here instead,
     /// where that build carries it through `extra` untouched. `load_from` folds it
@@ -343,6 +350,11 @@ pub struct ConversationOverlay {
     /// The `--effort` it was started with, the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The `--permission-mode` it was started with. A child that freezes itself to ask
+    /// its manager something must come back in the same mode, or it stops at the first
+    /// prompt with nobody looking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
     /// Where this conversation's WORK stands on the board (`/board`), set by hand.
     /// Distinct from `status`, which is what the Claude process is doing right now:
     /// an idle conversation may be done, blocked on someone else, or not started.
@@ -425,13 +437,17 @@ pub(crate) fn lenient_mode<'de, D: serde::Deserializer<'de>>(
         .and_then(crate::common::modes::Mode::from_wire))
 }
 
-/// ` --model <m> --effort <e>` for a `claude --resume` of a conversation started with
-/// them (`hive spawn --model/--effort`): a thawed ship child must not fall back to the
-/// settings default. Empty when it recorded neither.
+/// ` --permission-mode <p> --model <m> --effort <e>` for a `claude --resume` of a
+/// conversation started with them (`hive spawn`, `hive ask`): a thawed child must not
+/// fall back to the settings default. Empty when it recorded none.
 pub fn tier_flags(o: Option<&ConversationOverlay>) -> String {
     let Some(o) = o else { return String::new() };
     let mut out = String::new();
-    for (flag, v) in [("--model", &o.model), ("--effort", &o.effort)] {
+    for (flag, v) in [
+        ("--permission-mode", &o.permission_mode),
+        ("--model", &o.model),
+        ("--effort", &o.effort),
+    ] {
         if let Some(v) = v.as_deref().filter(|v| !v.is_empty()) {
             out.push_str(&format!(" {flag} {}", crate::common::tmux::sh_quote(v)));
         }
@@ -443,14 +459,26 @@ impl ConversationSidecar {
     /// Load, apply `f` to one conversation's overlay, and save — dropping the entry
     /// when it ends up all-default so the file doesn't collect empty records.
     /// Load-modify-save on every call, so a write from another surface (TUI, web,
-    /// the gather's cached parents) in between is merged rather than undone.
+    /// the gather's cached parents) in between is merged rather than undone. Under a
+    /// lock: two `hive ask` run in parallel edit within the same millisecond, and the
+    /// later save would drop the other child's `reports_to`.
     pub fn edit(id: &str, f: impl FnOnce(&mut ConversationOverlay)) -> Result<()> {
+        let _lock = Self::write_lock();
         let mut sc = Self::load();
         f(sc.conversations.entry(id.to_string()).or_default());
         if sc.conversations.get(id) == Some(&ConversationOverlay::default()) {
             sc.conversations.remove(id);
         }
         sc.save()
+    }
+
+    /// Held across a load-modify-save of the file. `None` after 2s: going on unlocked is
+    /// what every build before this one did.
+    pub(crate) fn write_lock() -> Option<std::fs::File> {
+        crate::common::persistence::lock_cache_file(
+            "conversations.lock",
+            std::time::Duration::from_secs(2),
+        )
     }
 
     /// New derived file `~/.hive/cache/conversations.json`. Never repurposes existing
@@ -1029,6 +1057,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(tier_flags(Some(&o)), " --model 'fable' --effort 'low'");
+        let auto = ConversationOverlay {
+            permission_mode: Some("auto".into()),
+            ..o.clone()
+        };
+        assert_eq!(
+            tier_flags(Some(&auto)),
+            " --permission-mode 'auto' --model 'fable' --effort 'low'"
+        );
         let cmd = format!(
             "claude{} --resume 38139292-442c-47ff-8169-51a81aae73fa",
             tier_flags(Some(&o))
@@ -2319,7 +2355,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("conversations.json");
         let mut sc = ConversationSidecar::default();
-        for (id, mode) in [("d", Mode::Discuss), ("s", Mode::Ship)] {
+        for (id, mode) in [
+            ("d", Mode::Discuss),
+            ("s", Mode::Ship),
+            ("c", Mode::Coordinator),
+            ("t", Mode::Task),
+        ] {
             sc.conversations.insert(
                 id.into(),
                 ConversationOverlay {
@@ -2335,6 +2376,11 @@ mod tests {
         let d = &disk["conversations"]["d"];
         assert!(d.get("mode").is_none(), "an older build would fail on it");
         assert_eq!(d["mode_ext"], "discuss");
+        for (id, name) in [("c", "coordinator"), ("t", "task")] {
+            let o = &disk["conversations"][id];
+            assert!(o.get("mode").is_none());
+            assert_eq!(o["mode_ext"], name);
+        }
         assert_eq!(disk["conversations"]["s"]["mode"], "ship");
         assert!(disk["conversations"]["s"].get("mode_ext").is_none());
         // Read back as the mode, with nothing left in the disk-only field.

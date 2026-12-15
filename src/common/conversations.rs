@@ -649,6 +649,7 @@ pub fn persist_parents(reg: &ConversationRegistry) {
     if reg.pending_parents.is_empty() {
         return;
     }
+    let _lock = ConversationSidecar::write_lock();
     let mut sidecar = ConversationSidecar::load();
     let mut changed = false;
     for (id, parent) in &reg.pending_parents {

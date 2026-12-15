@@ -70,6 +70,13 @@ impl ForkSource {
     pub fn profile_dir(&self) -> Option<PathBuf> {
         profile_of(&self.transcript)
     }
+
+    /// The `CLAUDE_CONFIG_DIR` it runs under; `None` for the default profile.
+    pub fn config_dir(&self) -> Option<String> {
+        self.profile_dir()
+            .filter(|p| Some(p.as_path()) != default_profile().as_deref())
+            .map(|p| p.to_string_lossy().into_owned())
+    }
 }
 
 fn profile_of(transcript: &Path) -> Option<PathBuf> {
@@ -98,14 +105,8 @@ impl ForkTarget {
     /// A new window next to the source, in the source's own profile.
     pub fn beside(src: &ForkSource, session: String) -> Self {
         let env = src
-            .profile_dir()
-            .filter(|p| Some(p.as_path()) != default_profile().as_deref())
-            .map(|p| {
-                vec![(
-                    "CLAUDE_CONFIG_DIR".to_string(),
-                    p.to_string_lossy().into_owned(),
-                )]
-            })
+            .config_dir()
+            .map(|dir| vec![("CLAUDE_CONFIG_DIR".to_string(), dir)])
             .unwrap_or_default();
         let parent = resolve_parent(&src.cwd, &WorktreeState::load(), &ProjectRegistry::load());
         ForkTarget {
@@ -379,7 +380,7 @@ pub(crate) fn launch(dst: &ForkTarget, command: &str) -> Result<Option<String>> 
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !ok {
-        return Err(anyhow!("couldn't type the fork command into {pane}"));
+        return Err(anyhow!("couldn't type the command into {pane}"));
     }
     Ok(pane.starts_with('%').then_some(pane))
 }

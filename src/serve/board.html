@@ -9,7 +9,7 @@
   /* Conversation-board only; the rest is in board-common.css. */
   .card.frozen { opacity: .78; }
   .card .title.untitled { color: var(--faint); font-style: italic; }
-  /* hive mode before the title: ◆ orchestrator, ✎ discuss, ⇡ ship (blue, as in the sidebar). */
+  /* hive mode before the title: ◆ orchestrator, ❖ coordinator, ✎ discuss, ⇡ ship (blue, as in the sidebar), ⚑ task. */
   .mode-ic { margin-right: 5px; font-weight: 700; font-style: normal; color: var(--muted); }
   .mode-ic.ship { color: var(--accent); }
   .mode-ic.discuss { color: var(--rt-flow); }
@@ -204,8 +204,11 @@ function matches(c) {
 const MODES = [
   { key: null, label: 'None' },
   { key: 'orchestrator', icon: '◆', label: 'Orchestrator' },
+  { key: 'coordinator', icon: '❖', label: 'Coordinator' },
   { key: 'discuss', icon: '✎', label: 'Discuss' },
   { key: 'ship', icon: '⇡', label: 'Ship' },
+  // Set by `hive ask` on the conversation it starts: drawn, and offered only where it is on.
+  { key: 'task', icon: '⚑', label: 'Task', auto: true },
 ];
 // The entry for a mode; an unknown or missing one reads as None.
 const modeInfo = mode => MODES.find(m => m.key === (mode || null)) || MODES[0];
@@ -574,7 +577,7 @@ function openModeMenu(c) {
   const parts = [`<div class="who">${esc(c.title || c.short_id)}</div>`,
     '<button role="menuitem" data-act="back"><span class="ic">‹</span>Back</button>',
     '<hr><div class="sec">Mode</div>'];
-  for (const m of MODES) {
+  for (const m of MODES.filter(m => !m.auto || m.key === cur)) {
     parts.push(`<button role="menuitem" data-act="mode" data-mode="${m.key ?? ''}" class="${cur === m.key ? 'cur' : ''}">
       <span class="ic">${m.icon || ''}</span>${m.label}${cur === m.key ? '<span class="check">✓</span>' : ''}</button>`);
   }

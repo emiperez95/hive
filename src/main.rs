@@ -82,6 +82,21 @@ fn main() -> Result<()> {
             brief: (!brief.is_empty()).then(|| brief.join(" ")),
             defaulted: Vec::new(),
         }),
+        Some(Command::Ask {
+            project,
+            from,
+            switch,
+            model,
+            effort,
+            brief,
+        }) => cli::spawn::run_ask(cli::spawn::AskArgs {
+            key: project,
+            from,
+            switch,
+            model,
+            effort,
+            brief: (!brief.is_empty()).then(|| brief.join(" ")),
+        }),
         Some(Command::Report { id, summary }) => {
             cli::spawn::run_report(id, (!summary.is_empty()).then(|| summary.join(" ")))
         }

@@ -251,6 +251,16 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
     let project_root = expand_tilde(&config.project_root);
     let worktree_path = std::path::PathBuf::from(&entry.path);
 
+    // A project's main checkout is never a worktree to delete, whatever the registry
+    // says. Before the hooks and the session kill, which git's own refusal comes after.
+    if is_main_checkout(&worktree_path, &registry) {
+        bail!(
+            "'{project}/{branch}' points at a main checkout ({}), not a linked worktree — \
+             nothing was deleted",
+            entry.path
+        );
+    }
+
     // 2. Confirmation prompt
     if !force {
         println!(
@@ -325,6 +335,17 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
         );
     }
     Ok(())
+}
+
+/// Is `path` a repository's main working tree, or the root of any registered project? A
+/// linked worktree's `.git` is a file; a main checkout's is a directory.
+fn is_main_checkout(path: &std::path::Path, projects: &ProjectRegistry) -> bool {
+    let real = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    path.join(".git").is_dir()
+        || projects
+            .projects
+            .values()
+            .any(|c| real(&expand_tilde(&c.project_root)) == real(path))
 }
 
 /// List worktrees with tmux session status

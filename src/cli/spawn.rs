@@ -1,6 +1,6 @@
-//! `hive spawn` / `report` / `inbox` / `children` (+ the hidden `deliver`): a manager
-//! conversation hands a piece of work to a FRESH conversation in a new worktree and is
-//! told when it is done. The model and what was measured: `common/reports.rs`.
+//! `hive spawn` / `ask` / `report` / `inbox` / `children` (+ the hidden `deliver`): a
+//! manager conversation hands a piece of work to a FRESH conversation — in a new worktree
+//! (`spawn`) or in another project's own checkout (`ask`) — and is told when it is done. The model and what was measured: `common/reports.rs`.
 
 use std::time::{Duration, Instant};
 
@@ -179,20 +179,7 @@ pub fn run_spawn(mut args: SpawnArgs) -> Result<()> {
         .collect();
         (args.model, args.effort) = discuss_defaults(args.model.take(), args.effort);
     }
-    // Resolved like every other id argument: the 8-char form is what hive prints, and
-    // a prefix stored as `reports_to` would be a link nothing can follow.
-    let manager = resolve_id(args.from.clone(), "--from")?;
-    // manager → child → grandchild. Deeper trees are where nobody reads the reports.
-    let depth = crate::cli::msg::depth(&manager, &ConversationSidecar::load());
-    if depth + 1 > crate::cli::msg::MAX_DEPTH {
-        bail!(
-            "{} is already {depth} level(s) below a conversation nobody spawned — hive \
-             stops at {} (manager → child → grandchild). Do this part yourself, or ask \
-             your parent to spawn it (`hive msg parent`).",
-            short(&manager),
-            crate::cli::msg::MAX_DEPTH
-        );
-    }
+    let manager = resolve_manager(args.from.clone())?;
     let task = text_arg(args.brief.clone())?
         .ok_or_else(|| anyhow!("no brief — say what the work is after `--` (or `-` for stdin)"))?;
     let projects = ProjectRegistry::load();
@@ -255,11 +242,7 @@ pub fn run_spawn(mut args: SpawnArgs) -> Result<()> {
     let dst = match started {
         Ok(dst) => dst,
         Err(e) => {
-            let _ = ConversationSidecar::edit(&id, |o| {
-                o.reports_to = None;
-                o.spawn = None;
-                o.spawned_at = None;
-            });
+            forget(&id);
             return Err(e.context(format!(
                 "the worktree and its session '{session}' were created, but no conversation \
                  was started in it — remove it with `hive wt delete {} {}`",
@@ -288,6 +271,135 @@ pub fn run_spawn(mut args: SpawnArgs) -> Result<()> {
     Ok(())
 }
 
+/// The conversation a new child reports to. Resolved like every other id argument: the
+/// 8-char form is what hive prints, and a prefix stored as `reports_to` would be a link
+/// nothing can follow. manager → child → grandchild: deeper trees are where nobody reads
+/// the reports, so a conversation already that far down starts nothing.
+fn resolve_manager(from: Option<String>) -> Result<String> {
+    let manager = resolve_id(from, "--from")?;
+    let depth = crate::cli::msg::depth(&manager, &ConversationSidecar::load());
+    if depth + 1 > crate::cli::msg::MAX_DEPTH {
+        bail!(
+            "{} is already {depth} level(s) below a conversation nobody spawned — hive \
+             stops at {} (manager → child → grandchild). Do this part yourself, or ask \
+             your parent to start it (`hive msg parent`).",
+            short(&manager),
+            crate::cli::msg::MAX_DEPTH
+        );
+    }
+    Ok(manager)
+}
+
+/// Nothing was started under this minted id: drop what was recorded for it.
+fn forget(id: &str) {
+    let _ = ConversationSidecar::edit(id, |o| *o = Default::default());
+}
+
+pub struct AskArgs {
+    /// A registered project, or a registered worktree of one (`project/branch`).
+    pub key: String,
+    pub from: Option<String>,
+    pub switch: bool,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    pub brief: Option<String>,
+}
+
+/// What an asked conversation runs on when nothing is asked: it looks things up and
+/// edits notes, and it has to judge what needs a human's yes.
+pub const ASK_MODEL: &str = "sonnet";
+pub const ASK_EFFORT: Effort = Effort::High;
+
+/// `hive ask`: [`run_spawn`] without the worktree. The child is a new window of the
+/// project's own session, in its own checkout, in `task` mode.
+pub fn run_ask(args: AskArgs) -> Result<()> {
+    let model = check_tier(Some(Mode::Task), args.model.as_deref(), args.effort)?;
+    let defaulted: Vec<&'static str> = [
+        ("--model", model.is_none()),
+        ("--effort", args.effort.is_none()),
+    ]
+    .into_iter()
+    .filter_map(|(f, d)| d.then_some(f))
+    .collect();
+    let model = model.unwrap_or_else(|| ASK_MODEL.to_string());
+    let effort = args.effort.unwrap_or(ASK_EFFORT);
+
+    let manager = resolve_manager(args.from)?;
+    let task = text_arg(args.brief)?
+        .ok_or_else(|| anyhow!("no brief — say what the work is after `--` (or `-` for stdin)"))?;
+    // Its session, checkout and auth profile: the target's, never the asker's.
+    let dst = ForkTarget::registered(&args.key)?;
+    // tmux opens a window whose directory is gone in $HOME instead, without a word.
+    if !std::path::Path::new(&dst.cwd).is_dir() {
+        bail!(
+            "'{}' is registered at {}, which is not a directory",
+            args.key,
+            dst.cwd
+        );
+    }
+    let project = args.key.split('/').next().unwrap_or(&args.key);
+    let startup = ProjectRegistry::load()
+        .projects
+        .get(project)
+        .and_then(|c| c.startup_command.clone());
+
+    let id = new_uuid()?;
+    let prompt = reports::ask_brief(&manager, &dst.cwd, &args.key, &task);
+    // Starting work in a project un-archives it, as everywhere else.
+    crate::common::projects::activate_project(&args.key);
+    // Two asks into a project with no session yet would both try to create it.
+    let lock = crate::common::persistence::lock_cache_file("ask.lock", Duration::from_secs(20));
+    let pane = start_in(NewChild {
+        id: &id,
+        manager: &manager,
+        dst: &dst,
+        startup: startup.as_deref(),
+        prompt: &prompt,
+        mode: Some(Mode::Task),
+        tier: Tier {
+            model: Some(&model),
+            effort: Some(effort),
+        },
+        defaulted: &defaulted,
+        spawn: SpawnInfo {
+            cwd: dst.cwd.clone(),
+            base: None,
+            start: None,
+        },
+        shared: true,
+    })
+    .map_err(|e| {
+        forget(&id);
+        e.context(format!("no conversation was started in '{}'", args.key))
+    })?;
+    drop(lock);
+
+    println!(
+        "Asked {} → {} reports to {}",
+        args.key,
+        short(&id),
+        short(&manager)
+    );
+    // In full: the short form is looked up among transcripts, and it has none yet.
+    println!("  id {id}");
+    println!("  running in '{}'", dst.session);
+    println!(
+        "  at {} (the project's own checkout, no branch made)",
+        dst.cwd
+    );
+    println!("  its answer arrives as `[hive report]`, its questions as `[hive msg]` — read");
+    println!("  both with `hive inbox`; `hive children` shows where it stands");
+    if args.switch && std::env::var_os("TMUX").is_some() {
+        if let Some(pane) = &pane {
+            let _ = std::process::Command::new("tmux")
+                .args(["select-window", "-t", pane])
+                .output();
+        }
+        crate::common::tmux::switch_to_session(&dst.session);
+    }
+    Ok(())
+}
+
 /// Everything after the worktree exists: park the brief, record the link, type the
 /// command into the new session's shell.
 fn start_child(
@@ -305,19 +417,63 @@ fn start_child(
     dst.fresh_session = true;
 
     let prompt = reports::brief(manager, &dst.cwd, &args.branch, task, args.mode());
-    let launch_cmd = spawn_command(
-        startup,
+    let start = crate::common::gitcmd::read_only(&dst.cwd, &["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    start_in(NewChild {
         id,
-        &park_prompt(id, &prompt),
-        args.mode().is_some(),
-        tier_of(args),
+        manager,
+        dst: &dst,
+        startup,
+        prompt: &prompt,
+        mode: args.mode(),
+        tier: tier_of(args),
+        defaulted: &args.defaulted,
+        spawn: SpawnInfo {
+            cwd: dst.cwd.clone(),
+            base: Some(base.to_string()),
+            start,
+        },
+        shared: false,
+    })?;
+    Ok(dst)
+}
+
+/// A child about to be started: where, as what, and what its overlay records.
+struct NewChild<'a> {
+    id: &'a str,
+    manager: &'a str,
+    dst: &'a ForkTarget,
+    startup: Option<&'a str>,
+    prompt: &'a str,
+    mode: Option<Mode>,
+    tier: Tier<'a>,
+    defaulted: &'a [&'static str],
+    spawn: SpawnInfo,
+    /// The checkout is not its own (`ConversationOverlay::shared_checkout`).
+    shared: bool,
+}
+
+/// Park the prompt, record the child, type its command. Returns the pane when tmux
+/// reported one.
+fn start_in(child: NewChild) -> Result<Option<String>> {
+    let NewChild { id, dst, mode, .. } = child;
+    let launch_cmd = spawn_command(
+        child.startup,
+        id,
+        &park_prompt(id, child.prompt),
+        mode.is_some(),
+        child.tier,
     );
     let command = &launch_cmd.command;
     for flag in launch_cmd
         .tier
         .project_wins
         .iter()
-        .filter(|f| !args.defaulted.contains(f))
+        .filter(|f| !child.defaulted.contains(f))
     {
         println!("  the project's startup command sets {flag}: kept the project's, not the one asked for");
     }
@@ -331,33 +487,33 @@ fn start_child(
         );
     }
 
-    let start = crate::common::gitcmd::read_only(&dst.cwd, &["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+    // Its launch dir's owner, known now: `child:<project>` and the report's heading work
+    // before any gather has cached it.
+    let parent = child
+        .shared
+        .then(|| resolve_parent(&dst.cwd, &WorktreeState::load(), &ProjectRegistry::load()))
+        .flatten();
     // Before launch, like `forked_from`: the id is ours, so the link exists from the
     // child's first moment — a report can never arrive from an unknown child.
     ConversationSidecar::edit(id, |o| {
-        o.reports_to = Some(manager.to_string());
-        o.spawn = Some(SpawnInfo {
-            cwd: dst.cwd.clone(),
-            base: Some(base.to_string()),
-            start,
-        });
+        o.reports_to = Some(child.manager.to_string());
+        o.spawn = Some(child.spawn);
+        o.shared_checkout = child.shared;
+        if parent.is_some() {
+            o.parent = parent;
+        }
         o.spawned_at = Some(chrono::Utc::now().to_rfc3339());
         // Before Claude starts: its first hook injects the protocol.
-        if let Some(m) = args.mode() {
+        if let Some(m) = mode {
             o.mode = Some(m);
             o.mode_injected = None;
         }
         // What it actually runs on: the project's own flag when that won.
         o.model = launch_cmd.tier.model.clone();
         o.effort = launch_cmd.tier.effort.clone();
+        o.permission_mode = launch_cmd.permission_mode.clone();
     })?;
-    launch(&dst, command)?;
-    Ok(dst)
+    launch(dst, command)
 }
 
 /// The prompt as one shell word: read back from `prompts/<id>.txt` (typed input is cut
@@ -372,7 +528,7 @@ fn park_prompt(id: &str, prompt: &str) -> String {
         },
         None => "no hive cache directory to hold the brief".to_string(),
     };
-    eprintln!("hive spawn: {why}; typing it instead");
+    eprintln!("hive: {why}; typing it instead");
     // Typed by `send-keys`, where a newline is an Enter.
     sh_quote(&prompt.split_whitespace().collect::<Vec<_>>().join(" "))
 }
@@ -416,6 +572,8 @@ struct ResolvedTier {
 struct SpawnCommand {
     command: String,
     tier: ResolvedTier,
+    /// The `--permission-mode` in it, the project's or ours; replayed on a resume.
+    permission_mode: Option<String>,
 }
 
 /// A command line split the way a shell would split it: single and double quotes and
@@ -546,10 +704,12 @@ fn spawn_command(
         None => "claude".to_string(),
     };
     let words = words.unwrap_or_default();
-    // Ship runs without asking, and discuss explores and tries things freely: auto
+    // Ship and task run without asking, and discuss explores and tries things freely: auto
     // mode, unless the project already picks a mode.
+    let mut permission_mode = flag_value(&words, "--permission-mode");
     if auto && !sets_flag(&words, "--permission-mode") {
         claude.push_str(" --permission-mode auto");
+        permission_mode = Some("auto".into());
     }
     let resolved = resolve_tier(startup, tier);
     for (flag, asked) in [
@@ -563,6 +723,7 @@ fn spawn_command(
     SpawnCommand {
         command: format!("{claude} --session-id {id} {prompt_word}"),
         tier: resolved,
+        permission_mode,
     }
 }
 
@@ -591,7 +752,7 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
         .unwrap_or_default();
     let manager = overlay.reports_to.clone().ok_or_else(|| {
         anyhow!(
-            "conversation {} reports to no one — only one started by `hive spawn` does",
+            "conversation {} reports to no one — only one started by `hive spawn` or `hive ask` does",
             short(&child)
         )
     })?;
@@ -624,7 +785,9 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
             .and_then(|c| resolve_parent(c, &WorktreeState::load(), &ProjectRegistry::load())),
         git: cwd
             .as_deref()
+            .filter(|_| !overlay.shared_checkout)
             .and_then(|c| GitFacts::probe(c, overlay.spawn.as_ref())),
+        shared: overlay.shared_checkout,
         cwd: cwd.unwrap_or_else(|| "(unknown)".to_string()),
         ended: None,
     };
@@ -647,10 +810,16 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
                 println!("  ! uncommitted work is not on the branch — commit it and report again");
             }
         }
+        None if report.shared => println!(
+            "  without git facts: this checkout is shared, so its changes may not be yours"
+        ),
         None => println!("  ! the worktree's git state could not be read — the report says so"),
     }
     // The pointer is a nudge; the report is already safe in the inbox.
     match reports::spawn_detached(&["deliver", &manager]) {
+        Ok(()) if report.shared => {
+            println!("  the manager is being told; run `hive close`, then end your turn")
+        }
         Ok(()) => println!("  the manager is being told; your part is done — end your turn"),
         Err(e) => println!("  saved to its inbox, but the nudge couldn't start ({e})"),
     }
@@ -965,9 +1134,17 @@ fn render(r: &Report) -> String {
     );
     match &r.git {
         Some(g) => s.push_str(&format!("   {}\n", g.line())),
+        None if r.shared => {}
         None => s.push_str("   (git state could not be read)\n"),
     }
-    s.push_str(&format!("   worktree {}\n\n", r.cwd));
+    if r.shared {
+        s.push_str(&format!(
+            "   in {} (a shared checkout: changes there may be someone else's)\n\n",
+            r.cwd
+        ));
+    } else {
+        s.push_str(&format!("   worktree {}\n\n", r.cwd));
+    }
     for line in r.summary.trim().lines() {
         s.push_str(&format!("   {line}\n"));
     }

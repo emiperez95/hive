@@ -87,6 +87,10 @@ pub struct Report {
     /// What git has checked out there; `None` when the tree couldn't be probed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitFacts>,
+    /// The work was done in a checkout the child shares with others (`hive ask`): `git`
+    /// is then left out on purpose, since what it would say may be someone else's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
     /// Set on an entry hive filed itself because the child ENDED without reporting:
     /// how it ended (`closed`, `exited`, `discarded`, `no window`). `summary` then
     /// says so in words; nothing in it came from the child.
@@ -529,10 +533,13 @@ pub fn pointer(new: &[&Report]) -> String {
             many.len() - ended
         ),
     };
-    format!(
-        "[hive report] {what}. Run `hive inbox` to read it, then carry on from there \
-         (review and merge if that was the plan)."
-    )
+    // An asked conversation answers; it leaves no branch to review.
+    let then = if new.iter().all(|r| r.shared) {
+        ""
+    } else {
+        " (review and merge if that was the plan)"
+    };
+    format!("[hive report] {what}. Run `hive inbox` to read it, then carry on from there{then}.")
 }
 
 /// What the child is told, appended to its brief. A Stop hook can't stand in for this:
@@ -582,6 +589,28 @@ pub fn brief(
          on the way: `hive msg parent --wait -- '<question>'`."
     };
     format!("{head}{tail}")
+}
+
+/// The first message of a conversation started by `hive ask`: no worktree, no branch,
+/// and an answer to bring back rather than commits.
+pub fn ask_brief(manager: &str, cwd: &str, key: &str, task: &str) -> String {
+    format!(
+        "[hive ask] You were started by manager conversation {m} to do one piece of work in \
+         the project '{key}', in its own checkout: {cwd}. No branch or worktree was made for \
+         you, and others may be working in this checkout. Nothing from the manager's \
+         conversation came with you except this brief.\n\n\
+         Your brief:\n{task}\n\n\
+         You run in TASK MODE: hive injects its protocol with this message (if you don't see \
+         it, read ~/.hive/modes/task.md). In short: read this project's own docs first, do \
+         the brief, and save what is worth keeping in the project's own files the way they \
+         ask for. Ask the manager before anything that leaves the machine, spends money or \
+         deletes something (`hive msg parent --wait -- '<question>'`). Then run `hive report \
+         -- '<the answer itself>'` ONCE — it is all the manager gets, so it must stand alone \
+         — and `hive close` last. If you are blocked, report with a summary that starts with \
+         BLOCKED: and says what you need.",
+        m = short(manager),
+        task = task.trim(),
+    )
 }
 
 /// Start `hive <args>` so that it outlives the caller. Inside tmux it is handed to the
@@ -847,6 +876,12 @@ fn file_ended(child: &str, how: &str) -> Option<String> {
         return None;
     }
     let cwd = overlay.spawn.as_ref().map(|s| s.cwd.clone());
+    let shared = overlay.shared_checkout;
+    let check = if shared {
+        "look at the project's files"
+    } else {
+        "check its worktree and branch"
+    };
     let entry = Report {
         id: Some(new_msg_id()),
         kind: Some(Kind::Ended),
@@ -857,12 +892,15 @@ fn file_ended(child: &str, how: &str) -> Option<String> {
         child: child.to_string(),
         at: chrono::Utc::now().to_rfc3339(),
         summary: format!(
-            "Ended WITHOUT reporting ({how}). Nothing here came from the child: check its              worktree and branch before relying on the work. Resume it to carry on."
+            "Ended WITHOUT reporting ({how}). Nothing here came from the child: {check} \
+             before relying on the work. Resume it to carry on."
         ),
         parent: overlay.parent.clone(),
         git: cwd
             .as_deref()
+            .filter(|_| !shared)
             .and_then(|c| GitFacts::probe(c, overlay.spawn.as_ref())),
+        shared,
         cwd: cwd.unwrap_or_else(|| "(unknown)".to_string()),
         ended: Some(how.to_string()),
     };
@@ -1173,6 +1211,7 @@ mod tests {
             summary: "did it\nsecond line".into(),
             parent: Some("hive/fix-x".into()),
             cwd: "/wt/fix-x".into(),
+            shared: false,
             git: Some(GitFacts {
                 branch: "fix-x".into(),
                 base: Some("origin/main".into()),
@@ -1337,6 +1376,7 @@ mod tests {
             parent: Some("hive/remote-auth".into()),
             cwd: String::new(),
             git: None,
+            shared: false,
             ended: None,
         }
     }
@@ -1605,6 +1645,43 @@ mod tests {
         assert!(b.contains("Fix the thing.\n- step one\n\nWhen the work is finished"));
         assert!(b.contains("hive report -- '"));
         assert!(b.contains("BLOCKED:"));
+    }
+
+    #[test]
+    fn an_asked_conversation_is_told_it_has_no_branch_and_to_answer_and_close() {
+        let b = ask_brief(
+            "0123456789abcdef",
+            "/p/net",
+            "network",
+            " Is the NAS up?\n- why\n",
+        );
+        assert!(b.contains("manager conversation 01234567 "));
+        assert!(b.contains("the project 'network', in its own checkout: /p/net"));
+        assert!(b.contains("Your brief:\nIs the NAS up?\n- why\n\nYou run in TASK MODE"));
+        for s in [
+            "hive report",
+            "hive close",
+            "hive msg parent --wait",
+            "BLOCKED:",
+        ] {
+            assert!(b.contains(s), "missing {s}");
+        }
+        assert!(!b.contains("--delete-worktree"));
+    }
+
+    #[test]
+    fn the_pointer_offers_a_merge_only_for_work_that_left_a_branch() {
+        let mut asked = report("0123456789abcdef");
+        asked.shared = true;
+        asked.git = None;
+        assert!(!pointer(&[&asked]).contains("merge"));
+        assert!(pointer(&[&asked, &report("abcdef0123456789")]).contains("merge"));
+        // An old inbox line has no such field.
+        let line = serde_json::to_string(&report("0123456789abcdef")).unwrap();
+        assert!(!line.contains("shared"));
+        assert!(serde_json::to_string(&asked)
+            .unwrap()
+            .contains("\"shared\":true"));
     }
 
     #[test]

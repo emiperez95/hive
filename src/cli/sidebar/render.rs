@@ -104,7 +104,8 @@ fn branch_tag(branch: Option<&str>, room: usize) -> String {
 }
 
 /// What goes before a row's title: `↳ ` for a spawned child (the tree), then the
-/// mode's icon — `◆` orchestrator, `✎` discuss (magenta), `⇡` ship (blue). Nothing for a plain row.
+/// mode's icon — `◆` orchestrator, `❖` coordinator, `✎` discuss (magenta), `⇡` ship
+/// (blue), `⚑` task (dim). Nothing for a plain row.
 fn lead_marks(
     tree: u8,
     marks: Option<&crate::common::reports::ConvMarks>,
@@ -120,7 +121,8 @@ fn lead_marks(
         let fg = match m {
             Mode::Ship => t.primary,
             Mode::Discuss => ratatui::style::Color::Magenta,
-            Mode::Orchestrator => t.text,
+            Mode::Orchestrator | Mode::Coordinator => t.text,
+            Mode::Task => t.faint,
         };
         v.push(Span::styled(format!("{} ", m.icon()), card.fg(fg)));
     }
@@ -537,7 +539,11 @@ impl App {
                 // A coupled worktree row is named by its branch alone: it is the
                 // worktree's only conversation, so the branch already says which. A
                 // spawned child too, without the `⎇`: the arrow implies the worktree.
+                // One asked into another project's checkout has no branch of its own and
+                // sits away from its project: it says which project it works in.
+                let asked = marks.and_then(|m| m.mode) == Some(crate::common::modes::Mode::Task);
                 let label = match (branch, &c.place.branch) {
+                    _ if *tree > 0 && asked => format!("{} · {}", c.place.line(), c.title),
                     (_, Some(b)) if *tree > 0 => b.clone(),
                     (Some(b), _) if !*flat => format!("⎇ {b}"),
                     _ => c.title.clone(),

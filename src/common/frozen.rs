@@ -223,7 +223,15 @@ pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
         ));
     }
     // Capture the auth profile before we touch the window.
-    let claude_config_dir = capture_config_dir(&target.session_name);
+    // The transcript's own profile first: a window can run under another one than its
+    // session (`hive ask` / `hive fork` set it per window), and resuming under the
+    // session's then says "No conversation found".
+    let claude_config_dir = target
+        .claude_session_id
+        .as_deref()
+        .and_then(|id| crate::common::fork::ForkSource::locate(id).ok())
+        .map(|src| src.config_dir())
+        .unwrap_or_else(|| capture_config_dir(&target.session_name));
 
     let entry = FrozenEntry {
         session_name: target.session_name.clone(),

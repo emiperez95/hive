@@ -1,6 +1,6 @@
 ---
-description: Turn this conversation's hive mode on or off — orchestrator (hand features to shipping children), discuss (talk a feature through with the human, then offer to ship it) or ship (build to a reviewed PR, autonomously)
-argument-hint: "orchestrator | discuss | ship | off"
+description: Turn this conversation's hive mode on or off — orchestrator (hand features to shipping children), coordinator (route requests to the projects that own them), discuss (talk a feature through with the human, then offer to ship it) or ship (build to a reviewed PR, autonomously)
+argument-hint: "orchestrator | coordinator | discuss | ship | off"
 allowed-tools: Bash(hive mode:*)
 ---
 
@@ -14,6 +14,7 @@ Run ONE command with Bash, once:
 
 ```bash
 hive mode orchestrator   # features we discuss go to `hive spawn … --ship` children
+hive mode coordinator    # route each request to the project that owns it with `hive ask`
 hive mode discuss        # talk the feature through here; offer ship mode when the plan is agreed
 hive mode ship           # build → test → PR → review → report → remove yourself
 hive mode off            # stop following a mode's protocol
