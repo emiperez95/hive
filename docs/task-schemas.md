@@ -1,4 +1,6 @@
-# Task schemas (draft — enforcement OFF)
+# Task schemas
+
+The core below is the current one. The sections after it record how two existing lists were moved to it.
 
 Every board speaks one **core**; a board adds fields, narrows a core field's values, and says
 what it requires (`src/common/task_schema.rs`, `[projects.<key>.tasks]`). `strict = true`
@@ -28,7 +30,7 @@ Cross-field rules: `blocked` ⇔ `blocked-by` present; `done` ⇔ reminder compl
 
 | Thesis today | → |
 |---|---|
-| `status` todo/blocked/done/**doing** | same (the board now has all four columns) |
+| `status` todo/blocked/done/**doing** | same (every board now has the five core columns) |
 | `area` (experiments, tooling, literatura, admin) | `area`, closed set |
 | `epic` | `epic` |
 | `blocked-by: none` (33×) | field removed; kept only on blocked tasks |

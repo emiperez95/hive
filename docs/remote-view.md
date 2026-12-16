@@ -23,11 +23,10 @@ Both machines have a `🐝 hive` session and a pane `%1`. A local action that tr
 hits the **local** window of that name. There are two defences; keep both.
 
 1. Ask `Conversation::is_remote()` before any local action (kill, freeze, resume, fork, stage, a git
-   probe, the recovery file, metrics), or use the plain gather, which has no remote rows.
+   probe, the recovery file, metrics), or use the plain gather, which has no remote rows. A command that
+   only lists may add them with `federation::merge_snapshots`.
 2. `merge_remote` rewrites every name so it matches nothing here: session `🐝 hive @pc`, pane `%7@pc`,
    parent `hive @pc/feat`. The pids are dropped.
-
-A command that acts uses the plain gather. One that only lists may add `federation::merge_snapshots`.
 
 ## Listing
 
@@ -59,9 +58,8 @@ A command that acts uses the plain gather. One that only lists may add `federati
   when the session it names is the remote one.
 - Forwarding answers from its own thread: a slow machine must not stall the dashboard.
 - These are allowlists (`PROXIED_POSTS`, `PROXIED_GETS`, `REMOTE_SAFE_PATHS`, and `remote_allows` for TUI
-  keys), so something new is refused until it is added. The gate finds a remote row by the request's
-  `session`, `session_name`, `session_id`, `id` or `key` (a GET: `session`, `id`, `key`): **name a new
-  endpoint's target with one of those**.
+  keys), so something new is refused until it is added. That holds only for a target the gate can see: the
+  field names are in `CLAUDE.md`.
 - A remote conversation that starts waiting on a person rings here (`RemoteNotifier`), never on first
   sight, and under the same mute rules.
 
@@ -80,8 +78,8 @@ A command that acts uses the plain gather. One that only lists may add `federati
   fails with `not a terminal` while listing still works.
 - Only exit status 255 (connection lost) is retried. A window that gave up sets `@hive_down` and is
   replaced, not reused: open the new one first, because killing the last window kills the session.
-- Idle windows are killed by tmux id, never by index. The web data thread closes one that nobody looked at, or whose
-  conversation ended there: the view would otherwise show another conversation under the old name.
+- Idle windows are killed by tmux id, never by index. The web data thread closes one that nobody looked at,
+  or whose conversation ended there: the view would otherwise show another conversation under the old name.
 - A dropped connection leaves mouse reporting on, so the terminal modes are reset.
 - Copying text needs `set-clipboard on` at both ends; it is changed only from tmux's default.
 

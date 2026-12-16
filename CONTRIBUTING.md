@@ -30,8 +30,9 @@ All three must pass. CI runs the same trio on macOS + Linux (`.github/workflows/
 
 Tests are:
 
-- **~265 unit tests** in-module (`#[cfg(test)]` blocks).
-- **20 CLI smoke tests** in `tests/cli_smoke.rs` that run the actual binary against tempdirs.
+- **Unit tests** in-module (`#[cfg(test)]` blocks).
+- **CLI smoke tests** in `tests/cli_smoke.rs` that run the actual binary.
+- **End-to-end tests** in `tests/ask.rs` and `tests/remote_view.rs`, on a private tmux server. They need tmux: skipped without it, a failure in CI.
 - **Doctests** in module-level comments.
 
 Install the dev build locally for manual testing:
@@ -58,7 +59,7 @@ If you're touching something that interacts with `~/.claude/`, `~/.hive/`, tmux 
 The codebase is intentionally conservative:
 
 - **No async runtime.** Everything is synchronous. Don't add `tokio`, `async-std`, etc. The web server (`tiny_http`) is a blocking single-thread accept loop.
-- **State is files.** They are written atomically (write `.tmp`, rename). `conversations.json` is also edited under a lock, through `ConversationSidecar::edit`. See `src/common/persistence.rs` and `src/common/registry.rs`.
+- **State is files.** JSON and TOML are written atomically (write `.tmp`, rename); the `.txt` lists are rewritten in place. `conversations.json` is also edited under a lock, through `ConversationSidecar::edit`. See `src/common/persistence.rs` and `src/common/registry.rs`.
 - **Platform gating** uses `#[cfg(target_os = "macos")]` with empty stubs on other platforms. Don't leak macOS-only APIs into general code.
 - **`anyhow::Result`** for error handling throughout. User-facing errors go through `.context("...")` so the message stays readable.
 - **Default to no comments.** Reserve them for non-obvious *why* or a subtle invariant. Don't restate what the code does.
@@ -66,14 +67,7 @@ The codebase is intentionally conservative:
 
 ## Project structure
 
-See the [Architecture](./CLAUDE.md#architecture) section of CLAUDE.md for a map of the modules. At the top level:
-
-- `src/main.rs` — thin arg-parsing + dispatch.
-- `src/cli/` — subcommand handlers, the TUI (`conversations.rs`) and the sidebar (`sidebar/`).
-- `src/common/` — shared utilities (tmux, process, ports, persistence, projects, worktrees).
-- `src/serve/` — the `hive web` HTTP server + embedded HTML.
-- `src/daemon/` — hook event handling + native notifications.
-- `src/ipc/` — serialized state (`state.json`).
+See the [Architecture](./CLAUDE.md#architecture) section of CLAUDE.md for a map of the modules.
 
 ## Adding a terminal emulator backend
 

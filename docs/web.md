@@ -58,9 +58,10 @@ into some other program. Starting a todo never completes it.
 One card per conversation, in Now · Waiting · Later · Done. **The stage is set by hand, never inferred**,
 and is separate from what Claude is doing. Unset reads as Now.
 
-A drop acts on the window: Waiting and Later freeze it, Done closes it, Now thaws or resumes it. The
-stage is written first, so the card stays in its column when the conversation comes back as frozen. A
-move to anything but Waiting clears the reason. `hive stage` does the same from the CLI, but can't resume a closed one.
+A drop acts on the window: Waiting and Later freeze it, Done closes it, Now thaws or resumes it. The stage
+is written first, so the card stays in its column when the conversation comes back as frozen. A move to
+anything but Waiting clears the reason. `hive stage` does the same from the CLI, but can't resume a closed
+one.
 
 ## Token usage and cost
 

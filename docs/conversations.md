@@ -42,9 +42,9 @@ opposite is not "idle": idle is `Waiting` only, never `Working`, `RunningWorkflo
 
 - **Home directory** = the transcript's first `cwd`, not the hook's (`home_cwd`): a background Workflow
   moves the process into an agent worktree under the main checkout.
-- **The parent** (`project` or `project/branch`) is cached in the overlay and may only refine into its
-  own worktree (`settle_parent`). Only the launch directory may set it. The gather only records it; `persist_parents` writes it, from the
-  two long-running loops.
+- **The parent** (`project` or `project/branch`) is cached in the overlay and may only refine into its own
+  worktree (`settle_parent`). Only the launch directory may set it. The gather only records it;
+  `persist_parents` writes it, from the two long-running loops.
 - **Last used** = the transcript's last real entry (a prompt, reply, tool call or result of the main
   thread), **not the file's mtime**: Claude re-stamps the files of running sessions in bulk. The hook's
   time, then the mtime, count only when there is no entry. The mtime is the scan cache's key.
@@ -65,7 +65,7 @@ hides a project that has something running.
 Freezing acts on one **window**: it records the entry, then kills the window. Skipping acts on a
 session and kills nothing.
 
-- The entry is written before the kill, so a target that is not on this tmux server is refused first.
+- The entry is written before the kill, so a session that is not on this tmux server is refused first.
 - The auth profile comes from where the transcript is: a window's can differ from its session's.
 - **Thaw restores into the session that owns the cwd** (`restore_session_name`). The recorded session
   name is where the window happened to run, and goes stale.
@@ -77,8 +77,9 @@ session and kills nothing.
 
 ## Recovery (`R`)
 
-`open-windows.json` mirrors the live Claude windows. The gather writes it and the hook only adds to it: a
-hook never sees an idle window or one that went away. After a reboot the mirror just stands still.
+`open-windows.json` mirrors the live Claude windows. The gather keeps it equal to the live set. The hook
+only tops it up, since it never sees an idle window or one that went away. After a reboot the mirror just
+stands still.
 
 - An empty live set never overwrites it, and an unchanged set is not rewritten.
 - A `SessionEnd` hook drops a window only for `prompt_input_exit`. A reboot fires it in every Claude

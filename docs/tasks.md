@@ -66,5 +66,3 @@ board it was added to.
 It runs the apple-reminders skill's CLI (`~/.claude/skills/apple-reminders/bin/reminders`, or
 `HIVE_REMINDERS_CMD`), which is not shipped with hive. Calls are capped at 30 s, because the first one can
 sit on a macOS permission prompt. It must return `modified` and `completedAt`.
-
-`hive --filter` is a global flag, so a subcommand can't use `-f`: clap panics when that subcommand runs.

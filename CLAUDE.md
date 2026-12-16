@@ -81,13 +81,14 @@ every profile, never edit one (`hive fork` copies one into another profile).
     it prints (`-P -F '#{pane_id}'`): the new window is not the current one.
 - **A window index does not stay with its window**: it is reused once free, and closing one window can
   renumber the others. Kill by `@id`, or first check that the index still holds the same conversation, as
-  `/api/freeze` does (`server::freeze_target_moved`). The TUI's `Del` and `/api/close-window` don't yet.
+  `/api/freeze` does (`server::freeze_target_moved`). The TUI's `Del` and `z` and `/api/close-window`
+  don't yet.
 - **hive never types on its own into a Claude that `blocks_human()`**: the Enter approves the open
   permission prompt. Type only when its status is known (`reports::gate`). `/api/send` does not check:
   it is for text a person typed.
 - **Anything interpolated into a shell command goes through `tmux::sh_quote`.** `{:?}` is not shell
-  quoting: `$(…)` and backticks still run. A typed command is cut at about 1,024 bytes, so prompts go
-  through `prompt_arg` / `cat_arg`, which read them from a file (limit: `TYPED_COMMAND_MAX`).
+  quoting: `$(…)` and backticks still run. A typed command is cut at about 1,024 bytes, so a prompt
+  goes through `prompt_arg`, which has a long one read from a file (limit: `TYPED_COMMAND_MAX`).
 - Hidden sessions (`__hive_web`, `__hive_remote`, `__hive_view_*`) never appear in a list or a cycle
   (`config::is_hidden_session`).
 
@@ -104,8 +105,9 @@ every profile, never edit one (`hive fork` copies one into another profile).
   `Mode::read_by_older_builds` and that happens by itself.
 - **Write `conversations.json` through `ConversationSidecar::edit`** (a lock around
   load-modify-save). **`frozen.json`, `worktrees.json` and `projects.toml` have no lock**: two writers at
-  once lose an entry, so never run two in parallel without adding one. JSON and TOML state is written to `.tmp` and renamed. Append-only files get one
-  `write_all` per line on an `O_APPEND` handle, newline included.
+  once lose an entry, so never run two in parallel without adding one.
+- JSON and TOML state is written to `.tmp` and renamed (the `.txt` lists are not). Append-only files get
+  one `write_all` per line on an `O_APPEND` handle, newline included.
 - `ProjectRegistry::add_project` replaces the whole entry: a caller refuses a key that is registered.
 - **An empty live set never overwrites `open-windows.json`.** After a reboot nothing runs, and that
   file is the list of what to reopen.
@@ -121,12 +123,13 @@ every profile, never edit one (`hive fork` copies one into another profile).
   well: another branch, or none, may be checked out there. Ignored files (`.env`, a local database) do
   not count as changes and go too.
 - Never decide a deletion on `WorktreeHealth`: `merged` is true of a branch made a minute ago, and 0
-  changes can mean that `git status` failed.
+  changes can mean that `git status` failed. Use `prune::worktree_facts`.
 - `hive wt delete` kills the worktree's session with everything in it, so nothing automatic may call it
-  while another conversation lives there. It refuses a main checkout before its hooks and that kill: keep
-  that order. A conversation started by `hive ask` shares its checkout and never deletes it.
-- Freezing writes the entry to `frozen.json` **before** it kills the window, and refuses a window that is
-  not on this tmux server. The entry is all that brings the window back.
+  while another conversation lives there (`hive close --delete-worktree` does not check that yet). It
+  refuses a main checkout before its hooks and that kill: keep that order. A conversation started by
+  `hive ask` shares its checkout and never deletes it.
+- Freezing writes the entry to `frozen.json` **before** it kills the window, and refuses a session
+  that is not on this tmux server. The entry is all that brings the window back.
 - Freezing or closing the conversation that runs the command waits for its turn to end
   (`cli/stage.rs`). An immediate kill leaves an unfinished call that a thawed Claude runs again.
 - Reminders keeps no history: every write to a task goes through `tasks::get_owned`, and a body is
@@ -160,6 +163,7 @@ every profile, never edit one (`hive fork` copies one into another profile).
   windows (`annotate_attention`). A slow web request answers from its own thread: the loop is serial.
 - The hook runs on every prompt and tool call: keep it fast and never let it fail.
 - macOS-only code is behind `#[cfg(target_os = "macos")]` with a stub, since CI also builds on Linux.
+- `-f` belongs to the global `hive --filter`: clap panics when a subcommand that claims it runs.
 - Take the environment as parameters (`build_active`, `merge_remote`), so logic is testable without
   tmux. Errors are `anyhow::Result`.
 
@@ -170,8 +174,9 @@ Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. `tests/ask.
 
 - A test that runs `hive` sets its own `$HOME` and unsets `CLAUDE_CONFIG_DIR`, `CLAUDE_PID`,
   `CLAUDE_CODE_SESSION_ID`, `TMUX` and `TMUX_PANE`: run from a conversation, it would otherwise act on that
-  conversation and write into a real profile. Copy `World::cmd` in `tests/ask.rs`, also for `kill-server`.
-- Their temp root is `/tmp` **canonicalized** (`/private/tmp` on macOS): transcripts are filed under
+  conversation and write into a real profile. Copy `World::cmd` in `tests/ask.rs`, also for `kill-server`;
+  the older smoke tests don't do all of this.
+- The temp root of the tmux tests is `/tmp` **canonicalized** (`/private/tmp` on macOS): transcripts are filed under
   the resolved path, so with `/tmp` a window reads as not running Claude. Keep it short too: a tmux
   socket path is limited to about 104 bytes.
 
@@ -179,8 +184,8 @@ Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. `tests/ask.
 
 | Before touching | Read |
 |---|---|
-| the gather, window → conversation, status, "last used", parents, freeze / thaw, recovery, the TUI lists | `docs/conversations.md` |
-| `hive fork`, `spawn`, `ask`, `report`, `wait`, `children` | `docs/children.md` |
+| the gather, window → conversation, status, "last used", parents, freeze / thaw, recovery, the TUI lists, `hive overview` / `read` | `docs/conversations.md` |
+| `hive fork`, `spawn`, `ask`, `report`, `wait`, `children`, `freeze`, `close`, `stage` | `docs/children.md` |
 | `hive msg`, `hive inbox`, `hive mode`, `assets/modes/` | `docs/messages.md` |
 | `cli/sidebar/`, attention order, pings, Ghostty | `docs/sidebar.md` |
 | `serve/`, the pages, the board, token usage, `/metrics`, Chrome tabs | `docs/web.md` |
