@@ -636,6 +636,8 @@ const NOT_A_FRESH_CONVERSATION: &[&str] = &[
     "--fork-session",
     "-p",
     "--print",
+    // Everything typed after it, our own flags included, would be read as a prompt.
+    "--",
 ];
 
 /// The `--permission-mode` a child starts in.
@@ -1511,6 +1513,21 @@ mod tests {
                 Tier::default()
             )
             .command,
+            format!("claude --permission-mode plan --session-id {ID} 'x'")
+        );
+    }
+
+    #[test]
+    fn a_startup_command_that_ends_its_options_is_not_kept() {
+        let c = spawn_command(
+            Some("claude --chrome --"),
+            ID,
+            "'x'",
+            Permission::Plan,
+            Tier::default(),
+        );
+        assert_eq!(
+            c.command,
             format!("claude --permission-mode plan --session-id {ID} 'x'")
         );
     }

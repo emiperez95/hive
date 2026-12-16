@@ -477,34 +477,36 @@ pub fn tier_flags(o: Option<&ConversationOverlay>) -> String {
     out
 }
 
-/// The permission modes a thaw may put a conversation back into, as Claude's hooks name
-/// them. Not `bypassPermissions` (or one this build doesn't know): someone chose it at the
-/// keyboard, and hive doesn't start a Claude that asks for nothing.
+/// The modes the hook may record over the one a conversation was started with, as Claude's
+/// hooks name them. (A mode the project's own startup command sets is recorded and
+/// replayed as it is.)
 const REPLAYED_PERMISSION_MODES: &[&str] = &["plan", "auto", "default", "acceptEdits"];
 
-/// `now` when it should replace the recorded mode.
-fn permission_mode_change<'a>(recorded: Option<&str>, now: &'a str) -> Option<&'a str> {
+/// What to record when `now` should replace the recorded mode.
+fn permission_mode_change(recorded: Option<&str>, now: &str) -> Option<&'static str> {
     // None recorded: hive did not choose one when it started this conversation, and a
     // resume leaves that to the settings.
-    (recorded.is_some_and(|r| r != now) && REPLAYED_PERMISSION_MODES.contains(&now)).then_some(now)
+    let recorded = recorded.filter(|r| *r != now)?;
+    let replayed = REPLAYED_PERMISSION_MODES.iter().find(|m| **m == now);
+    match (replayed, recorded, now) {
+        (Some(m), ..) => Some(*m),
+        // Out of plan mode into one hive won't start a Claude in by itself: the plan was
+        // approved, so it must not wake up planning again.
+        (None, "plan", "bypassPermissions") => Some("auto"),
+        (None, "plan", _) => Some("default"),
+        _ => None,
+    }
 }
 
 /// Run by the hook: conversation `id` is in permission mode `now`. An approved plan moves
-/// it from `plan` to the mode the human picked, with no other sign outside Claude. One
-/// file read and a substring check when nothing was ever recorded.
+/// it from `plan` to the mode the human picked, with no other sign outside Claude.
 pub fn note_permission_mode(id: &str, now: &str) {
-    let recorded_any = cache_dir()
-        .and_then(|d| std::fs::read_to_string(d.join("conversations.json")).ok())
-        .is_some_and(|t| t.contains("\"permission_mode\""));
-    if !recorded_any {
-        return;
-    }
     let sidecar = ConversationSidecar::load();
     let recorded = sidecar
         .conversations
         .get(id)
         .and_then(|o| o.permission_mode.as_deref());
-    if let Some(now) = permission_mode_change(recorded, now) {
+    if let Some(now) = permission_mode_change(recorded, now).filter(|n| Some(*n) != recorded) {
         if let Err(e) = ConversationSidecar::edit(id, |o| o.permission_mode = Some(now.into())) {
             crate::common::debug::debug_log(&format!("permission mode of {id}: {e}"));
         }
@@ -1114,7 +1116,10 @@ mod tests {
         assert_eq!(change(Some("plan"), "default"), Some("default"));
         assert_eq!(change(Some("auto"), "plan"), Some("plan"));
         assert_eq!(change(Some("plan"), "plan"), None);
-        assert_eq!(change(Some("plan"), "bypassPermissions"), None);
+        // Left plan for a mode hive won't replay: never back to planning.
+        assert_eq!(change(Some("plan"), "bypassPermissions"), Some("auto"));
+        assert_eq!(change(Some("plan"), "dontAsk"), Some("default"));
+        assert_eq!(change(Some("auto"), "bypassPermissions"), None);
         // Not one hive started in a mode: left to the settings.
         assert_eq!(change(None, "auto"), None);
     }

@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 817 tests (768 unit + 41 CLI smoke + 5 ask + 3 remote-view; the last two need tmux)
+cargo test                # 819 tests (770 unit + 41 CLI smoke + 5 ask + 3 remote-view; the last two need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1334 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 768 unit + 41 smoke + 5 ask + 3 remote-view.
+> `cargo test` prints 1337 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 770 unit + 41 smoke + 5 ask + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -395,8 +395,8 @@ after "which directory" is spawn's own code (`start_in`), so `report`, `inbox`, 
   project's own flow, so `task.md` tells the child to work in the checkout, code included, and
   to use a ship child only when that project's CLAUDE.md asks for it.
 - **Two children editing the same files is the coordinator's to avoid** (`coordinator.md`). The
-  safety net is a note, never a refusal: `reports::out_in_checkout` names the asked children,
-  whoever asked, still out in the same checkout. Read under `ask.lock`, so two asks at once
+  safety net is a note, never a refusal: `reports::out_in_checkout` names the children, whoever
+  started them, still out in the same checkout, or busy there again after reporting. Read under `ask.lock`, so two asks at once
   see each other.
 
 **`hive ask --plan`**: the child starts with `--permission-mode plan`, looks, and presents a plan
@@ -409,8 +409,8 @@ with no second yes through the manager. Measured with a real Claude (2.1.348/349
   sign outside Claude is `permission_mode` in the hook payload, already changed on
   `PostToolUse ExitPlanMode`. `registry::note_permission_mode` copies it to the overlay there, on
   a prompt and on `Stop`, only where a mode was recorded at the start: a child frozen while
-  planning wakes planning, an approved one in what the human picked. `bypassPermissions` is
-  never recorded.
+  planning wakes planning, an approved one in what the human picked. The hook never records
+  `bypassPermissions`: a child that left plan mode for it wakes in `auto`.
 - With two `--permission-mode` flags the last wins, so ours goes after the project's. A startup
   command with `--dangerously-skip-permissions` refuses `--plan`.
 - `hive children` says `waiting for the human to approve its plan, in its window` and `hive
@@ -2922,13 +2922,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-817 distinct tests. Run with `cargo test`.
+819 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1334 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 517 · bin 768 (the superset — adds cli/daemon/serve)
+> `cargo test` prints 1337 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 518 · bin 770 (the superset — adds cli/daemon/serve)
 > · smoke 41 · ask 5 · remote-view 3.
 
-**Unit tests (768)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (770)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -2968,6 +2968,8 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 - `common/terminal.rs`: emulator detection — `$TERM_PROGRAM`, a tmux client's
   `client_termtype`/`termname` (Ghostty by either; an unrecognised terminal is `None`, never mistaken
   for Ghostty), and the most recent non-control client wins even over an older attached Ghostty one
+- `common/trust.rs`: each launch that was measured (parent, nested repository, worktree, symlink,
+  nearer `false`), and an unreadable record is unknown, never untrusted
 - `common/prune.rs`: `git worktree list --porcelain` parsing (detached, valued `locked`,
   `prunable`, slashed branches), only `.claude/worktrees/` counts as an agent worktree, and the
   keep rules — dirty, unpushed, locked, recently used or unreadable all keep; a branch goes only
@@ -3126,8 +3128,6 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 - `spawn --ship` without `--model` / `--effort` refuses with the rubric, and `--model haiku` with "floor is sonnet", before anything is looked up
 - `spawn --discuss` needs no tier, keeps the floor, and is refused with `--ship`; `mode discuss` lands in `mode_ext` on disk
 
-- `common/trust.rs`: each launch that was measured (parent, nested repository, worktree, symlink,
-  nearer `false`), and an unreadable record is unknown, never untrusted
 
 **The ask test (5)** — `tests/ask.rs`, the real binary against a private `$HOME` and tmux server with a
 fake `claude` that logs its argv, cwd and profile: an archived project with no session and its own

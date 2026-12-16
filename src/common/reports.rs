@@ -793,6 +793,15 @@ pub struct Child {
     pub standing: Standing,
     /// Its project / worktree key, for messages.
     pub place: String,
+    /// In a window, and not idle there.
+    pub busy: bool,
+}
+
+impl Child {
+    /// Out, or given more work after it reported (a `BLOCKED:` that got its answer).
+    fn may_edit(&self) -> bool {
+        self.standing == Standing::Out || self.busy
+    }
 }
 
 /// Every conversation `manager` spawned, with where each stands.
@@ -804,27 +813,24 @@ pub fn children_of(
     children_where(sidecar, reg, |o| o.reports_to.as_deref() == Some(manager))
 }
 
-/// The asked children, whoever asked, that may still be working in the shared checkout
-/// `cwd`. Two of them can edit the same files.
+/// The children, whoever started them, that may be working in the checkout `cwd`. Two of
+/// them can edit the same files.
 pub fn out_in_checkout(
     cwd: &str,
     sidecar: &crate::common::registry::ConversationSidecar,
     reg: impl FnOnce() -> crate::common::registry::ConversationRegistry,
 ) -> Vec<Child> {
-    let same = |o: &crate::common::registry::ConversationOverlay| {
-        o.shared_checkout
-            && o.reported_at.is_none()
-            && o.ended_at.is_none()
-            && o.spawn
-                .as_ref()
-                .is_some_and(|s| s.cwd.trim_end_matches('/') == cwd.trim_end_matches('/'))
+    let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    let cwd = real(cwd);
+    let here = |o: &crate::common::registry::ConversationOverlay| {
+        o.reports_to.is_some() && o.spawn.as_ref().is_some_and(|s| real(&s.cwd) == cwd)
     };
     // The gather is for telling a running one from a lost one: skipped when none is recorded.
-    if !sidecar.conversations.values().any(same) {
+    if !sidecar.conversations.values().any(here) {
         return Vec::new();
     }
-    let mut kids = children_where(sidecar, &reg(), same);
-    kids.retain(|c| c.standing == Standing::Out);
+    let mut kids = children_where(sidecar, &reg(), here);
+    kids.retain(Child::may_edit);
     kids
 }
 
@@ -857,6 +863,12 @@ fn children_where(
                     .and_then(|c| c.parent.clone())
                     .or_else(|| o.parent.clone())
                     .unwrap_or_else(|| short(id).to_string()),
+                busy: conv.is_some_and(|c| {
+                    c.placement.is_some()
+                        && c.status.as_ref().is_some_and(|s| {
+                            s.status != crate::ipc::messages::SessionStatus::Waiting
+                        })
+                }),
             }
         })
         .collect();
@@ -1711,6 +1723,51 @@ mod tests {
         }
         assert!(!b.contains("--delete-worktree"));
         assert!(!b.contains("PLAN MODE"));
+    }
+
+    #[test]
+    fn who_may_be_editing_a_checkout() {
+        let child = |standing, busy| Child {
+            id: "x".into(),
+            standing,
+            place: "net".into(),
+            busy,
+        };
+        assert!(child(Standing::Out, false).may_edit(), "frozen or starting");
+        assert!(child(Standing::Settled, true).may_edit(), "at it again");
+        assert!(!child(Standing::Settled, false).may_edit());
+        assert!(!child(Standing::Lost, false).may_edit());
+
+        use crate::common::registry::{ConversationOverlay, ConversationRegistry, SpawnInfo};
+        let mut sc = crate::common::registry::ConversationSidecar::default();
+        // Not frozen, no window, started long ago: lost, so not named.
+        let o = ConversationOverlay {
+            reports_to: Some("m".into()),
+            spawned_at: Some("2026-01-01T00:00:00Z".into()),
+            spawn: Some(SpawnInfo {
+                cwd: "/nowhere/net/".into(),
+                base: None,
+                start: None,
+            }),
+            ..Default::default()
+        };
+        sc.conversations.insert("lost".into(), o.clone());
+        let named = |cwd: &str, sc: &_| {
+            out_in_checkout(cwd, sc, ConversationRegistry::default)
+                .into_iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>()
+        };
+        assert!(named("/nowhere/net", &sc).is_empty());
+        let fresh = ConversationOverlay {
+            spawned_at: Some(chrono::Utc::now().to_rfc3339()),
+            ..o
+        };
+        sc.conversations.insert("new".into(), fresh);
+        assert_eq!(named("/nowhere/net", &sc), ["new"]);
+        // Another checkout: not even gathered.
+        let none = out_in_checkout("/nowhere/other", &sc, || panic!("gathered"));
+        assert!(none.is_empty());
     }
 
     #[test]

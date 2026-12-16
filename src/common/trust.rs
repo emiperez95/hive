@@ -29,28 +29,33 @@ pub enum Trust {
 /// `config_dir`: the profile's `CLAUDE_CONFIG_DIR`, `None` for the default profile.
 pub fn check(cwd: &Path, config_dir: Option<&str>) -> Trust {
     let home = dirs::home_dir();
+    let cwd = match cwd.canonicalize() {
+        Ok(c) => c,
+        Err(e) => return Trust::Unknown(format!("{}: {e}", cwd.display())),
+    };
     let file = match (config_dir, &home) {
         (Some(d), _) => Path::new(d).join(".claude.json"),
         (None, Some(h)) => h.join(".claude.json"),
         (None, None) => return Trust::Unknown("no home directory".into()),
     };
-    let text = match std::fs::read_to_string(&file) {
-        Ok(t) => t,
-        Err(e) => return Trust::Unknown(format!("{}: {e}", file.display())),
+    let t = match std::fs::read_to_string(&file) {
+        Ok(text) => check_in(&cwd, &text),
+        Err(e) => Trust::Unknown(e.to_string()),
     };
-    let t = check_in(cwd, &text);
-    let is_home = || {
-        home.as_ref()
-            .and_then(|h| h.canonicalize().ok())
-            .is_some_and(|h| cwd.canonicalize().is_ok_and(|c| c == h))
-    };
+    // Whatever the record says short of "trusted" (which Claude honours): no answer given
+    // there would be kept.
+    let is_home = home
+        .and_then(|h| h.canonicalize().ok())
+        .is_some_and(|h| h == cwd);
     match t {
-        Trust::Untrusted if is_home() => Trust::Home,
+        Trust::Trusted => Trust::Trusted,
+        _ if is_home => Trust::Home,
         Trust::Unknown(why) => Trust::Unknown(format!("{}: {why}", file.display())),
         t => t,
     }
 }
 
+/// `cwd`: a real path.
 fn check_in(cwd: &Path, claude_json: &str) -> Trust {
     let Ok(json) = serde_json::from_str::<serde_json::Value>(claude_json) else {
         return Trust::Unknown("not valid JSON".into());
@@ -66,10 +71,6 @@ fn check_in(cwd: &Path, claude_json: &str) -> Trust {
     {
         return Trust::Unknown("it records no folder as trusted or not".into());
     }
-    let cwd = match cwd.canonicalize() {
-        Ok(c) => c,
-        Err(e) => return Trust::Unknown(e.to_string()),
-    };
     let accepted = |dir: &Path| {
         projects
             .get(dir.to_string_lossy().as_ref())
@@ -82,23 +83,27 @@ fn check_in(cwd: &Path, claude_json: &str) -> Trust {
             return Trust::Trusted;
         }
         if dir.join(".git").exists() {
-            return match main_checkout(dir) {
-                Some(main) if accepted(&main) => Trust::Trusted,
-                _ => Trust::Untrusted,
+            return match common_git_dir(dir) {
+                None => Trust::Untrusted,
+                Some(git) if git.file_name().is_some_and(|n| n == ".git") => match git.parent() {
+                    Some(main) if accepted(main) => Trust::Trusted,
+                    _ => Trust::Untrusted,
+                },
+                // Not measured: under which folder Claude records it.
+                Some(_) => Trust::Unknown("a worktree of a bare repository".into()),
             };
         }
     }
     Trust::Untrusted
 }
 
-/// The main checkout of a linked worktree rooted at `root`. From its files, without
-/// running git in a tree hive didn't make.
-fn main_checkout(root: &Path) -> Option<PathBuf> {
+/// The repository's own git dir, for a linked worktree rooted at `root`. From its files,
+/// without running git in a tree hive didn't make.
+fn common_git_dir(root: &Path) -> Option<PathBuf> {
     let link = std::fs::read_to_string(root.join(".git")).ok()?;
     let gitdir = root.join(link.trim().strip_prefix("gitdir:")?.trim());
     let common = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
-    let common = gitdir.join(common.trim()).canonicalize().ok()?;
-    (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
+    gitdir.join(common.trim()).canonicalize().ok()
 }
 
 #[cfg(test)]
@@ -153,7 +158,8 @@ mod tests {
         std::os::unix::fs::symlink(t.0.join("plain"), t.0.join("link")).unwrap();
 
         let trusted = |cwd: &str, folders: &[(&str, bool)]| {
-            let got = check_in(&t.0.join(cwd), &t.json(folders));
+            let cwd = t.0.join(cwd).canonicalize().unwrap();
+            let got = check_in(&cwd, &t.json(folders));
             assert!(matches!(got, Trust::Trusted | Trust::Untrusted), "{got:?}");
             got == Trust::Trusted
         };
@@ -199,5 +205,19 @@ mod tests {
         ));
         std::fs::write(t.0.join(".claude.json"), t.json(&[("y", true)])).unwrap();
         assert_eq!(check(&cwd, Some(&t.0.to_string_lossy())), Trust::Untrusted);
+
+        t.dir("store.git/worktrees/w");
+        std::fs::write(t.0.join("store.git/worktrees/w/commondir"), "../..\n").unwrap();
+        let wt = t.dir("w");
+        let link = format!("gitdir: {}/store.git/worktrees/w\n", t.0.display());
+        std::fs::write(wt.join(".git"), link).unwrap();
+        let json = t.json(&[("y", true)]);
+        assert!(matches!(check_in(&wt, &json), Trust::Unknown(_)), "bare");
+
+        // The home folder is refused with or without a readable record.
+        let home = dirs::home_dir().unwrap();
+        for profile in [&t.0, &missing] {
+            assert_eq!(check(&home, Some(&profile.to_string_lossy())), Trust::Home);
+        }
     }
 }

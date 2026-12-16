@@ -139,6 +139,22 @@ sleep 600
         assert!(c.wait().unwrap().success());
     }
 
+    /// What the fake claude running `id` says it is doing (it starts `busy`).
+    fn set_status(&self, id: &str, status: &str) {
+        let dir = self.root.join("home/.claude/sessions");
+        wait_for("its session record", || {
+            let mut found = None;
+            for f in std::fs::read_dir(&dir).ok()?.flatten() {
+                let t = std::fs::read_to_string(f.path()).unwrap_or_default();
+                if t.contains(id) {
+                    std::fs::write(f.path(), t.replace("busy", status)).unwrap();
+                    found = Some(());
+                }
+            }
+            found
+        });
+    }
+
     fn ok(&self, args: &[&str]) -> String {
         let (ok, out) = self.hive(args);
         assert!(ok, "hive {args:?} failed: {out}");
@@ -190,6 +206,16 @@ impl Drop for World {
         let _ = self.cmd("tmux").arg("kill-server").output();
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// Skips where tmux is missing, and fails there in CI.
+fn no_tmux() -> bool {
+    let missing = Command::new("tmux").arg("-V").output().is_err();
+    if missing {
+        assert!(std::env::var_os("CI").is_none(), "tmux is not installed");
+        eprintln!("skipped: tmux is not installed");
+    }
+    missing
 }
 
 fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -260,9 +286,7 @@ const MANAGER: &str = "aaaaaaaa-1111-4111-8111-111111111111";
 
 #[test]
 fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
-    if Command::new("tmux").arg("-V").output().is_err() {
-        assert!(std::env::var_os("CI").is_none(), "tmux is not installed");
-        eprintln!("skipped: tmux is not installed");
+    if no_tmux() {
         return;
     }
     let w = World::new("a");
@@ -337,7 +361,15 @@ fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
     let (a, b) = std::thread::scope(|s| {
         let ask = || w.ok(&["ask", "books", "--from", MANAGER, "--", "Sum", "up"]);
         let (a, b) = (s.spawn(ask), s.spawn(ask));
-        (asked_id(&a.join().unwrap()), asked_id(&b.join().unwrap()))
+        let (a, b) = (a.join().unwrap(), b.join().unwrap());
+        // Started together in one checkout: the later one is told about the earlier.
+        let (ia, ib) = (asked_id(&a), asked_id(&b));
+        let told = |out: &str, other: &str| {
+            out.lines()
+                .any(|l| l.contains("still out") && l.contains(&other[..8]))
+        };
+        assert!(told(&a, &ib) != told(&b, &ia), "{a}\n{b}");
+        (ia, ib)
     });
     for id in [&a, &b] {
         let line = &w.started(id, 1)[0];
@@ -449,8 +481,7 @@ fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
 /// `--plan`, a folder Claude doesn't trust yet, and two children in one checkout.
 #[test]
 fn a_plan_child_waits_for_the_human_and_comes_back_as_it_was() {
-    if Command::new("tmux").arg("-V").output().is_err() {
-        assert!(std::env::var_os("CI").is_none(), "tmux is not installed");
+    if no_tmux() {
         return;
     }
     let w = World::new("p");
@@ -482,6 +513,16 @@ fn a_plan_child_waits_for_the_human_and_comes_back_as_it_was() {
         "{books}"
     );
 
+    // One with a record: the command names the profile the answer has to land in.
+    let work = w.root.join("home/.claude-work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::copy(w.root.join("home/.claude.json"), work.join(".claude.json")).unwrap();
+    let no = w.fails(&["ask", "books", "--from", MANAGER, "--", "x"]);
+    assert!(
+        no.contains(&format!("CLAUDE_CONFIG_DIR={} claude", work.display())),
+        "{no}"
+    );
+
     // ── In plan mode, over the project's own flag ──
     trust(&w.root, &["wild", "front"]);
     let out = ask(&["--plan"]);
@@ -510,7 +551,11 @@ fn a_plan_child_waits_for_the_human_and_comes_back_as_it_was() {
     let second = asked_id(&out);
     w.started(&second, 1);
     w.ok(&["report", "--id", &second, "--", "done"]);
-    // Reported: no longer out. Another checkout: not concerned.
+    // Reported but still at it (given more work): named. Idle: no longer.
+    let out = ask(&[]);
+    assert!(out.contains(&second[..8]), "{out}");
+    w.set_status(&second, "idle");
+    // Another checkout: not concerned.
     let out = ask(&[]);
     assert!(
         out.contains(&id[..8]) && !out.contains(&second[..8]),
@@ -522,13 +567,7 @@ fn a_plan_child_waits_for_the_human_and_comes_back_as_it_was() {
 
     // ── Its plan is up: `hive children` says whose move it is ──
     w.hook("PermissionRequest", &id, "plan", "ExitPlanMode");
-    let sessions = w.root.join("home/.claude/sessions");
-    for f in std::fs::read_dir(&sessions).unwrap().flatten() {
-        let t = std::fs::read_to_string(f.path()).unwrap();
-        if t.contains(&id) {
-            std::fs::write(f.path(), t.replace("busy", "waiting")).unwrap();
-        }
-    }
+    w.set_status(&id, "waiting");
     let kids = w.ok(&["children", "--id", MANAGER]);
     assert!(
         kids.contains("waiting for the human to approve its plan"),
@@ -604,8 +643,7 @@ fn a_plan_child_waits_for_the_human_and_comes_back_as_it_was() {
 /// A coordinator's own project is a target like any other.
 #[test]
 fn a_conversation_can_ask_its_own_project() {
-    if Command::new("tmux").arg("-V").output().is_err() {
-        assert!(std::env::var_os("CI").is_none(), "tmux is not installed");
+    if no_tmux() {
         return;
     }
     let w = World::new("o");
@@ -631,8 +669,7 @@ fn a_conversation_can_ask_its_own_project() {
 /// A worktree others work in, and a registry that names a main checkout: neither goes.
 #[test]
 fn a_checkout_that_is_not_the_childs_is_never_deleted() {
-    if Command::new("tmux").arg("-V").output().is_err() {
-        assert!(std::env::var_os("CI").is_none(), "tmux is not installed");
+    if no_tmux() {
         return;
     }
     let w = World::new("b");
