@@ -25,12 +25,12 @@ todos, `post-delete` hook.
 
 - **A main checkout is refused first**, before the hooks and the session kill, because git's own refusal
   would come after both. It is checked by `.git`, by git, and against every project root.
-- When git can't remove the tree, the registry entry stays.
+- When git can't remove the tree, the registry entry stays, but the session is already gone.
 - The branch goes with `-D` when every commit is on a remote (`branch_unpushed == Some(0)`), else with
   `-d`, and stays with `--keep-branch`. `-d` alone asks "merged into the current HEAD?", which refuses a branch started from a tip the
   local base lacks.
 - `--force` also drops uncommitted changes and unpushed commits. Automatic callers check both first
-  (`hive close --delete-worktree`).
+  (`hive close --delete-worktree`, which looks at the registered branch and not yet at `HEAD`).
 
 ## Prune (`hive wt prune`)
 
@@ -56,6 +56,8 @@ hive runs git in directories it did not make, named by a transcript.
 - `worktree_health` finds the base branch from `origin/HEAD`; it is not always `main`.
 - Its cache is keyed on the git dir's `index` and `HEAD`, with a time limit, because a fetch changes
   ahead / behind and touches neither.
+- It is for display. `merged` is also true of a branch with no commits yet, and an unreadable tree shows 0
+  changes: use `prune::worktree_facts` to decide a deletion.
 - `has_unreviewed_work` ignores unpushed commits on the base branch itself.
 
 ## The janus agent

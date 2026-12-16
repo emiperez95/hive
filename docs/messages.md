@@ -160,9 +160,8 @@ context, becomes the ship child.
   close --delete-worktree` (an untracked file keeps the worktree), and `ship.md` says
   that a conversation that came from discuss builds from the agreed plan and asks
   the human in its window.
-- Icon `✎` (one cell; magenta in the sidebar, purple on the pages). Cycle: none →
-  orchestrator → coordinator → discuss → ship → none, discuss before ship because that is the way a
-  conversation moves.
+- Icon `✎` (one cell; magenta in the sidebar, purple on the pages). In the selector it
+  comes before ship, the way a conversation moves.
 
 ### coordinator and task — asking another project (`hive ask`)
 

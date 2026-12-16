@@ -31,6 +31,8 @@ by default, because it listens on the LAN **with no login**.
   records the `cwd` it is sent, and the thaw starts there.
 - An overlay is written only for a conversation that exists (`/api/stage`, `/api/conv-notes`).
 - `/api/freeze` refuses when the named window no longer holds the named conversation.
+- `/api/send` types whatever it gets, open prompt or not, because the phone answers prompts with it. Don't
+  use it for text hive writes.
 - Todo indices are 0-based.
 - `/api/switch` moves the attached client, and so does starting a todo unless `switch: false` is sent. The
   phone sends it: it must not move the client on the desk.

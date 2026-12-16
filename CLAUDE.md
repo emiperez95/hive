@@ -79,11 +79,12 @@ every profile, never edit one (`hive fork` copies one into another profile).
     the command is silently never typed.
   - ids (`%12`, `@34`) are already exact; don't wrap them. After `new-window -d`, type into the pane id
     it prints (`-P -F '#{pane_id}'`): the new window is not the current one.
-- **A window index is reused as soon as it is free.** Before killing a window by index from a list
-  that may be old, check that it still holds the same conversation, as `/api/freeze` does
-  (`server::freeze_target_moved`). The TUI's `Del` and `/api/close-window` don't check yet.
+- **A window index does not stay with its window**: it is reused once free, and closing one window can
+  renumber the others. Kill by `@id`, or first check that the index still holds the same conversation, as
+  `/api/freeze` does (`server::freeze_target_moved`). The TUI's `Del` and `/api/close-window` don't yet.
 - **hive never types on its own into a Claude that `blocks_human()`**: the Enter approves the open
-  permission prompt. Type only when its status is known (`reports::gate`).
+  permission prompt. Type only when its status is known (`reports::gate`). `/api/send` does not check:
+  it is for text a person typed.
 - **Anything interpolated into a shell command goes through `tmux::sh_quote`.** `{:?}` is not shell
   quoting: `$(…)` and backticks still run. A typed command is cut at about 1,024 bytes, so prompts go
   through `prompt_arg` / `cat_arg`, which read them from a file (limit: `TYPED_COMMAND_MAX`).
@@ -95,14 +96,15 @@ every profile, never edit one (`hive fork` copies one into another profile).
 - **`state.json` is not the list of running conversations**: an entry goes after 10 idle minutes.
   Use the gather for anything that must see every live window.
 - **A file that does not parse loads as empty, and the next save writes that**: every project,
-  overlay, worktree or frozen entry gone. So a new field is `#[serde(default)]`, and a new value is
-  never added to an existing enum field that an older running build would fail on.
-- **Older builds keep running** (`hive web`, sidebars) and rewrite `conversations.json`. Unknown
-  fields survive only at the **top level** of `ConversationOverlay` (`extra`), so never put a new
-  one inside a nested struct. A new **mode** stays out of `Mode::read_by_older_builds`, which makes
-  it be written as `mode_ext`.
+  overlay, worktree or frozen entry gone. So a new field is `#[serde(default)]`. A new value of an
+  existing enum makes an older running build fail: write it under a new field, as modes do.
+- **Older builds keep running** (`hive web`, sidebars) and rewrite the files. A field they don't know
+  survives only at the **top level** of `ConversationOverlay` (`extra`): not inside a nested struct, and
+  not in any other file. A new **mode** is written as `mode_ext`; leave it out of
+  `Mode::read_by_older_builds` and that happens by itself.
 - **Write `conversations.json` through `ConversationSidecar::edit`** (a lock around
-  load-modify-save). JSON and TOML state is written to `.tmp` and renamed. Append-only files get one
+  load-modify-save). **`frozen.json`, `worktrees.json` and `projects.toml` have no lock**: two writers at
+  once lose an entry, so never run two in parallel without adding one. JSON and TOML state is written to `.tmp` and renamed. Append-only files get one
   `write_all` per line on an `O_APPEND` handle, newline included.
 - `ProjectRegistry::add_project` replaces the whole entry: a caller refuses a key that is registered.
 - **An empty live set never overwrites `open-windows.json`.** After a reboot nothing runs, and that
@@ -115,9 +117,14 @@ every profile, never edit one (`hive fork` copies one into another profile).
 ### Deleting work
 
 - **A branch or worktree is removed automatically only when nothing exists only there**: a clean
-  tree and `prune::branch_unpushed == Some(0)`. `None` means "can't tell", so it stays.
-- `hive wt delete` must refuse a main checkout before its hooks and its session kill. A conversation
-  started by `hive ask` shares its checkout and never deletes it.
+  tree and `prune::branch_unpushed == Some(0)`. `None` means "can't tell", so it stays. Check `HEAD` as
+  well: another branch, or none, may be checked out there. Ignored files (`.env`, a local database) do
+  not count as changes and go too.
+- Never decide a deletion on `WorktreeHealth`: `merged` is true of a branch made a minute ago, and 0
+  changes can mean that `git status` failed.
+- `hive wt delete` kills the worktree's session with everything in it, so nothing automatic may call it
+  while another conversation lives there. It refuses a main checkout before its hooks and that kill: keep
+  that order. A conversation started by `hive ask` shares its checkout and never deletes it.
 - Freezing writes the entry to `frozen.json` **before** it kills the window, and refuses a window that is
   not on this tmux server. The entry is all that brings the window back.
 - Freezing or closing the conversation that runs the command waits for its turn to end
@@ -130,10 +137,10 @@ every profile, never edit one (`hive fork` copies one into another profile).
 - **A row with a `host` is never acted on here.** Its session and window name things on another
   machine, and a local session may have the same name. Ask `Conversation::is_remote()` first.
 - A command that acts uses the plain gather, which holds no remote row. Only the TUI loop and the
-  web data thread merge them. Remote rows are refused by default, for TUI keys (`remote_allows`) and for
-  dashboard endpoints (the gate in `serve/web.rs`). **The gate only sees a target sent as `session`,
-  `session_name`, `session_id`, `id` or `key`** (a GET: `session`, `id`, `key`): a new endpoint that names
-  it any other way skips the gate.
+  web data thread merge them. A new TUI key is refused on a remote row until `remote_allows` lists it.
+- A dashboard request about one is stopped by the gate in `serve/web.rs`, **which only sees a target sent
+  as `session`, `session_name`, `session_id`, `id` or `key`** (a GET: `session`, `id`, `key`). An endpoint
+  that names its target any other way skips the gate.
 
 ### Untrusted input
 
@@ -161,8 +168,9 @@ every profile, never edit one (`hive fork` copies one into another profile).
 Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. `tests/ask.rs` and
 `tests/remote_view.rs` need tmux (skipped without it, a failure in CI).
 
-- A test that writes state sets its own `$HOME`. One that uses tmux isolates it as above, and sets
-  `HIVE_NO_NOTIFY=1`.
+- A test that runs `hive` sets its own `$HOME` and unsets `CLAUDE_CONFIG_DIR`, `CLAUDE_PID`,
+  `CLAUDE_CODE_SESSION_ID`, `TMUX` and `TMUX_PANE`: run from a conversation, it would otherwise act on that
+  conversation and write into a real profile. Copy `World::cmd` in `tests/ask.rs`, also for `kill-server`.
 - Their temp root is `/tmp` **canonicalized** (`/private/tmp` on macOS): transcripts are filed under
   the resolved path, so with `/tmp` a window reads as not running Claude. Keep it short too: a tmux
   socket path is limited to about 104 bytes.

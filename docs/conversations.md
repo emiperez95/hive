@@ -35,7 +35,8 @@ Claude's record decides when there is one (`reconcile_with_claude`); hive only a
 - Without a record, a background launch with no completion notice counts as running: for a dev server,
   forever.
 
-`SessionStatus::blocks_human` is the one definition of "a person must act". Don't write it again.
+`SessionStatus::blocks_human` is the one definition of "a person must act". Don't write it again. Its
+opposite is not "idle": idle is `Waiting` only, never `Working`, `RunningWorkflow` or no status.
 
 ## Where it belongs, and when it was last used
 
@@ -70,6 +71,8 @@ session and kills nothing.
   name is where the window happened to run, and goes stale.
 - It replays `--model`, `--effort` and `--permission-mode` (`tier_flags`). Without the permission mode a
   thawed child stops at its first prompt with nobody looking.
+- `frozen.json` has no lock, and a thaw saves the copy it read before its tmux calls: thaw several one
+  after another, in the background (`thaw_window_in`), or their commands can land in each other's pane.
 - Thawing moves the board card back to Now, ends any `hive wait`, and announces held messages.
 
 ## Recovery (`R`)
