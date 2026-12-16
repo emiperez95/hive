@@ -274,7 +274,7 @@ hive web --dev                      # serve web.html from disk for live editing
 
 The dashboard is mobile-first: tap to switch sessions, swipe a session row to skip, tap the header to see cwd / ports / flags, send text back to Claude, and approve or reject pending permission prompts from the phone. Conversations render with markdown and tool-use cards (Bash, Write, Edit, Read, Grep, Agent) you can expand.
 
-See [CLAUDE.md](./CLAUDE.md) for the full feature list and API reference.
+See [docs/web.md](./docs/web.md) for how it works inside.
 
 ## Architecture
 
@@ -296,7 +296,7 @@ No background daemon. No async runtime. No Unix sockets. Just a state file.
 
 - **[Auth profiles](./docs/claude-auth-profiles.md)** — assign each project a separate Claude identity via `CLAUDE_CONFIG_DIR`. Useful for keeping work + personal accounts separate.
 - **[Worktree lifecycle hooks](./docs/hooks.md)** — project-specific shell scripts (`pre-create`, `post-worktree`, `post-copy`, `post-setup`, `pre-delete`, `post-delete`) run at defined points of `hive wt new` / `hive wt delete`. Contract, env vars, and examples.
-- **Web dashboard internals** — endpoints, HLS streaming, message extraction, dev mode: see [CLAUDE.md](./CLAUDE.md#web-dashboard-hive-web).
+- **[Web dashboard internals](./docs/web.md)** — structure, endpoint rules, the board, token usage, metrics, dev mode.
 
 ## Platform support
 

@@ -117,7 +117,7 @@ impl Projects {
     }
 }
 
-/// Where a session lives, from its name (see "Session Naming" in CLAUDE.md):
+/// Where a session lives, from its name (see "Session names" in CLAUDE.md):
 /// `📊 [avateen] live-avatar` → project avateen, worktree live-avatar;
 /// `📊 Avateen` → project avateen. A worktree of an unregistered project still
 /// groups, labelled by its key.

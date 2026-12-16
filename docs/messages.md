@@ -89,7 +89,7 @@ v2 adds the `user` address (notification + board Waiting with the question as no
 ## Modes
 
 `mode` is a TOP-LEVEL overlay field (`orchestrator | coordinator | discuss | ship | task`, absent = none) — not nested,
-see the `spawned_at` gotcha in CLAUDE.md.
+since an older running hive drops unknown fields below that level (`ConversationOverlay.extra`).
 
 - **Loaded by the hook**, for every mode, so they can be toggled: hive's
   `UserPromptSubmit` hook injects `~/.hive/modes/<mode>.md` (installed by `hive setup`,

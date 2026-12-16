@@ -1,7 +1,7 @@
 # Remote view — product document
 
 Written 2026-11-26. Status: **steps 1 to 4 are built** (see, open, the keys, act), on branch
-`remote-view`; see "Remote view" in `CLAUDE.md`. Of step 5, the phone's lists and its send
+`remote-view`; how it works is in [remote-view.md](remote-view.md). Of step 5, the phone's lists and its send
 work through the same gate; the remote conversation detail and the notes and stats proxies
 are not built.
 What the earlier attempt found out is in [remote-view-learnings.md](remote-view-learnings.md);

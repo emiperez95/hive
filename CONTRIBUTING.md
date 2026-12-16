@@ -2,7 +2,7 @@
 
 Thanks for your interest in hive! This doc covers dev setup, the usual preflight checks, and a few conventions that will make your PRs land quickly.
 
-The [README](./README.md) is for users. For architectural context before diving into the code, read [CLAUDE.md](./CLAUDE.md).
+The [README](./README.md) is for users. For architectural context before diving into the code, read [CLAUDE.md](./CLAUDE.md): the rules that apply everywhere, a map of the modules, and which file in `docs/` to read before touching which part. New features are documented in their file there, not in CLAUDE.md.
 
 ## Dev environment
 
@@ -58,7 +58,7 @@ If you're touching something that interacts with `~/.claude/`, `~/.hive/`, tmux 
 The codebase is intentionally conservative:
 
 - **No async runtime.** Everything is synchronous. Don't add `tokio`, `async-std`, etc. The web server (`tiny_http`) is a blocking single-thread accept loop.
-- **No locking.** State is passed via atomic file writes (write `.tmp`, rename). See `src/common/persistence.rs` and `src/ipc/messages.rs`.
+- **State is files.** They are written atomically (write `.tmp`, rename). `conversations.json` is also edited under a lock, through `ConversationSidecar::edit`. See `src/common/persistence.rs` and `src/common/registry.rs`.
 - **Platform gating** uses `#[cfg(target_os = "macos")]` with empty stubs on other platforms. Don't leak macOS-only APIs into general code.
 - **`anyhow::Result`** for error handling throughout. User-facing errors go through `.context("...")` so the message stays readable.
 - **Default to no comments.** Reserve them for non-obvious *why* or a subtle invariant. Don't restate what the code does.
@@ -66,12 +66,11 @@ The codebase is intentionally conservative:
 
 ## Project structure
 
-See the [Project Structure](./CLAUDE.md#project-structure) section of CLAUDE.md for a current map of `src/`. At the top level:
+See the [Architecture](./CLAUDE.md#architecture) section of CLAUDE.md for a map of the modules. At the top level:
 
 - `src/main.rs` — thin arg-parsing + dispatch.
-- `src/cli/` — subcommand handlers.
+- `src/cli/` — subcommand handlers, the TUI (`conversations.rs`) and the sidebar (`sidebar/`).
 - `src/common/` — shared utilities (tmux, process, ports, persistence, projects, worktrees).
-- `src/tui/` — ratatui rendering and event loop.
 - `src/serve/` — the `hive web` HTTP server + embedded HTML.
 - `src/daemon/` — hook event handling + native notifications.
 - `src/ipc/` — serialized state (`state.json`).
