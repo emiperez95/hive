@@ -228,7 +228,7 @@ fn state_of(c: &Conversation) -> (State, Option<String>) {
             needs(format!("permission for {tool_name}"))
         }
         SessionStatus::EditApproval { filename } => needs(format!("approve an edit to {filename}")),
-        SessionStatus::PlanReview => needs("review its plan".into()),
+        SessionStatus::PlanReview => needs("approve its plan, in its window".into()),
         SessionStatus::QuestionAsked => needs("answer its question".into()),
         SessionStatus::NeedsInput { reason } => {
             needs(reason.clone().unwrap_or_else(|| "an open prompt".into()))

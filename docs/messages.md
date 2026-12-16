@@ -44,7 +44,7 @@ hive msg --reply-to <id> [--wait] -- <text>                          # to = the 
 hive inbox [--all] [--peek]                                          # adds "owed replies" section
 hive wait --reply <id>                                               # new wait mode, beside --all / --any
 hive mode <orchestrator|coordinator|discuss|ship|off> [--id <conv>]
-hive ask <project[/branch]> [--model m] [--effort e] [--from id] [--switch] -- <brief>   # see task / coordinator
+hive ask <project[/branch]> [--plan] [--model m] [--effort e] [--from id] [--switch] -- <brief>   # see task / coordinator
 hive close --delete-worktree                                         # deferred like close
 ```
 
@@ -164,7 +164,7 @@ context, becomes the ship child.
   orchestrator → coordinator → discuss → ship → none, discuss before ship because that is the way a
   conversation moves.
 
-### coordinator and task — asking another project (`hive ask`)
+### coordinator and task — asking a project (`hive ask`)
 
 A manager conversation sends a request to the project that owns the subject and gets an
 answer back, with no branch or worktree: for areas that are files and notes, not code.
@@ -173,9 +173,15 @@ answer back, with no branch or worktree: for areas that are files and notes, not
   mode, reporting to the asker. It runs under the TARGET's auth profile (crossing profiles is
   allowed on purpose), sonnet + high by default, `--permission-mode auto`.
 - `task.md`: read the project's docs, do the brief, save what lasts in the project's files,
-  report once with the answer itself, `hive close`. Real code changes go to a ship child.
+  report once with the answer itself, `hive close`. Code is changed right there too; a
+  worktree and a ship child only when that project's CLAUDE.md asks for that flow.
+- `--plan` starts it in plan mode. The human approves the plan in the child's window, and that
+  is the yes for exactly what it lists. A thaw replays the mode it is in by then.
+- A folder Claude doesn't trust yet under the target's profile: nothing starts, and the human
+  is told to open Claude there once. Another asked child still out in the same checkout: a note.
 - `coordinator.md`: route by the map in its own project's CLAUDE.md; answer from an area's
-  files when they already hold it; else `hive ask`, fresh by default, in parallel when
+  files when they already hold it; else `hive ask` (never `hive spawn`; its own project for
+  work no area owns), fresh by default, never two on the same files, in parallel when
   independent; one combined answer; `hive wait` only when nothing is open with the human.
 - **The permission limits are in both**: free to look things up and edit the area's own files;
   the human's yes, through the manager, for what leaves the machine, spends money or deletes.

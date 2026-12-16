@@ -21,7 +21,15 @@ impl World {
             .unwrap()
             .join(format!("hive-ask-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for d in ["bin", "home/.hive/cache", "tmux", "front", "net", "books"] {
+        for d in [
+            "bin",
+            "home/.hive/cache",
+            "tmux",
+            "front",
+            "net",
+            "books",
+            "wild",
+        ] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         // Like Claude: its own session record and a transcript, both in its profile.
@@ -57,11 +65,15 @@ sleep 600
                  startup_command = \"claude -c --model opus\"\n\n\
                  [projects.books]\nemoji = \"B\"\nproject_root = \"{r}/books\"\n\
                  auth_profile = \"work\"\n\n\
+                 [projects.wild]\nemoji = \"W\"\nproject_root = \"{r}/wild\"\n\
+                 startup_command = \"claude --permission-mode auto\"\n\n\
                  [projects.gone]\nemoji = \"G\"\nproject_root = \"{r}/nowhere\"\n",
                 r = root.display()
             ),
         )
         .unwrap();
+        // Where Claude keeps it: the default profile trusts two folders; `work` has no file.
+        trust(&root, &["front", "net"]);
         let path = format!(
             "{}:{}",
             root.join("bin").display(),
@@ -107,6 +119,24 @@ sleep 600
                 String::from_utf8_lossy(&out.stderr)
             ),
         )
+    }
+
+    /// What Claude's hook sends hive, with the permission mode it is in.
+    fn hook(&self, event: &str, id: &str, mode: &str, tool: &str) {
+        use std::io::Write;
+        let mut c = self
+            .cmd(env!("CARGO_BIN_EXE_hive"))
+            .args(["hook", event])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let line = serde_json::json!({
+            "session_id": id, "cwd": self.root.join("wild"), "hook_event_name": event,
+            "permission_mode": mode, "tool_name": tool,
+        });
+        writeln!(c.stdin.take().unwrap(), "{line}").unwrap();
+        assert!(c.wait().unwrap().success());
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -171,6 +201,24 @@ fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
         assert!(t.elapsed() < Duration::from_secs(30), "timed out: {what}");
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Claude's own record, default profile: these folders were accepted.
+fn trust(root: &Path, dirs: &[&str]) {
+    let projects: serde_json::Map<_, _> = dirs
+        .iter()
+        .map(|d| {
+            (
+                root.join(d).to_string_lossy().into_owned(),
+                serde_json::json!({ "hasTrustDialogAccepted": true }),
+            )
+        })
+        .collect();
+    std::fs::write(
+        root.join("home/.claude.json"),
+        serde_json::json!({ "projects": projects }).to_string(),
+    )
+    .unwrap();
 }
 
 /// The id `hive ask` printed in full.
@@ -396,6 +444,188 @@ fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
     assert!(w
         .fails(&["ask", "books", "--from", &grand, "--", "x"])
         .contains("grandchild"));
+}
+
+/// `--plan`, a folder Claude doesn't trust yet, and two children in one checkout.
+#[test]
+fn a_plan_child_waits_for_the_human_and_comes_back_as_it_was() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        assert!(std::env::var_os("CI").is_none(), "tmux is not installed");
+        return;
+    }
+    let w = World::new("p");
+    let ask = |flags: &[&str]| {
+        let mut a = vec!["ask", "wild", "--from", MANAGER];
+        a.extend(flags);
+        a.extend(["--", "Free", "some", "disk"]);
+        w.ok(&a)
+    };
+
+    // ── Never opened there: nothing starts, nothing is recorded, trust is not written ──
+    let before = w.read("home/.claude.json");
+    let no = w.fails(&["ask", "wild", "--from", MANAGER, "--", "x"]);
+    assert!(no.contains("never been told to trust 'wild'"), "{no}");
+    assert!(
+        no.contains(&format!("cd {}/wild && claude", w.root.display())),
+        "{no}"
+    );
+    assert_eq!(w.read("started"), "");
+    assert_eq!(w.windows("W wild"), 0);
+    assert!(!w
+        .read("home/.hive/cache/conversations.json")
+        .contains(MANAGER));
+    assert_eq!(w.read("home/.claude.json"), before);
+    // A profile with no record at all can't be judged: started, and said.
+    let books = w.ok(&["ask", "books", "--from", MANAGER, "--", "x"]);
+    assert!(
+        books.contains("couldn't tell whether Claude trusts"),
+        "{books}"
+    );
+
+    // ── In plan mode, over the project's own flag ──
+    trust(&w.root, &["wild", "front"]);
+    let out = ask(&["--plan"]);
+    assert!(out.contains("plan mode") && !out.contains("note:"), "{out}");
+    let id = asked_id(&out);
+    let line = w.started(&id, 1)[0].clone();
+    assert!(
+        line.contains("--permission-mode auto") && line.contains("--permission-mode plan"),
+        "{line}"
+    );
+    assert!(
+        line.find("--permission-mode auto") < line.find("--permission-mode plan"),
+        "the last one wins: {line}"
+    );
+    assert!(w
+        .read(&format!("home/.hive/cache/prompts/{id}.txt"))
+        .contains("PLAN MODE"));
+    assert_eq!(w.overlay(&id)["permission_mode"], "plan");
+
+    // ── A second one in the same checkout is started, and told about the first ──
+    let out = ask(&[]);
+    assert!(
+        out.contains("still out in this same checkout") && out.contains(&id[..8]),
+        "{out}"
+    );
+    let second = asked_id(&out);
+    w.started(&second, 1);
+    w.ok(&["report", "--id", &second, "--", "done"]);
+    // Reported: no longer out. Another checkout: not concerned.
+    let out = ask(&[]);
+    assert!(
+        out.contains(&id[..8]) && !out.contains(&second[..8]),
+        "{out}"
+    );
+    assert!(!w
+        .ok(&["ask", "front", "--from", MANAGER, "--", "x"])
+        .contains("note:"));
+
+    // ── Its plan is up: `hive children` says whose move it is ──
+    w.hook("PermissionRequest", &id, "plan", "ExitPlanMode");
+    let sessions = w.root.join("home/.claude/sessions");
+    for f in std::fs::read_dir(&sessions).unwrap().flatten() {
+        let t = std::fs::read_to_string(f.path()).unwrap();
+        if t.contains(&id) {
+            std::fs::write(f.path(), t.replace("busy", "waiting")).unwrap();
+        }
+    }
+    let kids = w.ok(&["children", "--id", MANAGER]);
+    assert!(
+        kids.contains("waiting for the human to approve its plan"),
+        "{kids}"
+    );
+
+    // Its hook entry is pruned after 10 minutes, and a plan waits longer: the open call is
+    // in the transcript. A late notification recreates the entry without the prompt.
+    let slug = w.root.join("wild").to_string_lossy().replace('/', "-");
+    let transcript = w
+        .root
+        .join(format!("home/.claude/projects/{slug}/{id}.jsonl"));
+    let call = r#"{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","message":{"content":[{"type":"tool_use","id":"t","name":"ExitPlanMode","input":{}}]}}"#;
+    let mut t = std::fs::read_to_string(&transcript).unwrap();
+    t.push_str(call);
+    t.push('\n');
+    std::fs::write(&transcript, t).unwrap();
+    std::fs::write(
+        w.root.join("home/.hive/cache/state.json"),
+        r#"{"sessions":{}}"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let kids = w.ok(&["children", "--id", MANAGER]);
+        assert!(
+            kids.contains("waiting for the human to approve its plan"),
+            "{kids}"
+        );
+        w.hook("Notification", &id, "plan", "");
+    }
+
+    // ── Frozen while planning: it comes back planning ──
+    let refreeze = |n: usize| {
+        wait_for("the child to be seen", || {
+            w.hive(&["freeze", "--id", &id, "--now"]).0.then_some(())
+        });
+        w.ok(&["stage", "now", "--id", &id]);
+        w.started(&id, n)[n - 1].clone()
+    };
+    let line = refreeze(2);
+    assert!(
+        line.contains("--resume") && line.contains("--permission-mode plan"),
+        "{line}"
+    );
+
+    // ── Approved: it comes back in what the human picked ──
+    w.hook("PostToolUse", &id, "auto", "Bash");
+    assert_eq!(
+        w.overlay(&id)["permission_mode"],
+        "plan",
+        "not read on every tool"
+    );
+    w.hook("PostToolUse", &id, "auto", "ExitPlanMode");
+    let line = refreeze(3);
+    assert!(
+        line.contains("--permission-mode auto") && !line.contains("plan"),
+        "{line}"
+    );
+    w.hook("Stop", &id, "default", "");
+    assert_eq!(w.overlay(&id)["permission_mode"], "default");
+
+    // ── Nothing would hold it to a plan ──
+    let toml = w.read("home/.hive/projects.toml").replace(
+        "claude --permission-mode auto",
+        "claude --dangerously-skip-permissions",
+    );
+    std::fs::write(w.root.join("home/.hive/projects.toml"), toml).unwrap();
+    assert!(w
+        .fails(&["ask", "wild", "--plan", "--from", MANAGER, "--", "x"])
+        .contains("skips all permission checks"));
+}
+
+/// A coordinator's own project is a target like any other.
+#[test]
+fn a_conversation_can_ask_its_own_project() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        assert!(std::env::var_os("CI").is_none(), "tmux is not installed");
+        return;
+    }
+    let w = World::new("o");
+    let root = asked_id(&w.ok(&["ask", "front", "--from", MANAGER, "--", "coordinate"]));
+    w.started(&root, 1);
+    let out = w.ok(&["ask", "front", "--from", &root, "--", "a", "one-off"]);
+    let child = asked_id(&out);
+    w.started(&child, 1);
+    assert!(
+        !out.contains("still out"),
+        "it is not told about itself: {out}"
+    );
+    assert_eq!(w.overlay(&child)["reports_to"], root.as_str());
+    assert_eq!(w.windows("F front"), 2, "a window beside it, no worktree");
+    w.ok(&["report", "--id", &child, "--", "Done: 3 files."]);
+    assert!(w.ok(&["inbox", "--id", &root]).contains("Done: 3 files."));
+    wait_for("the child to be seen", || {
+        w.hive(&["close", "--id", &child, "--now"]).0.then_some(())
+    });
+    assert_eq!(w.windows("F front"), 1);
 }
 
 /// A worktree others work in, and a registry that names a main checkout: neither goes.

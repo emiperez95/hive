@@ -359,9 +359,10 @@ pub struct ConversationOverlay {
     /// The `--effort` it was started with, the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The `--permission-mode` it was started with. A child that freezes itself to ask
-    /// its manager something must come back in the same mode, or it stops at the first
-    /// prompt with nobody looking.
+    /// The `--permission-mode` it was started with, then the one it is in: the hook
+    /// keeps it current (`note_permission_mode`). A child that freezes itself to ask its
+    /// manager something must come back in the same mode: in a lesser one it stops at the
+    /// first prompt with nobody looking, and one still planning must not wake up in auto.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
     /// Where this conversation's WORK stands on the board (`/board`), set by hand.
@@ -474,6 +475,40 @@ pub fn tier_flags(o: Option<&ConversationOverlay>) -> String {
         }
     }
     out
+}
+
+/// The permission modes a thaw may put a conversation back into, as Claude's hooks name
+/// them. Not `bypassPermissions` (or one this build doesn't know): someone chose it at the
+/// keyboard, and hive doesn't start a Claude that asks for nothing.
+const REPLAYED_PERMISSION_MODES: &[&str] = &["plan", "auto", "default", "acceptEdits"];
+
+/// `now` when it should replace the recorded mode.
+fn permission_mode_change<'a>(recorded: Option<&str>, now: &'a str) -> Option<&'a str> {
+    // None recorded: hive did not choose one when it started this conversation, and a
+    // resume leaves that to the settings.
+    (recorded.is_some_and(|r| r != now) && REPLAYED_PERMISSION_MODES.contains(&now)).then_some(now)
+}
+
+/// Run by the hook: conversation `id` is in permission mode `now`. An approved plan moves
+/// it from `plan` to the mode the human picked, with no other sign outside Claude. One
+/// file read and a substring check when nothing was ever recorded.
+pub fn note_permission_mode(id: &str, now: &str) {
+    let recorded_any = cache_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("conversations.json")).ok())
+        .is_some_and(|t| t.contains("\"permission_mode\""));
+    if !recorded_any {
+        return;
+    }
+    let sidecar = ConversationSidecar::load();
+    let recorded = sidecar
+        .conversations
+        .get(id)
+        .and_then(|o| o.permission_mode.as_deref());
+    if let Some(now) = permission_mode_change(recorded, now) {
+        if let Err(e) = ConversationSidecar::edit(id, |o| o.permission_mode = Some(now.into())) {
+            crate::common::debug::debug_log(&format!("permission mode of {id}: {e}"));
+        }
+    }
 }
 
 impl ConversationSidecar {
@@ -1071,6 +1106,18 @@ pub fn should_surface_closed(
 mod tests {
     use super::*;
     use crate::ipc::messages::{HookState, SessionState, SessionStatus};
+
+    #[test]
+    fn the_permission_mode_follows_the_conversation() {
+        let change = permission_mode_change;
+        assert_eq!(change(Some("plan"), "auto"), Some("auto"));
+        assert_eq!(change(Some("plan"), "default"), Some("default"));
+        assert_eq!(change(Some("auto"), "plan"), Some("plan"));
+        assert_eq!(change(Some("plan"), "plan"), None);
+        assert_eq!(change(Some("plan"), "bypassPermissions"), None);
+        // Not one hive started in a mode: left to the settings.
+        assert_eq!(change(None, "auto"), None);
+    }
 
     #[test]
     fn a_resume_replays_the_model_and_effort_it_was_started_with() {

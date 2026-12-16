@@ -829,8 +829,11 @@ pub fn parse_status_from_entries(entries: &[JsonlEntry]) -> (ClaudeStatus, Optio
 /// - Last turn ends in a `tool_use`, or the last message is a user/tool_result →
 ///   Claude is still working → `Unknown`.
 ///
-/// Permission/edit/plan states are intentionally not inferred here — those rely on
-/// live hook state (state.json); this fallback only distinguishes idle from working.
+/// - …except the two tools that only ever wait on a human: a plan and a question. Hook
+///   state is pruned after 10 idle minutes, and a plan often waits longer than that.
+///
+/// Permission and edit prompts are intentionally not inferred here — whether a tool call
+/// is asking or running shows only in live hook state (state.json).
 fn infer_status_from_conversation(entries: &[JsonlEntry]) -> ClaudeStatus {
     // Find the last user/assistant message, skipping system/attachment/mode/etc. entries.
     let last_msg = entries
@@ -840,19 +843,19 @@ fn infer_status_from_conversation(entries: &[JsonlEntry]) -> ClaudeStatus {
 
     match last_msg {
         Some(e) if e.entry_type == "assistant" => {
-            let ends_with_text = e
+            let last = e
                 .message
                 .as_ref()
                 .and_then(|m| m.content.as_ref())
                 .and_then(|c| c.as_array())
-                .and_then(|arr| arr.last())
-                .and_then(|block| block.get("type"))
-                .and_then(|t| t.as_str())
-                == Some("text");
-            if ends_with_text {
-                ClaudeStatus::Waiting
-            } else {
-                ClaudeStatus::Unknown
+                .and_then(|arr| arr.last());
+            let field = |k: &str| last.and_then(|b| b.get(k)).and_then(|v| v.as_str());
+            match (field("type"), field("name")) {
+                (Some("text"), _) => ClaudeStatus::Waiting,
+                // No result yet: the prompt is open.
+                (Some("tool_use"), Some("ExitPlanMode")) => ClaudeStatus::PlanReview,
+                (Some("tool_use"), Some("AskUserQuestion")) => ClaudeStatus::QuestionAsked,
+                _ => ClaudeStatus::Unknown,
             }
         }
         // Last message is a user/tool_result (Claude is processing) or none found.
@@ -2575,6 +2578,29 @@ mod tests {
         let entries = vec![parse_entry(assistant), parse_entry(progress)];
         let (status, _) = parse_status_from_entries(&entries);
         assert!(matches!(status, ClaudeStatus::PlanReview));
+    }
+
+    #[test]
+    fn an_open_plan_or_question_is_named_without_any_hook_entry() {
+        let call = |name: &str| {
+            parse_entry(&format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t","name":"{name}","input":{{}}}}]}}}}"#
+            ))
+        };
+        let result = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]}}"#;
+        let status = |e: &[JsonlEntry]| parse_status_from_entries(e).0;
+        assert!(matches!(
+            status(&[call("ExitPlanMode")]),
+            ClaudeStatus::PlanReview
+        ));
+        assert!(matches!(
+            status(&[call("AskUserQuestion")]),
+            ClaudeStatus::QuestionAsked
+        ));
+        assert!(matches!(status(&[call("Bash")]), ClaudeStatus::Unknown));
+        // Answered.
+        let done = [call("ExitPlanMode"), parse_entry(result)];
+        assert!(matches!(status(&done), ClaudeStatus::Unknown));
     }
 
     #[test]

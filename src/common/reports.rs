@@ -589,7 +589,21 @@ pub fn brief(
 
 /// The first message of a conversation started by `hive ask`: no worktree, no branch,
 /// and an answer to bring back rather than commits.
-pub fn ask_brief(manager: &str, cwd: &str, key: &str, task: &str) -> String {
+/// `plan`: it starts in Claude's plan mode, and the human approves the plan in its window.
+pub fn ask_brief(manager: &str, cwd: &str, key: &str, task: &str, plan: bool) -> String {
+    let plan = if plan {
+        "\n\nYou start in PLAN MODE, and the human wants to approve the work first. Look, \
+         changing nothing, then present a plan with ExitPlanMode that lists every action \
+         exactly (which files, what is sent, what is bought). The human answers in THIS \
+         window, not the manager, so don't send the plan to it. Approved: do exactly what \
+         the plan lists, deletions and the like included, without asking again through the \
+         manager; anything else that needs a yes still does. Plan mode does not stop you \
+         from running `hive msg`, `hive inbox`, `hive report` and `hive close`: use them \
+         when you have a question, or when there is nothing to approve or the human says \
+         to drop it."
+    } else {
+        ""
+    };
     format!(
         "[hive ask] You were started by manager conversation {m} to do one piece of work in \
          the project '{key}', in its own checkout: {cwd}. No branch or worktree was made for \
@@ -603,7 +617,7 @@ pub fn ask_brief(manager: &str, cwd: &str, key: &str, task: &str) -> String {
          deletes something (`hive msg parent --wait -- '<question>'`). Then run `hive report \
          -- '<the answer itself>'` ONCE — it is all the manager gets, so it must stand alone \
          — and `hive close` last. If you are blocked, report with a summary that starts with \
-         BLOCKED: and says what you need.",
+         BLOCKED: and says what you need.{plan}",
         m = short(manager),
         task = task.trim(),
     )
@@ -787,11 +801,43 @@ pub fn children_of(
     sidecar: &crate::common::registry::ConversationSidecar,
     reg: &crate::common::registry::ConversationRegistry,
 ) -> Vec<Child> {
+    children_where(sidecar, reg, |o| o.reports_to.as_deref() == Some(manager))
+}
+
+/// The asked children, whoever asked, that may still be working in the shared checkout
+/// `cwd`. Two of them can edit the same files.
+pub fn out_in_checkout(
+    cwd: &str,
+    sidecar: &crate::common::registry::ConversationSidecar,
+    reg: impl FnOnce() -> crate::common::registry::ConversationRegistry,
+) -> Vec<Child> {
+    let same = |o: &crate::common::registry::ConversationOverlay| {
+        o.shared_checkout
+            && o.reported_at.is_none()
+            && o.ended_at.is_none()
+            && o.spawn
+                .as_ref()
+                .is_some_and(|s| s.cwd.trim_end_matches('/') == cwd.trim_end_matches('/'))
+    };
+    // The gather is for telling a running one from a lost one: skipped when none is recorded.
+    if !sidecar.conversations.values().any(same) {
+        return Vec::new();
+    }
+    let mut kids = children_where(sidecar, &reg(), same);
+    kids.retain(|c| c.standing == Standing::Out);
+    kids
+}
+
+fn children_where(
+    sidecar: &crate::common::registry::ConversationSidecar,
+    reg: &crate::common::registry::ConversationRegistry,
+    wanted: impl Fn(&crate::common::registry::ConversationOverlay) -> bool,
+) -> Vec<Child> {
     let frozen = crate::common::frozen::FrozenState::load();
     let mut kids: Vec<Child> = sidecar
         .conversations
         .iter()
-        .filter(|(_, o)| o.reports_to.as_deref() == Some(manager))
+        .filter(|(_, o)| wanted(o))
         .map(|(id, o)| {
             let conv = reg.conversations.get(id.as_str());
             Child {
@@ -1650,6 +1696,7 @@ mod tests {
             "/p/net",
             "network",
             " Is the NAS up?\n- why\n",
+            false,
         );
         assert!(b.contains("manager conversation 01234567 "));
         assert!(b.contains("the project 'network', in its own checkout: /p/net"));
@@ -1663,6 +1710,27 @@ mod tests {
             assert!(b.contains(s), "missing {s}");
         }
         assert!(!b.contains("--delete-worktree"));
+        assert!(!b.contains("PLAN MODE"));
+    }
+
+    #[test]
+    fn a_plan_child_is_told_who_approves_and_what_that_covers() {
+        let b = ask_brief(
+            "0123456789abcdef",
+            "/p/home",
+            "home",
+            "Free some disk",
+            true,
+        );
+        for s in [
+            "PLAN MODE",
+            "answers in THIS window, not the manager",
+            "exactly what the plan lists",
+            "without asking again through the manager",
+            "Plan mode does not stop you from running `hive msg`",
+        ] {
+            assert!(b.contains(s), "missing {s} in {b}");
+        }
     }
 
     #[test]

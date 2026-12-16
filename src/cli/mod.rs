@@ -233,13 +233,19 @@ pub enum Command {
         #[arg(trailing_var_arg = true)]
         brief: Vec<String>,
     },
-    /// Hand a piece of work to a FRESH conversation in ANOTHER PROJECT's own checkout —
-    /// no worktree, no branch — and get its answer back as a report (`/hive:ask`). It
-    /// runs under that project's auth profile, in auto permission mode, sonnet + high
-    /// unless told otherwise. Moves no tmux client.
+    /// Hand a piece of work to a FRESH conversation in a project's own checkout, another
+    /// project's or this one's — no worktree, no branch — and get its answer back as a
+    /// report (`/hive:ask`). It runs under that project's auth profile, in auto permission
+    /// mode (see --plan), sonnet + high unless told otherwise. Moves no tmux client.
+    /// Refused when Claude was never told to trust that folder.
     Ask {
-        /// Registered project, or a registered worktree of one (`project/branch`)
+        /// Registered project (the asking one is fine), or a registered worktree of one
+        /// (`project/branch`)
         project: String,
+        /// Start it in plan mode: it looks, presents a plan, and the human approves it in
+        /// its window before it does anything
+        #[arg(long)]
+        plan: bool,
         /// The manager it reports to (default: the Claude conversation running this)
         #[arg(long, value_name = "ID")]
         from: Option<String>,

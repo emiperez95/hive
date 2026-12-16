@@ -1,29 +1,35 @@
 ---
-description: Ask another project to do something — a fresh conversation in that project's own checkout (no branch, no worktree) does it, reports the answer back here and closes
-argument-hint: "<project> [--model <m>] [--effort <e>] [--switch] <what you want>"
+description: Ask a project (another one, or this one) to do something — a fresh conversation in its own checkout (no branch, no worktree) does it, reports the answer back here and closes
+argument-hint: "<project> [--plan] [--model <m>] [--effort <e>] [--switch] <what you want>"
 allowed-tools: Bash(hive ask:*), Bash(hive children:*), Bash(hive inbox:*), Bash(hive msg:*), Bash(hive project list:*)
 ---
 
-Hand work to another project with `hive ask`. It opens a NEW conversation in that
-project's own checkout and makes it report the answer back to this one.
+Hand work to a project with `hive ask`: another one, or the one you are in. It opens a
+NEW conversation in that project's own checkout and makes it report the answer back here.
 
 Arguments: `$ARGUMENTS`
 
 ## What to run
 
 ```bash
-hive ask <project> [--model <m>] [--effort <e>] [--switch] - <<'BRIEF'
+hive ask <project> [--plan] [--model <m>] [--effort <e>] [--switch] - <<'BRIEF'
 <the brief>
 BRIEF
 ```
 
 - `<project>` is a registered hive project key (`hive project list`), or `project/branch`
   for a registered worktree. If the arguments name none, pick the project that owns the
-  subject; ask when it isn't clear.
+  subject; ask when it isn't clear. Work no project owns goes to this one.
+- `--plan` starts it in plan mode: it looks, presents a plan, and does nothing until the
+  human approves it in its window. Use it for cleanups and purchases, and when the human
+  wants to review first. You can't approve it for them: tell them which window.
 - It runs under that project's auth profile, in auto permission mode, on sonnet + high
   unless `--model` / `--effort` say otherwise. `--switch` moves the tmux client to it.
-- Several independent requests: one `hive ask` each.
+- Several independent requests: one `hive ask` each. Never two that edit the same files at
+  once: they share the checkout. Run them one after the other.
 - For a code change that should end in a branch or a PR, use `/hive:spawn` instead.
+- If it refuses because Claude doesn't trust the folder yet, tell the human what it says.
+  Never accept that question, or any prompt in another window, for them.
 - `-` reads the brief from stdin: use the heredoc, quoted (`<<'BRIEF'`), so nothing in it is
   expanded. A one-line brief may go after `--` instead.
 

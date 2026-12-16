@@ -1,6 +1,6 @@
 //! `hive spawn` / `ask` / `report` / `inbox` / `children` (+ the hidden `deliver`): a
 //! manager conversation hands a piece of work to a FRESH conversation — in a new worktree
-//! (`spawn`) or in another project's own checkout (`ask`) — and is told when it is done. The model and what was measured: `common/reports.rs`.
+//! (`spawn`) or in a project's own checkout (`ask`) — and is told when it is done. The model and what was measured: `common/reports.rs`.
 
 use std::time::{Duration, Instant};
 
@@ -92,6 +92,14 @@ impl SpawnArgs {
             (true, _) => Some(Mode::Ship),
             (_, true) => Some(Mode::Discuss),
             _ => None,
+        }
+    }
+
+    /// Ship runs without asking, and discuss explores and tries things freely.
+    fn permission(&self) -> Permission {
+        match self.mode() {
+            Some(_) => Permission::Auto,
+            None => Permission::Unset,
         }
     }
 }
@@ -302,6 +310,8 @@ pub struct AskArgs {
     pub switch: bool,
     pub model: Option<String>,
     pub effort: Option<Effort>,
+    /// Start in plan mode: the human approves the plan in the child's window.
+    pub plan: bool,
     pub brief: Option<String>,
 }
 
@@ -342,11 +352,27 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
         .projects
         .get(project)
         .and_then(|c| c.startup_command.clone());
+    if args.plan && skips_permissions(startup.as_deref()) {
+        bail!(
+            "--plan can't hold in '{}': its startup command skips all permission checks \
+             (--dangerously-skip-permissions). Nothing was started.",
+            args.key
+        );
+    }
+    let trust_note = check_trust(&args.key, &dst)?;
 
     let id = new_uuid()?;
-    let prompt = reports::ask_brief(&manager, &dst.cwd, &args.key, &task);
+    let prompt = reports::ask_brief(&manager, &dst.cwd, &args.key, &task, args.plan);
     // Two asks into a project with no session yet would both try to create it.
     let lock = crate::common::persistence::lock_cache_file("ask.lock", Duration::from_secs(20));
+    // Under the lock, so that two asks at once see each other.
+    let mut others = reports::out_in_checkout(
+        &dst.cwd,
+        &ConversationSidecar::load(),
+        crate::common::conversations::gather_conversations,
+    );
+    // The asker may itself be an asked child of this project.
+    others.retain(|c| c.id != manager);
     let pane = start_in(NewChild {
         id: &id,
         manager: &manager,
@@ -354,6 +380,11 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
         startup: startup.as_deref(),
         prompt: &prompt,
         mode: Some(Mode::Task),
+        permission: if args.plan {
+            Permission::Plan
+        } else {
+            Permission::Auto
+        },
         tier: Tier {
             model: Some(&model),
             effort: Some(effort),
@@ -389,6 +420,24 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
     );
     println!("  its answer arrives as `[hive report]`, its questions as `[hive msg]` — read");
     println!("  both with `hive inbox`; `hive children` shows where it stands");
+    if args.plan {
+        println!("  plan mode: it does nothing until the human approves its plan in that window —");
+        println!("  tell them to go there; you can't approve it for them");
+    }
+    if let Some(note) = trust_note {
+        println!("  note: {note}");
+    }
+    if !others.is_empty() {
+        let names: Vec<String> = others
+            .iter()
+            .map(|c| format!("{} ({})", short(&c.id), c.place))
+            .collect();
+        println!(
+            "  note: still out in this same checkout: {}. If both edit the same files they \
+             will overwrite each other — `hive read <id>` shows what it is doing",
+            names.join(", ")
+        );
+    }
     if args.switch && std::env::var_os("TMUX").is_some() {
         if let Some(pane) = &pane {
             let _ = std::process::Command::new("tmux")
@@ -398,6 +447,43 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
         crate::common::tmux::switch_to_session(&dst.session);
     }
     Ok(())
+}
+
+/// Refuses a folder where the child would sit at Claude's trust dialog with nobody
+/// looking. `Ok(Some(note))` when that can't be told: it starts anyway.
+fn check_trust(key: &str, dst: &ForkTarget) -> Result<Option<String>> {
+    use crate::common::trust::{check, Trust};
+    let config_dir = dst
+        .env
+        .iter()
+        .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+        .map(|(_, v)| v.as_str());
+    match check(std::path::Path::new(&dst.cwd), config_dir) {
+        Trust::Trusted => Ok(None),
+        Trust::Unknown(why) => Ok(Some(format!(
+            "couldn't tell whether Claude trusts {} ({why}). If the new window shows the \
+             trust question, the human has to answer it there",
+            dst.cwd
+        ))),
+        Trust::Untrusted => {
+            let profile = config_dir
+                .map(|d| format!("CLAUDE_CONFIG_DIR={} ", shell_word(d)))
+                .unwrap_or_default();
+            bail!(
+                "Claude has never been told to trust '{key}' ({cwd}), so a conversation \
+                 there would stop at that question. Nothing was started. The human has to \
+                 open Claude there once and accept:\n\n    cd {dir} && {profile}claude\n\n\
+                 Then ask again. Don't accept it for them.",
+                cwd = dst.cwd,
+                dir = shell_word(&dst.cwd),
+            )
+        }
+        Trust::Home => bail!(
+            "'{key}' is the home folder, where Claude asks whether to trust it every time, so \
+             a conversation there would stop at that question. Nothing was started. Register \
+             the project at a folder of its own."
+        ),
+    }
 }
 
 /// Everything after the worktree exists: park the brief, record the link, type the
@@ -430,6 +516,7 @@ fn start_child(
         startup,
         prompt: &prompt,
         mode: args.mode(),
+        permission: args.permission(),
         tier: tier_of(args),
         defaulted: &args.defaulted,
         spawn: SpawnInfo {
@@ -450,6 +537,7 @@ struct NewChild<'a> {
     startup: Option<&'a str>,
     prompt: &'a str,
     mode: Option<Mode>,
+    permission: Permission,
     tier: Tier<'a>,
     defaulted: &'a [&'static str],
     spawn: SpawnInfo,
@@ -465,7 +553,7 @@ fn start_in(child: NewChild) -> Result<Option<String>> {
         child.startup,
         id,
         &park_prompt(id, child.prompt),
-        mode.is_some(),
+        child.permission,
         child.tier,
     );
     let command = if dst.env.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR") {
@@ -549,6 +637,23 @@ const NOT_A_FRESH_CONVERSATION: &[&str] = &[
     "-p",
     "--print",
 ];
+
+/// The `--permission-mode` a child starts in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Permission {
+    /// The project's startup command or the settings decide.
+    Unset,
+    /// Auto, unless the project's startup command picks a mode.
+    Auto,
+    /// Plan, whatever the project picks: the human asked to approve first.
+    Plan,
+}
+
+/// Does the kept startup command turn every permission check off?
+fn skips_permissions(startup: Option<&str>) -> bool {
+    let words = usable_startup(startup).unwrap_or_default();
+    sets_flag(&words, "--dangerously-skip-permissions")
+}
 
 /// The model and effort asked for (checked by `check_tier`).
 #[derive(Clone, Copy, Default)]
@@ -694,7 +799,7 @@ fn spawn_command(
     startup: Option<&str>,
     id: &str,
     prompt_word: &str,
-    auto: bool,
+    permission: Permission,
     tier: Tier,
 ) -> SpawnCommand {
     let words = usable_startup(startup);
@@ -709,12 +814,16 @@ fn spawn_command(
         None => "claude".to_string(),
     };
     let words = words.unwrap_or_default();
-    // Ship and task run without asking, and discuss explores and tries things freely: auto
-    // mode, unless the project already picks a mode.
     let mut permission_mode = flag_value(&words, "--permission-mode");
-    if auto && !sets_flag(&words, "--permission-mode") {
-        claude.push_str(" --permission-mode auto");
-        permission_mode = Some("auto".into());
+    let ours = match permission {
+        Permission::Auto if !sets_flag(&words, "--permission-mode") => Some("auto"),
+        // After the project's own flag, if any: Claude takes the last one (measured).
+        Permission::Plan => Some("plan"),
+        _ => None,
+    };
+    if let Some(mode) = ours {
+        claude.push_str(&format!(" --permission-mode {mode}"));
+        permission_mode = Some(mode.into());
     }
     let resolved = resolve_tier(startup, tier);
     for (flag, asked) in [
@@ -732,11 +841,11 @@ fn spawn_command(
     }
 }
 
-/// A checked model or effort as a shell word: quoted only when it has to be (`[1m]`
+/// A checked model or effort, or a path, as a shell word: quoted only when it has to be (`[1m]`
 /// is a glob to zsh).
 fn shell_word(v: &str) -> String {
     if v.chars()
-        .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+        .all(|c| c.is_ascii_alphanumeric() || "-._/".contains(c))
     {
         v.to_string()
     } else {
@@ -1198,6 +1307,8 @@ enum ChildRun {
     Closed,
     /// In a window, waiting on a human decision.
     Blocked,
+    /// In a window, its plan waiting for the human's approval (`hive ask --plan`).
+    PlanWaiting,
     /// In a window, turn ended.
     Idle,
     /// In a window, mid-turn or with background work running.
@@ -1217,6 +1328,7 @@ fn child_run(conv: Option<&Conversation>) -> ChildRun {
         };
     }
     match c.status.as_ref().map(|s| &s.status) {
+        Some(SessionStatus::PlanReview) => ChildRun::PlanWaiting,
         Some(s) if s.blocks_human() => ChildRun::Blocked,
         Some(SessionStatus::Waiting) | None => ChildRun::Idle,
         Some(_) => ChildRun::Working,
@@ -1230,6 +1342,9 @@ fn child_state(run: ChildRun, reported: Option<&str>) -> String {
     let said = reported.map(|ago| format!("reported {ago}"));
     match (run, said) {
         (ChildRun::Blocked, _) => "blocked — needs a human".into(),
+        (ChildRun::PlanWaiting, _) => {
+            "waiting for the human to approve its plan, in its window".into()
+        }
         (ChildRun::Working, Some(r)) => format!("working (last {r})"),
         (ChildRun::Working, None) => "working".into(),
         (ChildRun::Gone, Some(r)) => r,
@@ -1370,7 +1485,7 @@ mod tests {
 
     #[test]
     fn a_spawn_starts_a_fresh_conversation_under_the_minted_id() {
-        let cmd = spawn_command(None, ID, "'do it'", false, Tier::default()).command;
+        let cmd = spawn_command(None, ID, "'do it'", Permission::Unset, Tier::default()).command;
         assert_eq!(cmd, format!("claude --session-id {ID} 'do it'"));
         // Not a fork: nothing is resumed.
         assert!(!cmd.contains("--resume") && !cmd.contains("--fork-session"));
@@ -1384,7 +1499,7 @@ mod tests {
     #[test]
     fn a_ship_child_runs_in_auto_mode_unless_the_project_picks_one() {
         assert_eq!(
-            spawn_command(None, ID, "'x'", true, Tier::default()).command,
+            spawn_command(None, ID, "'x'", Permission::Auto, Tier::default()).command,
             format!("claude --permission-mode auto --session-id {ID} 'x'")
         );
         assert_eq!(
@@ -1392,12 +1507,36 @@ mod tests {
                 Some("claude --permission-mode plan"),
                 ID,
                 "'x'",
-                true,
+                Permission::Auto,
                 Tier::default()
             )
             .command,
             format!("claude --permission-mode plan --session-id {ID} 'x'")
         );
+    }
+
+    #[test]
+    fn plan_wins_over_the_mode_the_project_picks() {
+        let c = spawn_command(None, ID, "'x'", Permission::Plan, Tier::default());
+        assert_eq!(
+            c.command,
+            format!("claude --permission-mode plan --session-id {ID} 'x'")
+        );
+        assert_eq!(c.permission_mode.as_deref(), Some("plan"));
+        // The last one wins in Claude.
+        let own = Some("claude --permission-mode auto --chrome");
+        let c = spawn_command(own, ID, "'x'", Permission::Plan, Tier::default());
+        assert_eq!(
+            c.command,
+            format!(
+                "claude --permission-mode auto --chrome --permission-mode plan --session-id {ID} 'x'"
+            )
+        );
+        assert_eq!(c.permission_mode.as_deref(), Some("plan"));
+        assert!(skips_permissions(Some(
+            "claude --dangerously-skip-permissions"
+        )));
+        assert!(!skips_permissions(own) && !skips_permissions(None));
     }
 
     const FABLE_LOW: Tier = Tier {
@@ -1407,7 +1546,7 @@ mod tests {
 
     #[test]
     fn model_and_effort_are_passed_unless_the_project_sets_them() {
-        let c = spawn_command(None, ID, "'x'", true, FABLE_LOW);
+        let c = spawn_command(None, ID, "'x'", Permission::Auto, FABLE_LOW);
         assert_eq!(
             c.command,
             format!(
@@ -1429,7 +1568,7 @@ mod tests {
             Some(r#"claude --model="opus" --effort 'high'"#),
             ID,
             "'x'",
-            false,
+            Permission::Unset,
             FABLE_LOW,
         );
         assert_eq!(
@@ -1445,7 +1584,7 @@ mod tests {
             Some("claude --append-system-prompt 'Explain when --model is useful'"),
             ID,
             "'x'",
-            false,
+            Permission::Unset,
             FABLE_LOW,
         );
         assert!(c
@@ -1455,7 +1594,13 @@ mod tests {
         assert_eq!(c.tier.model.as_deref(), Some("fable"));
 
         // A startup that isn't reused doesn't block them.
-        let c = spawn_command(Some("claude --model x -p"), ID, "'x'", false, FABLE_LOW);
+        let c = spawn_command(
+            Some("claude --model x -p"),
+            ID,
+            "'x'",
+            Permission::Unset,
+            FABLE_LOW,
+        );
         assert!(c
             .command
             .starts_with("claude --model fable --effort low --session-id"));
@@ -1466,7 +1611,7 @@ mod tests {
             Some("claude --model sonnet"),
             ID,
             "'x'",
-            false,
+            Permission::Unset,
             Tier::default(),
         );
         assert_eq!(c.tier.model.as_deref(), Some("sonnet"));
@@ -1477,7 +1622,7 @@ mod tests {
             None,
             ID,
             "'x'",
-            false,
+            Permission::Unset,
             Tier {
                 model: Some("claude-opus-5-5[1m]"),
                 effort: None,
@@ -1599,7 +1744,7 @@ mod tests {
             None,
             ID,
             "'x'",
-            args(false, true).mode().is_some(),
+            args(false, true).permission(),
             Tier {
                 model: m.as_deref(),
                 effort: e,
@@ -1620,7 +1765,7 @@ mod tests {
                 Some("claude --permission-mode plan"),
                 ID,
                 "'x'",
-                true,
+                Permission::Auto,
                 Tier::default()
             )
             .command,
@@ -1678,7 +1823,8 @@ mod tests {
 
     #[test]
     fn the_projects_claude_flags_are_kept_and_a_non_claude_startup_is_not() {
-        let with = |s| spawn_command(Some(s), ID, "'x'", false, Tier::default()).command;
+        let with =
+            |s| spawn_command(Some(s), ID, "'x'", Permission::Unset, Tier::default()).command;
         assert_eq!(
             with("claude -c --permission-mode auto"),
             format!("claude --permission-mode auto --session-id {ID} 'x'")
@@ -1703,7 +1849,8 @@ mod tests {
             "claude -p",
             "claude --print --model x",
         ] {
-            let cmd = spawn_command(Some(bad), ID, "'x'", false, Tier::default()).command;
+            let cmd =
+                spawn_command(Some(bad), ID, "'x'", Permission::Unset, Tier::default()).command;
             assert_eq!(cmd, format!("claude --session-id {ID} 'x'"), "{bad}");
         }
     }
@@ -1714,7 +1861,7 @@ mod tests {
             None,
             ID,
             "'never run claude --resume 41ba8d5c-93d7-4545-9b49-784a401ec8d6 here'",
-            false,
+            Permission::Unset,
             Tier::default(),
         )
         .command;
@@ -1764,6 +1911,10 @@ mod tests {
         );
         // Blocked wins over everything: it is the one state that needs someone.
         assert_eq!(child_state(Blocked, None), "blocked — needs a human");
+        assert_eq!(
+            child_state(PlanWaiting, None),
+            "waiting for the human to approve its plan, in its window"
+        );
         assert_eq!(
             child_state(Blocked, Some("5m ago")),
             "blocked — needs a human"

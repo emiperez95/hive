@@ -5,7 +5,7 @@ Interactive Claude Code session dashboard for tmux. Runs as a popup (`prefix + d
 ## Quick Reference
 
 ```bash
-cargo test                # 809 tests (762 unit + 41 CLI smoke + 3 ask + 3 remote-view; the last two need tmux)
+cargo test                # 817 tests (768 unit + 41 CLI smoke + 5 ask + 3 remote-view; the last two need tmux)
 cargo build               # dev build
 cargo clippy --all-targets -- -D warnings
 cargo fmt                 # CI has a fmt gate — run before committing
@@ -13,8 +13,8 @@ cargo install --path . --root ~/.local  # install binary
 hive setup                # register hooks + tmux keybinding
 ```
 
-> `cargo test` prints 1321 passing because `common/` + `ipc/` compile into **both** the lib and
-> bin targets and run twice. Distinct tests: 762 unit + 41 smoke + 3 ask + 3 remote-view.
+> `cargo test` prints 1334 passing because `common/` + `ipc/` compile into **both** the lib and
+> bin targets and run twice. Distinct tests: 768 unit + 41 smoke + 5 ask + 3 remote-view.
 
 ## The TUI (conversation-first)
 
@@ -96,7 +96,7 @@ hive msg <to> [--reply-needed] [--wait] [--thread <id>] -- <text>  # message a c
 hive msg --reply-to <id> [--wait] -- <text> # answer a message in your inbox (goes to its sender)
 hive wait --reply <id>                      # freeze until the reply to message <id> arrives
 hive spawn <project> <branch> --discuss -- <seed>  # …a child in DISCUSS mode: the human talks it through there; it ships on their yes (auto mode, fable/low)
-hive ask <project[/branch]> [--model m] [--effort e] [--switch] -- <brief>  # a FRESH conversation in that project's OWN checkout (no worktree): does it, reports the answer, closes
+hive ask <project[/branch]> [--plan] [--model m] [--effort e] [--switch] -- <brief>  # a FRESH conversation in that project's OWN checkout (no worktree; the asker's own project too): does it, reports the answer, closes. --plan: the human approves its plan in its window first
 hive mode <orchestrator|coordinator|discuss|ship|off> [--id]  # set a conversation's mode; the prompt hook injects ~/.hive/modes/<mode>.md
 hive close --delete-worktree                # close, then `wt delete` its worktree if every commit is pushed and it is clean
 hive stage <now|waiting|later|done> [-- reason]  # move the conversation running this on the board (waiting/later freeze it, done closes it)
@@ -358,13 +358,14 @@ holder (a pid in a `create_new` file was empty until written, so it read as aban
 `reports_to` write goes through `ConversationSidecar::edit`, under `conversations.lock`. Not shown in the TUI or
 the web yet — `hive children` is the only view of the link.
 
-## Asking another project — `hive ask` (`/hive:ask`), `coordinator` and `task` modes
+## Asking a project — `hive ask` (`/hive:ask`), `coordinator` and `task` modes
 
 `hive spawn` always makes a worktree, which means nothing for a project that is an area of
 life or a set of notes. `hive ask <project>` is spawn without it: a fresh conversation in a
 NEW WINDOW of the project's own session (made if it isn't running), in its own checkout,
 which does the brief, saves what it learned in that project's files, reports the answer and
-closes. `project/branch` names a registered worktree. `cli/spawn.rs::run_ask`; everything
+closes. `project/branch` names a registered worktree, and the project may be the asker's own: that is
+where a coordinator sends work no area owns. `cli/spawn.rs::run_ask`; everything
 after "which directory" is spawn's own code (`start_in`), so `report`, `inbox`, `children`,
 `wait`, `msg parent`, the depth cap and the sidebar's nesting work unchanged.
 
@@ -390,10 +391,45 @@ after "which directory" is spawn's own code (`start_in`), so `report`, `inbox`, 
 - In the sidebar a nested task child reads `<project> · <title>`: it sits under its manager,
   away from its own project, and has no branch to be named by.
 
-> **Gotcha — a frozen child comes back as what it was started as, or it stalls.** `hive msg parent
+- **A coordinator only asks**: never `hive spawn`, no worktree, branch or PR. Those are a
+  project's own flow, so `task.md` tells the child to work in the checkout, code included, and
+  to use a ship child only when that project's CLAUDE.md asks for it.
+- **Two children editing the same files is the coordinator's to avoid** (`coordinator.md`). The
+  safety net is a note, never a refusal: `reports::out_in_checkout` names the asked children,
+  whoever asked, still out in the same checkout. Read under `ask.lock`, so two asks at once
+  see each other.
+
+**`hive ask --plan`**: the child starts with `--permission-mode plan`, looks, and presents a plan
+the human approves in ITS window. Its brief says the approval covers exactly what the plan lists,
+with no second yes through the manager. Measured with a real Claude (2.1.348/349):
+
+- Plan mode runs `hive msg --wait`, `inbox`, `report` and `close` without a prompt (the auto
+  classifier allows them), so a child can ask, or report "dropped" and close, unapproved.
+- "Yes, and use auto mode" continues in `auto`, "manually approve edits" in `default`. The only
+  sign outside Claude is `permission_mode` in the hook payload, already changed on
+  `PostToolUse ExitPlanMode`. `registry::note_permission_mode` copies it to the overlay there, on
+  a prompt and on `Stop`, only where a mode was recorded at the start: a child frozen while
+  planning wakes planning, an approved one in what the human picked. `bypassPermissions` is
+  never recorded.
+- With two `--permission-mode` flags the last wins, so ours goes after the project's. A startup
+  command with `--dangerously-skip-permissions` refuses `--plan`.
+- `hive children` says `waiting for the human to approve its plan, in its window` and `hive
+  overview` `needs you: approve its plan…`. Hook state is pruned after 10 minutes and a plan waits
+  longer, so an open `ExitPlanMode` / `AskUserQuestion` is also read off the transcript.
+
+**An untrusted folder is refused before anything starts** (`common/trust.rs`): the child would sit at
+Claude's trust dialog with nobody looking. The record is `projects[<real path>].hasTrustDialogAccepted`
+in the TARGET profile's `.claude.json` (`~/.claude.json` for the default). Measured: a trusted folder
+above counts only up to the repository root (a repository inside a trusted plain folder is asked
+about), a linked worktree also counts its main checkout, a nearer `false` undoes nothing, the home
+folder is never recorded. A file that is missing or has another shape → it starts, with a note.
+hive never writes trust, and no protocol lets a conversation accept a prompt in another window.
+
+> **Gotcha — a frozen child comes back in the mode it was in, or it stalls.** `hive msg parent
 > --wait` freezes the child, and a thaw used to replay the model and effort but not the
 > permission mode, so it woke in the default mode and stopped at the first prompt with nobody
-> looking. `permission_mode` is recorded with the tier and `registry::tier_flags` replays it.
+> looking. `permission_mode` is recorded with the tier, kept current by the hook (above), and
+> `registry::tier_flags` replays it.
 > Its profile was read from the SESSION's environment, while ask sets it per window:
 > `freeze_window` now takes it from where the transcript is (the session's, when a cross-profile
 > fork left copies in both). A default-profile child in a session that carries another profile's
@@ -404,8 +440,9 @@ after "which directory" is spawn's own code (`start_in`), so `report`, `inbox`, 
 > `ConversationSidecar::edit` and `persist_parents` now hold a lock on `conversations.lock` (2s at most,
 > then they go on without it). `ask.lock` does the same for creating a session two asks both need.
 
-Known gap: a project Claude was never opened in shows its trust dialog first, and the child waits
-there. Open it once by hand.
+Known gap, not measured: a Claude set to clear the context when a plan is accepted
+(`showClearContextOnPlanAccept`) probably goes on under a new conversation id, as after any
+`/clear`, and hive would not link that one to the manager.
 
 ## Waiting for children — `hive wait --all | --any` (`/hive:wait`)
 
@@ -872,6 +909,7 @@ src/
 │   ├── process.rs          Claude process detection, process tree, build_cmdline_map/parse_resume_id
 │   ├── ports.rs            listening port detection via libproc (macOS only, #[cfg] guarded)
 │   ├── chrome.rs           Chrome over JXA: tabs matched to ports, and tab reuse — find/focus/reload/close by id (macOS only, #[cfg] guarded)
+│   ├── trust.rs            does Claude already trust a folder (read from a profile's .claude.json) — `hive ask`
 │   ├── terminal.rs         the emulator around tmux — Ghostty (detect, spread/collapse, sidebar split)
 │   ├── ghostty.rs          what hive wants from a Ghostty config — read by `hive setup`, never written
 │   ├── jsonl.rs            JSONL parsing + transcript scan (all auth profiles), mtime-keyed scan cache
@@ -2884,13 +2922,13 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 
 ## Testing
 
-809 distinct tests. Run with `cargo test`.
+817 distinct tests. Run with `cargo test`.
 
-> `cargo test` prints 1321 passing: `common/` + `ipc/` compile into **both** the lib and bin
-> targets and run twice. Per target: lib 512 · bin 762 (the superset — adds cli/daemon/serve)
-> · smoke 41 · ask 3 · remote-view 3.
+> `cargo test` prints 1334 passing: `common/` + `ipc/` compile into **both** the lib and bin
+> targets and run twice. Per target: lib 517 · bin 768 (the superset — adds cli/daemon/serve)
+> · smoke 41 · ask 5 · remote-view 3.
 
-**Unit tests (762)** — in-module `#[cfg(test)]` blocks:
+**Unit tests (768)** — in-module `#[cfg(test)]` blocks:
 - the remote view: `common/federation.rs` (a non-200 or a non-list is an error, a row from the
   earlier build is read, a row with an unknown status keeps its place, an unreachable remote
   fails fast), `common/registry.rs` (`merge_remote`: the row names nothing local; running, frozen
@@ -3088,11 +3126,15 @@ The collector stack lives outside this repo, in `claude-logging/otel-stack/`.
 - `spawn --ship` without `--model` / `--effort` refuses with the rubric, and `--model haiku` with "floor is sonnet", before anything is looked up
 - `spawn --discuss` needs no tier, keeps the floor, and is refused with `--ship`; `mode discuss` lands in `mode_ext` on disk
 
-**The ask test (3)** — `tests/ask.rs`, the real binary against a private `$HOME` and tmux server with a
+- `common/trust.rs`: each launch that was measured (parent, nested repository, worktree, symlink,
+  nearer `false`), and an unreadable record is unknown, never untrusted
+
+**The ask test (5)** — `tests/ask.rs`, the real binary against a private `$HOME` and tmux server with a
 fake `claude` that logs its argv, cwd and profile: an archived project with no session and its own
 startup flags, two asks at once into another profile, freeze → thaw on the same profile and permission
 mode, the report without git facts, `--delete-worktree` refused (in a registered worktree and with the mode
-changed too), `wt delete` of a main checkout refused, the depth cap. Skipped without tmux, a failure in CI.
+changed too), `wt delete` of a main checkout refused, the depth cap; the own project; an untrusted folder
+starting nothing; `--plan` frozen while planning and after approval; the same-checkout note. Skipped without tmux, a failure in CI.
 
 **The two-home test (3)** — `tests/remote_view.rs`. Two `$HOME`s stand in for two machines:
 each has a private tmux server (`TMUX_TMPDIR`, `$TMUX` removed — hive spawns a bare `tmux`, so

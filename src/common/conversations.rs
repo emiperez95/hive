@@ -244,7 +244,15 @@ fn gather_conversations_inner(
         // matter (a pruned entry, a conversation idle long enough to have scrolled
         // its last decision out of the tail).
         if let Some(fp) = first_party.get(&sid) {
-            let inferred = c.status.take().map(|s| s.status);
+            let mut inferred = c.status.take().map(|s| s.status);
+            // A hook entry pruned and then recreated (a late `Notification`) names no
+            // prompt, and it kept the transcript from being read above.
+            if fp.status == Some(claude_sessions::ClaudeSessionStatus::Waiting)
+                && !inferred.as_ref().is_some_and(SessionStatus::blocks_human)
+            {
+                inferred = jsonl::get_claude_status_from_jsonl_for(&c.cwd, Some(&sid))
+                    .map(|js| convert_claude_to_session_status(&js.status));
+            }
             let status = reconcile_with_claude(fp, inferred, || {
                 jsonl::background_running_summary(&c.cwd, Some(&sid))
             });
