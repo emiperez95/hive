@@ -1,0 +1,101 @@
+# Conversations: the model, freeze / thaw, recovery, the TUI
+
+Code: `common/registry.rs` (model, overlay), `common/conversations.rs` (the gather),
+`common/instances.rs`, `common/claude_sessions.rs`, `common/jsonl.rs`, `common/frozen.rs`,
+`common/activity.rs`, `cli/conversations.rs` (the TUI).
+
+A conversation is `Live` only when a tmux window runs it now, else `Closed`. Frozen and archived are
+facets, not states.
+
+## Which conversation a window runs
+
+`gather_conversations_inner` asks, in this order:
+
+1. **Claude's own record**, `~/.claude*/sessions/<pid>.json`, of a process in the window's tree. The
+   only source that follows `/clear`.
+2. **The hook's entry** for the pane, or for the directory when only one Claude window uses it. Gone after
+   10 idle minutes.
+3. **`--resume <id>` in the process argv.** It is the id at launch and is wrong after `/clear`, so it
+   must stay below the record. With `--fork-session`, `--resume` names the *source*: the window's id
+   is `--session-id` (`process::parse_resume_id`).
+4. **`claude attach`**: the window shows a background session, found through its record.
+5. **A guess**: the newest transcript of that directory that no sibling window holds, never a headless
+   run's. Several plain `claude` in one directory can be mismatched.
+
+## Status
+
+Claude's record decides when there is one (`reconcile_with_claude`); hive only adds detail.
+
+- `busy` and `idle` replace whatever hook or transcript said: both go stale.
+- `waiting` keeps a specific prompt hive knows (permission, edit, plan, question), else `NeedsInput`.
+  It must never read as idle.
+- `shell` = idle with background work. The summary comes from the transcript, read only in this case.
+- The files have **no heartbeat**, so age says nothing. A record counts only when its pid is in the
+  window's process tree (`index_confirmed`). An unknown status drops the record.
+- Without a record, a background launch with no completion notice counts as running: for a dev server,
+  forever.
+
+`SessionStatus::blocks_human` is the one definition of "a person must act". Don't write it again. Its
+opposite is not "idle": idle is `Waiting` only, never `Working`, `RunningWorkflow` or no status.
+
+## Where it belongs, and when it was last used
+
+- **Home directory** = the transcript's first `cwd`, not the hook's (`home_cwd`): a background Workflow
+  moves the process into an agent worktree under the main checkout.
+- **The parent** (`project` or `project/branch`) is cached in the overlay and may only refine into its own
+  worktree (`settle_parent`). Only the launch directory may set it. The gather only records it;
+  `persist_parents` writes it, from the two long-running loops.
+- **Last used** = the transcript's last real entry (a prompt, reply, tool call or result of the main
+  thread), **not the file's mtime**: Claude re-stamps the files of running sessions in bulk. The hook's
+  time, then the mtime, count only when there is no entry. The mtime is the scan cache's key.
+- A run with only `sdk-cli` entries (`claude -p`) is not a conversation, unless it is in a window,
+  frozen, or someone touched its overlay (`drop_headless`). A new overlay field that hive writes by
+  itself for every conversation must be exempted in `only_cached_parent`.
+- **Prompt cache** (`cache_warmth.rs`): the expiry time is sent, never "warm" or "cold", so a cached
+  scan can't go stale. The lifetime runs from the *start* of the last request. Unknown has no colour.
+
+## Archived
+
+The registry keeps archived conversations, and each view decides to hide them. Opening one unarchives
+it. Starting work in an archived project unarchives the project (`activate_project`), and Browse never
+hides a project that has something running.
+
+## Freeze and thaw
+
+Freezing acts on one **window**: it records the entry, then kills the window. Skipping acts on a
+session and kills nothing.
+
+- The entry is written before the kill, so a session that is not on this tmux server is refused first.
+- The auth profile comes from where the transcript is: a window's can differ from its session's.
+- **Thaw restores into the session that owns the cwd** (`restore_session_name`). The recorded session
+  name is where the window happened to run, and goes stale.
+- It replays `--model`, `--effort` and `--permission-mode` (`tier_flags`). Without the permission mode a
+  thawed child stops at its first prompt with nobody looking.
+- `frozen.json` has no lock, and a thaw saves the copy it read before its tmux calls: thaw several one
+  after another, in the background (`thaw_window_in`), or their commands can land in each other's pane.
+- Thawing moves the board card back to Now, ends any `hive wait`, and announces held messages.
+
+## Recovery (`R`)
+
+`open-windows.json` mirrors the live Claude windows. The gather keeps it equal to the live set. The hook
+only tops it up, since it never sees an idle window or one that went away. After a reboot the mirror just
+stands still.
+
+- An empty live set never overwrites it, and an unchanged set is not rewritten.
+- A `SessionEnd` hook drops a window only for `prompt_input_exit`. A reboot fires it in every Claude
+  with `other`.
+- `R` offers what is in the file, known and not live. It reopens nothing by itself.
+- Known gap: a window closed while nothing was gathering is still offered. Two hives on different tmux
+  servers overwrite each other's file.
+
+## The TUI
+
+- The Active view lists every live session, also without Claude, and never pages: a window that is not
+  listed can't be reached. The 💤 screen never pages either.
+- Browse is always in search mode, so letters are text: an action there needs a non-letter key. It
+  matches projects and worktrees by name, since old ones have no conversation left to match.
+- Mute is global, per project and per session; the per-conversation override beats all three
+  (`hook::should_notify`).
+- Pad with `fit_cells`: an emoji is one char and two cells.
+- `hive overview` and `hive read` change nothing but the scan cache. They print other conversations'
+  text: titles on one line, messages indented, control characters dropped, so it can't pass for hive's.

@@ -1,0 +1,98 @@
+# The dashboard: `hive web`, the board, usage, metrics, Chrome tabs
+
+Code: `serve/web.rs` (HTTP, endpoints), `serve/server.rs` (views, attention), `serve/dispatch.rs` (todo →
+work), `serve/metrics.rs`, `serve/*.html`, `board-common.{css,js}`, `common/usage.rs`, `common/conv_work.rs`,
+`common/chrome.rs`. The endpoints are the `match` in `web.rs`.
+
+```bash
+hive web --dev    # from the repo root: pages are read from disk. Otherwise they are compiled in
+hive web --port <n> --bind 127.0.0.1 --tts-host <url>
+```
+
+`[web] autostart = true` in `config.toml` makes the TUI start it in the hidden session `__hive_web`. Off
+by default, because it listens on the LAN **with no login**.
+
+## Structure
+
+- **One data thread** gathers once a second, then publishes projections (active, conversations, metrics,
+  registry). Handlers read those. One that is polled must never gather.
+- **The request loop is serial.** Anything slow (a long-poll, the branch namer, a forwarded request)
+  answers from its own thread, or every client stalls.
+- This machine's export (`/api/registry`) is taken **before** other machines' rows are merged in.
+- A request that names a remote row stops at one gate before every handler: see
+  [remote-view.md](remote-view.md).
+- The data thread also writes the recovery frame and the cached parents, so it is what keeps both right
+  when no TUI is open.
+
+## Endpoint rules
+
+- Take an id, a session name or a registered key, and look the rest up here. The directory git runs in,
+  or a new conversation starts in, never comes from the request. One exception stands: `/api/freeze`
+  records the `cwd` it is sent, and the thaw starts there.
+- An overlay is written only for a conversation that exists (`/api/stage`, `/api/conv-notes`).
+- `/api/freeze` refuses when the named window no longer holds the named conversation.
+- `/api/send` types whatever it gets, open prompt or not, because the phone answers prompts with it. Don't
+  use it for text hive writes.
+- Todo indices are 0-based.
+- `/api/switch` moves the attached client, and so does starting a todo unless `switch: false` is sent. The
+  phone sends it: it must not move the client on the desk.
+
+**Starting a todo** (`dispatch.rs`): "send" is refused while the conversation blocks on a decision, since
+the Enter would answer it. The branch namer runs `claude -p` with no user settings and no saved session,
+so hive's own hooks don't record it. Its prompt goes on stdin: `--tools` swallows a trailing one.
+In a new worktree the todo rides on the startup command only if that runs `claude`; else it would be typed
+into some other program. Starting a todo never completes it.
+
+## The pages
+
+- `web.html` is the phone page. **The history entry is the state**: every overlay is in `OVERLAY_IDS` and
+  opens through `openOverlay`, or closing it leaves the conversation.
+- Links: only `http(s)` becomes an anchor. A `localhost` link is pointed at the host the page came from.
+- The mode list (`MODES`) and the cache colours (`cacheState`) are copies of Rust tables, held equal by
+  tests.
+- `/board` and `/tasks/*` share `board-common.{css,js}`. Check both after a change.
+- Text to speech is proxied (`/hls/*`) so the page stays same-origin, which iOS needs.
+
+## The board
+
+One card per conversation, in Now · Waiting · Later · Done. **The stage is set by hand, never inferred**,
+and is separate from what Claude is doing. Unset reads as Now.
+
+A drop acts on the window: Waiting and Later freeze it, Done closes it, Now thaws or resumes it. The stage
+is written first, so the card stays in its column when the conversation comes back as frozen. A move to
+anything but Waiting clears the reason. `hive stage` does the same from the CLI, but can't resume a closed
+one.
+
+## Token usage and cost
+
+- The four token classes are never summed: cache reads dwarf the rest. `thinking` is part of output.
+- Main and subagent spend are kept apart.
+- **Prices come only from `[pricing.<model>]`** in `config.toml` (exact name, else the longest match). An
+  unpriced model is named, never counted as free. hive ships no rates.
+- Usage is read on demand for one conversation, from the byte where the last read stopped, which is
+  always a line end. Never put it in the gather: it reads whole transcripts.
+- `conv_work` takes links from message text only, and counts a publish only when its result has the link.
+
+## `GET /metrics`
+
+Prometheus text, scraped. Not pushed over OTLP, which needs an async runtime.
+
+- A scrape must not gather: it formats the snapshot of the data thread. Before the first one, registry
+  series are **left out**, not zero.
+- Counters cover all time. A rolling window would read as counter resets.
+- Status labels carry no payload (`needs_permission`, not the tool name), or the series multiply.
+- Remote rows are not counted: each machine reports its own.
+- `pmset -g log` takes about two seconds, so `common/machine.rs` caches it for five minutes.
+
+## Chrome tabs (`hive open`, ports)
+
+- JXA, not AppleScript, which sees only the main profile. Run it through `jxa()`, which gives up after
+  5 s: Chrome can hang. The older port-tab calls don't yet.
+- `hive open <url>` focuses a tab that already has it. **Chrome is the only record**: hive stores nothing
+  about tabs. An Artifact matches by its id whatever its query; any other URL keeps its query.
+- Address tabs by Chrome's ids. Indices move whenever a window is focused or a tab opens.
+- After an Artifact is published, the hook starts a detached `hive open --dedupe`. It never closes the
+  only tab on a page. The script that closes re-checks first: the tab it keeps must still be there, and a
+  duplicate that has moved to another page is left alone.
+- A new tab opens in the Chrome profile for `CLAUDE_CONFIG_DIR` (`CHROME_PROFILE` overrides). The TUI passes
+  the conversation's own.

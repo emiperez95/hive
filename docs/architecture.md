@@ -109,6 +109,9 @@ Zoomed in on the two most interesting containers.
 
 ### TUI container
 
+> Out of date: `src/tui/` is gone. The TUI is `cli/conversations.rs`, over the gather in
+> `common/conversations.rs`. See [conversations.md](conversations.md).
+
 ```mermaid
 C4Component
     title Components — TUI container

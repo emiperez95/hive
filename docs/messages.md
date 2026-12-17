@@ -89,7 +89,7 @@ v2 adds the `user` address (notification + board Waiting with the question as no
 ## Modes
 
 `mode` is a TOP-LEVEL overlay field (`orchestrator | coordinator | discuss | ship | task`, absent = none) — not nested,
-see the `spawned_at` gotcha in CLAUDE.md.
+since an older running hive drops unknown fields below that level (`ConversationOverlay.extra`).
 
 - **Loaded by the hook**, for every mode, so they can be toggled: hive's
   `UserPromptSubmit` hook injects `~/.hive/modes/<mode>.md` (installed by `hive setup`,
@@ -160,9 +160,8 @@ context, becomes the ship child.
   close --delete-worktree` (an untracked file keeps the worktree), and `ship.md` says
   that a conversation that came from discuss builds from the agreed plan and asks
   the human in its window.
-- Icon `✎` (one cell; magenta in the sidebar, purple on the pages). Cycle: none →
-  orchestrator → coordinator → discuss → ship → none, discuss before ship because that is the way a
-  conversation moves.
+- Icon `✎` (one cell; magenta in the sidebar, purple on the pages). In the selector it
+  comes before ship, the way a conversation moves.
 
 ### coordinator and task — asking a project (`hive ask`)
 

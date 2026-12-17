@@ -1,7 +1,7 @@
 //! Prometheus text-format metrics, served at `GET /metrics`.
 //!
-//! Why a scrape endpoint rather than an OTLP push: hive is deliberately synchronous (no tokio,
-//! see CLAUDE.md), and `opentelemetry-otlp`'s gRPC transport pulls in tonic + an async runtime.
+//! Why a scrape endpoint rather than an OTLP push: hive is deliberately synchronous (no tokio),
+//! and `opentelemetry-otlp`'s gRPC transport pulls in tonic + an async runtime.
 //! The web server is already a long-lived `tiny_http` process that autostarts (`__hive_web`), so
 //! exposing the text exposition format and letting the OTel collector scrape it costs zero new
 //! dependencies and no runtime.
