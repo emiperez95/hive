@@ -363,6 +363,7 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
     let qid = q["id"].as_str().unwrap().to_string();
     let inbox = w.ok("a", &["inbox", "--id", &manager]);
     assert!(inbox.contains("REPLY NEEDED"), "{inbox}");
+    assert!(inbox.contains("argus@mini"), "{inbox}");
     let out = w.ok(
         "a",
         &[

@@ -20,6 +20,8 @@ BRIEF
 - `<project>` is a registered hive project key (`hive project list`), or `project/branch`
   for a registered worktree. If the arguments name none, pick the project that owns the
   subject; ask when it isn't clear. Work no project owns goes to this one.
+  `<project>@<remote>` asks a project registered on another machine (`hive remote list`),
+  over ssh; its answer and questions come back here the same way.
 - `--plan` starts it in plan mode: it looks, presents a plan, and does nothing until the
   human approves it in its window. Use it for cleanups and purchases, and when the human
   wants to review first. You can't approve it for them: tell them which window.

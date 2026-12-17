@@ -1383,7 +1383,7 @@ fn render(r: &Report) -> String {
             "report from"
         },
         short(&r.child),
-        r.parent.as_deref().unwrap_or("(no project)"),
+        place(r),
         crate::common::frozen::relative_time(&r.at),
     );
     match &r.git {
@@ -1405,13 +1405,23 @@ fn render(r: &Report) -> String {
     s
 }
 
+/// Where an entry's sender works: `hive/feature-x`, or `argus@homeserver` for one the
+/// relay brought from another machine.
+fn place(r: &Report) -> String {
+    let p = r.parent.as_deref().unwrap_or("(no project)");
+    match &r.host {
+        Some(h) => format!("{p}@{h}"),
+        None => p.to_string(),
+    }
+}
+
 /// `── msg m_7f3a2c1d from 1234abcd · hive/messages · 2m ago · REPLY NEEDED`
 fn render_msg(r: &Report) -> String {
     let id = r.id.as_deref().unwrap_or("?");
     let mut s = format!(
         "── msg {id} from {} · {} · {}{}\n",
         short(&r.child),
-        r.parent.as_deref().unwrap_or("(no project)"),
+        place(r),
         crate::common::frozen::relative_time(&r.at).trim(),
         if r.reply_needed {
             " · REPLY NEEDED"
