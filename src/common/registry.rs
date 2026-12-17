@@ -323,6 +323,11 @@ pub struct ConversationOverlay {
     /// Top-level, like `spawned_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+    /// On a child asked from another machine: how deep its manager is THERE. The chain
+    /// above the manager is on that machine, so `reports::depth` adds this, and the
+    /// depth limit holds across machines. Top-level, like `remote`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_above: Option<usize>,
     /// A spawned conversation that ended with no report (RFC3339): closed, exited,
     /// discarded, or found with no window. Its manager was told once, in its inbox;
     /// this is what stops it being told again. Cleared by a later `hive report`.

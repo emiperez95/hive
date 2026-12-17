@@ -316,6 +316,8 @@ pub struct AskArgs {
     /// The id to start it under, minted by the machine that asked
     /// (`hive ask <project>@<remote>`), which records the child before it starts.
     pub child_id: Option<String>,
+    /// How deep the manager is on the machine that asked (with `child_id`).
+    pub manager_depth: Option<usize>,
 }
 
 /// What an asked conversation runs on when nothing is asked: it looks things up and
@@ -341,7 +343,20 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
     let model = model.unwrap_or_else(|| ASK_MODEL.to_string());
     let effort = args.effort.unwrap_or(ASK_EFFORT);
 
+    if args.manager_depth.is_some() && args.child_id.is_none() {
+        bail!("--manager-depth goes with --child-id (an ask from another machine)");
+    }
     let manager = resolve_manager(args.from)?;
+    // Asked from another machine: the levels above the manager are there.
+    let above = args.manager_depth.unwrap_or(0);
+    if above + 1 > crate::cli::msg::MAX_DEPTH {
+        bail!(
+            "{} is already {above} level(s) below a conversation nobody spawned on the machine \
+             that asked — hive stops at {} (manager → child → grandchild)",
+            short(&manager),
+            crate::cli::msg::MAX_DEPTH
+        );
+    }
     let task = text_arg(args.brief)?
         .ok_or_else(|| anyhow!("no brief — say what the work is after `--` (or `-` for stdin)"))?;
     // Its session, checkout and auth profile: the target's, never the asker's.
@@ -392,6 +407,10 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
     );
     // The asker may itself be an asked child of this project.
     others.retain(|c| c.id != manager);
+    if above > 0 {
+        // Before it starts: a grandchild it asks for is counted from the first moment.
+        ConversationSidecar::edit(&id, |o| o.depth_above = Some(above))?;
+    }
     let pane = start_in(NewChild {
         id: &id,
         manager: &manager,
@@ -473,8 +492,11 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
 /// back (`common/relay.rs`). The brief travels on ssh's stdin.
 fn run_ask_remote(args: AskArgs, key: String, remote: String) -> Result<()> {
     use crate::common::relay;
-    if args.child_id.is_some() {
-        bail!("--child-id is for the machine that is asked, not with <project>@<remote>");
+    if args.child_id.is_some() || args.manager_depth.is_some() {
+        bail!(
+            "--child-id and --manager-depth are for the machine that is asked, not with \
+             <project>@<remote>"
+        );
     }
     // Checked here as for a local ask, so a refusal costs no connection.
     let model = check_tier(Some(Mode::Task), args.model.as_deref(), args.effort)?
@@ -484,8 +506,9 @@ fn run_ask_remote(args: AskArgs, key: String, remote: String) -> Result<()> {
     let task = text_arg(args.brief)?
         .ok_or_else(|| anyhow!("no brief — say what the work is after `--` (or `-` for stdin)"))?;
     let r = crate::common::remote::find_remote(&remote)?;
-    let hello = relay::check_remote(&r, &key)?;
-    let project = hello.project.clone().unwrap_or_default();
+    let (hello, project) = relay::check_remote(&r, &key)?;
+    // The remote can't see the levels above the manager: it is told, and adds them.
+    let manager_depth = crate::cli::msg::depth(&manager, &ConversationSidecar::load()).to_string();
 
     let id = new_uuid()?;
     // Before it starts, as for every child: a report can't come from an unknown one.
@@ -510,6 +533,8 @@ fn run_ask_remote(args: AskArgs, key: String, remote: String) -> Result<()> {
         manager.as_str(),
         "--child-id",
         id.as_str(),
+        "--manager-depth",
+        manager_depth.as_str(),
         "--model",
         model.as_str(),
         "--effort",

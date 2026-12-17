@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::config::{valid_remote_name, RemoteConfig};
 use crate::common::process::is_uuidish;
-use crate::common::registry::ConversationSidecar;
+use crate::common::registry::{ConversationOverlay, ConversationSidecar};
 use crate::common::reports::{self, short, Inbox, Kind, Report};
 use crate::common::tmux::sh_quote;
 
@@ -75,7 +75,7 @@ pub struct Hello {
     pub credentials_file: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelloProject {
     pub key: String,
     pub cwd: String,
@@ -149,9 +149,27 @@ pub struct Feed {
     pub alive: Vec<String>,
 }
 
+/// The overlay, or an error when its file is there and can't be read. `load` answers an
+/// empty overlay then, and "this machine has no children for you" is what the asking side
+/// files as "never started": it must come from a file that was read.
+fn sidecar_strict() -> Result<ConversationSidecar> {
+    let path = crate::common::persistence::cache_dir()
+        .ok_or_else(|| anyhow!("no hive cache dir"))?
+        .join("conversations.json");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|e| anyhow!("{} doesn't parse ({e})", path.display()))?;
+            Ok(ConversationSidecar::load_from(&path))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ConversationSidecar::default()),
+        Err(e) => Err(anyhow!("can't read {}: {e}", path.display())),
+    }
+}
+
 pub fn feed(manager: &str, after: usize) -> Result<Feed> {
     let inbox = Inbox::of(manager)?;
-    let sidecar = ConversationSidecar::load();
+    let sidecar = sidecar_strict()?;
     let children: Vec<String> = sidecar
         .conversations
         .iter()
@@ -194,22 +212,37 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
 }
 
 /// `hive relay post`: messages from a manager on another machine to its children here, one
-/// JSON line each on stdin. Each is answered on its own: taken (its id now in the child's
-/// inbox; an id already there is not appended again, and counts as taken) or refused with
-/// the reason. One refused message must not hold back the others.
+/// JSON line each on stdin. Each is answered on its own, so one bad message never holds back
+/// the others:
+///
+/// - **posted**: its id is now in the child's inbox (an id already there is not appended
+///   again, and counts as posted);
+/// - **refused**: it will never be taken (not a message, no such child of the sender here):
+///   the sender drops it from its queue and says so;
+/// - **failed**: it could not be written now (a full disk, a lock held too long): the
+///   sender keeps it queued and tries again.
+///
+/// A line that doesn't parse or carries no message id can't be answered by id: it is
+/// counted in `unreadable`, and the sender logs every id that came back unanswered.
 pub fn post(input: &str) -> PostAnswer {
     let mut answer = PostAnswer::default();
+    let sidecar = sidecar_strict();
     for line in input.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(m) = serde_json::from_str::<Report>(line) else {
-            // No id to answer for; the sender's copy stays queued and says so in its log.
+        let parsed = serde_json::from_str::<Report>(line)
+            .ok()
+            .and_then(|m| Some((m.id.clone().filter(|i| reports::is_msg_id(i))?, m)));
+        let Some((id, m)) = parsed else {
+            answer.unreadable += 1;
             continue;
         };
-        let Some(id) = m.id.clone().filter(|i| reports::is_msg_id(i)) else {
-            continue;
+        let outcome = match &sidecar {
+            Ok(sc) => post_one(&id, m, sc),
+            Err(e) => Err(anyhow!("{e}")),
         };
-        match post_one(m) {
-            Ok(()) => answer.posted.push(id),
-            Err(e) => answer.refused.push(Refusal {
+        match outcome {
+            Ok(None) => answer.posted.push(id),
+            Ok(Some(why)) => answer.refused.push(Refusal { id, why }),
+            Err(e) => answer.failed.push(Refusal {
                 id,
                 why: e.to_string(),
             }),
@@ -218,46 +251,56 @@ pub fn post(input: &str) -> PostAnswer {
     answer
 }
 
-fn post_one(mut m: Report) -> Result<()> {
-    let sidecar = ConversationSidecar::load();
-    {
-        let id = m.id.clone().unwrap_or_default();
-        let Some(to) = m.to.clone() else {
-            bail!("a message without a recipient");
-        };
-        if m.kind() != Kind::Msg || !is_uuidish(&m.child) || !is_uuidish(&to) {
-            bail!("{id}: only a message between two conversations can be posted");
-        }
-        // Only to a conversation that reports to the sender: what a manager may write to.
-        let child_of_sender = sidecar
-            .conversations
-            .get(&to)
-            .is_some_and(|o| o.reports_to.as_deref() == Some(m.child.as_str()));
-        if !child_of_sender {
-            bail!(
-                "{id}: {} does not report to {} on this machine",
-                short(&to),
-                short(&m.child)
-            );
-        }
-        let inbox = Inbox::of(&to)?;
-        let there = inbox
-            .load()
-            .iter()
-            .flatten()
-            .any(|r| r.id.as_deref() == Some(id.as_str()));
-        if !there {
-            // Here it is an ordinary message: a reply from the child goes to the manager's
-            // inbox here, where the relay reads it.
-            m.host = None;
-            inbox.append(&m)?;
-            let _ = Inbox::of(&m.child).and_then(|i| i.append_sent(&m));
-            if let Err(e) = reports::spawn_detached(&["deliver", &to]) {
-                eprintln!("relay post {id}: filed, but the nudge couldn't start ({e})");
-            }
+/// One message: `Ok(None)` posted, `Ok(Some(why))` refused for good, `Err` failed for now.
+fn post_one(id: &str, mut m: Report, sidecar: &ConversationSidecar) -> Result<Option<String>> {
+    let Some(to) = m.to.clone() else {
+        return Ok(Some("a message without a recipient".into()));
+    };
+    if m.kind() != Kind::Msg || !is_uuidish(&m.child) || !is_uuidish(&to) {
+        return Ok(Some(
+            "only a message between two conversations can be posted".into(),
+        ));
+    }
+    // Only to a conversation that reports to the sender: what a manager may write to.
+    let child_of_sender = sidecar
+        .conversations
+        .get(&to)
+        .is_some_and(|o| o.reports_to.as_deref() == Some(m.child.as_str()));
+    if !child_of_sender {
+        return Ok(Some(format!(
+            "{} does not report to {} on this machine",
+            short(&to),
+            short(&m.child)
+        )));
+    }
+    let inbox = Inbox::of(&to)?;
+    // The look and the append under one lock: two posts of one id at once (a retry racing
+    // the first try) must still give one line.
+    let dir = crate::common::persistence::cache_dir()
+        .ok_or_else(|| anyhow!("no hive cache dir"))?
+        .join("inbox");
+    std::fs::create_dir_all(&dir)?;
+    let _lock = crate::common::persistence::lock_file(
+        &dir.join(format!("{to}.post.lock")),
+        Duration::from_secs(10),
+    )
+    .ok_or_else(|| anyhow!("the inbox of {} is busy", short(&to)))?;
+    let there = inbox
+        .load()
+        .iter()
+        .flatten()
+        .any(|r| r.id.as_deref() == Some(id));
+    if !there {
+        // Here it is an ordinary message: a reply from the child goes to the manager's
+        // inbox here, where the relay reads it.
+        m.host = None;
+        inbox.append(&m)?;
+        let _ = Inbox::of(&m.child).and_then(|i| i.append_sent(&m));
+        if let Err(e) = reports::spawn_detached(&["deliver", &to]) {
+            eprintln!("relay post {id}: filed, but the nudge couldn't start ({e})");
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 // ── ssh ─────────────────────────────────────────────────────────────────────────────
@@ -445,7 +488,7 @@ pub fn explain(remote: &str, code: Option<i32>, stderr: &str) -> String {
 
 /// `relay hello` on `r`, checked: an error that says what to do when the remote can't take
 /// this ask.
-pub fn check_remote(r: &RemoteConfig, project: &str) -> Result<Hello> {
+pub fn check_remote(r: &RemoteConfig, project: &str) -> Result<(Hello, HelloProject)> {
     let out = run(r, &["relay", "hello", "--project", project], None, QUICK)?;
     let h: Hello = serde_json::from_str(out.trim()).map_err(|e| {
         anyhow!(
@@ -463,7 +506,7 @@ pub fn check_remote(r: &RemoteConfig, project: &str) -> Result<Hello> {
             h.protocol
         );
     }
-    if h.project.is_none() {
+    let Some(found) = h.project.clone() else {
         bail!(
             "@{} does not know the project '{project}': {}. Its projects: {}",
             r.name,
@@ -474,8 +517,8 @@ pub fn check_remote(r: &RemoteConfig, project: &str) -> Result<Hello> {
                 h.projects.join(", ")
             }
         );
-    }
-    Ok(h)
+    };
+    Ok((h, found))
 }
 
 /// A project key as the remote will be asked for it: a plain word, or `project/branch`.
@@ -511,9 +554,13 @@ struct RelayState {
     /// Lines of the remote inbox already brought here.
     #[serde(default)]
     pulled: usize,
-    /// Ids of messages from the outbox the remote has acknowledged.
+    /// Ids of messages from the outbox the remote has taken.
     #[serde(default)]
     posted: Vec<String>,
+    /// Ids of messages it refused for good: out of the queue, and the manager was told
+    /// (a notice from `hive` in its inbox, answering the message: see [`file_refusal`]).
+    #[serde(default)]
+    refused: Vec<String>,
     /// The manager's children that were still alive there at the last pass ([`Feed::alive`]).
     #[serde(default)]
     alive: Vec<String>,
@@ -577,12 +624,16 @@ fn pending(manager: &str, remote: &str, state: &RelayState) -> Vec<Report> {
         .unwrap_or_default()
         .into_iter()
         .filter(|m| m.host.as_deref() == Some(remote))
-        .filter(|m| m.id.as_ref().is_some_and(|id| !state.posted.contains(id)))
+        .filter(|m| {
+            m.id.as_ref()
+                .is_some_and(|id| !state.posted.contains(id) && !state.refused.contains(id))
+        })
         .collect()
 }
 
-/// Post what is pending; the caller holds [`lock`]. A refused message leaves the queue
-/// (it would be refused forever, holding the relay open) and is returned, to be said.
+/// Post what is pending; the caller holds [`lock`]. A refused message leaves the queue (it
+/// would be refused forever, holding the relay open) and the manager is told in its inbox;
+/// a failed one stays queued.
 fn post_pending(r: &RemoteConfig, manager: &str, state: &mut RelayState) -> Result<PostAnswer> {
     let out = pending(manager, &r.name, state);
     if out.is_empty() {
@@ -600,20 +651,85 @@ fn post_pending(r: &RemoteConfig, manager: &str, state: &mut RelayState) -> Resu
             r.name
         )
     })?;
-    let done = acked
-        .posted
+    // Told first, recorded second: a crash between the two tells twice, never not at all.
+    let mut told = false;
+    for x in acked
+        .refused
         .iter()
-        .chain(acked.refused.iter().map(|x| &x.id));
-    for id in done {
+        .filter(|x| !state.refused.contains(&x.id))
+    {
+        eprintln!("relay @{}: {} was refused there: {}", r.name, x.id, x.why);
+        if let Some(m) = out.iter().find(|m| m.id.as_deref() == Some(x.id.as_str())) {
+            file_refusal(manager, &r.name, m, &x.why)?;
+            told = true;
+        }
+    }
+    for id in &acked.posted {
         if !state.posted.contains(id) {
             state.posted.push(id.clone());
         }
     }
-    save_state(manager, &r.name, state)?;
     for x in &acked.refused {
-        eprintln!("relay @{}: {} was refused there: {}", r.name, x.id, x.why);
+        if !state.refused.contains(&x.id) {
+            state.refused.push(x.id.clone());
+        }
+    }
+    save_state(manager, &r.name, state)?;
+    for x in &acked.failed {
+        eprintln!(
+            "relay @{}: {} not taken yet ({}); it stays queued",
+            r.name, x.id, x.why
+        );
+    }
+    let answered = |id: &str| {
+        acked.posted.iter().any(|p| p == id)
+            || acked
+                .refused
+                .iter()
+                .chain(&acked.failed)
+                .any(|x| x.id == id)
+    };
+    for id in out
+        .iter()
+        .filter_map(|m| m.id.as_deref())
+        .filter(|id| !answered(id))
+    {
+        eprintln!(
+            "relay @{}: {id} came back unanswered (the remote could not read it); it stays queued",
+            r.name
+        );
+    }
+    if told {
+        let _ = reports::spawn_detached(&["deliver", manager]);
     }
     Ok(acked)
+}
+
+/// Tell `manager` that its message `m` was refused on `remote`: a line from `hive` in its
+/// inbox that answers the message. So a `hive msg --wait` on it wakes, and the reply it
+/// carried no longer counts as answering what it replied to (`reports::owed`).
+fn file_refusal(manager: &str, remote: &str, m: &Report, why: &str) -> Result<()> {
+    let id = m.id.clone().unwrap_or_default();
+    let to = m.to.as_deref().map(short).unwrap_or("?");
+    Inbox::of(manager)?.append(&Report {
+        id: Some(reports::new_msg_id()),
+        kind: Some(Kind::Msg),
+        child: reports::HIVE_SENDER.to_string(),
+        to: Some(manager.to_string()),
+        thread: m.thread.clone(),
+        reply_to: m.id.clone(),
+        reply_needed: false,
+        at: chrono::Utc::now().to_rfc3339(),
+        summary: format!(
+            "Your message {id} to {to} was NOT delivered: @{remote} refused it ({why})."
+        ),
+        parent: None,
+        cwd: String::new(),
+        git: None,
+        shared: false,
+        ended: None,
+        host: Some(remote.to_string()),
+    })
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -622,6 +738,12 @@ pub struct PostAnswer {
     /// Messages the remote will never take (no such child there): dropped from the queue.
     #[serde(default)]
     pub refused: Vec<Refusal>,
+    /// Messages it could not take now: kept in the queue.
+    #[serde(default)]
+    pub failed: Vec<Refusal>,
+    /// Lines it could not read at all (no id to answer for).
+    #[serde(default)]
+    pub unreadable: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -649,44 +771,60 @@ fn import(manager: &str, remote: &str, feed: &Feed) -> Result<usize> {
         if line.to.as_deref().is_some_and(|t| t != manager) {
             continue;
         }
-        if have.iter().any(|h| same_line(h, line)) {
-            continue;
+        if !have.iter().any(|h| same_line(h, line)) {
+            let mut r = line.clone();
+            r.host = Some(remote.to_string());
+            inbox.append(&r)?;
+            have.push(r);
+            n += 1;
         }
-        let mut r = line.clone();
-        r.host = Some(remote.to_string());
-        inbox.append(&r)?;
-        have.push(r.clone());
-        n += 1;
-        settle(manager, remote, &r);
+        // Also for a line brought in before: a pass that died between the append and this
+        // left its child unsettled, and the cursor did not move, so the line comes again.
+        settle(manager, remote, line)?;
     }
     Ok(n)
 }
 
 /// A report or an ended entry from a child on `remote` settles its record here, which is
 /// what `hive children` and `hive wait` count.
-fn settle(manager: &str, remote: &str, r: &Report) {
-    let ours = ConversationSidecar::load()
+fn settle(manager: &str, remote: &str, r: &Report) -> Result<()> {
+    let due = ConversationSidecar::load()
         .conversations
         .get(&r.child)
         .is_some_and(|o| {
-            o.reports_to.as_deref() == Some(manager) && o.remote.as_deref() == Some(remote)
+            child_on(o, manager, remote)
+                && match r.kind() {
+                    Kind::Report => o.reported_at.is_none(),
+                    Kind::Ended => unsettled(o),
+                    Kind::Msg => false,
+                }
         });
-    if !ours {
-        return;
+    if !due {
+        return Ok(());
     }
     let at = r.at.clone();
-    let _ = match r.kind() {
+    // An error stops the pass before the cursor moves: the line comes again.
+    match r.kind() {
         Kind::Report => ConversationSidecar::edit(&r.child, |o| {
             o.reported_at = Some(at);
             o.ended_at = None;
         }),
-        Kind::Ended => ConversationSidecar::edit(&r.child, |o| {
+        _ => ConversationSidecar::edit(&r.child, |o| {
             if o.reported_at.is_none() {
                 o.ended_at = Some(at);
             }
         }),
-        Kind::Msg => Ok(()),
-    };
+    }
+}
+
+/// A child of `manager` that runs on `remote`.
+fn child_on(o: &ConversationOverlay, manager: &str, remote: &str) -> bool {
+    o.reports_to.as_deref() == Some(manager) && o.remote.as_deref() == Some(remote)
+}
+
+/// Neither reported nor known to have ended.
+fn unsettled(o: &ConversationOverlay) -> bool {
+    o.reported_at.is_none() && o.ended_at.is_none()
 }
 
 /// One pass of the relay: post what is queued, then bring in what is new. Returns the
@@ -729,17 +867,12 @@ fn never_started(manager: &str, remote: &str, there: &[String]) -> usize {
     let sidecar = ConversationSidecar::load();
     let mut n = 0;
     for (id, o) in &sidecar.conversations {
-        let ours = o.reports_to.as_deref() == Some(manager) && o.remote.as_deref() == Some(remote);
-        let unsettled = o.reported_at.is_none() && o.ended_at.is_none();
         let old = o
             .spawned_at
             .as_deref()
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-            .is_some_and(|t| {
-                (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds()
-                    > reports::STARTING_SECS
-            });
-        if ours && unsettled && old && !there.contains(id) {
+            .and_then(reports::secs_since)
+            .is_some_and(|s| s > reports::STARTING_SECS);
+        if child_on(o, manager, remote) && unsettled(o) && old && !there.contains(id) {
             let how = format!("never started on @{remote}");
             if reports::file_ended(id, &how).is_some() {
                 n += 1;
@@ -749,10 +882,11 @@ fn never_started(manager: &str, remote: &str, there: &[String]) -> usize {
     n
 }
 
-/// How long a reply the manager waits for keeps the relay going.
-const REPLY_WATCH: chrono::Duration = chrono::Duration::days(7);
-/// The longest a relay runs; the next `hive inbox`, `children`, `wait` or `msg` starts
-/// another when there is still something to fetch.
+/// How long a reply the manager waits for keeps the relay going (seconds).
+const REPLY_WATCH_SECS: i64 = 7 * 24 * 3600;
+/// The longest a relay runs; the next `hive children`, `wait` or `msg`, or `hive web`'s
+/// sweep, starts another when there is still something to fetch (`hive inbox` only
+/// fetches once, itself).
 const MAX_LIFE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// Is there anything for a relay to `remote` to do for `manager`? A child there that has
@@ -760,13 +894,11 @@ const MAX_LIFE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// a question sent there that has no answer.
 pub fn needed(manager: &str, remote: &str) -> bool {
     let sidecar = ConversationSidecar::load();
-    let out = sidecar.conversations.values().any(|o| {
-        o.reports_to.as_deref() == Some(manager)
-            && o.remote.as_deref() == Some(remote)
-            && o.reported_at.is_none()
-            && o.ended_at.is_none()
-    });
-    if out {
+    if sidecar
+        .conversations
+        .values()
+        .any(|o| child_on(o, manager, remote) && unsettled(o))
+    {
         return true;
     }
     let Ok(inbox) = Inbox::of(manager) else {
@@ -783,18 +915,20 @@ pub fn needed(manager: &str, remote: &str) -> bool {
             && m.id
                 .as_deref()
                 .is_some_and(|id| !reports::reply_arrived(&lines, id))
-            && chrono::DateTime::parse_from_rfc3339(&m.at)
-                .is_ok_and(|t| chrono::Utc::now() - t.with_timezone(&chrono::Utc) < REPLY_WATCH)
+            && reports::secs_since(&m.at).is_some_and(|s| s < REPLY_WATCH_SECS)
     })
 }
 
 /// The remotes `manager` has children on.
 pub fn remotes_of(manager: &str) -> Vec<String> {
+    // A remote taken out of the config has nothing left to fetch from.
+    let config = crate::common::config::HiveConfig::load();
     let mut v: Vec<String> = ConversationSidecar::load()
         .conversations
         .values()
         .filter(|o| o.reports_to.as_deref() == Some(manager))
         .filter_map(|o| o.remote.clone())
+        .filter(|r| config.remote(r).is_some())
         .collect();
     v.sort();
     v.dedup();
@@ -837,6 +971,16 @@ pub fn sweep() {
     managers.dedup();
     for m in managers {
         ensure(m);
+        // Frozen by its own wait: a delivery that died after the lines came in would leave
+        // it asleep for good. `deliver` checks the wake and does nothing when it is not due.
+        let waits = sidecar
+            .conversations
+            .get(m.as_str())
+            .and_then(|o| o.wait.as_ref())
+            .is_some_and(|w| w.armed);
+        if waits {
+            let _ = reports::spawn_detached(&["deliver", m]);
+        }
     }
 }
 
@@ -883,7 +1027,8 @@ fn interval(age: Duration, failures: u32) -> Duration {
 }
 
 /// `hive relay pull <remote> <manager>` (hidden, detached): the relay. Exits when there is
-/// nothing left to fetch ([`needed`]), or when another relay holds the lock.
+/// nothing left to fetch ([`needed`]), when another relay holds the lock, when the remote
+/// leaves the config, or after [`MAX_LIFE`].
 pub fn run_pull(remote: &str, manager: &str) -> Result<()> {
     let path = relay_file_made(manager, remote, "pull.lock")?;
     let Some(_alone) = crate::common::persistence::lock_file(&path, Duration::ZERO) else {
@@ -895,6 +1040,11 @@ pub fn run_pull(remote: &str, manager: &str) -> Result<()> {
     };
     let start = Instant::now();
     let mut failures = 0;
+    // A relay that died between bringing lines in and starting their delivery left them
+    // unannounced; this one, its successor, starts the delivery once.
+    if Inbox::of(manager).is_ok_and(|i| i.unannounced() > 0) {
+        let _ = reports::spawn_detached(&["deliver", manager]);
+    }
     loop {
         // A remote taken out of the config has nothing left to fetch from.
         let r = match crate::common::remote::find_remote(remote) {
@@ -984,6 +1134,8 @@ mod tests {
             e.contains("runs hive 0.1.100") && e.contains("deploy"),
             "{e}"
         );
+        let e = explain("mini", None, "@mini did not answer within 25s over ssh");
+        assert!(e.contains("did not answer within 25s"), "{e}");
         let e = explain("mini", Some(127), "hive: not found on PATH\n");
         assert!(e.contains("not installed"), "{e}");
         let e = explain("mini", Some(1), "Error: no registered project 'x'\n");

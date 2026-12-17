@@ -33,7 +33,8 @@ impl Server {
         exe(
             &root.join("bin/scp"),
             &format!(
-                "#!/bin/sh\nn=$#\neval \"src=\\${{$((n - 1))}}\"\neval \"dst=\\${{$n}}\"\n\
+                "#!/bin/sh\n[ -f '{r}/scp-fails' ] && exit 1\n\
+                 n=$#\neval \"src=\\${{$((n - 1))}}\"\neval \"dst=\\${{$n}}\"\n\
                  cp \"$src\" '{r}/srv/'\"${{dst#*:}}\"\n"
             ),
         );
@@ -178,10 +179,32 @@ fn the_deploy_swaps_backs_up_restarts_and_says_how_to_roll_back() {
     assert!(out.contains("To roll back to 0.1.100"), "{out}");
     assert!(!out.contains("hive update"), "{out}");
 
-    // Run again: nothing to do.
+    // Run again: nothing to do, unless told to finish the job again.
     let (code, out) = s.deploy(&[]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("nothing to do"), "{out}");
+    let (code, out) = s.deploy(&["--force"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("hive setup --yes") && out.contains("verified:"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_failed_copy_changes_nothing_and_says_so() {
+    let s = Server::new("cp");
+    s.installed("0.1.100");
+    std::fs::write(s.root.join("scp-fails"), "").unwrap();
+    let (code, out) = s.deploy(&[]);
+    assert_ne!(code, 0, "{out}");
+    assert!(
+        out.contains("copying the binary to homeserver failed"),
+        "{out}"
+    );
+    assert!(out.contains("was not replaced (still 0.1.100)"), "{out}");
+    assert_eq!(s.version_there(), "hive 0.1.100");
+    assert_eq!(s.read("launchctl.log"), "");
 }
 
 #[test]
@@ -215,5 +238,13 @@ fn the_deploy_refuses_while_claude_runs_there_and_never_downgrades() {
     let (code, out) = s.deploy(&["--dry-run"]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("Dry run"), "{out}");
+    assert!(out.contains("LaunchAgent com.example.hive-web"), "{out}");
     assert_eq!(s.version_there(), "hive 0.1.100");
+
+    // No LaunchAgent runs hive web there: said, and nothing is restarted.
+    std::fs::remove_dir_all(s.root.join("srv/Library/LaunchAgents")).unwrap();
+    let (code, out) = s.deploy(&["--dry-run"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("no LaunchAgent runs hive web there"), "{out}");
+    assert!(!out.contains("kickstart"), "{out}");
 }

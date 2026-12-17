@@ -116,8 +116,16 @@ a fake ssh). Over the ssh the remote already has: no web endpoint, no API auth.
   30 s, backing off on failures; `hive inbox` fetches at once; `hive children`, `wait` and `msg` restart
   one that died, and so does `hive web` every minute (`relay::sweep`): a manager frozen by `hive wait`
   runs nothing itself, and its remote child counts as out until a report arrives.
-- A message the remote refuses (no such child there) is refused on its own and leaves the queue;
-  `hive msg` says why. A post that fails never holds back the lines a pass brought in.
+- The remote answers each posted message on its own: **posted**; **refused** for good (not a child of
+  the sender there), which leaves the queue, and `hive` files a notice in the manager's inbox that
+  answers it (a `--wait` on it wakes, and the reply it carried no longer counts as answering:
+  `reports::owed`); or **failed** for now (a write error there), which stays queued. A post that fails
+  never holds back the lines a pass brought in.
+- A report is settled here (`reported_at`) for every line a pass reads, not only a new one, and a
+  failure stops the pass before the cursor moves. A relay that starts finds lines left unannounced
+  and starts their delivery; `hive web` also starts one for a manager frozen by its own wait.
+- **The depth limit holds across machines**: the ask carries the manager's depth here
+  (`--manager-depth`), recorded on the child there as `depth_above` and added by `reports::depth`.
 - **Errors say which**: no such remote, no ssh target, unreachable (ssh's 255), hive not installed
   (127), too old (clap's "unrecognized subcommand", with its version), project unknown there (with its
   list), not trusted there (the remote's own refusal). Nothing is recorded before the check passes; a
@@ -148,6 +156,8 @@ binary there: it refuses while a Claude process runs there, backs up to `~/hive-
 new name and renames it in (a new inode: macOS can kill a process whose binary was overwritten in place,
 `OS_REASON_CODESIGNING`), runs `hive setup --yes`, compares `settings.json` as JSON (setup reorders its
 keys), kickstarts the LaunchAgent that runs `hive web` (found by its plist, or `--label`), retries the
-check for 90 s (a first start after a swap can be killed and relaunched by launchd), and prints the
-rollback. `--dry-run` only checks. It never runs `hive update`, which installs the last release
+check for 90 s (a first start after a swap can be killed and relaunched by launchd; once restarted,
+the dashboard must come back), and prints the rollback, or that nothing was replaced, on any exit after
+the backup. `--force` runs it again with the same version there, to finish a deploy that stopped after
+the swap. `--dry-run` only checks. It never runs `hive update`, which installs the last release
 (v0.1.0) and so downgrades. Tested against a stand-in server (`tests/deploy_script.rs`).

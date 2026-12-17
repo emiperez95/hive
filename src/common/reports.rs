@@ -427,16 +427,31 @@ fn read_lines(file: &Path) -> Vec<Option<Report>> {
 /// Messages in `inbox` that need a reply and have none among `sent` — what this
 /// conversation OWES. Derived every time, never stored.
 pub fn owed<'a>(inbox: &'a [Option<Report>], sent: &[Report]) -> Vec<&'a Report> {
+    // A reply that bounced (refused on another machine, `relay::file_refusal`) answered
+    // nothing.
+    let bounced = |s: &Report| {
+        inbox
+            .iter()
+            .flatten()
+            .any(|b| b.child == HIVE_SENDER && b.reply_to.is_some() && b.reply_to == s.id)
+    };
     inbox
         .iter()
         .flatten()
         .filter(|r| r.is_msg() && r.reply_needed)
         .filter(|r| {
-            r.id.as_deref()
-                .is_some_and(|id| !sent.iter().any(|s| s.reply_to.as_deref() == Some(id)))
+            r.id.as_deref().is_some_and(|id| {
+                !sent
+                    .iter()
+                    .any(|s| s.reply_to.as_deref() == Some(id) && !bounced(s))
+            })
         })
         .collect()
 }
+
+/// The sender of a line hive files itself about a message (a bounce): not a conversation,
+/// so it can't be replied to (`hive msg --reply-to` refuses a non-id sender).
+pub const HIVE_SENDER: &str = "hive";
 
 /// Has a reply to message `id` arrived in `inbox`?
 pub fn reply_arrived(inbox: &[Option<Report>], id: &str) -> bool {
@@ -791,7 +806,7 @@ pub fn hold_for_unarmed(wait: Option<&Wait>, met: bool, age_secs: i64) -> bool {
     wait.is_some_and(|w| !w.armed && !met && age_secs < UNARMED_HOLD_SECS)
 }
 
-fn secs_since(rfc3339: &str) -> Option<i64> {
+pub fn secs_since(rfc3339: &str) -> Option<i64> {
     let then = chrono::DateTime::parse_from_rfc3339(rfc3339).ok()?;
     Some((chrono::Utc::now() - then.with_timezone(&chrono::Utc)).num_seconds())
 }
@@ -1132,11 +1147,12 @@ fn lenient_wait<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<WaitMod
 pub fn depth(id: &str, sidecar: &crate::common::registry::ConversationSidecar) -> usize {
     let mut d = 0;
     let mut cur = id.to_string();
-    while let Some(up) = sidecar
-        .conversations
-        .get(&cur)
-        .and_then(|o| o.reports_to.clone())
-    {
+    while let Some(o) = sidecar.conversations.get(&cur) {
+        // A child asked from another machine: the levels above its manager are there.
+        d += o.depth_above.unwrap_or(0);
+        let Some(up) = o.reports_to.clone() else {
+            break;
+        };
         d += 1;
         // A loop in hand-edited data must not hang a command.
         if d > 16 {
@@ -1501,6 +1517,17 @@ mod tests {
             "m_3"
         ));
         assert!(!reply_arrived(&inbox, "m_3"));
+        // A reply that bounced (hive says another machine refused it) answered nothing.
+        let mut with_bounce = inbox.clone();
+        with_bounce.push(Some(msg("m_7", HIVE_SENDER, false, Some("m_9"))));
+        let still: Vec<_> = super::owed(&with_bounce, &sent)
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(
+            still,
+            vec![Some("m_1".to_string()), Some("m_3".to_string())]
+        );
     }
 
     #[test]
@@ -1792,6 +1819,86 @@ mod tests {
         // Another checkout: not even gathered.
         let none = out_in_checkout("/nowhere/other", &sc, || panic!("gathered"));
         assert!(none.is_empty());
+        // A child on another machine whose path there is the same: not in this checkout.
+        // Alone in the overlay, it is not even a reason to gather.
+        sc.conversations.remove("new");
+        let lost = sc.conversations.remove("lost").unwrap();
+        let elsewhere = ConversationOverlay {
+            spawned_at: Some(chrono::Utc::now().to_rfc3339()),
+            remote: Some("mini".into()),
+            ..lost
+        };
+        sc.conversations.insert("there".into(), elsewhere);
+        assert!(out_in_checkout("/nowhere/net", &sc, || panic!("gathered")).is_empty());
+    }
+
+    #[test]
+    fn a_child_on_another_machine_is_out_until_its_report_or_ending_arrives() {
+        let remote = ChildFacts {
+            remote: true,
+            ..facts()
+        };
+        // No window here, long started, nothing heard: still out, never "lost".
+        assert_eq!(standing(remote), Standing::Out);
+        for settled in [
+            ChildFacts {
+                reported: true,
+                ..remote
+            },
+            ChildFacts {
+                ended: true,
+                ..remote
+            },
+        ] {
+            assert_eq!(standing(settled), Standing::Settled);
+        }
+        // Its place names the machine, and it is never "busy" here.
+        use crate::common::registry::{ConversationOverlay, ConversationSidecar};
+        let mut sc = ConversationSidecar::default();
+        sc.conversations.insert(
+            "c".into(),
+            ConversationOverlay {
+                reports_to: Some("m".into()),
+                remote: Some("mini".into()),
+                parent: Some("argus".into()),
+                spawned_at: Some("2026-01-01T00:00:00Z".into()),
+                ..Default::default()
+            },
+        );
+        let kids = children_of(
+            "m",
+            &sc,
+            &crate::common::registry::ConversationRegistry::default(),
+        );
+        assert_eq!(kids.len(), 1);
+        assert_eq!(kids[0].place, "argus@mini");
+        assert_eq!(kids[0].standing, Standing::Out);
+        assert!(!kids[0].busy);
+    }
+
+    #[test]
+    fn the_depth_limit_counts_the_levels_on_the_machine_that_asked() {
+        use crate::common::registry::{ConversationOverlay, ConversationSidecar};
+        let mut sc = ConversationSidecar::default();
+        // Asked from another machine by a manager that is one level down there.
+        sc.conversations.insert(
+            "c".into(),
+            ConversationOverlay {
+                reports_to: Some("m".into()),
+                depth_above: Some(1),
+                ..Default::default()
+            },
+        );
+        sc.conversations.insert(
+            "g".into(),
+            ConversationOverlay {
+                reports_to: Some("c".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(depth("c", &sc), 2);
+        assert_eq!(depth("g", &sc), 3);
+        assert!(depth("c", &sc) + 1 > MAX_DEPTH, "c may not start a child");
     }
 
     #[test]

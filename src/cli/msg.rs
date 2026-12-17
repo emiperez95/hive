@@ -124,29 +124,34 @@ fn send_remote(me: &str, to: &str, remote: &str, msg: Report, wait: bool) -> Res
         .append_sent(&msg)
         .map_err(|e| anyhow!("not sent: couldn't queue it for @{remote} ({e})"))?;
     let place = place_of(to).unwrap_or_else(|| "no project".into());
+    let needed = if msg.reply_needed {
+        " — reply needed"
+    } else {
+        ""
+    };
+    let queued = |why: &str| {
+        println!(
+            "Queued {id} for {} ({place}) on @{remote}: not posted yet —",
+            short(to)
+        );
+        println!("  {why}");
+        println!("  the relay on this machine retries it until @{remote} takes it");
+    };
     match relay::post_now(me, remote) {
-        Ok(a) if a.refused.iter().any(|x| x.id == id) => {
-            let why = a.refused.iter().find(|x| x.id == id).map(|x| x.why.clone());
-            bail!("@{remote} refused {id}: {}", why.unwrap_or_default());
-        }
-        Ok(_) => println!(
-            "Sent {id} to {} ({place}) on @{remote}{}",
-            short(to),
-            if msg.reply_needed {
-                " — reply needed"
-            } else {
-                ""
+        Ok(a) => {
+            if let Some(x) = a.refused.iter().find(|x| x.id == id) {
+                bail!("@{remote} refused {id}: {}", x.why);
             }
-        ),
-        Err(e) => {
-            println!(
-                "Queued {id} for {} ({place}) on @{remote}: not posted yet —",
-                short(to)
-            );
-            println!("  {e}");
-            println!("  the relay on this machine retries it until @{remote} takes it");
+            if a.posted.contains(&id) {
+                println!("Sent {id} to {} ({place}) on @{remote}{needed}", short(to));
+            } else {
+                let why = a.failed.iter().find(|x| x.id == id).map(|x| x.why.clone());
+                queued(&why.unwrap_or_else(|| "it was not answered".into()));
+            }
         }
+        Err(e) => queued(&e.to_string()),
     }
+
     // Brings the reply, and retries a post that failed.
     relay::ensure(me);
     if wait {

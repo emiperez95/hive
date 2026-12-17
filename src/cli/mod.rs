@@ -264,6 +264,9 @@ pub enum Command {
         /// The id to start it under — set by the machine that asks over ssh
         #[arg(long, value_name = "UUID", hide = true)]
         child_id: Option<String>,
+        /// How deep the manager is on the machine that asks over ssh
+        #[arg(long, value_name = "N", hide = true)]
+        manager_depth: Option<usize>,
         /// The brief — the new conversation's first message (`-` reads stdin)
         #[arg(trailing_var_arg = true)]
         brief: Vec<String>,

@@ -79,7 +79,10 @@ n=$#
 eval "target=\${{$((n - 1))}}"
 eval "line=\${{$n}}"
 case "$target" in
-  b-host) exec env -u TMUX -u TMUX_PANE HOME='{r}/b' TMUX_TMPDIR='{r}/tb' sh -c "$line";;
+  b-host)
+    [ -f '{r}/ssh-down' ] && {{ echo "ssh: connect to host b-host port 22: Connection refused" >&2; exit 255; }}
+    case "$line" in *"'ask'"*) [ -f '{r}/ssh-drop-ask' ] && exit 255;; esac
+    exec env -u TMUX -u TMUX_PANE HOME='{r}/b' TMUX_TMPDIR='{r}/tb' sh -c "$line";;
   old) exec env HOME='{r}/old' sh -c "$line";;
   *) echo "ssh: connect to host $target port 22: Connection refused" >&2; exit 255;;
 esac
@@ -296,6 +299,69 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
     assert!(e.contains("not a project key"), "{e}");
     assert_eq!(w.read("started"), "");
     assert_eq!(w.read("a/.hive/cache/conversations.json"), "");
+    // Only the machine that asks sets these.
+    let e = w.fails(
+        "a",
+        &[
+            "ask",
+            "argus@mini",
+            "--child-id",
+            TOP,
+            "--from",
+            TOP,
+            "--",
+            "x",
+        ],
+    );
+    assert!(e.contains("are for the machine that is asked"), "{e}");
+    let e = w.fails(
+        "b",
+        &[
+            "ask",
+            "argus",
+            "--child-id",
+            "nope",
+            "--from",
+            TOP,
+            "--",
+            "x",
+        ],
+    );
+    assert!(e.contains("not a fresh conversation id"), "{e}");
+    // The manager's depth on the asking machine counts there too.
+    let e = w.fails(
+        "b",
+        &[
+            "ask",
+            "argus",
+            "--child-id",
+            "22222222-3333-4444-8555-666666666666",
+            "--manager-depth",
+            "2",
+            "--from",
+            TOP,
+            "--",
+            "x",
+        ],
+    );
+    assert!(e.contains("hive stops at 2"), "{e}");
+    assert_eq!(w.read("started"), "");
+
+    // ── Which hive each remote runs ──
+    let list = w.ok("a", &["remote", "list"]);
+    let block = |name: &str| -> String {
+        list.split('@')
+            .find(|b| b.starts_with(name))
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert!(block("mini").contains("the same as here"), "{list}");
+    assert!(
+        block("old").contains("hive 0.1.100 — this machine has"),
+        "{list}"
+    );
+    assert!(block("down").contains("hive version: unknown"), "{list}");
+    assert!(!block("nossh").contains("hive"), "{list}");
 
     // ── The manager: a conversation with a window on A ──
     let manager = asked_id(&w.ok("a", &["ask", "desk", "--from", TOP, "--", "manage"]));
@@ -478,6 +544,183 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
         .inbox("b", &child)
         .iter()
         .any(|l| l["body"] == "Still there?"));
+
+    // ── What B takes from a post, message by message ──
+    let msg = |id: &str, kind: &str, to: &str| {
+        serde_json::json!({"id": id, "kind": kind, "from": manager, "to": to,
+            "at": chrono_now(), "body": format!("post {id}"), "host": "mini"})
+        .to_string()
+    };
+    let batch = [
+        msg("m_0000aaaa", "msg", &child),
+        msg("m_0000aaaa", "msg", &child),
+        msg("m_0000bbbb", "report", &child),
+        msg("m_0000cccc", "msg", ghost),
+        "{not json".to_string(),
+    ]
+    .join("\n");
+    let mut post = w
+        .cmd("b", env!("CARGO_BIN_EXE_hive"))
+        .args(["relay", "post"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    post.stdin
+        .take()
+        .unwrap()
+        .write_all(batch.as_bytes())
+        .unwrap();
+    let answer: serde_json::Value =
+        serde_json::from_slice(&post.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(
+        answer["posted"],
+        serde_json::json!(["m_0000aaaa", "m_0000aaaa"])
+    );
+    let refused: Vec<&str> = answer["refused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(refused, ["m_0000bbbb", "m_0000cccc"]);
+    assert_eq!(answer["unreadable"], 1);
+    let got: Vec<serde_json::Value> = w
+        .inbox("b", &child)
+        .into_iter()
+        .filter(|l| l["id"] == "m_0000aaaa")
+        .collect();
+    assert_eq!(got.len(), 1);
+    assert!(got[0].get("host").is_none(), "{:?}", got[0]);
+
+    // ── ssh down: the answer is queued, and goes once ssh is back ──
+    std::fs::write(w.root.join("ssh-down"), "").unwrap();
+    let out = w.ok("a", &["msg", &child, "--id", &manager, "--", "While down"]);
+    assert!(
+        out.contains("Queued") && out.contains("Connection refused"),
+        "{out}"
+    );
+    assert!(!w
+        .inbox("b", &child)
+        .iter()
+        .any(|l| l["body"] == "While down"));
+    std::fs::remove_file(w.root.join("ssh-down")).unwrap();
+    w.ok("a", &["inbox", "--id", &manager]);
+    let downs = w
+        .inbox("b", &child)
+        .iter()
+        .filter(|l| l["body"] == "While down")
+        .count();
+    assert_eq!(downs, 1);
+
+    // ── A child killed on B without a word: B files it ended, and A counts it ──
+    let out = w.ok(
+        "a",
+        &["ask", "argus@mini", "--from", &manager, "--", "second"],
+    );
+    let second = asked_id(&out);
+    w.started(&second, 1);
+    // Its pane: the one whose shell is the parent of the (fake) Claude running it.
+    let pid = wait_for("its session record on B", || {
+        std::fs::read_dir(w.root.join("b/.claude/sessions"))
+            .ok()?
+            .flatten()
+            .find(|f| std::fs::read_to_string(f.path()).is_ok_and(|t| t.contains(second.as_str())))
+            .and_then(|f| {
+                f.path()
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+    });
+    let out = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid])
+        .output()
+        .unwrap();
+    let shell = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let panes = String::from_utf8_lossy(
+        &w.cmd("b", "tmux")
+            .args(["list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_string();
+    let pane = panes
+        .lines()
+        .find(|l| l.split_whitespace().nth(1) == Some(shell.as_str()))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no pane with shell {shell} in {panes}"))
+        .to_string();
+    w.cmd("b", "tmux")
+        .args(["kill-pane", "-t", &pane])
+        .output()
+        .unwrap();
+    backdate(&w.root.join("b/.hive/cache/conversations.json"), &second);
+    wait_for("the ended entry to reach A", || {
+        w.ok("a", &["inbox", "--id", &manager, "--peek"]);
+        w.overlay("a", &second)["ended_at"].as_str().map(|_| ())
+    });
+    assert!(w
+        .ok("a", &["children", "--id", &manager])
+        .contains("ended — NOT reported"));
+
+    // ── The link drops while the ask starts: kept, then filed once as never started ──
+    std::fs::write(w.root.join("ssh-drop-ask"), "").unwrap();
+    let e = w.fails(
+        "a",
+        &["ask", "argus@mini", "--from", &manager, "--", "lost"],
+    );
+    std::fs::remove_file(w.root.join("ssh-drop-ask")).unwrap();
+    assert!(e.contains("may or may not have started there"), "{e}");
+    let file = w.root.join("a/.hive/cache/conversations.json");
+    let all: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let lost = all["conversations"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(id, o)| {
+            o["remote"] == "mini"
+                && o["reported_at"].is_null()
+                && o["ended_at"].is_null()
+                && id.as_str() != child
+                && id.as_str() != second
+        })
+        .map(|(id, _)| id.clone())
+        .expect("the record is kept");
+    backdate(&file, &lost);
+    for _ in 0..2 {
+        w.ok("a", &["inbox", "--id", &manager, "--peek"]);
+    }
+    let filed = w
+        .inbox("a", &manager)
+        .iter()
+        .filter(|l| l["from"] == lost.as_str() && l["kind"] == "ended")
+        .count();
+    assert_eq!(filed, 1);
+    let ended = w.overlay("a", &lost);
+    assert!(ended["ended_at"].is_string(), "{ended}");
+}
+
+/// Move `id`'s `spawned_at` 10 minutes back: past the time a child is "still starting".
+fn backdate(file: &Path, id: &str) {
+    let mut all: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let then = Command::new("date")
+        .args(["-u", "-v-10M", "+%Y-%m-%dT%H:%M:%SZ"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .or_else(|| {
+            Command::new("date")
+                .args(["-u", "-d", "10 minutes ago", "+%Y-%m-%dT%H:%M:%SZ"])
+                .output()
+                .ok()
+        })
+        .unwrap();
+    all["conversations"][id]["spawned_at"] = String::from_utf8_lossy(&then.stdout).trim().into();
+    std::fs::write(file, all.to_string()).unwrap();
 }
 
 fn chrono_now() -> String {
