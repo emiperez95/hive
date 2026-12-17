@@ -589,7 +589,21 @@ pub fn brief(
 
 /// The first message of a conversation started by `hive ask`: no worktree, no branch,
 /// and an answer to bring back rather than commits.
-pub fn ask_brief(manager: &str, cwd: &str, key: &str, task: &str) -> String {
+/// `plan`: it starts in Claude's plan mode, and the human approves the plan in its window.
+pub fn ask_brief(manager: &str, cwd: &str, key: &str, task: &str, plan: bool) -> String {
+    let plan = if plan {
+        "\n\nYou start in PLAN MODE, and the human wants to approve the work first. Look, \
+         changing nothing, then present a plan with ExitPlanMode that lists every action \
+         exactly (which files, what is sent, what is bought). The human answers in THIS \
+         window, not the manager, so don't send the plan to it. Approved: do exactly what \
+         the plan lists, deletions and the like included, without asking again through the \
+         manager; anything else that needs a yes still does. Plan mode does not stop you \
+         from running `hive msg`, `hive inbox`, `hive report` and `hive close`: use them \
+         when you have a question, or when there is nothing to approve or the human says \
+         to drop it."
+    } else {
+        ""
+    };
     format!(
         "[hive ask] You were started by manager conversation {m} to do one piece of work in \
          the project '{key}', in its own checkout: {cwd}. No branch or worktree was made for \
@@ -603,7 +617,7 @@ pub fn ask_brief(manager: &str, cwd: &str, key: &str, task: &str) -> String {
          deletes something (`hive msg parent --wait -- '<question>'`). Then run `hive report \
          -- '<the answer itself>'` ONCE — it is all the manager gets, so it must stand alone \
          — and `hive close` last. If you are blocked, report with a summary that starts with \
-         BLOCKED: and says what you need.",
+         BLOCKED: and says what you need.{plan}",
         m = short(manager),
         task = task.trim(),
     )
@@ -779,6 +793,15 @@ pub struct Child {
     pub standing: Standing,
     /// Its project / worktree key, for messages.
     pub place: String,
+    /// In a window, and not idle there.
+    pub busy: bool,
+}
+
+impl Child {
+    /// Out, or given more work after it reported (a `BLOCKED:` that got its answer).
+    fn may_edit(&self) -> bool {
+        self.standing == Standing::Out || self.busy
+    }
 }
 
 /// Every conversation `manager` spawned, with where each stands.
@@ -787,11 +810,40 @@ pub fn children_of(
     sidecar: &crate::common::registry::ConversationSidecar,
     reg: &crate::common::registry::ConversationRegistry,
 ) -> Vec<Child> {
+    children_where(sidecar, reg, |o| o.reports_to.as_deref() == Some(manager))
+}
+
+/// The children, whoever started them, that may be working in the checkout `cwd`. Two of
+/// them can edit the same files.
+pub fn out_in_checkout(
+    cwd: &str,
+    sidecar: &crate::common::registry::ConversationSidecar,
+    reg: impl FnOnce() -> crate::common::registry::ConversationRegistry,
+) -> Vec<Child> {
+    let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    let cwd = real(cwd);
+    let here = |o: &crate::common::registry::ConversationOverlay| {
+        o.reports_to.is_some() && o.spawn.as_ref().is_some_and(|s| real(&s.cwd) == cwd)
+    };
+    // The gather is for telling a running one from a lost one: skipped when none is recorded.
+    if !sidecar.conversations.values().any(here) {
+        return Vec::new();
+    }
+    let mut kids = children_where(sidecar, &reg(), here);
+    kids.retain(Child::may_edit);
+    kids
+}
+
+fn children_where(
+    sidecar: &crate::common::registry::ConversationSidecar,
+    reg: &crate::common::registry::ConversationRegistry,
+    wanted: impl Fn(&crate::common::registry::ConversationOverlay) -> bool,
+) -> Vec<Child> {
     let frozen = crate::common::frozen::FrozenState::load();
     let mut kids: Vec<Child> = sidecar
         .conversations
         .iter()
-        .filter(|(_, o)| o.reports_to.as_deref() == Some(manager))
+        .filter(|(_, o)| wanted(o))
         .map(|(id, o)| {
             let conv = reg.conversations.get(id.as_str());
             Child {
@@ -811,6 +863,12 @@ pub fn children_of(
                     .and_then(|c| c.parent.clone())
                     .or_else(|| o.parent.clone())
                     .unwrap_or_else(|| short(id).to_string()),
+                busy: conv.is_some_and(|c| {
+                    c.placement.is_some()
+                        && c.status.as_ref().is_some_and(|s| {
+                            s.status != crate::ipc::messages::SessionStatus::Waiting
+                        })
+                }),
             }
         })
         .collect();
@@ -1650,6 +1708,7 @@ mod tests {
             "/p/net",
             "network",
             " Is the NAS up?\n- why\n",
+            false,
         );
         assert!(b.contains("manager conversation 01234567 "));
         assert!(b.contains("the project 'network', in its own checkout: /p/net"));
@@ -1663,6 +1722,72 @@ mod tests {
             assert!(b.contains(s), "missing {s}");
         }
         assert!(!b.contains("--delete-worktree"));
+        assert!(!b.contains("PLAN MODE"));
+    }
+
+    #[test]
+    fn who_may_be_editing_a_checkout() {
+        let child = |standing, busy| Child {
+            id: "x".into(),
+            standing,
+            place: "net".into(),
+            busy,
+        };
+        assert!(child(Standing::Out, false).may_edit(), "frozen or starting");
+        assert!(child(Standing::Settled, true).may_edit(), "at it again");
+        assert!(!child(Standing::Settled, false).may_edit());
+        assert!(!child(Standing::Lost, false).may_edit());
+
+        use crate::common::registry::{ConversationOverlay, ConversationRegistry, SpawnInfo};
+        let mut sc = crate::common::registry::ConversationSidecar::default();
+        // Not frozen, no window, started long ago: lost, so not named.
+        let o = ConversationOverlay {
+            reports_to: Some("m".into()),
+            spawned_at: Some("2026-01-01T00:00:00Z".into()),
+            spawn: Some(SpawnInfo {
+                cwd: "/nowhere/net/".into(),
+                base: None,
+                start: None,
+            }),
+            ..Default::default()
+        };
+        sc.conversations.insert("lost".into(), o.clone());
+        let named = |cwd: &str, sc: &_| {
+            out_in_checkout(cwd, sc, ConversationRegistry::default)
+                .into_iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>()
+        };
+        assert!(named("/nowhere/net", &sc).is_empty());
+        let fresh = ConversationOverlay {
+            spawned_at: Some(chrono::Utc::now().to_rfc3339()),
+            ..o
+        };
+        sc.conversations.insert("new".into(), fresh);
+        assert_eq!(named("/nowhere/net", &sc), ["new"]);
+        // Another checkout: not even gathered.
+        let none = out_in_checkout("/nowhere/other", &sc, || panic!("gathered"));
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_plan_child_is_told_who_approves_and_what_that_covers() {
+        let b = ask_brief(
+            "0123456789abcdef",
+            "/p/home",
+            "home",
+            "Free some disk",
+            true,
+        );
+        for s in [
+            "PLAN MODE",
+            "answers in THIS window, not the manager",
+            "exactly what the plan lists",
+            "without asking again through the manager",
+            "Plan mode does not stop you from running `hive msg`",
+        ] {
+            assert!(b.contains(s), "missing {s} in {b}");
+        }
     }
 
     #[test]

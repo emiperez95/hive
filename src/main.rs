@@ -88,6 +88,7 @@ fn main() -> Result<()> {
             switch,
             model,
             effort,
+            plan,
             brief,
         }) => cli::spawn::run_ask(cli::spawn::AskArgs {
             key: project,
@@ -95,6 +96,7 @@ fn main() -> Result<()> {
             switch,
             model,
             effort,
+            plan,
             brief: (!brief.is_empty()).then(|| brief.join(" ")),
         }),
         Some(Command::Report { id, summary }) => {

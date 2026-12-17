@@ -17,7 +17,9 @@ build on: [messages.md](messages.md).
   cut at about 1,024 bytes, and a cut command runs wrong or not at all. When the file can't be
   written, a command over `TYPED_COMMAND_MAX` fails instead.
 - A project's startup command is reused only if it is a fresh interactive `claude`. A `--model` or
-  `--effort` it sets wins over the request, and `hive spawn` says so; its permission mode also wins.
+  `--effort` it sets wins over the request, and `hive spawn` says so; its permission mode also wins
+  (except over `--plan`). One with a bare `--` is replaced by plain
+  `claude`: flags added after it would be read as a prompt.
 - The default profile in a session that carries another `CLAUDE_CONFIG_DIR` needs `env -u`
   (`default_profile_prefix`): `-e` can only set a variable.
 - No tmux client moves without `--switch`.
@@ -65,7 +67,29 @@ detached `hive deliver` types one pointer line. Losing the pointer loses nothing
   has no git facts, and `hive close --delete-worktree` always refuses.
 - Parallel asks write links in the same millisecond: overlay writes go through the lock, and creating
   a session is under `ask.lock`.
-- Known gap: in a project Claude never opened, its trust dialog holds the child. Open it once by hand.
+- The project may be the asker's own: that is where a coordinator sends work no area owns. A coordinator
+  never runs `hive spawn`; worktrees and PRs are used only when a project's CLAUDE.md asks for them.
+- Two children editing the same files is the coordinator's to avoid. `hive ask` only prints a note, naming
+  who is still out in that checkout (`reports::out_in_checkout`, read under `ask.lock`).
+- **An untrusted folder is refused before anything starts** (`common/trust.rs`): the child would sit at
+  Claude's trust dialog. The record is `projects[<real path>].hasTrustDialogAccepted` in the target
+  profile's `.claude.json`. A trusted parent counts only up to the repository root; a worktree also
+  counts its main checkout. Unreadable → it starts, with a note. hive never writes trust.
+
+**`--plan`**: the child starts in plan mode, and the human approves its plan in its own window. The
+approval covers exactly what the plan lists. Measured with a real Claude (2.1.348/349):
+
+- `hive msg --wait`, `inbox`, `report` and `close` run in plan mode without a prompt.
+- "Yes, and use auto mode" continues in `auto`, "manually approve edits" in `default`. The hook payload is
+  the only outside sign, so `registry::note_permission_mode` copies it to the overlay, and a thaw replays
+  the **current** mode. Without that a child wakes in the default mode and stops at the first prompt. It
+  never records `bypassPermissions`: such a child wakes in `auto`.
+- Of two `--permission-mode` flags the last wins, so here ours goes after the project's. A startup command
+  with `--dangerously-skip-permissions` refuses `--plan`.
+- A plan waits longer than hook state lives (10 minutes), so `hive children` and `hive overview` also read
+  an open plan or question off the transcript.
+- Known gap, not measured: clearing the context on approval probably gives a new conversation id, which
+  hive would not link to the manager.
 
 ## Wait
 

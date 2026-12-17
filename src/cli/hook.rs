@@ -171,6 +171,22 @@ pub fn run_hook(event_type: &str) -> Result<()> {
         }
     }
 
+    // The permission mode of a conversation hive started in one. At the moments it can
+    // change or that end a turn, not on every tool call.
+    let switches_plan = || {
+        matches!(
+            json.get("tool_name").and_then(|v| v.as_str()),
+            Some("ExitPlanMode" | "EnterPlanMode")
+        )
+    };
+    if matches!(event_type, "UserPromptSubmit" | "Stop")
+        || (event_type == "PostToolUse" && switches_plan())
+    {
+        if let Some(mode) = json.get("permission_mode").and_then(|v| v.as_str()) {
+            crate::common::registry::note_permission_mode(&session_id, mode);
+        }
+    }
+
     // Build HookEvent based on event type
     let hook_event = match event_type {
         "Stop" => HookEvent::Stop { session_id, cwd },

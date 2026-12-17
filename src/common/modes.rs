@@ -387,6 +387,14 @@ mod tests {
         for cmd in ["hive ask", "hive overview", "hive read", "hive wait --any"] {
             assert!(coordinator.contains(cmd), "missing '{cmd}'");
         }
+        // A coordinator's children are plain conversations, and plans are the human's.
+        assert!(coordinator.contains("never `hive spawn`"));
+        assert!(!coordinator.contains("hive spawn <"));
+        assert!(coordinator.contains("hive ask <your own project>"));
+        assert!(coordinator.contains("hive ask <project> --plan"));
+        assert!(coordinator.contains("Never answer a prompt in another window"));
+        assert!(task.contains("Their approval is the yes for what the plan lists"));
+        assert!(task.contains("only when this project's CLAUDE.md asks for that flow"));
         // Any project of this shape can be the front door.
         for md in [TASK_MD, COORDINATOR_MD] {
             assert!(!md.to_lowercase().contains("secretary"));

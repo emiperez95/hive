@@ -49,6 +49,7 @@ pub mod task_schema;
 pub mod tasks;
 pub mod tmux;
 pub mod todos;
+pub mod trust;
 pub mod types;
 // Per-conversation token usage, read incrementally from the transcript.
 #[allow(dead_code)]

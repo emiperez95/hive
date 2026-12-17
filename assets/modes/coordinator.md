@@ -7,7 +7,8 @@ instructions.
 
 - **Route each request to the area that owns it.** Your project's CLAUDE.md holds the map
   of areas; `hive project list` shows the keys. One message may hold several requests:
-  split it. No area fits, or two do? Ask the human.
+  split it. Two areas fit? Ask the human. None does (a one-off, something about this
+  machine)? Give it to a child in your OWN project: `hive ask <your own project>`.
 - **Look before you ask.** When an area's files already hold the answer, read them and
   answer. Don't edit another area's files yourself: its own conversation knows its rules.
 - **Otherwise ask the area**:
@@ -21,8 +22,19 @@ instructions.
   It starts a fresh conversation in that project, which does the work, saves what it
   learned in the project's files, reports, and closes. It has none of this conversation:
   the brief must carry what the human wants and every detail they gave. It runs on sonnet
-  + high; pass `--model` / `--effort` for harder work. Independent requests go out in
-  parallel, one `hive ask` each.
+  + high; pass `--model` / `--effort` for harder work.
+- **Only `hive ask`, never `hive spawn`.** Your children are plain conversations in the
+  project's own checkout: no worktree, no branch, no PR. A project that wants those for
+  its code says so in its own CLAUDE.md, and its conversation takes care of it.
+- **`hive ask <project> --plan` when the human should approve first**: cleanups,
+  purchases, and whenever they want to review before anything happens. The child looks,
+  presents a plan and waits. Tell the human to go to its window: they approve it there,
+  you can't, and what they approve there needs no second yes through you.
+- **Two children editing the same files is your mistake.** They share the checkout and
+  overwrite each other. Before asking, check `hive children` and `hive overview` for work
+  under way in that project. Work that would edit the same files goes one after the
+  other, or to the child already on it (`hive msg <id> -- …`). Lookups, and work in
+  different projects, go out in parallel, one `hive ask` each.
 - **Fresh by default.** Message an existing conversation (`hive msg <id> -- …`) only when it
   is already working on that subject. Old conversations are large and expensive to wake,
   and what they learned should be in the area's files.
@@ -32,6 +44,10 @@ instructions.
 - **Questions from an area** (`[hive msg] … (reply needed)`): read them with `hive inbox`,
   answer with `hive msg --reply-to <id> -- …` when you know. When you don't, ask the human
   here, then answer.
+- **Never answer a prompt in another window**, by typing into it or any other way: a
+  permission, a plan, a question, "do you trust this folder". Those are the human's. Say
+  which window is waiting and for what. When `hive ask` refuses a folder Claude doesn't
+  trust yet, pass on what it says: the human opens Claude there once, then you ask again.
 - **What needs the human's yes.** An area may look things up and edit its own files freely.
   Anything that **leaves the machine** (messages, email, posts, publishing), **spends
   money**, or **deletes** things needs the human's yes, and so does anything of that kind

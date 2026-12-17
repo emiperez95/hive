@@ -226,6 +226,14 @@ fn gather_conversations_inner(
             continue;
         }
         let sid = c.id.as_str().to_string();
+        let fp = first_party.get(&sid);
+        // Claude has a prompt open and the hook entry names none (pruned, then recreated
+        // by a late `Notification`): drop it, so that the transcript is read.
+        if fp.is_some_and(|f| f.status == Some(claude_sessions::ClaudeSessionStatus::Waiting))
+            && c.status.as_ref().is_some_and(|s| !s.status.blocks_human())
+        {
+            c.status = None;
+        }
         if c.status.is_none() {
             if let Some(js) = jsonl::get_claude_status_from_jsonl_for(&c.cwd, Some(&sid)) {
                 let status = convert_claude_to_session_status(&js.status);
@@ -243,7 +251,7 @@ fn gather_conversations_inner(
         // are both outside views, and both are stale in exactly the situations that
         // matter (a pruned entry, a conversation idle long enough to have scrolled
         // its last decision out of the tail).
-        if let Some(fp) = first_party.get(&sid) {
+        if let Some(fp) = fp {
             let inferred = c.status.take().map(|s| s.status);
             let status = reconcile_with_claude(fp, inferred, || {
                 jsonl::background_running_summary(&c.cwd, Some(&sid))
