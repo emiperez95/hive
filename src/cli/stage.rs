@@ -336,6 +336,8 @@ pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bo
     let s = subject(id)?;
     let p = placement(&s.conv)?.clone();
     let id = s.conv.id.as_str().to_string();
+    // A child on another machine reaches this inbox only through its relay.
+    crate::common::relay::ensure(&id);
     let inbox = Inbox::of(&id)?;
     let deferred = s.mid_turn && !now;
 

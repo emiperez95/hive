@@ -78,7 +78,16 @@ pub fn run_remote_list() -> Result<()> {
             std::thread::spawn(move || api.map(|a| federation::fetch_registry(&a)))
         })
         .collect();
-    for (r, h) in remotes.iter().zip(answers) {
+    // The hive installed there, over ssh: two machines on different builds is how an ask
+    // from one fails on the other (and `hive update` there installs the last release).
+    let versions: Vec<_> = remotes
+        .iter()
+        .map(|r| {
+            let r = r.clone();
+            std::thread::spawn(move || (!r.ssh.is_empty()).then(|| remote_version(&r)))
+        })
+        .collect();
+    for ((r, h), v) in remotes.iter().zip(answers).zip(versions) {
         // The reason is the point of this command: "refused" (no `hive web` there),
         // "timed out" (a firewall, a VPN that is down) and "answered 404" (an older
         // build) are three different things to fix.
@@ -97,8 +106,36 @@ pub fn run_remote_list() -> Result<()> {
         if !r.ssh.is_empty() {
             println!("  ssh {}", r.ssh);
         }
+        match v.join().ok().flatten() {
+            Some(Ok(v)) => println!("  {}", version_line(&v, env!("CARGO_PKG_VERSION"))),
+            Some(Err(e)) => println!("  hive version: unknown ({e})"),
+            None => {}
+        }
     }
     Ok(())
+}
+
+/// `hive --version` on remote `r`: `"0.1.20"`.
+fn remote_version(r: &RemoteConfig) -> Result<String> {
+    use crate::common::relay;
+    let line = format!("{}; hive --version", crate::common::remote::REMOTE_PATH);
+    let (code, out, err) = relay::ssh(r, &line, None, std::time::Duration::from_secs(12))?;
+    if code != Some(0) {
+        bail!("{}", relay::explain(&r.name, code, &err));
+    }
+    out.split_whitespace()
+        .nth(1)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("it answered {:?}", out.trim()))
+}
+
+/// `hive 0.1.9 — this machine has 0.1.20`, or `— the same as here`.
+fn version_line(there: &str, here: &str) -> String {
+    if there == here {
+        format!("hive {there} — the same as here")
+    } else {
+        format!("hive {there} — this machine has {here}")
+    }
 }
 
 /// `"2 running · 1 frozen · 4 closed"` for a remote's answer.
@@ -110,4 +147,21 @@ fn counts(rows: &[crate::common::registry::Conversation]) -> String {
     let frozen = rows.iter().filter(|c| c.is_frozen()).count();
     let closed = rows.len() - running - frozen;
     format!("{running} running · {frozen} frozen · {closed} closed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_version_line_says_when_the_two_differ() {
+        assert_eq!(
+            version_line("0.1.9", "0.1.9"),
+            "hive 0.1.9 — the same as here"
+        );
+        assert_eq!(
+            version_line("0.1.9", "0.1.20"),
+            "hive 0.1.9 — this machine has 0.1.20"
+        );
+    }
 }

@@ -96,6 +96,11 @@ pub struct Report {
     /// says so in words; nothing in it came from the child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<String>,
+    /// The remote it travels to or came from (`hive ask <project>@<remote>`): set on a
+    /// line the relay brought in from that machine's inbox, and on a message in the
+    /// outbox that is queued for, or was posted to, a child there (`common/relay.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 impl Report {
@@ -748,6 +753,10 @@ pub struct ChildFacts {
     pub frozen: bool,
     /// Spawned less than [`STARTING_SECS`] ago.
     pub starting: bool,
+    /// It runs on another machine (`hive ask <project>@<remote>`): no window here says
+    /// nothing about it. Its machine files an entry when it ends, and the relay brings
+    /// that here.
+    pub remote: bool,
 }
 
 /// A FROZEN child is `Out`, not ended: it was set aside, its work is still there and
@@ -756,7 +765,7 @@ pub struct ChildFacts {
 pub fn standing(f: ChildFacts) -> Standing {
     if f.reported || f.ended {
         Standing::Settled
-    } else if f.live || f.frozen || f.starting {
+    } else if f.live || f.frozen || f.starting || f.remote {
         Standing::Out
     } else {
         Standing::Lost
@@ -823,7 +832,10 @@ pub fn out_in_checkout(
     let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
     let cwd = real(cwd);
     let here = |o: &crate::common::registry::ConversationOverlay| {
-        o.reports_to.is_some() && o.spawn.as_ref().is_some_and(|s| real(&s.cwd) == cwd)
+        // A child on another machine works in ITS checkout, whatever the path says.
+        o.reports_to.is_some()
+            && o.remote.is_none()
+            && o.spawn.as_ref().is_some_and(|s| real(&s.cwd) == cwd)
     };
     // The gather is for telling a running one from a lost one: skipped when none is recorded.
     if !sidecar.conversations.values().any(here) {
@@ -858,17 +870,26 @@ fn children_where(
                         .as_deref()
                         .and_then(secs_since)
                         .is_some_and(|s| s < STARTING_SECS),
+                    remote: o.remote.is_some(),
                 }),
-                place: conv
-                    .and_then(|c| c.parent.clone())
-                    .or_else(|| o.parent.clone())
-                    .unwrap_or_else(|| short(id).to_string()),
-                busy: conv.is_some_and(|c| {
-                    c.placement.is_some()
-                        && c.status.as_ref().is_some_and(|s| {
-                            s.status != crate::ipc::messages::SessionStatus::Waiting
-                        })
-                }),
+                place: match &o.remote {
+                    // A local row of the same id would be another conversation's.
+                    Some(host) => format!(
+                        "{}@{host}",
+                        o.parent.clone().unwrap_or_else(|| short(id).to_string())
+                    ),
+                    None => conv
+                        .and_then(|c| c.parent.clone())
+                        .or_else(|| o.parent.clone())
+                        .unwrap_or_else(|| short(id).to_string()),
+                },
+                busy: o.remote.is_none()
+                    && conv.is_some_and(|c| {
+                        c.placement.is_some()
+                            && c.status.as_ref().is_some_and(|s| {
+                                s.status != crate::ipc::messages::SessionStatus::Waiting
+                            })
+                    }),
             }
         })
         .collect();
@@ -919,7 +940,7 @@ pub fn assess(
 /// File "ended without reporting" for `child` in its manager's inbox, once. Returns
 /// the manager when an entry was filed. Nothing for a conversation nobody spawned,
 /// one that has reported, or one already recorded as ended.
-fn file_ended(child: &str, how: &str) -> Option<String> {
+pub fn file_ended(child: &str, how: &str) -> Option<String> {
     use crate::common::registry::ConversationSidecar;
     let overlay = ConversationSidecar::load()
         .conversations
@@ -957,6 +978,7 @@ fn file_ended(child: &str, how: &str) -> Option<String> {
         shared,
         cwd: cwd.unwrap_or_else(|| "(unknown)".to_string()),
         ended: Some(how.to_string()),
+        host: overlay.remote.clone(),
     };
     let filed = Inbox::of(&manager).and_then(|i| i.append(&entry));
     if let Err(e) = filed {
@@ -1275,6 +1297,7 @@ mod tests {
                 untracked: 0,
             }),
             ended: None,
+            host: None,
         }
     }
 
@@ -1432,6 +1455,7 @@ mod tests {
             git: None,
             shared: false,
             ended: None,
+            host: None,
         }
     }
 

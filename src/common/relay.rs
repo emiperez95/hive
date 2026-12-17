@@ -1,0 +1,963 @@
+//! Asking a project on another machine: `hive ask <project>@<remote>`, and everything that
+//! carries the child's reports and messages back and forth. Over the ssh that `hive remote`
+//! already has; no web endpoint, no API auth.
+//!
+//! The child runs there exactly like a local asked child: the remote's own `hive ask` starts
+//! it (with `--from` = the manager here and `--child-id` = an id minted here), it reports with
+//! `hive report` into ITS machine's inbox file for the manager, and asks with `hive msg parent`.
+//! Nothing on that machine knows the manager is elsewhere. This machine:
+//!
+//! - **records the child first** (`reports_to`, `remote` on its overlay), like every spawn: a
+//!   report can never arrive from a child nobody recorded;
+//! - runs **one relay per (manager, remote)**, `hive relay pull` (detached, `flock`ed), that
+//!   asks the remote for its inbox lines for the manager (`hive relay feed`) and appends the
+//!   new ones to the local inbox, then starts the usual `hive deliver` — so the pointer,
+//!   `hive inbox`, `hive wait` and the wake work as for a local child;
+//! - **sends** a message to a child there (`hive msg --reply-to`, `hive msg child:<project>`)
+//!   by appending it to the manager's outbox first, with `host` set (the queue), then posting
+//!   it (`hive relay post`). The relay retries what was not posted.
+//!
+//! **Nothing is lost or delivered twice when ssh drops.** The remote is only read
+//! (`relay feed` never moves a counter there); a cursor here (`<manager>.relay-<remote>.json`,
+//! `pulled`) says how many of its lines were already seen, and is saved only after the lines
+//! are appended. A line appended but not yet counted is recognized on the next pass by its
+//! id (`same_line`), so it is not appended again. A message out keeps its id across retries,
+//! and the remote skips an id its inbox already holds.
+//!
+//! **Everything that crosses a shell is a checked word**: a project key, a remote name, ids,
+//! a model name. Briefs and message bodies go over stdin, never into the command line.
+//!
+//! The remote side's three commands (`relay hello`, `feed`, `post`) are hidden, and a hive
+//! that lacks them answers clap's "unrecognized subcommand": that is how a remote too old to
+//! take part is told apart from one that is unreachable.
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::common::config::{valid_remote_name, RemoteConfig};
+use crate::common::process::is_uuidish;
+use crate::common::registry::ConversationSidecar;
+use crate::common::reports::{self, short, Inbox, Kind, Report};
+use crate::common::tmux::sh_quote;
+
+/// What the two sides speak. Raised when a change would make an older remote misread a
+/// newer machine (or the other way round).
+pub const PROTOCOL: u32 = 1;
+
+// ── The remote side: answers asked over ssh ───────────────────────────────────────────
+
+/// `hive relay hello`: what the asking machine checks before it starts anything here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol: u32,
+    pub version: String,
+    /// The project asked for, when it is registered here.
+    #[serde(default)]
+    pub project: Option<HelloProject>,
+    /// Why it isn't (not registered, its folder is gone).
+    #[serde(default)]
+    pub project_error: Option<String>,
+    /// Every registered project, for the error.
+    #[serde(default)]
+    pub projects: Vec<String>,
+    /// A tmux server is running for this user. Without one the ask starts it from ssh.
+    #[serde(default)]
+    pub tmux_server: bool,
+    /// Whether Claude's login file exists in the project's profile (`.credentials.json`).
+    /// On macOS Claude keeps its login in the keychain, which a process started from ssh
+    /// usually can't open; the file is what it falls back to.
+    #[serde(default)]
+    pub credentials_file: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HelloProject {
+    pub key: String,
+    pub cwd: String,
+    pub session: String,
+}
+
+pub fn hello(project: Option<&str>) -> Hello {
+    let registry = crate::common::projects::ProjectRegistry::load();
+    let mut projects: Vec<String> = registry.projects.keys().cloned().collect();
+    projects.sort();
+    let mut h = Hello {
+        protocol: PROTOCOL,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        projects,
+        tmux_server: Command::new("tmux")
+            .args(["list-sessions"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success()),
+        ..Default::default()
+    };
+    let profile = |env: &[(String, String)]| {
+        env.iter()
+            .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+            .map(|(_, v)| PathBuf::from(v))
+            .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
+    };
+    if let Some(key) = project {
+        match crate::common::fork::ForkTarget::registered(key) {
+            Ok(t) if std::path::Path::new(&t.cwd).is_dir() => {
+                h.credentials_file =
+                    profile(&t.env).is_some_and(|d| d.join(".credentials.json").is_file());
+                h.project = Some(HelloProject {
+                    key: key.to_string(),
+                    cwd: t.cwd,
+                    session: t.session,
+                });
+            }
+            Ok(t) => {
+                h.project_error = Some(format!(
+                    "'{key}' is registered at {}, which is not a directory",
+                    t.cwd
+                ))
+            }
+            Err(e) => h.project_error = Some(e.to_string()),
+        }
+    }
+    h
+}
+
+/// `hive relay feed`: the lines of `manager`'s inbox here from line `after` on, and which
+/// conversations here report to it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Feed {
+    pub protocol: u32,
+    /// Lines in the inbox file now.
+    pub total: usize,
+    /// The index of `lines[0]`: `after`, or 0 when the file is shorter than that (it was
+    /// replaced); the asking side's cursor then starts over and its id check skips what it
+    /// has.
+    pub start: usize,
+    /// `None` for a line that doesn't parse (kept, so indexes stay lines).
+    pub lines: Vec<Option<Report>>,
+    /// Conversations here whose `reports_to` is the manager.
+    #[serde(default)]
+    pub children: Vec<String>,
+    /// Those of them still in a window or frozen here: they can still write, reported or
+    /// not, so the relay keeps fetching while any is.
+    #[serde(default)]
+    pub alive: Vec<String>,
+}
+
+pub fn feed(manager: &str, after: usize) -> Result<Feed> {
+    let inbox = Inbox::of(manager)?;
+    let sidecar = ConversationSidecar::load();
+    let children: Vec<String> = sidecar
+        .conversations
+        .iter()
+        .filter(|(_, o)| o.reports_to.as_deref() == Some(manager))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut alive = Vec::new();
+    if !children.is_empty() {
+        let reg = crate::common::conversations::gather_conversations();
+        // A child here that died without a word (a kill, a crash, a reboot) is filed as
+        // ended by whoever looks: here nobody else does.
+        for c in reports::children_of(manager, &sidecar, &reg) {
+            if c.standing == reports::Standing::Lost {
+                reports::file_ended(&c.id, "no window");
+            }
+        }
+        let frozen = crate::common::frozen::FrozenState::load();
+        alive = children
+            .iter()
+            .filter(|id| {
+                frozen.get(id).is_some()
+                    || reg
+                        .conversations
+                        .get(id.as_str())
+                        .is_some_and(|c| c.placement.is_some())
+            })
+            .cloned()
+            .collect();
+    }
+    let all = inbox.load();
+    let start = if after <= all.len() { after } else { 0 };
+    Ok(Feed {
+        protocol: PROTOCOL,
+        total: all.len(),
+        start,
+        lines: all[start..].to_vec(),
+        children,
+        alive,
+    })
+}
+
+/// `hive relay post`: messages from a manager on another machine to its children here, one
+/// JSON line each on stdin. Returns the ids now in the children's inboxes (an id already
+/// there is not appended again, and is returned: it was posted before).
+pub fn post(input: &str) -> Result<Vec<String>> {
+    let sidecar = ConversationSidecar::load();
+    let mut posted = Vec::new();
+    for line in input.lines().filter(|l| !l.trim().is_empty()) {
+        let mut m: Report =
+            serde_json::from_str(line).map_err(|e| anyhow!("a message that doesn't parse: {e}"))?;
+        let id = m.id.clone().filter(|i| reports::is_msg_id(i));
+        let (Some(id), Some(to)) = (id, m.to.clone()) else {
+            bail!("a message without an id or a recipient");
+        };
+        if m.kind() != Kind::Msg || !is_uuidish(&m.child) || !is_uuidish(&to) {
+            bail!("{id}: only a message between two conversations can be posted");
+        }
+        // Only to a conversation that reports to the sender: what a manager may write to.
+        let child_of_sender = sidecar
+            .conversations
+            .get(&to)
+            .is_some_and(|o| o.reports_to.as_deref() == Some(m.child.as_str()));
+        if !child_of_sender {
+            bail!(
+                "{id}: {} does not report to {} on this machine",
+                short(&to),
+                short(&m.child)
+            );
+        }
+        let inbox = Inbox::of(&to)?;
+        let there = inbox
+            .load()
+            .iter()
+            .flatten()
+            .any(|r| r.id.as_deref() == Some(id.as_str()));
+        if !there {
+            // Here it is an ordinary message: a reply from the child goes to the manager's
+            // inbox here, where the relay reads it.
+            m.host = None;
+            inbox.append(&m)?;
+            let _ = Inbox::of(&m.child).and_then(|i| i.append_sent(&m));
+            if let Err(e) = reports::spawn_detached(&["deliver", &to]) {
+                eprintln!("relay post {id}: filed, but the nudge couldn't start ({e})");
+            }
+        }
+        posted.push(id);
+    }
+    Ok(posted)
+}
+
+// ── ssh ─────────────────────────────────────────────────────────────────────────────
+
+/// How long one call may take. A feed or a post is quick; an ask creates a session there.
+pub const QUICK: Duration = Duration::from_secs(25);
+pub const SLOW: Duration = Duration::from_secs(60);
+
+/// The shell line the remote runs: `hive <args>`, found through [`REMOTE_PATH`], every
+/// argument quoted. When clap refuses (exit 2: a subcommand or flag this build doesn't
+/// have) the version follows on stderr, for the "too old" error.
+///
+/// [`REMOTE_PATH`]: crate::common::remote::REMOTE_PATH
+pub fn remote_line(args: &[&str]) -> String {
+    let words: Vec<String> = args.iter().map(|a| sh_quote(a)).collect();
+    format!(
+        "{}; command -v hive >/dev/null 2>&1 || {{ echo 'hive: not found on PATH' >&2; exit 127; }}; \
+         hive {}; rc=$?; [ $rc -eq 2 ] && hive --version >&2; exit $rc",
+        crate::common::remote::REMOTE_PATH,
+        words.join(" ")
+    )
+}
+
+/// Run `hive <args>` on remote `r` over ssh, `input` on its stdin. Ok = its stdout, when it
+/// exited 0. Every failure says which of the usual causes it is.
+pub fn run(
+    r: &RemoteConfig,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<String> {
+    let (code, out, err) = ssh(r, &remote_line(args), input, timeout)?;
+    match code {
+        Some(0) => Ok(out),
+        c => Err(anyhow!(explain(&r.name, c, &err))),
+    }
+}
+
+/// One ssh call: (exit code, stdout, stderr). `None` code = killed by a signal.
+pub fn ssh(
+    r: &RemoteConfig,
+    line: &str,
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(Option<i32>, String, String)> {
+    if r.ssh.trim().is_empty() {
+        bail!(
+            "@{} has no ssh target — add one: hive remote add {} --ssh user@host --api …",
+            r.name,
+            r.name
+        );
+    }
+    let mut cmd = Command::new(crate::common::remote::ssh_program());
+    cmd.arg("-T");
+    // Never a prompt (nobody may be looking), and a dead link fails instead of hanging.
+    for opt in [
+        "BatchMode=yes",
+        "ConnectTimeout=8",
+        "ServerAliveInterval=15",
+        "ServerAliveCountMax=3",
+    ] {
+        cmd.args(["-o", opt]);
+    }
+    // `--`: a target that starts with `-` is not read as an option.
+    cmd.arg("--").arg(&r.ssh).arg(line);
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("couldn't run ssh to @{}: {e}", r.name))?;
+    if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+        let data = data.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        });
+    }
+    let read = |s: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut s) = s {
+                let _ = s.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out = read(
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let err = read(
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let start = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if start.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "@{} did not answer within {}s over ssh",
+                r.name,
+                timeout.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    Ok((
+        status.code(),
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    ))
+}
+
+/// The error for a failed remote call, in the terms of what to do about it.
+pub fn explain(remote: &str, code: Option<i32>, stderr: &str) -> String {
+    let last = stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && !l.starts_with("hive "))
+        .unwrap_or("");
+    let version = stderr
+        .lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("hive "))
+        .filter(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()));
+    let too_old =
+        stderr.contains("unrecognized subcommand") || stderr.contains("unexpected argument");
+    match code {
+        Some(255) => format!(
+            "@{remote} is unreachable over ssh ({}). Is it on, and does `ssh {remote}` work \
+             without a password?",
+            if last.is_empty() { "no message" } else { last }
+        ),
+        Some(127) => format!(
+            "hive is not installed on @{remote}, or not in ~/.local/bin, ~/.cargo/bin or \
+             Homebrew's bin there"
+        ),
+        Some(2) if too_old => format!(
+            "@{remote} runs hive {}, which can't take part in an ask from another machine — \
+             update it there (from this machine: scripts/deploy-homeserver.sh)",
+            version.unwrap_or("of an older build")
+        ),
+        None => format!("hive on @{remote} was killed before it answered"),
+        Some(c) => {
+            let said: Vec<&str> = stderr
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            format!(
+                "@{remote} refused (exit {c}): {}",
+                if said.is_empty() {
+                    "no message".to_string()
+                } else {
+                    said.join("\n  ")
+                }
+            )
+        }
+    }
+}
+
+/// `relay hello` on `r`, checked: an error that says what to do when the remote can't take
+/// this ask.
+pub fn check_remote(r: &RemoteConfig, project: &str) -> Result<Hello> {
+    let out = run(r, &["relay", "hello", "--project", project], None, QUICK)?;
+    let h: Hello = serde_json::from_str(out.trim()).map_err(|e| {
+        anyhow!(
+            "@{} answered `hive relay hello` with something unreadable ({e}) — is it the \
+             same hive?",
+            r.name
+        )
+    })?;
+    if h.protocol != PROTOCOL {
+        bail!(
+            "@{} runs hive {} (relay protocol {}), this machine speaks protocol {PROTOCOL} — \
+             update the older one",
+            r.name,
+            h.version,
+            h.protocol
+        );
+    }
+    if h.project.is_none() {
+        bail!(
+            "@{} does not know the project '{project}': {}. Its projects: {}",
+            r.name,
+            h.project_error.as_deref().unwrap_or("not registered there"),
+            if h.projects.is_empty() {
+                "none".to_string()
+            } else {
+                h.projects.join(", ")
+            }
+        );
+    }
+    Ok(h)
+}
+
+/// A project key as the remote will be asked for it: a plain word, or `project/branch`.
+pub fn valid_project_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && !key.starts_with(['-', '/', '.'])
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+        && !key.contains("..")
+}
+
+/// `argus@homeserver` → (`argus`, `homeserver`). `None` when there is no `@`.
+pub fn split_target(target: &str) -> Option<Result<(String, String)>> {
+    let (key, remote) = target.rsplit_once('@')?;
+    Some(if !valid_remote_name(remote) {
+        Err(anyhow!(
+            "'{remote}' is not a remote name (see `hive remote list`)"
+        ))
+    } else if !valid_project_key(key) {
+        Err(anyhow!("'{key}' is not a project key"))
+    } else {
+        Ok((key.to_string(), remote.to_string()))
+    })
+}
+
+// ── The local side: the relay ─────────────────────────────────────────────────────────
+
+/// What the relay keeps per (manager, remote).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct RelayState {
+    /// Lines of the remote inbox already brought here.
+    #[serde(default)]
+    pulled: usize,
+    /// Ids of messages from the outbox the remote has acknowledged.
+    #[serde(default)]
+    posted: Vec<String>,
+    /// The manager's children that were still alive there at the last pass ([`Feed::alive`]).
+    #[serde(default)]
+    alive: Vec<String>,
+}
+
+fn relay_file(manager: &str, remote: &str, ext: &str) -> Result<PathBuf> {
+    if !is_uuidish(manager) || !valid_remote_name(remote) {
+        bail!("bad relay key {manager} @{remote}");
+    }
+    let dir = crate::common::persistence::cache_dir()
+        .ok_or_else(|| anyhow!("no hive cache dir"))?
+        .join("inbox");
+    Ok(dir.join(format!("{manager}.relay-{remote}.{ext}")))
+}
+
+/// [`relay_file`], its directory made: for a file about to be written.
+fn relay_file_made(manager: &str, remote: &str, ext: &str) -> Result<PathBuf> {
+    let path = relay_file(manager, remote, ext)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(path)
+}
+
+fn load_state(manager: &str, remote: &str) -> RelayState {
+    relay_file(manager, remote, "json")
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_state(manager: &str, remote: &str, s: &RelayState) -> Result<()> {
+    let path = relay_file_made(manager, remote, "json")?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string(s)?)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// Held around a pass (post, then pull) and around a direct post: the cursor and the
+/// posted list are read and written by both.
+fn lock(manager: &str, remote: &str) -> Result<std::fs::File> {
+    let path = relay_file_made(manager, remote, "lock")?;
+    crate::common::persistence::lock_file(&path, Duration::from_secs(90))
+        .ok_or_else(|| anyhow!("another relay to @{remote} is busy for {}", short(manager)))
+}
+
+/// The same inbox line, seen twice: by id when both have one, else by sender, time and kind.
+fn same_line(a: &Report, b: &Report) -> bool {
+    match (&a.id, &b.id) {
+        (Some(x), Some(y)) => x == y && a.child == b.child,
+        _ => a.child == b.child && a.at == b.at && a.kind() == b.kind(),
+    }
+}
+
+/// Messages in `manager`'s outbox for `remote` that it hasn't acknowledged.
+fn pending(manager: &str, remote: &str, state: &RelayState) -> Vec<Report> {
+    Inbox::of(manager)
+        .map(|i| i.load_sent())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.host.as_deref() == Some(remote))
+        .filter(|m| m.id.as_ref().is_some_and(|id| !state.posted.contains(id)))
+        .collect()
+}
+
+/// Post what is pending; the caller holds [`lock`]. Returns how many were acknowledged.
+fn post_pending(r: &RemoteConfig, manager: &str, state: &mut RelayState) -> Result<usize> {
+    let out = pending(manager, &r.name, state);
+    if out.is_empty() {
+        return Ok(0);
+    }
+    let mut body = String::new();
+    for m in &out {
+        body.push_str(&serde_json::to_string(m)?);
+        body.push('\n');
+    }
+    let answer = run(r, &["relay", "post"], Some(body.as_bytes()), QUICK)?;
+    let acked: PostAnswer = serde_json::from_str(answer.trim()).map_err(|e| {
+        anyhow!(
+            "@{} answered a post with something unreadable ({e})",
+            r.name
+        )
+    })?;
+    let n = acked.posted.len();
+    for id in acked.posted {
+        if !state.posted.contains(&id) {
+            state.posted.push(id);
+        }
+    }
+    save_state(manager, &r.name, state)?;
+    Ok(n)
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct PostAnswer {
+    pub posted: Vec<String>,
+}
+
+/// Post the messages queued for `remote` now — what `hive msg` calls right after queueing
+/// one. Err: they stay queued, and the relay retries.
+pub fn post_now(manager: &str, remote: &str) -> Result<usize> {
+    let r = crate::common::remote::find_remote(remote)?;
+    let _l = lock(manager, remote)?;
+    let mut state = load_state(manager, remote);
+    post_pending(&r, manager, &mut state)
+}
+
+/// Append `feed`'s new lines to `manager`'s inbox and settle the children they are about.
+/// Returns how many were appended. The caller holds [`lock`] and saves the cursor after.
+fn import(manager: &str, remote: &str, feed: &Feed) -> Result<usize> {
+    let inbox = Inbox::of(manager)?;
+    let mut have: Vec<Report> = inbox.load().into_iter().flatten().collect();
+    let mut n = 0;
+    for line in feed.lines.iter().flatten() {
+        if line.to.as_deref().is_some_and(|t| t != manager) {
+            continue;
+        }
+        if have.iter().any(|h| same_line(h, line)) {
+            continue;
+        }
+        let mut r = line.clone();
+        r.host = Some(remote.to_string());
+        inbox.append(&r)?;
+        have.push(r.clone());
+        n += 1;
+        settle(manager, remote, &r);
+    }
+    Ok(n)
+}
+
+/// A report or an ended entry from a child on `remote` settles its record here, which is
+/// what `hive children` and `hive wait` count.
+fn settle(manager: &str, remote: &str, r: &Report) {
+    let ours = ConversationSidecar::load()
+        .conversations
+        .get(&r.child)
+        .is_some_and(|o| {
+            o.reports_to.as_deref() == Some(manager) && o.remote.as_deref() == Some(remote)
+        });
+    if !ours {
+        return;
+    }
+    let at = r.at.clone();
+    let _ = match r.kind() {
+        Kind::Report => ConversationSidecar::edit(&r.child, |o| {
+            o.reported_at = Some(at);
+            o.ended_at = None;
+        }),
+        Kind::Ended => ConversationSidecar::edit(&r.child, |o| {
+            if o.reported_at.is_none() {
+                o.ended_at = Some(at);
+            }
+        }),
+        Kind::Msg => Ok(()),
+    };
+}
+
+/// One pass of the relay: post what is queued, then bring in what is new. Returns the
+/// number of lines brought in (including an "ended" entry filed here for a child the remote
+/// never started).
+pub fn pass(r: &RemoteConfig, manager: &str) -> Result<usize> {
+    let _l = lock(manager, &r.name)?;
+    let mut state = load_state(manager, &r.name);
+    // A post that fails must not stop the pull: replies and reports still come in.
+    let posted = post_pending(r, manager, &mut state);
+    let after = state.pulled.to_string();
+    let out = run(
+        r,
+        &["relay", "feed", "--manager", manager, "--after", &after],
+        None,
+        QUICK,
+    )?;
+    let feed: Feed = serde_json::from_str(out.trim()).map_err(|e| {
+        anyhow!(
+            "@{} answered the feed with something unreadable ({e})",
+            r.name
+        )
+    })?;
+    let mut n = import(manager, &r.name, &feed)?;
+    state.pulled = feed.total;
+    state.alive = feed.alive.clone();
+    save_state(manager, &r.name, &state)?;
+    n += never_started(manager, &r.name, &feed.children);
+    posted?;
+    Ok(n)
+}
+
+/// Children recorded here for `remote` that it does not know, minutes after the ask: the
+/// ask never got there (ssh dropped mid-way). Filed as ended, once.
+fn never_started(manager: &str, remote: &str, there: &[String]) -> usize {
+    let sidecar = ConversationSidecar::load();
+    let mut n = 0;
+    for (id, o) in &sidecar.conversations {
+        let ours = o.reports_to.as_deref() == Some(manager) && o.remote.as_deref() == Some(remote);
+        let unsettled = o.reported_at.is_none() && o.ended_at.is_none();
+        let old = o
+            .spawned_at
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .is_some_and(|t| {
+                (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds()
+                    > reports::STARTING_SECS
+            });
+        if ours && unsettled && old && !there.contains(id) {
+            let how = format!("never started on @{remote}");
+            if reports::file_ended(id, &how).is_some() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// How long a reply the manager waits for keeps the relay going.
+const REPLY_WATCH: chrono::Duration = chrono::Duration::days(7);
+/// The longest a relay runs; the next `hive inbox`, `children`, `wait` or `msg` starts
+/// another when there is still something to fetch.
+const MAX_LIFE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Is there anything for a relay to `remote` to do for `manager`? A child there that has
+/// not reported or is still open there (it can still write), a message not yet posted, or
+/// a question sent there that has no answer.
+pub fn needed(manager: &str, remote: &str) -> bool {
+    let sidecar = ConversationSidecar::load();
+    let out = sidecar.conversations.values().any(|o| {
+        o.reports_to.as_deref() == Some(manager)
+            && o.remote.as_deref() == Some(remote)
+            && o.reported_at.is_none()
+            && o.ended_at.is_none()
+    });
+    if out {
+        return true;
+    }
+    let Ok(inbox) = Inbox::of(manager) else {
+        return false;
+    };
+    let state = load_state(manager, remote);
+    if !state.alive.is_empty() || !pending(manager, remote, &state).is_empty() {
+        return true;
+    }
+    let lines = inbox.load();
+    inbox.load_sent().iter().any(|m| {
+        m.host.as_deref() == Some(remote)
+            && m.reply_needed
+            && m.id
+                .as_deref()
+                .is_some_and(|id| !reports::reply_arrived(&lines, id))
+            && chrono::DateTime::parse_from_rfc3339(&m.at)
+                .is_ok_and(|t| chrono::Utc::now() - t.with_timezone(&chrono::Utc) < REPLY_WATCH)
+    })
+}
+
+/// The remotes `manager` has children on.
+pub fn remotes_of(manager: &str) -> Vec<String> {
+    let mut v: Vec<String> = ConversationSidecar::load()
+        .conversations
+        .values()
+        .filter(|o| o.reports_to.as_deref() == Some(manager))
+        .filter_map(|o| o.remote.clone())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Start a relay for every remote `manager` has something to fetch from. A relay already
+/// running keeps the lock, and the new one exits at once.
+pub fn ensure(manager: &str) {
+    for remote in remotes_of(manager) {
+        if needed(manager, &remote) {
+            if let Err(e) = reports::spawn_detached(&["relay", "pull", &remote, manager]) {
+                eprintln!("hive: couldn't start the relay to @{remote} ({e})");
+            }
+        }
+    }
+}
+
+/// One pass to every remote `manager` has children on, now, for `hive inbox`. Says (on
+/// stderr) which did not answer; their lines come with a later pass.
+pub fn pull_now(manager: &str) {
+    for remote in remotes_of(manager) {
+        if !needed(manager, &remote) {
+            continue;
+        }
+        let r = match crate::common::remote::find_remote(&remote) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("hive: {e}");
+                continue;
+            }
+        };
+        match pass(&r, manager) {
+            Ok(n) if n > 0 => {
+                let _ = reports::spawn_detached(&["deliver", manager]);
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("hive: nothing new fetched from @{remote}: {e}"),
+        }
+    }
+}
+
+/// Seconds between passes: `HIVE_RELAY_POLL_SECS` (the tests), else quick for the first
+/// minutes (a question is often asked early), then slower; longer after failures.
+fn interval(age: Duration, failures: u32) -> Duration {
+    if let Some(s) = std::env::var("HIVE_RELAY_POLL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_secs(s.max(1));
+    }
+    let base = if age < Duration::from_secs(300) {
+        10
+    } else {
+        30
+    };
+    let backoff = base * 2u64.saturating_pow(failures.min(4));
+    Duration::from_secs(backoff.min(300))
+}
+
+/// `hive relay pull <remote> <manager>` (hidden, detached): the relay. Exits when there is
+/// nothing left to fetch ([`needed`]), or when another relay holds the lock.
+pub fn run_pull(remote: &str, manager: &str) -> Result<()> {
+    let path = relay_file_made(manager, remote, "pull.lock")?;
+    let Some(_alone) = crate::common::persistence::lock_file(&path, Duration::ZERO) else {
+        println!(
+            "relay @{remote} {}: another relay is running",
+            short(manager)
+        );
+        return Ok(());
+    };
+    let start = Instant::now();
+    let mut failures = 0;
+    loop {
+        // A remote taken out of the config has nothing left to fetch from.
+        let r = match crate::common::remote::find_remote(remote) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("relay @{remote} {}: stopping: {e}", short(manager));
+                return Ok(());
+            }
+        };
+        match pass(&r, manager) {
+            Ok(n) => {
+                failures = 0;
+                if n > 0 {
+                    println!("relay @{remote} {}: {n} new line(s)", short(manager));
+                    if let Err(e) = reports::spawn_detached(&["deliver", manager]) {
+                        println!("relay @{remote} {}: no waiter: {e}", short(manager));
+                    }
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                println!("relay @{remote} {}: {e}", short(manager));
+            }
+        }
+        if !needed(manager, remote) {
+            println!("relay @{remote} {}: nothing left to fetch", short(manager));
+            return Ok(());
+        }
+        if start.elapsed() > MAX_LIFE {
+            println!("relay @{remote} {}: stopping after a week", short(manager));
+            return Ok(());
+        }
+        std::thread::sleep(interval(start.elapsed(), failures));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_names_a_project_and_a_remote() {
+        let (k, r) = split_target("argus@homeserver").unwrap().unwrap();
+        assert_eq!((k.as_str(), r.as_str()), ("argus", "homeserver"));
+        let (k, _) = split_target("argus/feat-x@mini").unwrap().unwrap();
+        assert_eq!(k, "argus/feat-x");
+        assert!(split_target("argus").is_none());
+        // Everything that ends up in the remote's command line is a plain word.
+        for bad in [
+            "a;rm -rf ~@h",
+            "$(x)@h",
+            "-x@h",
+            "../etc@h",
+            "a@h;x",
+            "a@",
+            "@h",
+        ] {
+            assert!(split_target(bad).unwrap().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_remote_line_quotes_every_word_and_names_the_version_on_a_refusal() {
+        let l = remote_line(&["relay", "hello", "--project", "it's"]);
+        assert!(
+            l.contains("hive 'relay' 'hello' '--project' 'it'\\''s'"),
+            "{l}"
+        );
+        assert!(l.starts_with(crate::common::remote::REMOTE_PATH));
+        assert!(l.contains("[ $rc -eq 2 ] && hive --version >&2"));
+    }
+
+    #[test]
+    fn a_failure_says_which_one_it_is() {
+        let e = explain(
+            "mini",
+            Some(255),
+            "ssh: connect to host mini: Operation timed out\n",
+        );
+        assert!(e.contains("unreachable") && e.contains("timed out"), "{e}");
+        let e = explain(
+            "mini",
+            Some(2),
+            "error: unrecognized subcommand 'relay'\n\nUsage: hive <COMMAND>\nhive 0.1.100\n",
+        );
+        assert!(
+            e.contains("runs hive 0.1.100") && e.contains("deploy"),
+            "{e}"
+        );
+        let e = explain("mini", Some(127), "hive: not found on PATH\n");
+        assert!(e.contains("not installed"), "{e}");
+        let e = explain("mini", Some(1), "Error: no registered project 'x'\n");
+        assert!(
+            e.contains("refused") && e.contains("no registered project"),
+            "{e}"
+        );
+    }
+
+    fn line(id: Option<&str>, from: &str, at: &str) -> Report {
+        Report {
+            id: id.map(str::to_string),
+            kind: Some(Kind::Msg),
+            child: from.into(),
+            to: None,
+            thread: None,
+            reply_to: None,
+            reply_needed: false,
+            at: at.into(),
+            summary: "x".into(),
+            parent: None,
+            cwd: String::new(),
+            git: None,
+            shared: false,
+            ended: None,
+            host: None,
+        }
+    }
+
+    #[test]
+    fn a_line_already_brought_in_is_recognized() {
+        let a = line(Some("m_1"), "c", "t1");
+        let mut b = a.clone();
+        b.host = Some("mini".into());
+        assert!(same_line(&a, &b));
+        assert!(!same_line(&a, &line(Some("m_2"), "c", "t1")));
+        // Old lines without an id: sender, time and kind.
+        assert!(same_line(&line(None, "c", "t1"), &line(None, "c", "t1")));
+        assert!(!same_line(&line(None, "c", "t1"), &line(None, "c", "t2")));
+    }
+
+    #[test]
+    fn the_relay_slows_down_and_backs_off() {
+        assert_eq!(interval(Duration::from_secs(5), 0), Duration::from_secs(10));
+        assert_eq!(
+            interval(Duration::from_secs(900), 0),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            interval(Duration::from_secs(900), 9),
+            Duration::from_secs(300)
+        );
+    }
+}
