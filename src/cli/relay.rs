@@ -20,8 +20,7 @@ pub fn run(command: RelayCommand) -> Result<()> {
         RelayCommand::Post => {
             let mut input = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
-            let posted = relay::post(&input)?;
-            println!("{}", serde_json::to_string(&relay::PostAnswer { posted })?);
+            println!("{}", serde_json::to_string(&relay::post(&input))?);
         }
         RelayCommand::Pull { remote, manager } => relay::run_pull(&remote, &manager)?,
     }

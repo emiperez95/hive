@@ -527,22 +527,24 @@ fn run_ask_remote(args: AskArgs, key: String, remote: String) -> Result<()> {
     );
     let said = match started {
         Ok((Some(0), out, _)) => out,
-        Ok((Some(255), _, err)) => {
+        // Lost, or not finished in time: either way it may be running there.
+        Ok((code @ (Some(255) | None), _, err)) => {
             // It knew the project a moment ago, so the link dropped mid-call: the child may
             // be running. Kept; the relay files it as never started if the remote doesn't
             // list it within minutes.
             relay::ensure(&manager);
             bail!(
-                "{} — the ask may or may not have started there. Kept as {} for now: if                  @{remote} doesn't list it within 3 minutes, `hive children` shows it as                  never started",
-                relay::explain(&remote, Some(255), &err),
+                "{} — the ask may or may not have started there. Kept as {} for now: if \
+                 @{remote} doesn't list it within 3 minutes, `hive children` shows it as \
+                 never started",
+                relay::explain(&remote, code, &err),
                 short(&id)
             );
         }
         Ok((code, _, err)) => {
             forget(&id);
             bail!(
-                "{}
-Nothing was started.",
+                "{}\nNothing was started.",
                 relay::explain(&remote, code, &err)
             );
         }
@@ -573,7 +575,9 @@ Nothing was started.",
         println!("  note: no tmux server was running on @{remote}; this ask started one from ssh");
         if !hello.credentials_file && cfg!(target_os = "macos") {
             println!(
-                "  note: no Claude login file there: Claude keeps its login in the keychain,                  which a tmux started from ssh may not open — if it asks to log in, start                  tmux on @{remote} from its own screen and ask again"
+                "  note: no Claude login file there: Claude keeps its login in the keychain, \
+                 which a tmux started from ssh may not open — if it asks to log in, start \
+                 tmux on @{remote} from its own screen and ask again"
             );
         }
     }

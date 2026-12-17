@@ -114,11 +114,15 @@ a fake ssh). Over the ssh the remote already has: no web endpoint, no API auth.
 - **The relay runs while there is something to fetch**: a child out, a child still open there (it may
   write again), a message not posted, a question sent there with no answer. It polls every 10 s, then
   30 s, backing off on failures; `hive inbox` fetches at once; `hive children`, `wait` and `msg` restart
-  one that died with this machine.
+  one that died, and so does `hive web` every minute (`relay::sweep`): a manager frozen by `hive wait`
+  runs nothing itself, and its remote child counts as out until a report arrives.
+- A message the remote refuses (no such child there) is refused on its own and leaves the queue;
+  `hive msg` says why. A post that fails never holds back the lines a pass brought in.
 - **Errors say which**: no such remote, no ssh target, unreachable (ssh's 255), hive not installed
   (127), too old (clap's "unrecognized subcommand", with its version), project unknown there (with its
   list), not trusted there (the remote's own refusal). Nothing is recorded before the check passes; a
-  refusal by the remote `hive ask` removes the record. A link that drops during the start keeps it: if
+  refusal by the remote `hive ask` removes the record. A link that drops or times out during the start
+  keeps it: if
   the remote does not list the child within 3 minutes, the relay files it as "never started".
 - `hive` there is found through `REMOTE_PATH` (`~/.local/bin` first in `hive relay`, Homebrew first in
   the attach). `hive_path` in a remote's config is still not used.

@@ -453,4 +453,37 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
         .filter(|l| l["body"] == "No.")
         .count();
     assert_eq!(nos, 1);
+
+    // ── A message B will never take (a child it doesn't know) is refused and leaves the
+    //    queue: the next one to the real child still goes ──
+    let ghost = "11111111-2222-4333-8444-555555555555";
+    let file = w.root.join("a/.hive/cache/conversations.json");
+    let mut all: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    all["conversations"][ghost] = serde_json::json!({
+        "reports_to": manager, "remote": "mini", "parent": "argus",
+        "reported_at": chrono_now(),
+    });
+    std::fs::write(&file, all.to_string()).unwrap();
+    let e = w.fails("a", &["msg", ghost, "--id", &manager, "--", "Hello?"]);
+    assert!(
+        e.contains("@mini refused") && e.contains("does not report to"),
+        "{e}"
+    );
+    w.ok(
+        "a",
+        &["msg", &child, "--id", &manager, "--", "Still there?"],
+    );
+    assert!(w
+        .inbox("b", &child)
+        .iter()
+        .any(|l| l["body"] == "Still there?"));
+}
+
+fn chrono_now() -> String {
+    let out = Command::new("date")
+        .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }

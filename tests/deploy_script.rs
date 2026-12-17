@@ -25,6 +25,7 @@ impl Server {
             &root.join("bin/ssh"),
             &format!(
                 "#!/bin/sh\nfor a; do line=$a; done\n\
+                 case \"$line\" in *pgrep*) [ -f '{r}/ssh-fails-on-pgrep' ] && exit 255;; esac\n\
                  exec env -u TMUX -u TMUX_PANE -u CLAUDE_CONFIG_DIR HOME='{r}/srv' \
                  TMUX_TMPDIR='{r}/tmux' sh -c \"$line\"\n"
             ),
@@ -193,6 +194,15 @@ fn the_deploy_refuses_while_claude_runs_there_and_never_downgrades() {
     assert!(out.contains("Claude is running on homeserver"), "{out}");
     assert_eq!(s.version_there(), "hive 0.1.100");
     assert_eq!(s.read("launchctl.log"), "");
+
+    // ssh failing at that check is not "idle".
+    std::fs::write(s.root.join("claude-pids"), "").unwrap();
+    std::fs::write(s.root.join("ssh-fails-on-pgrep"), "").unwrap();
+    let (code, out) = s.deploy(&[]);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("couldn't check homeserver"), "{out}");
+    assert_eq!(s.version_there(), "hive 0.1.100");
+    std::fs::remove_file(s.root.join("ssh-fails-on-pgrep")).unwrap();
 
     std::fs::remove_file(s.root.join("claude-pids")).unwrap();
     s.installed("9.9.9");

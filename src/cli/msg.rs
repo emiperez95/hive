@@ -125,6 +125,10 @@ fn send_remote(me: &str, to: &str, remote: &str, msg: Report, wait: bool) -> Res
         .map_err(|e| anyhow!("not sent: couldn't queue it for @{remote} ({e})"))?;
     let place = place_of(to).unwrap_or_else(|| "no project".into());
     match relay::post_now(me, remote) {
+        Ok(a) if a.refused.iter().any(|x| x.id == id) => {
+            let why = a.refused.iter().find(|x| x.id == id).map(|x| x.why.clone());
+            bail!("@{remote} refused {id}: {}", why.unwrap_or_default());
+        }
         Ok(_) => println!(
             "Sent {id} to {} ({place}) on @{remote}{}",
             short(to),

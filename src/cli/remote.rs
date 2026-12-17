@@ -118,7 +118,7 @@ pub fn run_remote_list() -> Result<()> {
 /// `hive --version` on remote `r`: `"0.1.20"`.
 fn remote_version(r: &RemoteConfig) -> Result<String> {
     use crate::common::relay;
-    let line = format!("{}; hive --version", crate::common::remote::REMOTE_PATH);
+    let line = format!("{}; hive --version", relay::RELAY_PATH);
     let (code, out, err) = relay::ssh(r, &line, None, std::time::Duration::from_secs(12))?;
     if code != Some(0) {
         bail!("{}", relay::explain(&r.name, code, &err));

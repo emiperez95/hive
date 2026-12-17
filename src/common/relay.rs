@@ -194,17 +194,36 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
 }
 
 /// `hive relay post`: messages from a manager on another machine to its children here, one
-/// JSON line each on stdin. Returns the ids now in the children's inboxes (an id already
-/// there is not appended again, and is returned: it was posted before).
-pub fn post(input: &str) -> Result<Vec<String>> {
-    let sidecar = ConversationSidecar::load();
-    let mut posted = Vec::new();
+/// JSON line each on stdin. Each is answered on its own: taken (its id now in the child's
+/// inbox; an id already there is not appended again, and counts as taken) or refused with
+/// the reason. One refused message must not hold back the others.
+pub fn post(input: &str) -> PostAnswer {
+    let mut answer = PostAnswer::default();
     for line in input.lines().filter(|l| !l.trim().is_empty()) {
-        let mut m: Report =
-            serde_json::from_str(line).map_err(|e| anyhow!("a message that doesn't parse: {e}"))?;
-        let id = m.id.clone().filter(|i| reports::is_msg_id(i));
-        let (Some(id), Some(to)) = (id, m.to.clone()) else {
-            bail!("a message without an id or a recipient");
+        let Ok(m) = serde_json::from_str::<Report>(line) else {
+            // No id to answer for; the sender's copy stays queued and says so in its log.
+            continue;
+        };
+        let Some(id) = m.id.clone().filter(|i| reports::is_msg_id(i)) else {
+            continue;
+        };
+        match post_one(m) {
+            Ok(()) => answer.posted.push(id),
+            Err(e) => answer.refused.push(Refusal {
+                id,
+                why: e.to_string(),
+            }),
+        }
+    }
+    answer
+}
+
+fn post_one(mut m: Report) -> Result<()> {
+    let sidecar = ConversationSidecar::load();
+    {
+        let id = m.id.clone().unwrap_or_default();
+        let Some(to) = m.to.clone() else {
+            bail!("a message without a recipient");
         };
         if m.kind() != Kind::Msg || !is_uuidish(&m.child) || !is_uuidish(&to) {
             bail!("{id}: only a message between two conversations can be posted");
@@ -237,9 +256,8 @@ pub fn post(input: &str) -> Result<Vec<String>> {
                 eprintln!("relay post {id}: filed, but the nudge couldn't start ({e})");
             }
         }
-        posted.push(id);
     }
-    Ok(posted)
+    Ok(())
 }
 
 // ── ssh ─────────────────────────────────────────────────────────────────────────────
@@ -248,17 +266,22 @@ pub fn post(input: &str) -> Result<Vec<String>> {
 pub const QUICK: Duration = Duration::from_secs(25);
 pub const SLOW: Duration = Duration::from_secs(60);
 
-/// The shell line the remote runs: `hive <args>`, found through [`REMOTE_PATH`], every
+/// The PATH the remote's `hive` is found through: `~/.local/bin` FIRST, where
+/// `scripts/deploy-homeserver.sh` installs and checks it, so a Homebrew `hive` (an old
+/// release, or another program of that name) is never the one asked. The rest as the
+/// attach's `remote::REMOTE_PATH`, for `tmux` and `claude`.
+pub const RELAY_PATH: &str =
+    "PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH";
+
+/// The shell line the remote runs: `hive <args>`, found through [`RELAY_PATH`], every
 /// argument quoted. When clap refuses (exit 2: a subcommand or flag this build doesn't
 /// have) the version follows on stderr, for the "too old" error.
-///
-/// [`REMOTE_PATH`]: crate::common::remote::REMOTE_PATH
 pub fn remote_line(args: &[&str]) -> String {
     let words: Vec<String> = args.iter().map(|a| sh_quote(a)).collect();
     format!(
         "{}; command -v hive >/dev/null 2>&1 || {{ echo 'hive: not found on PATH' >&2; exit 127; }}; \
          hive {}; rc=$?; [ $rc -eq 2 ] && hive --version >&2; exit $rc",
-        crate::common::remote::REMOTE_PATH,
+        RELAY_PATH,
         words.join(" ")
     )
 }
@@ -278,7 +301,9 @@ pub fn run(
     }
 }
 
-/// One ssh call: (exit code, stdout, stderr). `None` code = killed by a signal.
+/// One ssh call: (exit code, stdout, stderr). `None` code = it did not finish: killed by a
+/// signal, or by us after `timeout` (stderr then says so). Err only when ssh could not
+/// even be started — then nothing ran there.
 pub fn ssh(
     r: &RemoteConfig,
     line: &str,
@@ -350,11 +375,15 @@ pub fn ssh(
         if start.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
-            bail!(
-                "@{} did not answer within {}s over ssh",
-                r.name,
-                timeout.as_secs()
-            );
+            return Ok((
+                None,
+                String::new(),
+                format!(
+                    "@{} did not answer within {}s over ssh",
+                    r.name,
+                    timeout.as_secs()
+                ),
+            ));
         }
         std::thread::sleep(Duration::from_millis(30));
     };
@@ -394,6 +423,7 @@ pub fn explain(remote: &str, code: Option<i32>, stderr: &str) -> String {
              update it there (from this machine: scripts/deploy-homeserver.sh)",
             version.unwrap_or("of an older build")
         ),
+        None if !last.is_empty() => last.to_string(),
         None => format!("hive on @{remote} was killed before it answered"),
         Some(c) => {
             let said: Vec<&str> = stderr
@@ -551,11 +581,12 @@ fn pending(manager: &str, remote: &str, state: &RelayState) -> Vec<Report> {
         .collect()
 }
 
-/// Post what is pending; the caller holds [`lock`]. Returns how many were acknowledged.
-fn post_pending(r: &RemoteConfig, manager: &str, state: &mut RelayState) -> Result<usize> {
+/// Post what is pending; the caller holds [`lock`]. A refused message leaves the queue
+/// (it would be refused forever, holding the relay open) and is returned, to be said.
+fn post_pending(r: &RemoteConfig, manager: &str, state: &mut RelayState) -> Result<PostAnswer> {
     let out = pending(manager, &r.name, state);
     if out.is_empty() {
-        return Ok(0);
+        return Ok(PostAnswer::default());
     }
     let mut body = String::new();
     for m in &out {
@@ -569,24 +600,39 @@ fn post_pending(r: &RemoteConfig, manager: &str, state: &mut RelayState) -> Resu
             r.name
         )
     })?;
-    let n = acked.posted.len();
-    for id in acked.posted {
-        if !state.posted.contains(&id) {
-            state.posted.push(id);
+    let done = acked
+        .posted
+        .iter()
+        .chain(acked.refused.iter().map(|x| &x.id));
+    for id in done {
+        if !state.posted.contains(id) {
+            state.posted.push(id.clone());
         }
     }
     save_state(manager, &r.name, state)?;
-    Ok(n)
+    for x in &acked.refused {
+        eprintln!("relay @{}: {} was refused there: {}", r.name, x.id, x.why);
+    }
+    Ok(acked)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PostAnswer {
     pub posted: Vec<String>,
+    /// Messages the remote will never take (no such child there): dropped from the queue.
+    #[serde(default)]
+    pub refused: Vec<Refusal>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub id: String,
+    pub why: String,
 }
 
 /// Post the messages queued for `remote` now — what `hive msg` calls right after queueing
 /// one. Err: they stay queued, and the relay retries.
-pub fn post_now(manager: &str, remote: &str) -> Result<usize> {
+pub fn post_now(manager: &str, remote: &str) -> Result<PostAnswer> {
     let r = crate::common::remote::find_remote(remote)?;
     let _l = lock(manager, remote)?;
     let mut state = load_state(manager, remote);
@@ -669,7 +715,11 @@ pub fn pass(r: &RemoteConfig, manager: &str) -> Result<usize> {
     state.alive = feed.alive.clone();
     save_state(manager, &r.name, &state)?;
     n += never_started(manager, &r.name, &feed.children);
-    posted?;
+    // Said, not returned: the lines brought in must still be announced (the caller starts
+    // the delivery on Ok), and the queue is retried next pass.
+    if let Err(e) = posted {
+        eprintln!("relay @{} {}: posting failed: {e}", r.name, short(manager));
+    }
     Ok(n)
 }
 
@@ -751,15 +801,42 @@ pub fn remotes_of(manager: &str) -> Vec<String> {
     v
 }
 
-/// Start a relay for every remote `manager` has something to fetch from. A relay already
-/// running keeps the lock, and the new one exits at once.
+/// Is a relay for this pair running now? (Its lock is held.)
+fn running(manager: &str, remote: &str) -> bool {
+    relay_file(manager, remote, "pull.lock")
+        .ok()
+        .filter(|p| p.exists())
+        .is_some_and(|p| crate::common::persistence::lock_file(&p, Duration::ZERO).is_none())
+}
+
+/// Start a relay for every remote `manager` has something to fetch from, unless one runs.
 pub fn ensure(manager: &str) {
     for remote in remotes_of(manager) {
-        if needed(manager, &remote) {
+        if needed(manager, &remote) && !running(manager, &remote) {
             if let Err(e) = reports::spawn_detached(&["relay", "pull", &remote, manager]) {
                 eprintln!("hive: couldn't start the relay to @{remote} ({e})");
             }
         }
+    }
+}
+
+/// Restart the relays that died with nobody to notice: a reboot, a tmux server restart (a
+/// relay runs under `run-shell -b`), the week's limit. A manager frozen by `hive wait` runs
+/// nothing that would start one, and its remote child counts as out until a report comes,
+/// so without this it would never wake. Run by `hive web`'s loop now and then; cheap when no
+/// overlay names a remote.
+pub fn sweep() {
+    let sidecar = ConversationSidecar::load();
+    let mut managers: Vec<&String> = sidecar
+        .conversations
+        .values()
+        .filter(|o| o.remote.is_some())
+        .filter_map(|o| o.reports_to.as_ref())
+        .collect();
+    managers.sort();
+    managers.dedup();
+    for m in managers {
+        ensure(m);
     }
 }
 
@@ -886,7 +963,7 @@ mod tests {
             l.contains("hive 'relay' 'hello' '--project' 'it'\\''s'"),
             "{l}"
         );
-        assert!(l.starts_with(crate::common::remote::REMOTE_PATH));
+        assert!(l.starts_with("PATH=$HOME/.local/bin:"));
         assert!(l.contains("[ $rc -eq 2 ] && hive --version >&2"));
     }
 

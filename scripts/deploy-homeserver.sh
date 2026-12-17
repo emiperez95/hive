@@ -112,7 +112,9 @@ fi
 [ -n "$LABEL" ] && say "dashboard: LaunchAgent $LABEL"
 
 step "Is Claude working there?"
-BUSY=$(r 'for p in $(pgrep -x claude 2>/dev/null; pgrep -f "@anthropic-ai/claude-code" 2>/dev/null); do ps -o pid=,args= -p "$p" 2>/dev/null; done' || true)
+# The remote line always exits 0, so a failure here is ssh's: never read as "idle".
+BUSY=$(r 'for p in $(pgrep -x claude 2>/dev/null; pgrep -f "@anthropic-ai/claude-code" 2>/dev/null); do ps -o pid=,args= -p "$p" 2>/dev/null; done; true') \
+    || die "couldn't check $HOST for running Claude processes (ssh failed). Nothing was changed."
 if [ -n "$BUSY" ]; then
     say "$BUSY" | cut -c1-140
     die "Claude is running on $HOST (above). Nothing was changed. Run this again when it has finished." 3
