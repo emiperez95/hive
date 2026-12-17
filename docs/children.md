@@ -76,6 +76,10 @@ detached `hive deliver` types one pointer line. Losing the pointer loses nothing
   profile's `.claude.json`. A trusted parent counts only up to the repository root; a worktree also
   counts its main checkout. Unreadable → it starts, with a note. hive never writes trust.
 
+- **`<project>@<remote>` asks a project registered on another machine**, over ssh: the remote's own
+  `hive ask` starts the child under an id minted (and recorded) here, and a relay brings its reports
+  and questions into this inbox. How, and what is not verified: [remote-view.md](remote-view.md#asking-a-project-there).
+
 **`--plan`**: the child starts in plan mode, and the human approves its plan in its own window. The
 approval covers exactly what the plan lists. Measured with a real Claude (2.1.348/349):
 
@@ -107,6 +111,7 @@ approval covers exactly what the plan lists. Measured with a real Claude (2.1.34
 | running, or spawned under 3 minutes ago | still out |
 | **frozen** | **still out**: set aside, not finished |
 | no window, nothing recorded | lost, counts as ended |
+| on another machine (`remote`), no report or ended entry yet | **still out** (its machine files the ending) |
 
 - An ending without a report is filed once as an inbox entry (`note_ended`). A kill, a crash and a
   reboot leave no trace, so such a child is noticed only at the next sibling event or `hive children`.

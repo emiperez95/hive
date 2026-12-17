@@ -48,7 +48,7 @@ the gather (common/conversations.rs; every 1 s in `hive web`, 2 s in the TUI)
 | `src/common/frozen.rs`, `activity.rs` | freeze / thaw; the activity log and the recovery frame |
 | `src/common/fork.rs`, `reports.rs`, `modes.rs` | fork; spawn, messages and waits; modes |
 | `src/common/worktree.rs`, `prune.rs`, `worktree_health.rs` | worktree lifecycle, cleanup, git state |
-| `src/common/federation.rs`, `remote.rs` | other machines: polling and forwarding; the ssh window |
+| `src/common/federation.rs`, `remote.rs`, `relay.rs` | other machines: polling and forwarding; the ssh window; asks over ssh |
 | `src/common/tasks.rs`, `task_schema.rs` | task boards over Apple Reminders |
 | `src/daemon/`, `src/ipc/` | hook events → `SessionState`, notifications; `state.json` |
 | `src/serve/` | `hive web`: server, views, metrics, pages |
@@ -144,6 +144,11 @@ every profile, never edit one (`hive fork` copies one into another profile).
 - A dashboard request about one is stopped by the gate in `serve/web.rs`, **which only sees a target sent
   as `session`, `session_name`, `session_id`, `id` or `key`** (a GET: `session`, `id`, `key`). An endpoint
   that names its target any other way skips the gate.
+- **A child asked on another machine (`hive ask <project>@<remote>`) has `remote` on its overlay here**,
+  and nothing here runs under its id: count it, read and answer it through `common/relay.rs`, never
+  look for its window, transcript or worktree here. Its `spawn.cwd` is a path on that machine.
+- Nothing typed by a person goes into an ssh command line: the remote runs fixed words
+  (`relay::remote_line`, every one `sh_quote`d); briefs and messages go over stdin.
 
 ### Untrusted input
 
@@ -190,7 +195,7 @@ Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. `tests/ask.
 | `cli/sidebar/`, attention order, pings, Ghostty | `docs/sidebar.md` |
 | `serve/`, the pages, the board, token usage, `/metrics`, Chrome tabs | `docs/web.md` |
 | `hive task`, task boards | `docs/tasks.md`, then `docs/task-schemas.md` for the fields |
-| anything with a `host`, `hive remote`, ssh windows | `docs/remote-view.md` |
+| anything with a `host`, `hive remote`, ssh windows, `hive ask <project>@<remote>`, the relay, `scripts/deploy-homeserver.sh` | `docs/remote-view.md` |
 | `hive wt`, worktree cleanup, git probes | `docs/worktrees.md`, and `docs/hooks.md` for hook scripts |
 | auth profiles (`CLAUDE_CONFIG_DIR`) | `docs/claude-auth-profiles.md` |
 | moving a project to another machine | `docs/moving-a-project.md` |
