@@ -1,0 +1,12 @@
+// Copy to Local.xcconfig (git-ignored) and fill in. Nothing personal goes in the repo.
+
+// Your Apple team id: Xcode > Settings > Accounts, or `security find-identity -v -p codesigning`.
+DEVELOPMENT_TEAM = XXXXXXXXXX
+
+// Any id that is yours. A free account can register only a few, so keep one.
+HIVE_BUNDLE_ID = com.example.hive
+
+// Where `hive web` answers, tried in this order: the Mac's name on the home Wi-Fi first,
+// then its VPN address. Separated by spaces. They can be changed later inside the app.
+HIVE_HOSTS = my-mac.local 10.0.0.2
+HIVE_PORT = 8375

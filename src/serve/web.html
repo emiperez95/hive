@@ -1140,6 +1140,32 @@
     font-size: 20px;
   }
 
+  /* Dictation: only shown inside the iPhone app (docs/ios-app.md). */
+  .input-bar .mic-btn {
+    background: var(--surface-container-high);
+    color: var(--primary);
+    box-shadow: none;
+  }
+  .input-bar .mic-btn.hidden, .hdr-btn.hidden, .mic-note.hidden { display: none; }
+  .input-bar .mic-btn.waiting { opacity: 0.5; }
+  .input-bar .mic-btn.listening {
+    background: var(--error);
+    color: white;
+    animation: mic-pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes mic-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(186, 26, 26, 0.45); }
+    50% { box-shadow: 0 0 0 8px rgba(186, 26, 26, 0); }
+  }
+  .mic-note {
+    margin: 0 16px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: var(--error-container);
+    color: var(--error);
+    font-size: 13px;
+  }
+
   /* ============================================
      LOADING
      ============================================ */
@@ -2068,6 +2094,9 @@
         <button class="hdr-btn" onclick="openStats()" aria-label="Usage">
           <span class="material-symbols-outlined">insights</span>
         </button>
+        <button class="hdr-btn hidden" id="appBtn" onclick="appSettings()" aria-label="App settings">
+          <span class="material-symbols-outlined">settings</span>
+        </button>
         <div class="conn-pill">
           <span id="connDot" class="conn-dot" style="background:var(--secondary)"></span>
           <span class="conn-label">Connected</span>
@@ -2131,10 +2160,14 @@
         <button class="quick-btn reject" onclick="sendQuick('n')">Reject</button>
         <button class="quick-btn neutral" onclick="sendQuick('yes')">Yes</button>
       </div>
+      <div class="mic-note hidden" id="micNote" role="alert" onclick="micNote('')"></div>
       <div class="input-bar">
         <div class="input-wrap">
           <input type="text" id="msgInput" placeholder="Type a message..." autocomplete="off" autocorrect="off" autocapitalize="off">
         </div>
+        <button class="send-btn mic-btn hidden" id="micBtn" onclick="micToggle()" aria-label="Dictate" aria-pressed="false">
+          <span class="material-symbols-outlined">mic</span>
+        </button>
         <button class="send-btn" id="sendBtn" onclick="sendMessage()">
           <span class="material-symbols-outlined">send</span>
         </button>
@@ -3168,6 +3201,7 @@ function openConversation(name, paneId) {
 // Show a conversation WITHOUT touching history — also what `popstate` calls.
 function enterConversation(name, paneId) {
   stopTts();
+  micCancel();
   selectedSession = name;
   postWebEvent('web_view', name);
   selectedWindow = paneId || null;
@@ -3212,6 +3246,7 @@ function showList() {
   currentMessages = [];
   stopMessagePolling();
   stopTts();
+  micCancel();
   document.getElementById('listView').classList.remove('hidden');
   document.getElementById('detailView').classList.remove('active');
   if (isWide()) renderList();
@@ -3272,10 +3307,91 @@ history.replaceState({ view: 'list' }, '');
 // stop counting when the browser loses focus or is closed.
 postWebEvent('web_view', selectedSession);
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) postWebEvent('web_blur', null, true);
+  if (document.hidden) { postWebEvent('web_blur', null, true); micCancel(); }
   else postWebEvent('web_view', selectedSession);
 });
-window.addEventListener('pagehide', () => postWebEvent('web_blur', null, true));
+window.addEventListener('pagehide', () => { postWebEvent('web_blur', null, true); micCancel(); });
+
+// --- Dictation (inside the iPhone app only: docs/ios-app.md) ---
+// The app owns the microphone and writes what it hears into the message box. It never
+// sends: /api/send types into a Claude and can answer an open prompt, so only a tap on
+// the send button does that. In Safari and on the desktop there is no bridge and the
+// buttons stay hidden.
+const micBridge = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hiveMic) || null;
+let micState = 'idle';   // idle | starting | listening | stopping
+let micBefore = '';      // what was in the box when the recording began
+
+function micPost(what) {
+  try { micBridge.postMessage({ do: what }); return true; } catch (e) { return false; }
+}
+
+function micRender() {
+  const btn = document.getElementById('micBtn');
+  btn.classList.toggle('listening', micState === 'listening');
+  btn.classList.toggle('waiting', micState === 'starting' || micState === 'stopping');
+  btn.setAttribute('aria-pressed', micState === 'listening' ? 'true' : 'false');
+  btn.querySelector('.material-symbols-outlined').textContent = micState === 'listening' ? 'stop' : 'mic';
+}
+
+function micNote(text) {
+  const note = document.getElementById('micNote');
+  note.textContent = text || '';
+  note.classList.toggle('hidden', !text);
+}
+
+function micToggle() {
+  if (!micBridge) return;
+  if (micState === 'idle') {
+    const had = document.getElementById('msgInput').value.trimEnd();
+    micBefore = had ? had + ' ' : '';
+    micNote('');
+    micState = 'starting';
+    if (!micPost('start')) { micState = 'idle'; micNote('The app did not answer.'); }
+  } else if (micState === 'listening') {
+    // The app still sends the last words, then says it is idle.
+    micState = 'stopping';
+    micPost('stop');
+  }
+  micRender();
+}
+
+// Stop at once and take no more text: the conversation was left, the page went to the
+// background, or the message was sent.
+function micCancel() {
+  if (!micBridge || micState === 'idle') return;
+  micState = 'idle';
+  micPost('cancel');
+  micRender();
+}
+
+function appSettings() {
+  if (micBridge) micPost('settings');
+}
+
+// What the app calls.
+window.hiveDictation = {
+  state(s) {
+    if (s === 'listening') { if (micState === 'starting') micState = 'listening'; }
+    else micState = 'idle';
+    micRender();
+  },
+  text(t) {
+    if (micState === 'idle') return;
+    const input = document.getElementById('msgInput');
+    input.value = micBefore + t;
+    input.scrollLeft = input.scrollWidth;
+  },
+  error(message) {
+    micState = 'idle';
+    micRender();
+    micNote(String(message || 'Dictation failed.'));
+  },
+};
+
+if (micBridge) {
+  document.getElementById('micBtn').classList.remove('hidden');
+  document.getElementById('appBtn').classList.remove('hidden');
+}
 
 // --- Sending ---
 async function sendQuick(text) {
@@ -3306,6 +3422,7 @@ async function sendMessage() {
   const input = document.getElementById('msgInput');
   const text = input.value.trim();
   if (!text || !selectedSession) return;
+  micCancel(); // or the next words heard would refill the box
   input.value = '';
   wasAtBottom = true;
   const failed = await sendQuick(text);

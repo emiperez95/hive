@@ -47,6 +47,8 @@ into some other program. Starting a todo never completes it.
 
 - `web.html` is the phone page. **The history entry is the state**: every overlay is in `OVERLAY_IDS` and
   opens through `openOverlay`, or closing it leaves the conversation.
+- The mic button and the gear in the header show only inside the iPhone app, which fills the message
+  box and never sends: see [ios-app.md](ios-app.md).
 - Links: only `http(s)` becomes an anchor. A `localhost` link is pointed at the host the page came from.
 - The mode list (`MODES`) and the cache colours (`cacheState`) are copies of Rust tables, held equal by
   tests.

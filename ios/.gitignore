@@ -1,0 +1,6 @@
+*.xcodeproj
+build/
+Config/Local.xcconfig
+App/Info.plist
+Tests/Info.plist
+UITests/Info.plist

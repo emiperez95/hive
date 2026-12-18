@@ -197,5 +197,6 @@ Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. `tests/ask.
 | `hive task`, task boards | `docs/tasks.md`, then `docs/task-schemas.md` for the fields |
 | anything with a `host`, `hive remote`, ssh windows, `hive ask <project>@<remote>`, the relay, `scripts/deploy-homeserver.sh` | `docs/remote-view.md` |
 | `hive wt`, worktree cleanup, git probes | `docs/worktrees.md`, and `docs/hooks.md` for hook scripts |
+| `ios/`, the mic button of the phone page | `docs/ios-app.md` |
 | auth profiles (`CLAUDE_CONFIG_DIR`) | `docs/claude-auth-profiles.md` |
 | moving a project to another machine | `docs/moving-a-project.md` |

@@ -1,0 +1,101 @@
+import Foundation
+
+/// Where hive's dashboard may answer, in the order tried. The defaults come from the build
+/// (`Config/Local.xcconfig`, through Info.plist); the settings screen can replace them.
+enum Addresses {
+    private static let key = "addresses"
+
+    static var defaults: [String] {
+        let info = Bundle.main.infoDictionary
+        let hosts = (info?["HiveHosts"] as? String ?? "").split(separator: " ").map(String.init)
+        return hosts.map { normal($0) }.filter { !$0.isEmpty }
+    }
+
+    static var defaultPort: String {
+        let port = Bundle.main.infoDictionary?["HivePort"] as? String ?? ""
+        return Int(port) == nil ? "8375" : port
+    }
+
+    static var saved: [String] {
+        get { UserDefaults.standard.stringArray(forKey: key) ?? defaults }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+
+    static func reset() {
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+
+    static var urls: [URL] {
+        if let forced = ProcessInfo.processInfo.environment["HIVE_BASE"], let url = URL(string: forced) {
+            return [url]
+        }
+        return saved.compactMap { URL(string: normal($0)) }
+    }
+
+    /// `my-mac.local` → `http://my-mac.local:8375`. Empty when it can't be an address.
+    static func normal(_ typed: String, port: String = defaultPort) -> String {
+        var text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+        if !text.contains("://") { text = "http://" + text }
+        while text.hasSuffix("/") { text.removeLast() }
+        guard var parts = URLComponents(string: text), let host = parts.host, !host.isEmpty,
+              parts.scheme == "http" || parts.scheme == "https"
+        else { return "" }
+        if parts.port == nil, parts.scheme == "http" { parts.port = Int(port) }
+        parts.path = ""
+        parts.query = nil
+        parts.fragment = nil
+        return parts.string ?? ""
+    }
+}
+
+/// The few things the app asks hive itself. The dashboard has no login.
+enum Hive {
+    private static func session(seconds: TimeInterval) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = seconds
+        config.timeoutIntervalForResource = seconds
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }
+
+    /// Does hive answer here? Asks the smallest endpoint and checks that it is hive's.
+    static func answers(_ base: URL) async -> Bool {
+        struct Config: Decodable { let tts: Bool }
+        guard let (data, _) = try? await session(seconds: 2.5).data(from: base.appending(path: "api/config"))
+        else { return false }
+        return (try? JSONDecoder().decode(Config.self, from: data)) != nil
+    }
+
+    /// The first address in the list that answers. All are asked at once, so a dead first
+    /// one costs no extra wait.
+    static func firstAnswering(_ bases: [URL]) async -> URL? {
+        await withTaskGroup(of: (Int, Bool).self) { group in
+            for (index, base) in bases.enumerated() {
+                group.addTask { (index, await answers(base)) }
+            }
+            var alive = Set<Int>()
+            for await (index, ok) in group where ok { alive.insert(index) }
+            return alive.min().map { bases[$0] }
+        }
+    }
+
+    /// The names of the projects that are not archived: hints for the recogniser. Empty when
+    /// hive doesn't answer in two seconds, and the recording goes on without them.
+    static func projectNames(_ base: URL) async -> [String] {
+        guard let (data, _) = try? await session(seconds: 2).data(from: base.appending(path: "api/projects"))
+        else { return [] }
+        return projectNames(from: data)
+    }
+
+    static func projectNames(from data: Data) -> [String] {
+        struct Project: Decodable {
+            let key: String
+            let display_name: String?
+            let archived: Bool?
+        }
+        guard let projects = try? JSONDecoder().decode([Project].self, from: data) else { return [] }
+        let names = projects.filter { $0.archived != true }.flatMap { [$0.display_name ?? $0.key, $0.key] }
+        return Array(Set(names.filter { !$0.isEmpty })).sorted()
+    }
+}

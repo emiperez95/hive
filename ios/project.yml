@@ -1,0 +1,74 @@
+# The iPhone shell around hive's phone dashboard: see docs/ios-app.md.
+#   cp Config/Local.xcconfig.example Config/Local.xcconfig   # then fill it in
+#   xcodegen
+name: Hive
+options:
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+configFiles:
+  Debug: Config/Local.xcconfig
+  Release: Config/Local.xcconfig
+targets:
+  Hive:
+    type: application
+    platform: iOS
+    sources: [App]
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Hive
+        HiveHosts: $(HIVE_HOSTS)
+        HivePort: $(HIVE_PORT)
+        NSMicrophoneUsageDescription: Hive turns what you say into text for the message box, on this iPhone.
+        NSSpeechRecognitionUsageDescription: Hive turns what you say into text for the message box, on this iPhone.
+        NSLocalNetworkUsageDescription: Hive shows the dashboard that runs on your Mac.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(HIVE_BUNDLE_ID)
+  HiveTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: Hive
+    info:
+      path: Tests/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(HIVE_BUNDLE_ID).tests
+  HiveUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Hive
+    info:
+      path: UITests/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(HIVE_BUNDLE_ID).uitests
+schemes:
+  Hive:
+    build:
+      targets:
+        Hive: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets: [HiveTests, HiveUITests]
