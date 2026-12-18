@@ -2538,8 +2538,51 @@ mod tests {
         let start = WEB_HTML.find("window.hiveDictation = {").unwrap();
         let end = start + WEB_HTML[start..].find("\n};").unwrap();
         let block = &WEB_HTML[start..end];
-        for forbidden in ["sendMessage", "sendQuick", "/api/send", "fetch("] {
+        for forbidden in [
+            "sendMessage",
+            "sendQuick",
+            "/api/send",
+            "fetch(",
+            "dispatchEvent",
+            ".click(",
+            "submit",
+        ] {
             assert!(!block.contains(forbidden), "hiveDictation uses {forbidden}");
+        }
+        // The app's own code has no way to send either.
+        for swift in [
+            include_str!("../../ios/App/HivePage.swift"),
+            include_str!("../../ios/App/HiveApp.swift"),
+            include_str!("../../ios/App/Hive.swift"),
+            include_str!("../../ios/App/Dictation.swift"),
+        ] {
+            for forbidden in ["api/send", "sendMessage", "sendQuick"] {
+                assert!(!swift.contains(forbidden), "the app names {forbidden}");
+            }
+        }
+    }
+
+    /// Everything that ends a recording without the mic button: sending (also the quick
+    /// answers), entering or leaving a conversation, and the page being hidden.
+    #[test]
+    fn the_phone_page_cancels_dictation_wherever_it_must() {
+        let body = |start: &str| {
+            let from = WEB_HTML.find(start).unwrap_or_else(|| panic!("no {start}"));
+            let len = WEB_HTML[from..].find("\n}").unwrap();
+            &WEB_HTML[from..from + len]
+        };
+        for function in [
+            "async function sendQuick(",
+            "async function sendMessage(",
+            "function enterConversation(",
+            "function showList(",
+        ] {
+            assert!(body(function).contains("micCancel()"), "{function}");
+        }
+        for event in ["'visibilitychange'", "'pagehide'"] {
+            let from = WEB_HTML.find(&format!("addEventListener({event}")).unwrap();
+            let handler = &WEB_HTML[from..from + 220];
+            assert!(handler.contains("micCancel()"), "{event}");
         }
     }
 

@@ -3320,9 +3320,12 @@ window.addEventListener('pagehide', () => { postWebEvent('web_blur', null, true)
 const micBridge = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hiveMic) || null;
 let micState = 'idle';   // idle | starting | listening | stopping
 let micBefore = '';      // what was in the box when the recording began
+let micRun = 0;          // this recording's number: the app's calls for an older one are dropped
+let micStopTimer = null;
+const MIC_STOP_LIMIT_MS = 8000;
 
 function micPost(what) {
-  try { micBridge.postMessage({ do: what }); return true; } catch (e) { return false; }
+  try { micBridge.postMessage({ do: what, run: micRun }); return true; } catch (e) { return false; }
 }
 
 function micRender() {
@@ -3345,12 +3348,23 @@ function micToggle() {
     const had = document.getElementById('msgInput').value.trimEnd();
     micBefore = had ? had + ' ' : '';
     micNote('');
+    micRun += 1;
     micState = 'starting';
     if (!micPost('start')) { micState = 'idle'; micNote('The app did not answer.'); }
   } else if (micState === 'listening') {
-    // The app still sends the last words, then says it is idle.
+    // The app still sends the last words, then says it is idle. If it never does, give up:
+    // a button that stays grey with the microphone on is the worst outcome.
     micState = 'stopping';
-    micPost('stop');
+    clearTimeout(micStopTimer);
+    micStopTimer = setTimeout(() => {
+      if (micState !== 'stopping') return;
+      micCancel();
+      micNote('The app did not finish. The last words may be missing.');
+    }, MIC_STOP_LIMIT_MS);
+    if (!micPost('stop')) { micCancel(); micNote('The app did not answer.'); }
+  } else {
+    // Still starting (a permission prompt, a language download) or stopping: a tap gives up.
+    micCancel();
   }
   micRender();
 }
@@ -3360,6 +3374,7 @@ function micToggle() {
 function micCancel() {
   if (!micBridge || micState === 'idle') return;
   micState = 'idle';
+  clearTimeout(micStopTimer);
   micPost('cancel');
   micRender();
 }
@@ -3370,19 +3385,22 @@ function appSettings() {
 
 // What the app calls.
 window.hiveDictation = {
-  state(s) {
+  state(s, run) {
+    if (run !== micRun || micState === 'idle') return;
     if (s === 'listening') { if (micState === 'starting') micState = 'listening'; }
-    else micState = 'idle';
+    else { micState = 'idle'; clearTimeout(micStopTimer); }
     micRender();
   },
-  text(t) {
-    if (micState === 'idle') return;
+  text(t, run) {
+    if (run !== micRun || micState === 'idle') return;
     const input = document.getElementById('msgInput');
     input.value = micBefore + t;
     input.scrollLeft = input.scrollWidth;
   },
-  error(message) {
+  error(message, run) {
+    if (run !== micRun) return;
     micState = 'idle';
+    clearTimeout(micStopTimer);
     micRender();
     micNote(String(message || 'Dictation failed.'));
   },
@@ -3391,6 +3409,9 @@ window.hiveDictation = {
 if (micBridge) {
   document.getElementById('micBtn').classList.remove('hidden');
   document.getElementById('appBtn').classList.remove('hidden');
+  // Each update rewrites the box from what was there at the tap, so typing while it listens
+  // would be lost. A key ends the recording and keeps what was typed.
+  document.getElementById('msgInput').addEventListener('input', (e) => { if (e.isTrusted) micCancel(); });
 }
 
 // --- Sending ---
@@ -3398,6 +3419,7 @@ async function sendQuick(text) {
   if (!selectedSession) return;
   const s = sessions.find(x => x.name === selectedSession);
   if (!s || !s.pane) return;
+  micCancel(); // also for Approve / Reject / Yes: the next words must not refill the box
   // Returns null when it was sent, else why not. A conversation on another machine is
   // sent through that machine, which can be unreachable or refuse.
   try {

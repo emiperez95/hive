@@ -26,9 +26,12 @@ enum Addresses {
     }
 
     static var urls: [URL] {
+        #if DEBUG
+        // The UI test points the app at its own hive web.
         if let forced = ProcessInfo.processInfo.environment["HIVE_BASE"], let url = URL(string: forced) {
             return [url]
         }
+        #endif
         return saved.compactMap { URL(string: normal($0)) }
     }
 
@@ -58,32 +61,57 @@ enum Hive {
         config.waitsForConnectivity = false
         return URLSession(configuration: config)
     }
+    private static let probes = session(seconds: 2.5)
+    private static let hints = session(seconds: 2)
 
     /// Does hive answer here? Asks the smallest endpoint and checks that it is hive's.
     static func answers(_ base: URL) async -> Bool {
         struct Config: Decodable { let tts: Bool }
-        guard let (data, _) = try? await session(seconds: 2.5).data(from: base.appending(path: "api/config"))
+        guard let (data, _) = try? await probes.data(from: base.appending(path: "api/config"))
         else { return false }
         return (try? JSONDecoder().decode(Config.self, from: data)) != nil
     }
 
-    /// The first address in the list that answers. All are asked at once, so a dead first
-    /// one costs no extra wait.
+    /// The first address in the list that answers. All are asked at once, and the wait ends
+    /// as soon as every address before an answering one has said no.
     static func firstAnswering(_ bases: [URL]) async -> URL? {
         await withTaskGroup(of: (Int, Bool).self) { group in
             for (index, base) in bases.enumerated() {
                 group.addTask { (index, await answers(base)) }
             }
-            var alive = Set<Int>()
-            for await (index, ok) in group where ok { alive.insert(index) }
-            return alive.min().map { bases[$0] }
+            var known: [Int: Bool] = [:]
+            for await (index, ok) in group {
+                known[index] = ok
+                if let winner = winner(known) {
+                    group.cancelAll()
+                    return bases[winner]
+                }
+            }
+            return nil
         }
+    }
+
+    /// The lowest index that answered, once every index before it is known to be dead.
+    static func winner(_ known: [Int: Bool]) -> Int? {
+        var index = 0
+        while let ok = known[index] {
+            if ok { return index }
+            index += 1
+        }
+        return nil
+    }
+
+    /// Is this hive's own page? Scheme, host and port must all be the ones being shown. It
+    /// decides who may use the microphone bridge and what stays inside the app.
+    static func isHive(_ url: URL?, base: URL?) -> Bool {
+        guard let url, let base, let host = url.host, !host.isEmpty else { return false }
+        return url.scheme == base.scheme && host == base.host && url.port == base.port
     }
 
     /// The names of the projects that are not archived: hints for the recogniser. Empty when
     /// hive doesn't answer in two seconds, and the recording goes on without them.
     static func projectNames(_ base: URL) async -> [String] {
-        guard let (data, _) = try? await session(seconds: 2).data(from: base.appending(path: "api/projects"))
+        guard let (data, _) = try? await hints.data(from: base.appending(path: "api/projects"))
         else { return [] }
         return projectNames(from: data)
     }

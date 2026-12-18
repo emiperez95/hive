@@ -4,9 +4,11 @@ import WebKit
 /// The names shared with the page (`src/serve/web.html`). A test in `src/serve/web.rs`
 /// keeps both sides equal.
 enum Bridge {
-    /// The page posts `{do: "start" | "stop" | "cancel" | "settings"}` to this handler.
+    /// The page posts `{do: "start" | "stop" | "cancel" | "settings", run: n}` to this
+    /// handler. `run` numbers the recording.
     static let handler = "hiveMic"
-    /// The page's object the app calls: `state(s)`, `text(t)`, `error(message)`.
+    /// The page's object the app calls: `state(s, run)`, `text(t, run)`, `error(message, run)`.
+    /// The page drops a call whose `run` is not its current recording.
     static let page = "hiveDictation"
 }
 
@@ -16,7 +18,7 @@ enum Bridge {
 /// answer an open permission prompt, so that stays a tap on the page's own button.
 @MainActor
 final class HivePage: NSObject, ObservableObject {
-    enum Phase: Equatable {
+    enum Phase {
         case connecting
         case page
         case unreachable
@@ -30,9 +32,17 @@ final class HivePage: NSObject, ObservableObject {
 
     let view: WKWebView
     private let dictation = Dictation()
-    /// start / stop / cancel run one after the other, in the order the page asked.
+    /// start and stop run one after the other, in the order the page asked. A cancel does
+    /// not wait in this line: it must be able to end a start or a stop that hangs.
     private var queue: Task<Void, Never>?
-    private var connecting = false
+    /// The recording the page wants now. Nil after a cancel: a start that is still setting
+    /// up sees it and never switches the microphone on.
+    private var run: Int?
+    /// A start waits for the cancels before it, or one could end the new recording.
+    private var cancelling: Task<Void, Never>?
+    /// Counts connection attempts: only the newest may load a page.
+    private var attempt = 0
+    private var probing = false
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -51,43 +61,68 @@ final class HivePage: NSObject, ObservableObject {
         #if DEBUG
         view.isInspectable = true
         #endif
-        dictation.onText = { [weak self] text in self?.tell("text", text) }
-        dictation.onFailure = { [weak self] message in self?.fail(message) }
+        dictation.onText = { [weak self] text in
+            guard let self, let run = self.run else { return }
+            self.tell("text", text, run)
+        }
+        dictation.onFailure = { [weak self] message in
+            guard let self, let run = self.run else { return }
+            self.cancelDictation()
+            self.tell("error", message, run)
+        }
     }
 
     // MARK: - Finding hive
 
-    /// Find the first address that answers and show it. With `keepPage`, a page that is
-    /// already showing that address is left as it is.
+    /// Find the first address that answers and show it. With `keepPage` (the app came back
+    /// to the front), a page that already shows that address is left as it is, and nothing
+    /// is asked while another attempt runs. Without it the request is the person's own
+    /// (retry, reload, new addresses): it replaces any attempt still running.
     func connect(keepPage: Bool = false) {
-        guard !connecting else { return }
-        connecting = true
-        if !(keepPage && phase == .page) { phase = .connecting }
+        if keepPage, probing { return }
+        attempt += 1
+        let mine = attempt
+        probing = true
+        let keep = keepPage && phase == .page
+        if !keep {
+            cancelDictation()
+            phase = .connecting
+        }
         Task {
             let found = await Hive.firstAnswering(Addresses.urls)
-            connecting = false
+            guard mine == attempt else { return }
+            probing = false
             guard let found else {
                 // A page that is showing stays: hive may only be asleep for a moment.
-                if phase != .page { phase = .unreachable }
+                if !keep { phase = .unreachable }
                 return
             }
-            if keepPage, phase == .page, found == base { return }
+            if keep, found == base { return }
+            cancelDictation()
             base = found
             view.load(URLRequest(url: found, timeoutInterval: 10))
         }
     }
 
     func reload() {
-        enqueue { await $0.dictation.cancel() }
         connect()
     }
 
-    /// The app left the foreground: the microphone goes off.
+    /// The app went to the background: the microphone goes off, also one that is still
+    /// being set up.
     func leftForeground() {
-        guard dictation.isListening else { return }
-        enqueue {
-            await $0.dictation.cancel()
-            $0.tell("state", "idle")
+        guard let run else { return }
+        cancelDictation()
+        tell("state", "idle", run)
+    }
+
+    /// End the recording now, wherever it is: listening, still starting or stopping.
+    private func cancelDictation() {
+        run = nil
+        let before = cancelling
+        cancelling = Task {
+            await before?.value
+            await dictation.cancel()
         }
     }
 
@@ -102,65 +137,83 @@ final class HivePage: NSObject, ObservableObject {
         }
     }
 
-    fileprivate func asked(_ what: String) {
+    fileprivate func asked(_ what: String, run asked: Int) {
         switch what {
-        case "start": enqueue { await $0.start() }
+        case "start":
+            run = asked
+            enqueue { await $0.start(asked) }
         case "stop":
-            enqueue {
-                await $0.stopFake()
-                await $0.dictation.stop()
-                $0.tell("state", "idle")
-            }
-        case "cancel": enqueue { await $0.dictation.cancel() }
+            guard run == asked else { return }
+            enqueue { await $0.stop(asked) }
+        case "cancel":
+            if run == asked { cancelDictation() }
         case "settings": showSettings = true
         default: break
         }
     }
 
-    private func start() async {
-        if await startFake() { return }
+    private func start(_ mine: Int) async {
+        await cancelling?.value
+        guard run == mine else { return }
+        if startFake(mine) { return }
         var hints: [String] = []
         if let base { hints = await Hive.projectNames(base) }
         do {
-            try await dictation.start(hints: hints)
-            tell("state", "listening")
+            try await dictation.start(hints: hints) { [weak self] in self?.run == mine }
+            guard run == mine else { return await dictation.cancel() }
+            tell("state", "listening", mine)
+        } catch is CancellationError {
+            // The page already knows: it cancelled.
         } catch {
-            tell("error", error.localizedDescription)
+            guard run == mine else { return }
+            run = nil
+            tell("error", error.localizedDescription, mine)
         }
     }
 
-    private func fail(_ message: String) {
-        enqueue {
-            await $0.dictation.cancel()
-            $0.tell("error", message)
+    private func stop(_ mine: Int) async {
+        guard run == mine else { return }
+        stopFake(mine)
+        let finished = await dictation.stop()
+        guard run == mine else { return }
+        run = nil
+        if finished {
+            tell("state", "idle", mine)
+        } else {
+            tell("error", "Dictation didn't finish cleanly. The last words may be missing.", mine)
         }
     }
 
     /// Call one function of the page's object. The text travels as an argument, never as
     /// part of the script.
-    private func tell(_ function: String, _ value: String) {
+    private func tell(_ function: String, _ value: String, _ run: Int) {
         view.callAsyncJavaScript(
-            "window.\(Bridge.page) && window.\(Bridge.page)[name](value)",
-            arguments: ["name": function, "value": value], in: nil, in: .page)
+            "window.\(Bridge.page) && window.\(Bridge.page)[name](value, run)",
+            arguments: ["name": function, "value": value, "run": run], in: nil, in: .page
+        ) { result in
+            if case .failure(let error) = result {
+                print("hive: the page did not take \(function): \(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - A stand-in for the microphone, for the UI test
 
     #if DEBUG
     private var fake: String? { ProcessInfo.processInfo.environment["HIVE_FAKE_DICTATION"] }
-    private func startFake() async -> Bool {
+    private func startFake(_ run: Int) -> Bool {
         guard let fake else { return false }
-        tell("state", "listening")
-        tell("text", String(fake.prefix(fake.count / 2)))
+        tell("state", "listening", run)
+        tell("text", String(fake.prefix(fake.count / 2)), run)
         return true
     }
-    private func stopFake() async {
+    private func stopFake(_ run: Int) {
         guard let fake else { return }
-        tell("text", fake)
+        tell("text", fake, run)
     }
     #else
-    private func startFake() async -> Bool { false }
-    private func stopFake() async {}
+    private func startFake(_ run: Int) -> Bool { false }
+    private func stopFake(_ run: Int) {}
     #endif
 
     private var presenter: UIViewController? {
@@ -180,9 +233,11 @@ private final class Weak: NSObject, WKScriptMessageHandler {
         guard message.frameInfo.isMainFrame,
               let body = message.body as? [String: Any], let what = body["do"] as? String
         else { return }
+        let run = (body["run"] as? NSNumber)?.intValue ?? 0
+        let from = message.frameInfo.request.url
         Task { @MainActor in
-            guard let page, message.frameInfo.request.url?.host == page.base?.host else { return }
-            page.asked(what)
+            guard let page, Hive.isHive(from, base: page.base) else { return }
+            page.asked(what, run: run)
         }
     }
 }
@@ -193,14 +248,14 @@ extension HivePage: WKNavigationDelegate {
         guard action.targetFrame?.isMainFrame == true, let url = action.request.url,
               let scheme = url.scheme, ["http", "https"].contains(scheme)
         else { return .allow }
-        if url.host == base?.host, url.port == base?.port { return .allow }
+        if Hive.isHive(url, base: base) { return .allow }
         await UIApplication.shared.open(url)
         return .cancel
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         // A new page knows nothing of a recording the old one began.
-        enqueue { await $0.dictation.cancel() }
+        cancelDictation()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -222,11 +277,13 @@ extension HivePage: WKNavigationDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        // The page is gone, and with it the button that stops the microphone.
         connect()
     }
 
     private func failed(_ error: Error) {
         if (error as NSError).code == NSURLErrorCancelled { return }
+        cancelDictation()
         phase = .unreachable
     }
 
@@ -284,7 +341,9 @@ extension HivePage: WKUIDelegate {
 
     /// Nothing to show it on: answer as if it was dismissed, or the page waits for ever.
     private func show(_ alert: UIAlertController, otherwise: () -> Void) {
-        guard let presenter else { return otherwise() }
+        guard let presenter, !presenter.isBeingDismissed else { return otherwise() }
         presenter.present(alert, animated: true)
+        // UIKit refused (it only logs): without this the page's script would wait for ever.
+        if alert.presentingViewController == nil { otherwise() }
     }
 }

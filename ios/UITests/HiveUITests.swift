@@ -45,6 +45,8 @@ final class HiveUITests: XCTestCase {
         XCTAssertTrue(mic.waitForExistence(timeout: 10), "the mic button is shown inside the app")
         let box = web.textFields.firstMatch
         box.tap()
+        // On a simulator that has just booted, keys typed before the keyboard is up are lost.
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 20))
         box.typeText("already here")
         shot("2-before")
 
@@ -60,6 +62,19 @@ final class HiveUITests: XCTestCase {
         expectation(for: NSPredicate(format: "value == '0'"), evaluatedWith: mic)
         waitForExpectations(timeout: 10)
         shot("4-after")
+
+        // A second recording goes after the first one's text, and typing ends it.
+        mic.tap()
+        expectation(for: NSPredicate(format: "value == '1'"), evaluatedWith: mic)
+        expectation(
+            for: NSPredicate(format: "value == %@", "already here " + heard + " " + half), evaluatedWith: box)
+        waitForExpectations(timeout: 10)
+        box.tap()
+        box.typeText("!")
+        expectation(for: NSPredicate(format: "value == '0'"), evaluatedWith: mic)
+        // The tap puts the caret somewhere in the text, so only look for the character.
+        expectation(for: NSPredicate(format: "value CONTAINS '!'"), evaluatedWith: box)
+        waitForExpectations(timeout: 10)
     }
 
     func testNoHiveShowsTheRetryScreen() {

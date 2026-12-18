@@ -39,6 +39,16 @@ final class LanguageChoiceTests: XCTestCase {
         XCTAssertEqual(choice.shown, 1, "at the end the higher average wins")
     }
 
+    func testALanguageThatIsClearlyAheadTakesOverMidRecording() {
+        var choice = LanguageChoice(languages: 2, first: 0)
+        choice.heard(0, text: "What if I would", sure: [(15, 0.40)], isFinal: true)
+        XCTAssertEqual(choice.shown, 0)
+        choice.heard(1, text: "Por favor abre el proyecto", sure: [(26, 0.90)], isFinal: true)
+        XCTAssertEqual(choice.shown, 1, "0.50 ahead is outside the margin")
+        choice.heard(0, text: " ok", sure: [(3, 0.95)], isFinal: true)
+        XCTAssertEqual(choice.shown, 1, "one good word does not bring it back")
+    }
+
     func testSettledTextIsKeptAndLiveTextReplaced() {
         var choice = LanguageChoice(languages: 1, first: 0)
         choice.heard(0, text: "one", isFinal: false)
@@ -71,6 +81,27 @@ final class AddressTests: XCTestCase {
         XCTAssertEqual(Addresses.normal("", port: "8375"), "")
         XCTAssertEqual(Addresses.normal("ftp://my-mac.local", port: "8375"), "")
         XCTAssertEqual(Addresses.normal("two words", port: "8375"), "")
+    }
+}
+
+final class FindingHiveTests: XCTestCase {
+    func testTheFirstInTheListWinsAsSoonAsEarlierOnesAreKnown() {
+        XCTAssertEqual(Hive.winner([0: true]), 0, "no need to wait for the others")
+        XCTAssertNil(Hive.winner([1: true]), "the first may still answer")
+        XCTAssertEqual(Hive.winner([0: false, 1: true]), 1)
+        XCTAssertNil(Hive.winner([0: false, 1: false]))
+        XCTAssertNil(Hive.winner([:]))
+    }
+
+    func testOnlyTheShownOriginIsHive() {
+        let base = URL(string: "http://my-mac.local:8375")
+        XCTAssertTrue(Hive.isHive(URL(string: "http://my-mac.local:8375/board"), base: base))
+        XCTAssertFalse(Hive.isHive(URL(string: "http://my-mac.local:3000/"), base: base), "another port")
+        XCTAssertFalse(Hive.isHive(URL(string: "https://my-mac.local:8375/"), base: base), "another scheme")
+        XCTAssertFalse(Hive.isHive(URL(string: "http://other.local:8375/"), base: base))
+        XCTAssertFalse(Hive.isHive(URL(string: "about:blank"), base: base))
+        XCTAssertFalse(Hive.isHive(nil, base: base))
+        XCTAssertFalse(Hive.isHive(URL(string: "about:blank"), base: nil), "no host on both sides is not a match")
     }
 }
 

@@ -109,9 +109,9 @@ struct SettingsView: View {
                     Text("Tried from the top; the first one that answers is shown. A name or an address is enough: http and port \(Addresses.defaultPort) are assumed.")
                 }
                 Section {
+                    // Only fills the rows: Done saves, and then sees that the list changed.
                     Button("Back to the built-in addresses", role: .destructive) {
-                        Addresses.reset()
-                        rows = Addresses.saved.map { Row(text: $0) }
+                        rows = Addresses.defaults.map { Row(text: $0) }
                     }
                 }
             }

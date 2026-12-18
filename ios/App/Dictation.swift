@@ -20,6 +20,7 @@ final class Dictation {
     private var input: AsyncStream<AnalyzerInput>.Continuation?
     private var results: [Task<Void, Never>] = []
     private var interruption: NSObjectProtocol?
+    private var routeChange: NSObjectProtocol?
     private var choice = LanguageChoice(languages: 1, first: 0)
     private var languages: [String] = []
     private var tapped = false
@@ -32,10 +33,12 @@ final class Dictation {
         init(_ text: String) { errorDescription = text }
     }
 
-    func start(hints: [String]) async throws {
+    /// `wanted` is asked again after every wait (the permission prompt, a download): when it
+    /// says no, the microphone is never switched on and `CancellationError` is thrown.
+    func start(hints: [String], wanted: @escaping @MainActor () -> Bool) async throws {
         guard !isListening else { return }
         do {
-            try await begin(hints)
+            try await begin(hints, wanted)
             isListening = true
         } catch {
             await tearDown()
@@ -43,20 +46,29 @@ final class Dictation {
         }
     }
 
-    /// Hear the last words out, then end. The final text goes through `onText`.
-    func stop() async {
-        guard isListening else { return }
+    /// Hear the last words out, then end. The final text goes through `onText`. False when
+    /// the recogniser failed to finish: the text shown may lack the last words.
+    @discardableResult
+    func stop() async -> Bool {
+        guard isListening else { return true }
         stopMicrophone()
-        // When this fails the result streams may never end: don't wait for them.
-        if (try? await analyzer?.finalizeAndFinishThroughEndOfInput()) != nil {
+        var finished = true
+        do {
+            try await analyzer?.finalizeAndFinishThroughEndOfInput()
             for task in results { await task.value }
+        } catch {
+            // The result streams may never end now: don't wait for them.
+            finished = false
         }
+        // `cancel` ran while this waited: nothing more is reported.
+        guard isListening else { return true }
         choice.finish()
         if !choice.text.isEmpty { onText(choice.text) }
         if languages.indices.contains(choice.shown) {
             UserDefaults.standard.set(languages[choice.shown], forKey: Self.lastLanguage)
         }
         await tearDown()
+        return finished
     }
 
     /// End now. Nothing more is reported.
@@ -83,13 +95,15 @@ final class Dictation {
         return found
     }
 
-    private func begin(_ hints: [String]) async throws {
+    private func begin(_ hints: [String], _ wanted: @MainActor () -> Bool) async throws {
         guard await AVAudioApplication.requestRecordPermission() else {
             throw Problem("Allow the microphone for Hive in Settings.")
         }
+        guard wanted() else { throw CancellationError() }
 
         // A language whose model can't be fetched is left out; one is enough to listen.
         var transcribers: [DictationTranscriber] = []
+        var lastError: Error?
         languages = []
         for locale in await Self.locales() {
             let transcriber = DictationTranscriber(
@@ -102,12 +116,16 @@ final class Dictation {
                 }
                 transcribers.append(transcriber)
                 languages.append(locale.language.languageCode?.identifier ?? locale.identifier)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
-                continue
+                lastError = error
             }
+            guard wanted() else { throw CancellationError() }
         }
         guard !transcribers.isEmpty else {
-            throw Problem("Dictation isn't available: no language could be set up on this iPhone.")
+            let why = lastError.map { " (\($0.localizedDescription))" } ?? ""
+            throw Problem("Dictation isn't available: no language could be set up on this iPhone\(why).")
         }
 
         let session = AVAudioSession.sharedInstance()
@@ -149,6 +167,8 @@ final class Dictation {
         let (stream, input) = AsyncStream.makeStream(of: AnalyzerInput.self)
         self.input = input
         try await analyzer.start(inputSequence: stream)
+        // The last moment before the microphone goes on.
+        guard wanted() else { throw CancellationError() }
         Self.tap(engine.inputNode, natural, converter, format, input)
         tapped = true
         engine.prepare()
@@ -161,6 +181,12 @@ final class Dictation {
                 == AVAudioSession.InterruptionType.began.rawValue
             guard began else { return }
             Task { @MainActor in self?.broke("Dictation stopped: something else took the microphone.") }
+        }
+        // Headphones plugged or pulled: the engine stops by itself and hears nothing more.
+        routeChange = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.broke("Dictation stopped: the microphone changed.") }
         }
     }
 
@@ -217,7 +243,9 @@ final class Dictation {
     private func tearDown() async {
         isListening = false
         if let interruption { NotificationCenter.default.removeObserver(interruption) }
+        if let routeChange { NotificationCenter.default.removeObserver(routeChange) }
         interruption = nil
+        routeChange = nil
         stopMicrophone()
         await analyzer?.cancelAndFinishNow()
         for task in results { task.cancel() }

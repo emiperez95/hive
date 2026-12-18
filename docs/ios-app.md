@@ -20,14 +20,19 @@ box. It is installed on your own iPhone with a free Apple account. It is not in 
   reload the page, and edit the address list. The built-in list comes from `Config/Local.xcconfig`.
 - **The bridge.** Two names, in `Bridge` (`HivePage.swift`) and in `web.html`; a test in
   `src/serve/web.rs` fails when they differ.
-  - The page posts `{do: "start" | "stop" | "cancel" | "settings"}` to
-    `window.webkit.messageHandlers.hiveMic`. That handler existing is how the page knows it is in the
+  - The page posts `{do: "start" | "stop" | "cancel" | "settings", run: n}` to
+    `window.webkit.messageHandlers.hiveMic`. `run` numbers the recording; the app sends it back with
+    every call, and the page drops a call for a recording that is no longer the current one. That handler existing is how the page knows it is in the
     app: without it, the mic and gear buttons stay hidden and nothing else changes.
-  - The app calls `hiveDictation.state("listening" | "idle")`, `.text(all the words so far)` and
-    `.error(message)`. Text travels as an argument, never inside a script.
+  - The app calls `hiveDictation.state("listening" | "idle", run)`, `.text(all the words so far, run)`
+    and `.error(message, run)`. Text travels as an argument, never inside a script.
+  - Only the main frame of the page at the address being shown (same scheme, host and port) may use
+    the bridge (`Hive.isHive`).
 - **The app never sends.** `/api/send` types into a Claude and can answer an open permission prompt.
   The app only fills the box; a person taps send. A test holds `hiveDictation` to that.
-- **Stopping.** A second tap stops and waits for the last words. Sending, leaving the conversation,
+- **Stopping.** A second tap stops and waits for the last words, at most 8 s. A tap while it is still
+  starting (a permission prompt, a language download) gives up, and the microphone never goes on.
+  Typing in the box ends the recording and keeps what was typed. Sending, leaving the conversation,
   the page going to the background, a reload and the app going to the background all cancel: the
   microphone goes off at once and no more text is written. An error from the app (no permission, no
   language model, a phone call taking the microphone) is shown above the message box.
