@@ -313,6 +313,11 @@ pub struct AskArgs {
     /// Start in plan mode: the human approves the plan in the child's window.
     pub plan: bool,
     pub brief: Option<String>,
+    /// The id to start it under, minted by the machine that asked
+    /// (`hive ask <project>@<remote>`), which records the child before it starts.
+    pub child_id: Option<String>,
+    /// How deep the manager is on the machine that asked (with `child_id`).
+    pub manager_depth: Option<usize>,
 }
 
 /// What an asked conversation runs on when nothing is asked: it looks things up and
@@ -323,6 +328,10 @@ pub const ASK_EFFORT: Effort = Effort::High;
 /// `hive ask`: [`run_spawn`] without the worktree. The child is a new window of the
 /// project's own session, in its own checkout, in `task` mode.
 pub fn run_ask(args: AskArgs) -> Result<()> {
+    if let Some(target) = crate::common::relay::split_target(&args.key) {
+        let (key, remote) = target?;
+        return run_ask_remote(args, key, remote);
+    }
     let model = check_tier(Some(Mode::Task), args.model.as_deref(), args.effort)?;
     let defaulted: Vec<&'static str> = [
         ("--model", model.is_none()),
@@ -334,7 +343,20 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
     let model = model.unwrap_or_else(|| ASK_MODEL.to_string());
     let effort = args.effort.unwrap_or(ASK_EFFORT);
 
+    if args.manager_depth.is_some() && args.child_id.is_none() {
+        bail!("--manager-depth goes with --child-id (an ask from another machine)");
+    }
     let manager = resolve_manager(args.from)?;
+    // Asked from another machine: the levels above the manager are there.
+    let above = args.manager_depth.unwrap_or(0);
+    if above + 1 > crate::cli::msg::MAX_DEPTH {
+        bail!(
+            "{} is already {above} level(s) below a conversation nobody spawned on the machine \
+             that asked — hive stops at {} (manager → child → grandchild)",
+            short(&manager),
+            crate::cli::msg::MAX_DEPTH
+        );
+    }
     let task = text_arg(args.brief)?
         .ok_or_else(|| anyhow!("no brief — say what the work is after `--` (or `-` for stdin)"))?;
     // Its session, checkout and auth profile: the target's, never the asker's.
@@ -361,7 +383,19 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
     }
     let trust_note = check_trust(&args.key, &dst)?;
 
-    let id = new_uuid()?;
+    let id = match &args.child_id {
+        Some(given) => {
+            let known = ConversationSidecar::load()
+                .conversations
+                .contains_key(given)
+                || crate::common::jsonl::find_jsonl_by_session_id_anywhere(given).is_some();
+            if !crate::common::process::is_uuidish(given) || known {
+                bail!("--child-id {given}: not a fresh conversation id");
+            }
+            given.clone()
+        }
+        None => new_uuid()?,
+    };
     let prompt = reports::ask_brief(&manager, &dst.cwd, &args.key, &task, args.plan);
     // Two asks into a project with no session yet would both try to create it.
     let lock = crate::common::persistence::lock_cache_file("ask.lock", Duration::from_secs(20));
@@ -373,6 +407,10 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
     );
     // The asker may itself be an asked child of this project.
     others.retain(|c| c.id != manager);
+    if above > 0 {
+        // Before it starts: a grandchild it asks for is counted from the first moment.
+        ConversationSidecar::edit(&id, |o| o.depth_above = Some(above))?;
+    }
     let pane = start_in(NewChild {
         id: &id,
         manager: &manager,
@@ -445,6 +483,132 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
                 .output();
         }
         crate::common::tmux::switch_to_session(&dst.session);
+    }
+    Ok(())
+}
+
+/// `hive ask <project>@<remote>`: the remote's own `hive ask` starts the child, over ssh,
+/// under an id minted and recorded here first; the relay brings its reports and questions
+/// back (`common/relay.rs`). The brief travels on ssh's stdin.
+fn run_ask_remote(args: AskArgs, key: String, remote: String) -> Result<()> {
+    use crate::common::relay;
+    if args.child_id.is_some() || args.manager_depth.is_some() {
+        bail!(
+            "--child-id and --manager-depth are for the machine that is asked, not with \
+             <project>@<remote>"
+        );
+    }
+    // Checked here as for a local ask, so a refusal costs no connection.
+    let model = check_tier(Some(Mode::Task), args.model.as_deref(), args.effort)?
+        .unwrap_or_else(|| ASK_MODEL.to_string());
+    let effort = args.effort.unwrap_or(ASK_EFFORT);
+    let manager = resolve_manager(args.from)?;
+    let task = text_arg(args.brief)?
+        .ok_or_else(|| anyhow!("no brief — say what the work is after `--` (or `-` for stdin)"))?;
+    let r = crate::common::remote::find_remote(&remote)?;
+    let (hello, project) = relay::check_remote(&r, &key)?;
+    // The remote can't see the levels above the manager: it is told, and adds them.
+    let manager_depth = crate::cli::msg::depth(&manager, &ConversationSidecar::load()).to_string();
+
+    let id = new_uuid()?;
+    // Before it starts, as for every child: a report can't come from an unknown one.
+    ConversationSidecar::edit(&id, |o| {
+        o.reports_to = Some(manager.clone());
+        o.remote = Some(remote.clone());
+        o.spawn = Some(SpawnInfo {
+            cwd: project.cwd.clone(),
+            base: None,
+            start: None,
+        });
+        o.shared_checkout = true;
+        o.parent = Some(key.clone());
+        o.spawned_at = Some(chrono::Utc::now().to_rfc3339());
+        o.model = Some(model.clone());
+        o.effort = Some(effort.name().to_string());
+    })?;
+    let mut words = vec![
+        "ask",
+        key.as_str(),
+        "--from",
+        manager.as_str(),
+        "--child-id",
+        id.as_str(),
+        "--manager-depth",
+        manager_depth.as_str(),
+        "--model",
+        model.as_str(),
+        "--effort",
+        effort.name(),
+    ];
+    if args.plan {
+        words.push("--plan");
+    }
+    words.push("-");
+    let started = relay::ssh(
+        &r,
+        &relay::remote_line(&words),
+        Some(task.as_bytes()),
+        relay::SLOW,
+    );
+    let said = match started {
+        Ok((Some(0), out, _)) => out,
+        // Lost, or not finished in time: either way it may be running there.
+        Ok((code @ (Some(255) | None), _, err)) => {
+            // It knew the project a moment ago, so the link dropped mid-call: the child may
+            // be running. Kept; the relay files it as never started if the remote doesn't
+            // list it within minutes.
+            relay::ensure(&manager);
+            bail!(
+                "{} — the ask may or may not have started there. Kept as {} for now: if \
+                 @{remote} doesn't list it within 3 minutes, `hive children` shows it as \
+                 never started",
+                relay::explain(&remote, code, &err),
+                short(&id)
+            );
+        }
+        Ok((code, _, err)) => {
+            forget(&id);
+            bail!(
+                "{}\nNothing was started.",
+                relay::explain(&remote, code, &err)
+            );
+        }
+        Err(e) => {
+            forget(&id);
+            return Err(e.context("nothing was started"));
+        }
+    };
+    relay::ensure(&manager);
+
+    println!(
+        "Asked {key}@{remote} → {} reports to {}",
+        short(&id),
+        short(&manager)
+    );
+    println!("  id {id}");
+    println!("  running on @{remote} in '{}'", project.session);
+    println!(
+        "  at {} there (the project's own checkout, no branch made)",
+        project.cwd
+    );
+    println!("  a relay on this machine fetches its reports and questions over ssh; they");
+    println!("  arrive as usual — `hive inbox`, `hive children`, `hive msg --reply-to`");
+    if args.plan {
+        println!("  plan mode: the human approves its plan in its window on @{remote}");
+    }
+    if !hello.tmux_server {
+        println!("  note: no tmux server was running on @{remote}; this ask started one from ssh");
+        if !hello.credentials_file && cfg!(target_os = "macos") {
+            println!(
+                "  note: no Claude login file there: Claude keeps its login in the keychain, \
+                 which a tmux started from ssh may not open — if it asks to log in, start \
+                 tmux on @{remote} from its own screen and ask again"
+            );
+        }
+    }
+    // What the remote said beyond its first lines (notes: trust, others in the checkout).
+    for line in said.lines().filter(|l| l.trim_start().starts_with("note:")) {
+        println!("  @{remote}: {}", line.trim());
     }
     Ok(())
 }
@@ -906,6 +1070,7 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
         shared: overlay.shared_checkout,
         cwd: cwd.unwrap_or_else(|| "(unknown)".to_string()),
         ended: None,
+        host: None,
     };
     let inbox = Inbox::of(&manager)?;
     inbox.append(&report)?;
@@ -1190,6 +1355,8 @@ fn grew_with(path: &std::path::Path, from: u64, needle: &str) -> bool {
 
 pub fn run_inbox(id: Option<String>, all: bool, peek: bool) -> Result<()> {
     let manager = resolve_id(id, "--id")?;
+    // Children on other machines: what they filed there, brought in now.
+    crate::common::relay::pull_now(&manager);
     let inbox = Inbox::of(&manager)?;
     let entries = inbox.load();
     let state = inbox.state();
@@ -1245,7 +1412,7 @@ fn render(r: &Report) -> String {
             "report from"
         },
         short(&r.child),
-        r.parent.as_deref().unwrap_or("(no project)"),
+        place(r),
         crate::common::frozen::relative_time(&r.at),
     );
     match &r.git {
@@ -1267,13 +1434,23 @@ fn render(r: &Report) -> String {
     s
 }
 
+/// Where an entry's sender works: `hive/feature-x`, or `argus@homeserver` for one the
+/// relay brought from another machine.
+fn place(r: &Report) -> String {
+    let p = r.parent.as_deref().unwrap_or("(no project)");
+    match &r.host {
+        Some(h) => format!("{p}@{h}"),
+        None => p.to_string(),
+    }
+}
+
 /// `── msg m_7f3a2c1d from 1234abcd · hive/messages · 2m ago · REPLY NEEDED`
 fn render_msg(r: &Report) -> String {
     let id = r.id.as_deref().unwrap_or("?");
     let mut s = format!(
         "── msg {id} from {} · {} · {}{}\n",
         short(&r.child),
-        r.parent.as_deref().unwrap_or("(no project)"),
+        place(r),
         crate::common::frozen::relative_time(&r.at).trim(),
         if r.reply_needed {
             " · REPLY NEEDED"
@@ -1386,9 +1563,27 @@ pub fn run_children(id: Option<String>) -> Result<()> {
         println!("{} has spawned nothing.", short(&manager));
         return Ok(());
     }
+    // A relay that died with this machine (a reboot) starts again from here.
+    crate::common::relay::ensure(&manager);
     let reg = crate::common::conversations::gather_conversations();
     kids.sort_by_key(|(id, o)| (o.parent.clone(), (*id).clone()));
     for (id, o) in kids {
+        if let Some(host) = &o.remote {
+            // Nothing here runs under its id: its state is what its machine sent.
+            let ago = |at: &str| crate::common::frozen::relative_time(at).trim().to_string();
+            let state = match (&o.reported_at, &o.ended_at) {
+                (Some(at), _) => format!("reported {}", ago(at)),
+                (None, Some(_)) => "ended — NOT reported".to_string(),
+                (None, None) => "out — no report yet".to_string(),
+            };
+            println!(
+                "{}  {:<28}  {:<12}  {state}",
+                short(id),
+                format!("{}@{host}", o.parent.as_deref().unwrap_or("(no project)")),
+                tier_label(o.model.as_deref(), o.effort.as_deref()),
+            );
+            continue;
+        }
         let conv = reg.conversations.get(id.as_str());
         let place = conv
             .and_then(|c| c.parent.clone())

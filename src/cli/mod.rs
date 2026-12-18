@@ -12,6 +12,7 @@ pub mod open;
 pub mod overview;
 pub mod project;
 pub mod read;
+pub mod relay;
 pub mod remote;
 pub mod session;
 pub mod setup;
@@ -240,7 +241,8 @@ pub enum Command {
     /// Refused when Claude was never told to trust that folder.
     Ask {
         /// Registered project (the asking one is fine), or a registered worktree of one
-        /// (`project/branch`)
+        /// (`project/branch`). `<project>@<remote>` asks a project registered on another
+        /// machine (`hive remote list`), over ssh
         project: String,
         /// Start it in plan mode: it looks, presents a plan, and the human approves it in
         /// its window before it does anything
@@ -259,6 +261,12 @@ pub enum Command {
         /// Effort it runs on (default: high)
         #[arg(long, value_enum, ignore_case = true)]
         effort: Option<crate::cli::spawn::Effort>,
+        /// The id to start it under — set by the machine that asks over ssh
+        #[arg(long, value_name = "UUID", hide = true)]
+        child_id: Option<String>,
+        /// How deep the manager is on the machine that asks over ssh
+        #[arg(long, value_name = "N", hide = true)]
+        manager_depth: Option<usize>,
         /// The brief — the new conversation's first message (`-` reads stdin)
         #[arg(trailing_var_arg = true)]
         brief: Vec<String>,
@@ -348,6 +356,13 @@ pub enum Command {
         /// Freeze right away instead of at the end of the turn
         #[arg(long)]
         now: bool,
+    },
+    /// Carry an asked child's reports and messages between two machines over ssh
+    /// (`hive ask <project>@<remote>`)
+    #[command(hide = true)]
+    Relay {
+        #[command(subcommand)]
+        command: RelayCommand,
     },
     /// Type a pointer to unannounced reports into a manager's pane once that is safe
     /// (started by `hive report` and on thaw)
@@ -495,6 +510,28 @@ pub enum Command {
         #[arg(long)]
         bind: Option<String>,
     },
+}
+
+/// `hive relay …`: `hello`, `feed` and `post` are what a machine is asked over ssh; `pull`
+/// is the asking machine's relay (`common/relay.rs`).
+#[derive(Subcommand, Debug)]
+pub enum RelayCommand {
+    /// JSON: this hive's version and relay protocol, and whether it knows <project>
+    Hello {
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// JSON: a manager's inbox lines here from line <after> on, and its children here
+    Feed {
+        #[arg(long)]
+        manager: String,
+        #[arg(long, default_value = "0")]
+        after: usize,
+    },
+    /// Messages (JSON lines on stdin) from a manager elsewhere to its children here
+    Post,
+    /// The relay: fetch from <remote> for <manager> until nothing is left to fetch
+    Pull { remote: String, manager: String },
 }
 
 #[derive(Subcommand, Debug)]

@@ -44,7 +44,7 @@ hive msg --reply-to <id> [--wait] -- <text>                          # to = the 
 hive inbox [--all] [--peek]                                          # adds "owed replies" section
 hive wait --reply <id>                                               # new wait mode, beside --all / --any
 hive mode <orchestrator|coordinator|discuss|ship|off> [--id <conv>]
-hive ask <project[/branch]> [--plan] [--model m] [--effort e] [--from id] [--switch] -- <brief>   # see task / coordinator
+hive ask <project[/branch]>[@remote] [--plan] [--model m] [--effort e] [--from id] [--switch] -- <brief>   # see task / coordinator
 hive close --delete-worktree                                         # deferred like close
 ```
 
@@ -355,7 +355,8 @@ returned the **same session_id**, answered "kiwi", and appended to the **same .j
 
 ## v2 (noted, not built)
 
-Stop-hook delivery · headless replies · `user` address · messages between machines (needs
-auth on the remote API first) · any process as sender · cap / cost guard on headless
+Stop-hook delivery · headless replies · `user` address · messages between ANY two
+conversations on different machines (a manager and the child it asked on another machine
+already talk, over ssh: [remote-view.md](remote-view.md#asking-a-project-there)) · any process as sender · cap / cost guard on headless
 wakes · SDK: native `msg` tool, permission callback for escalation, one shared MCP host
 instead of one per conversation (memory).

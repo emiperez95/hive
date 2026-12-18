@@ -84,3 +84,80 @@ hits the **local** window of that name. There are two defences; keep both.
 - Copying text needs `set-clipboard on` at both ends; it is changed only from tmux's default.
 
 `HIVE_SSH` replaces ssh in `tests/remote_view.rs`, where two `$HOME`s stand in for two machines.
+
+## Asking a project there
+
+`hive ask <project>@<remote> -- <brief>` hands work to a project registered on the other machine, and
+the answer comes back here like a local child's. Code: `common/relay.rs` (why it is built this way is in
+its `//!`), `cli/relay.rs`, `run_ask_remote` in `cli/spawn.rs`; test: `tests/remote_ask.rs` (two homes,
+a fake ssh). Over the ssh the remote already has: no web endpoint, no API auth.
+
+| Step | Where | What |
+|---|---|---|
+| check | there | `hive relay hello --project <p>`: version, protocol, whether it knows the project |
+| record | here | the child's overlay: `reports_to`, `remote`, `spawned_at`, under an id minted here |
+| start | there | `hive ask <p> --from <manager> --child-id <id> -` with the brief on ssh's stdin |
+| relay | here | `hive relay pull <remote> <manager>`, detached, one per pair (`flock`) |
+| fetch | there | `hive relay feed --manager <m> --after <n>`: inbox lines past the cursor, the children there |
+| answer | there | `hive relay post`: messages as JSON lines on stdin, appended once per id |
+
+- **The child knows nothing of this.** It reports and asks (`hive report`, `hive msg parent --wait`) into
+  ITS machine's inbox file for the manager, whose id is unknown there; its wait and wake are that
+  machine's. The relay brings the lines here (`host` set), then starts the usual `hive deliver`, so the
+  pointer, `hive inbox`, `hive wait` and the wake work unchanged. A report settles the child's record
+  here (`reported_at`), which `hive children` and `hive wait --all` count; until then it is **out**,
+  never "lost" for having no window here.
+- **Not lost, not twice**: the remote is only read; the cursor (`inbox/<m>.relay-<remote>.json`) moves
+  after the append; a line already here is recognized by its id. A message to a child there
+  (`--reply-to` on a line with `host`, or `child:<project>`) is appended to the outbox first (with
+  `host`: the queue), posted, and retried by the relay with the same id; the remote skips an id it has.
+- **The relay runs while there is something to fetch**: a child out, a child still open there (it may
+  write again), a message not posted, a question sent there with no answer. It polls every 10 s, then
+  30 s, backing off on failures; `hive inbox` fetches at once; `hive children`, `wait` and `msg` restart
+  one that died, and so does `hive web` every minute (`relay::sweep`): a manager frozen by `hive wait`
+  runs nothing itself, and its remote child counts as out until a report arrives.
+- The remote answers each posted message on its own: **posted**; **refused** for good (not a child of
+  the sender there), which leaves the queue, and `hive` files a notice in the manager's inbox that
+  answers it (a `--wait` on it wakes, and the reply it carried no longer counts as answering:
+  `reports::owed`); or **failed** for now (a write error there), which stays queued. A post that fails
+  never holds back the lines a pass brought in.
+- A report is settled here (`reported_at`) for every line a pass reads, not only a new one, and a
+  failure stops the pass before the cursor moves. A relay that starts finds lines left unannounced
+  and starts their delivery; `hive web` also starts one for a manager frozen by its own wait.
+- **The depth limit holds across machines**: the ask carries the manager's depth here
+  (`--manager-depth`), recorded on the child there as `depth_above` and added by `reports::depth`.
+- **Errors say which**: no such remote, no ssh target, unreachable (ssh's 255), hive not installed
+  (127), too old (clap's "unrecognized subcommand", with its version), project unknown there (with its
+  list), not trusted there (the remote's own refusal). Nothing is recorded before the check passes; a
+  refusal by the remote `hive ask` removes the record. A link that drops or times out during the start
+  keeps it: if
+  the remote does not list the child within 3 minutes, the relay files it as "never started".
+- `hive` there is found through `REMOTE_PATH` (`~/.local/bin` first in `hive relay`, Homebrew first in
+  the attach). `hive_path` in a remote's config is still not used.
+- Only fixed words reach the remote shell (`relay::remote_line`), each quoted; briefs and messages go
+  over stdin.
+
+**Not verified with two real machines** (only in the two-home test):
+
+- **A tmux server started from ssh, and Claude's login.** When no tmux server runs there, the first ask
+  starts one from the ssh session, and Claude inherits that session. On macOS Claude keeps its login in
+  the keychain, which an ssh session usually can't open (`security` answers "User interaction is not
+  allowed"); Claude then needs the login file in its profile (`.credentials.json`). `hive ask` prints a
+  note when it started the server, and another when that profile has no login file. If Claude asks to
+  log in, start tmux there from the machine's own screen (or run `claude setup-token` there) and ask
+  again.
+- A remote whose login shell is zsh: the tests run the remote line with `sh`.
+- A laptop that sleeps: the relay's ssh fails, backs off, and resumes; not tried.
+
+**Keeping the two in step**: `hive remote list` shows the hive installed on each remote (over ssh) next
+to this machine's. `scripts/deploy-homeserver.sh`, run here after `cargo install`, puts this machine's
+binary there: it refuses while a Claude process runs there, backs up to `~/hive-backup-<time>` (binary,
+`settings.json`, `.tmux.conf`, commands, modes, config, the LaunchAgent plist), copies the binary under a
+new name and renames it in (a new inode: macOS can kill a process whose binary was overwritten in place,
+`OS_REASON_CODESIGNING`), runs `hive setup --yes`, compares `settings.json` as JSON (setup reorders its
+keys), kickstarts the LaunchAgent that runs `hive web` (found by its plist, or `--label`), retries the
+check for 90 s (a first start after a swap can be killed and relaunched by launchd; once restarted,
+the dashboard must come back), and prints the rollback, or that nothing was replaced, on any exit after
+the backup. `--force` runs it again with the same version there, to finish a deploy that stopped after
+the swap. `--dry-run` only checks. It never runs `hive update`, which installs the last release
+(v0.1.0) and so downgrades. Tested against a stand-in server (`tests/deploy_script.rs`).

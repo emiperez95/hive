@@ -9,6 +9,7 @@ use crate::cli::spawn::{resolve_id, text_arg};
 use crate::common::modes::{self, Mode};
 use crate::common::process::is_uuidish;
 use crate::common::registry::ConversationSidecar;
+use crate::common::relay;
 use crate::common::reports::{self, short, Inbox, Kind, Report, WaitMode};
 
 pub struct MsgArgs {
@@ -25,6 +26,7 @@ pub fn run_msg(args: MsgArgs) -> Result<()> {
     let me = resolve_id(args.id.clone(), "--id")?;
     let body = text_arg(args.text.clone())?
         .ok_or_else(|| anyhow!("no text — say it after `--` (or `-` to read it from stdin)"))?;
+    let mut via: Option<String> = None;
     let (to, thread, reply_to) = match &args.reply_to {
         Some(rid) => {
             if !reports::is_msg_id(rid) {
@@ -40,6 +42,8 @@ pub fn run_msg(args: MsgArgs) -> Result<()> {
                 bail!("{rid} came from hive itself — there is no one to reply to");
             }
             let thread = orig.thread.clone().or(orig.id.clone());
+            // A line the relay brought in from another machine is answered there.
+            via = orig.host.clone();
             (orig.child, thread, Some(rid.clone()))
         }
         None => {
@@ -57,6 +61,13 @@ pub fn run_msg(args: MsgArgs) -> Result<()> {
     if to == me {
         bail!("that address is this conversation itself");
     }
+    // A child started on another machine (`hive ask <project>@<remote>`): its record here
+    // says where.
+    let remote = ConversationSidecar::load()
+        .conversations
+        .get(&to)
+        .and_then(|o| o.remote.clone())
+        .or(via);
     let id = reports::new_msg_id();
     let reply_needed = args.reply_needed || args.wait;
     let msg = Report {
@@ -74,7 +85,11 @@ pub fn run_msg(args: MsgArgs) -> Result<()> {
         git: None,
         shared: false,
         ended: None,
+        host: remote.clone(),
     };
+    if let Some(remote) = &remote {
+        return send_remote(&me, &to, remote, msg, args.wait);
+    }
     Inbox::of(&to)?.append(&msg)?;
     // The copy is what "owed" and `hive wait --reply` read; the message is delivered
     // either way, so a failure here is said, not fatal.
@@ -96,6 +111,51 @@ pub fn run_msg(args: MsgArgs) -> Result<()> {
     }
     if args.wait {
         return crate::cli::stage::run_wait(WaitMode::Reply, Some(id), Some(me), false);
+    }
+    Ok(())
+}
+
+/// A message to a child on another machine: queued in this conversation's outbox (with
+/// `host`), then posted over ssh. A post that fails leaves it queued, and the relay posts
+/// it with the same id — the remote skips an id it already has.
+fn send_remote(me: &str, to: &str, remote: &str, msg: Report, wait: bool) -> Result<()> {
+    let id = msg.id.clone().unwrap_or_default();
+    Inbox::of(me)?
+        .append_sent(&msg)
+        .map_err(|e| anyhow!("not sent: couldn't queue it for @{remote} ({e})"))?;
+    let place = place_of(to).unwrap_or_else(|| "no project".into());
+    let needed = if msg.reply_needed {
+        " — reply needed"
+    } else {
+        ""
+    };
+    let queued = |why: &str| {
+        println!(
+            "Queued {id} for {} ({place}) on @{remote}: not posted yet —",
+            short(to)
+        );
+        println!("  {why}");
+        println!("  the relay on this machine retries it until @{remote} takes it");
+    };
+    match relay::post_now(me, remote) {
+        Ok(a) => {
+            if let Some(x) = a.refused.iter().find(|x| x.id == id) {
+                bail!("@{remote} refused {id}: {}", x.why);
+            }
+            if a.posted.contains(&id) {
+                println!("Sent {id} to {} ({place}) on @{remote}{needed}", short(to));
+            } else {
+                let why = a.failed.iter().find(|x| x.id == id).map(|x| x.why.clone());
+                queued(&why.unwrap_or_else(|| "it was not answered".into()));
+            }
+        }
+        Err(e) => queued(&e.to_string()),
+    }
+
+    // Brings the reply, and retries a post that failed.
+    relay::ensure(me);
+    if wait {
+        return crate::cli::stage::run_wait(WaitMode::Reply, Some(id), Some(me.to_string()), false);
     }
     Ok(())
 }

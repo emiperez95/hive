@@ -23,6 +23,10 @@ instructions.
   learned in the project's files, reports, and closes. It has none of this conversation:
   the brief must carry what the human wants and every detail they gave. It runs on sonnet
   + high; pass `--model` / `--effort` for harder work.
+- **A project whose live checkout is on another machine** is asked as
+  `hive ask <project>@<remote>` (`hive remote list`). The map should say where each area
+  lives; the same key registered here may be an old copy. Its reports and questions reach
+  you as usual; answer with `hive msg --reply-to`.
 - **Only `hive ask`, never `hive spawn`.** Your children are plain conversations in the
   project's own checkout: no worktree, no branch, no PR. A project that wants those for
   its code says so in its own CLAUDE.md, and its conversation takes care of it.

@@ -37,6 +37,7 @@ pub mod prune;
 #[allow(dead_code)]
 pub mod registry;
 // The remote view, step 2: a local window attached over ssh to a conversation elsewhere.
+pub mod relay;
 pub mod remote;
 // Manager ⇄ child: `hive spawn` / `hive report` — the inbox and the delivery rule.
 pub mod reports;

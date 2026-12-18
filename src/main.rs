@@ -89,6 +89,8 @@ fn main() -> Result<()> {
             model,
             effort,
             plan,
+            child_id,
+            manager_depth,
             brief,
         }) => cli::spawn::run_ask(cli::spawn::AskArgs {
             key: project,
@@ -98,7 +100,10 @@ fn main() -> Result<()> {
             effort,
             plan,
             brief: (!brief.is_empty()).then(|| brief.join(" ")),
+            child_id,
+            manager_depth,
         }),
+        Some(Command::Relay { command }) => cli::relay::run(command),
         Some(Command::Report { id, summary }) => {
             cli::spawn::run_report(id, (!summary.is_empty()).then(|| summary.join(" ")))
         }
