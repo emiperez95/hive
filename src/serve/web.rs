@@ -2488,6 +2488,104 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    /// The iPhone app (`ios/`, docs/ios-app.md) and the phone page talk over two names.
+    /// Neither side fails loudly when they differ: the mic button just never shows.
+    #[test]
+    fn the_phone_page_and_the_ios_app_use_the_same_bridge_names() {
+        let swift = include_str!("../../ios/App/HivePage.swift");
+        let name = |constant: &str| {
+            let start = format!("static let {constant} = \"");
+            let rest = swift.split(&start).nth(1).expect("the constant in Bridge");
+            rest.split('"').next().unwrap().to_string()
+        };
+        let handler = name("handler");
+        let page = name("page");
+        assert!(
+            WEB_HTML.contains(&format!("window.webkit.messageHandlers.{handler})")),
+            "web.html looks for the app under another handler name than {handler}"
+        );
+        assert!(
+            WEB_HTML.contains(&format!("window.{page} = {{")),
+            "web.html defines another object than {page} for the app to call"
+        );
+        // What the page posts, and what the app calls on it.
+        for word in ["start", "stop", "cancel", "settings"] {
+            assert!(
+                WEB_HTML.contains(&format!("micPost('{word}')")),
+                "page never posts {word}"
+            );
+            assert!(
+                swift.contains(&format!("case \"{word}\"")),
+                "app ignores {word}"
+            );
+        }
+        for function in ["state", "text", "error"] {
+            assert!(
+                swift.contains(&format!("tell(\"{function}\"")),
+                "app never calls {function}"
+            );
+            assert!(
+                WEB_HTML.contains(&format!("\n  {function}(")),
+                "page has no {function}"
+            );
+        }
+    }
+
+    /// The app only fills the box. Dictated text must never reach `/api/send` by itself:
+    /// that types into a Claude and can answer an open permission prompt.
+    #[test]
+    fn dictation_in_the_phone_page_never_sends() {
+        let start = WEB_HTML.find("window.hiveDictation = {").unwrap();
+        let end = start + WEB_HTML[start..].find("\n};").unwrap();
+        let block = &WEB_HTML[start..end];
+        for forbidden in [
+            "sendMessage",
+            "sendQuick",
+            "/api/send",
+            "fetch(",
+            "dispatchEvent",
+            ".click(",
+            "submit",
+        ] {
+            assert!(!block.contains(forbidden), "hiveDictation uses {forbidden}");
+        }
+        // The app's own code has no way to send either.
+        for swift in [
+            include_str!("../../ios/App/HivePage.swift"),
+            include_str!("../../ios/App/HiveApp.swift"),
+            include_str!("../../ios/App/Hive.swift"),
+            include_str!("../../ios/App/Dictation.swift"),
+        ] {
+            for forbidden in ["api/send", "sendMessage", "sendQuick"] {
+                assert!(!swift.contains(forbidden), "the app names {forbidden}");
+            }
+        }
+    }
+
+    /// Everything that ends a recording without the mic button: sending (also the quick
+    /// answers), entering or leaving a conversation, and the page being hidden.
+    #[test]
+    fn the_phone_page_cancels_dictation_wherever_it_must() {
+        let body = |start: &str| {
+            let from = WEB_HTML.find(start).unwrap_or_else(|| panic!("no {start}"));
+            let len = WEB_HTML[from..].find("\n}").unwrap();
+            &WEB_HTML[from..from + len]
+        };
+        for function in [
+            "async function sendQuick(",
+            "async function sendMessage(",
+            "function enterConversation(",
+            "function showList(",
+        ] {
+            assert!(body(function).contains("micCancel()"), "{function}");
+        }
+        for event in ["'visibilitychange'", "'pagehide'"] {
+            let from = WEB_HTML.find(&format!("addEventListener({event}")).unwrap();
+            let handler = &WEB_HTML[from..from + 220];
+            assert!(handler.contains("micCancel()"), "{event}");
+        }
+    }
+
     #[test]
     fn focus_wait_returns_at_once_when_already_past() {
         let f = FocusSignal::default();
