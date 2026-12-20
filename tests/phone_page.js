@@ -1,0 +1,300 @@
+// Runs the phone page's own message box, outbox and fetching code against a stand-in DOM and
+// dashboard. Started by tests/phone_page.rs with the path of src/serve/web.html.
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const page = fs.readFileSync(process.argv[2], 'utf8');
+function section(from, to) {
+  const start = page.indexOf(from);
+  const end = page.indexOf(to, start);
+  assert.ok(start >= 0 && end > start, `web.html has no section from ${from} to ${to}`);
+  return page.slice(start, end);
+}
+const code = section("let lastMessagesJson = '';", 'function startMessagePolling()')
+  + section('// --- The message box ---', '// --- Polling ---');
+
+const user = text => ({ role: 'user', text });
+const claude = text => ({ role: 'assistant', text });
+const tick = () => new Promise(r => setImmediate(r));
+
+// A page on the conversation `hive`, pane %1, whose transcript holds `messages`.
+function open(messages = [], { loaded = true } = {}) {
+  const element = () => ({
+    value: '', style: {}, scrollTop: 0, scrollHeight: 0, clientHeight: 0, selectionStart: 0,
+    addEventListener() {},
+  });
+  const elements = { msgInput: element(), chatArea: element() };
+  const world = {
+    server: { messages, send: 'ok', hold: false },
+    calls: [], alerts: [], timers: new Map(), box: elements.msgInput,
+  };
+  let timerId = 0;
+  const answer = body => ({
+    ok: true, status: 200,
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  });
+  const context = vm.createContext({
+    document: { getElementById: id => elements[id] },
+    window: { addEventListener() {} },
+    console, JSON, Math, Map, String, Array, encodeURIComponent, Promise,
+    alert: m => world.alerts.push(m),
+    setTimeout: f => { world.timers.set(++timerId, f); return timerId; },
+    clearTimeout: id => world.timers.delete(id),
+    micCancel() {},
+    renderMessages() {},
+    fetch(url, options) {
+      const call = { url, body: options && options.body ? JSON.parse(options.body) : null };
+      world.calls.push(call);
+      return new Promise((resolve, reject) => {
+        call.answer = body => resolve(answer(body));
+        call.drop = () => reject(new Error('no network'));
+        if (world.server.hold) return;
+        if (!url.startsWith('/api/send')) return call.answer(world.server.messages.slice());
+        if (world.server.send === 'down') return call.drop();
+        if (world.server.send === 'ok') return call.answer({ ok: true });
+        call.answer({ error: world.server.send });
+      });
+    },
+  });
+  vm.runInContext(`
+    var selectedSession = 'hive', selectedWindow = '%1', currentMessages = [], wasAtBottom = true;
+    var sessions = [{ name: 'hive', pane: ['hive', '0', '%1'] }, { name: 'other', pane: ['other', '0', '%2'] }];
+  ` + code, context);
+  world.run = js => vm.runInContext(js, context);
+  // Objects made in the page belong to another realm: compare what they print as.
+  world.get = js => JSON.parse(world.run(`JSON.stringify(${js})`));
+  world.entries = () => world.get('(outbox.get(convKey()) || []).map(e => [e.text, e.state])');
+  world.drawn = () => world.get(
+    "withOutbox(currentMessages, outbox.get(convKey()) || []).map(m => (m.sent ? '+' : '') + (m.text || m.role))");
+  world.load = async list => {
+    if (list) world.server.messages = list;
+    await world.run('fetchMessages()');
+  };
+  world.send = async text => { await world.run(`sendQuick(${JSON.stringify(text)})`); await tick(); };
+  world.type = async text => { world.box.value = text; await world.run('sendMessage()'); await tick(); };
+  world.sends = () => world.calls.filter(c => c.url === '/api/send');
+  if (loaded) {
+    world.run(`currentMessages = ${JSON.stringify(messages)}; lastMessagesJson = JSON.stringify(currentMessages)`);
+  }
+  return world;
+}
+
+const tests = {
+  async 'an older identical message does not count as the new one'() {
+    const w = open([user('go'), claude('done')]);
+    await w.send('go');
+    assert.deepEqual(w.entries(), [['go', 'sent']]);
+    await w.load([user('go'), claude('done'), user('  go ')]);
+    assert.deepEqual(w.entries(), []);
+  },
+
+  async 'one copy in the transcript stands for one message'() {
+    const w = open([claude('hi')]);
+    await w.send('yes');
+    await w.send('yes');
+    await w.load([claude('hi'), user('yes')]);
+    assert.equal(w.entries().length, 1);
+    await w.load([claude('hi'), user('yes'), user('yes')]);
+    assert.deepEqual(w.entries(), []);
+  },
+
+  async 'a text that answered a prompt does not take the place of a later equal one'() {
+    const w = open([claude('allow?')]);
+    await w.send('yes');
+    for (const fire of w.timers.values()) fire();
+    await w.send('yes');
+    await w.load([claude('allow?'), user('yes')]);
+    assert.deepEqual(w.entries(), [['yes', 'unseen']]);
+  },
+
+  async 'a later message stays below the earlier one that landed first'() {
+    const w = open([claude('hi')]);
+    await w.send('first');
+    await w.send('second');
+    await w.load([claude('hi'), user('first')]);
+    assert.deepEqual(w.drawn(), ['hi', 'first', '+second']);
+  },
+
+  async 'a reply that comes before the transcript has the message is drawn after it'() {
+    const w = open([claude('hi')]);
+    await w.send('a question');
+    await w.load([claude('hi'), claude('still working'), { role: 'workflow' }]);
+    assert.deepEqual(w.drawn(), ['hi', '+a question', 'still working', 'workflow']);
+  },
+
+  async 'another transcript says nothing about what was sent'() {
+    const w = open([user('old start'), claude('x')]);
+    await w.send('go');
+    await w.load([user('new start'), user('go')]);
+    assert.deepEqual(w.entries(), [['go', 'sent']]);
+    assert.deepEqual(w.drawn(), ['new start', 'go', '+go']);
+  },
+
+  async 'sent before the first load: what was there is read before the send'() {
+    const w = open([user('go')], { loaded: false });
+    await w.send('go');
+    assert.deepEqual(w.calls.slice(0, 2).map(c => c.url.split('?')[0]), ['/api/messages', '/api/send']);
+    // The first list the page applies already holds the new message.
+    await w.load([user('go'), user('go')]);
+    assert.deepEqual(w.entries(), []);
+  },
+
+  async 'leaving while the first read is pending does not redirect the send'() {
+    const w = open([], { loaded: false });
+    w.server.hold = true;
+    const done = w.run("sendQuick('for hive')");
+    w.run("selectedSession = 'other'; selectedWindow = '%2'");
+    w.server.hold = false;
+    w.calls[0].answer([]);
+    await done;
+    assert.deepEqual(w.sends()[0].body, { session: 'hive', text: 'for hive', window: '%1' });
+  },
+
+  async 'a slash command and a ! line are matched as the transcript keeps them'() {
+    const w = open([]);
+    await w.send('/review 28');
+    await w.send('!ls');
+    await w.load([
+      user('<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>28</command-args>'),
+      user('<bash-input>ls</bash-input>'),
+    ]);
+    assert.deepEqual(w.entries(), []);
+  },
+
+  async 'a failed send keeps the bubble and gives the text back'() {
+    const w = open([]);
+    w.server.send = 'no pane';
+    await w.type('keep me');
+    assert.deepEqual(w.entries(), [['keep me', 'failed']]);
+    assert.equal(w.box.value, 'keep me');
+    assert.deepEqual(w.alerts, []);
+  },
+
+  async 'a failed send leaves newer text in the box alone'() {
+    const w = open([]);
+    w.server.hold = true;
+    w.box.value = 'first';
+    const done = w.run('sendMessage()');
+    w.box.value = 'something new';
+    w.calls[0].drop();
+    await done;
+    assert.equal(w.box.value, 'something new');
+    assert.deepEqual(w.entries(), [['first', 'failed']]);
+  },
+
+  async 'a send that fails after the conversation was left says so and writes nothing there'() {
+    const w = open([]);
+    w.server.hold = true;
+    w.box.value = 'for hive';
+    const done = w.run('sendMessage()');
+    w.run("selectedSession = 'other'; selectedWindow = '%2'");
+    w.calls[0].drop();
+    await done;
+    assert.equal(w.box.value, '');
+    assert.equal(w.alerts.length, 1);
+    assert.match(w.alerts[0], /hive/);
+  },
+
+  async 'text given back goes when its conversation is left, other text stays'() {
+    const w = open([]);
+    w.server.send = 'down';
+    await w.type('keep me');
+    w.run('takeBackFailedText()');
+    assert.equal(w.box.value, '');
+    assert.deepEqual(w.entries(), [['keep me', 'failed']]);
+    w.box.value = 'a draft';
+    w.run('takeBackFailedText()');
+    assert.equal(w.box.value, 'a draft');
+  },
+
+  async 'retry leaves one bubble, and gives the text back when it fails again'() {
+    const w = open([]);
+    w.server.send = 'down';
+    await w.type('again');
+    const id = () => w.get('outbox.get(convKey())[0].id');
+    await w.run(`retrySend(${id()})`);
+    assert.deepEqual(w.entries(), [['again', 'failed']]);
+    assert.equal(w.box.value, 'again');
+    w.server.send = 'ok';
+    await w.run(`retrySend(${id()})`);
+    assert.deepEqual(w.entries(), [['again', 'sent']]);
+    assert.equal(w.box.value, '');
+  },
+
+  async 'a failed send the transcript shows after all goes, with the text given back'() {
+    const w = open([claude('hi')]);
+    w.server.send = 'down';
+    await w.type('it did arrive');
+    await w.load([claude('hi'), user('it did arrive')]);
+    assert.deepEqual(w.entries(), []);
+    assert.equal(w.box.value, '');
+  },
+
+  async 'unseen ones are dropped on entering again, failed and sending ones are not'() {
+    const w = open([]);
+    await w.send('answered a prompt');
+    for (const fire of w.timers.values()) fire();
+    w.server.send = 'down';
+    await w.send('lost');
+    w.server.hold = true;
+    w.run("sendQuick('on its way')");
+    w.run('outboxDropUnseen(convKey())');
+    assert.deepEqual(w.entries(), [['lost', 'failed'], ['on its way', 'sending']]);
+  },
+
+  async 'an answer that is late, for another conversation, or not a list changes nothing'() {
+    const w = open([claude('old')]);
+    w.server.hold = true;
+    const first = w.run('fetchMessages()');
+    const second = w.run('fetchMessages()');
+    w.calls[1].answer([claude('newer')]);
+    await second;
+    w.calls[0].answer([claude('older')]);
+    await first;
+    assert.equal(w.get('currentMessages')[0].text, 'newer');
+
+    const third = w.run('fetchMessages()');
+    w.run("selectedSession = 'other'");
+    w.calls[2].answer([claude('not yours')]);
+    await third;
+    assert.equal(w.get('currentMessages')[0].text, 'newer');
+
+    const fourth = w.run('fetchMessages()');
+    w.calls[3].answer({ error: 'nope' });
+    await fourth;
+    assert.equal(w.get('currentMessages')[0].text, 'newer');
+  },
+
+  async 'line breaks become spaces'() {
+    const w = open([]);
+    await w.type('two\nlines \r\n\n pasted\n');
+    assert.equal(w.sends()[0].body.text, 'two lines pasted');
+  },
+
+  async 'starting Claude draws nothing and says when it failed'() {
+    const w = open([]);
+    w.server.send = 'down';
+    await w.run('startClaude()');
+    assert.deepEqual(w.entries(), []);
+    assert.equal(w.alerts.length, 1);
+  },
+};
+
+(async () => {
+  let failed = 0;
+  for (const [name, test] of Object.entries(tests)) {
+    try {
+      await test();
+      console.log(`ok   ${name}`);
+    } catch (e) {
+      failed += 1;
+      console.log(`FAIL ${name}\n${e.stack}`);
+    }
+  }
+  // A test that awaits something never answered ends the process here without this line.
+  console.log(`${Object.keys(tests).length - failed} passed, ${failed} failed`);
+  process.exit(failed ? 1 : 0);
+})();

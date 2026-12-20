@@ -1134,7 +1134,6 @@
   .input-bar textarea {
     flex: 1;
     min-width: 0;
-    box-sizing: border-box;
     height: 44px;
     max-height: 132px; /* five lines of 22px and the padding */
     overflow-y: auto;
@@ -3155,7 +3154,7 @@ function renderDetail() {
 
 function renderMessages() {
   const chatArea = document.getElementById('chatArea');
-  const isAtBottom = chatArea.scrollHeight - chatArea.scrollTop - chatArea.clientHeight < 40;
+  const isAtBottom = chatAtBottom();
 
   const shown = withOutbox(currentMessages, outbox.get(convKey()) || []);
   if (shown.length === 0) {
@@ -3240,6 +3239,7 @@ function openConversation(name, paneId) {
 function enterConversation(name, paneId) {
   stopTts();
   micCancel();
+  takeBackFailedText();
   selectedSession = name;
   postWebEvent('web_view', name);
   selectedWindow = paneId || null;
@@ -3279,6 +3279,7 @@ function selectWindow(encodedName, encodedPaneId) {
 }
 
 function showList() {
+  takeBackFailedText();
   selectedSession = null;
   selectedWindow = null;
   postWebEvent('web_view', null);
@@ -3304,22 +3305,27 @@ let lastMessagesJson = '';
 let msgFetches = 0;
 let msgApplied = 0;
 
+// Where the open conversation's messages are read.
+function messagesUrl() {
+  const windowParam = selectedWindow ? '&window=' + encodeURIComponent(selectedWindow) : '';
+  return '/api/messages?session=' + encodeURIComponent(selectedSession) + windowParam;
+}
+
 async function fetchMessages() {
   if (!selectedSession) return;
   const key = convKey();
   const n = ++msgFetches;
   try {
-    const windowParam = selectedWindow ? '&window=' + encodeURIComponent(selectedWindow) : '';
-    const res = await fetch('/api/messages?session=' + encodeURIComponent(selectedSession) + windowParam);
+    const res = await fetch(messagesUrl());
     const json = await res.text();
     // The conversation was left in the meantime, or a later fetch already answered.
     if (key !== convKey() || n < msgApplied) return;
     msgApplied = n;
     if (json === lastMessagesJson) return; // No change, skip re-render
     const messages = JSON.parse(json);
+    if (!Array.isArray(messages)) return; // an error answer: keep what is on screen
     lastMessagesJson = json;
-    const chatArea = document.getElementById('chatArea');
-    wasAtBottom = chatArea.scrollHeight - chatArea.scrollTop - chatArea.clientHeight < 40;
+    wasAtBottom = chatAtBottom();
     currentMessages = messages;
     reconcileOutbox(key, messages);
     renderMessages();
@@ -3466,11 +3472,17 @@ if (micBridge) {
 // --- The message box ---
 const msgBox = document.getElementById('msgInput');
 
+// Whether the chat is read at its end, so that new content should be followed.
+function chatAtBottom() {
+  const chatArea = document.getElementById('chatArea');
+  return chatArea.scrollHeight - chatArea.scrollTop - chatArea.clientHeight < 40;
+}
+
 // As tall as its text; the CSS stops it at five lines. A chat read at the bottom stays there.
 function fitBox() {
   const chatArea = document.getElementById('chatArea');
   const top = chatArea.scrollTop;
-  const atBottom = chatArea.scrollHeight - top - chatArea.clientHeight < 40;
+  const atBottom = chatAtBottom();
   const inner = msgBox.scrollTop; // collapsing the box to measure it loses its scroll
   msgBox.style.height = '';
   if (msgBox.scrollHeight) msgBox.style.height = msgBox.scrollHeight + 'px';
@@ -3491,13 +3503,23 @@ const oneLine = text => text.replace(/\s*[\r\n]+\s*/g, ' ').trim();
 msgBox.addEventListener('input', fitBox);
 window.addEventListener('resize', fitBox);
 
+// Text a failed send gave back goes with its conversation: the box is shared by all of
+// them, and the bubble still holds it.
+function takeBackFailedText() {
+  const text = oneLine(msgBox.value);
+  if (text && (outbox.get(convKey()) || []).some(e => e.state === 'failed' && e.text === text)) setBox('');
+}
+
 // --- Messages on their way ---
 // What was sent from this page and is not in the transcript yet. The chat draws these as the
-// human's own bubbles, so a tap shows at once. Kept per conversation, in memory only.
-//   sending -> sent -> (the transcript has it: gone) | unseen
+// human's own bubbles, so a tap shows at once. In memory only, kept per session and window
+// (`convKey()`), not per conversation id: a `/clear` in the same pane keeps the key.
+//   sending -> sent -> unseen
 //   sending -> failed
-// `unseen` is the quiet end for text that answered a prompt, or that Claude took in mid-turn:
-// the transcript may never show it, so it goes when the conversation is entered again.
+// Any of them ends when the transcript shows the message, also `failed`: the dashboard can
+// type a message and lose the answer. `unseen` is the quiet end for text that answered a
+// prompt, or that Claude took in mid-turn: the transcript may never show it, so it goes when
+// the conversation is entered again.
 const outbox = new Map(); // convKey() -> entries, oldest first
 const UNSEEN_AFTER_MS = 20000;
 let outboxId = 0;
@@ -3518,8 +3540,14 @@ function sentForm(text) {
   return t.replace(/\s+/g, ' ').trim();
 }
 
-const countSent = (messages, form) =>
-  messages.filter(m => m.role === 'user' && !m.task && m.text && sentForm(m.text) === form).length;
+// Where in `messages` the human said this.
+function copiesOf(messages, form) {
+  const at = [];
+  messages.forEach((m, i) => {
+    if (m.role === 'user' && !m.task && m.text && sentForm(m.text) === form) at.push(i);
+  });
+  return at;
+}
 
 // Running cards are appended by the server after the last real message.
 const realMessages = messages => messages.filter(m => m.role !== 'workflow');
@@ -3527,11 +3555,15 @@ const realMessages = messages => messages.filter(m => m.role !== 'workflow');
 // Which transcript a list is, told by its first message.
 const headOf = messages => (messages.length ? messages[0].role + '\n' + (messages[0].text || '') : null);
 
+// Whether an entry's counts were taken in the transcript now shown. Not after a `/clear` or a
+// failed read. One sent into an empty chat fits any.
+const sameTranscript = (entry, head) => entry.head === null || entry.head === head;
+
 // What the chat holds as a message is sent, so it is never matched to an older identical one.
 function baseline(entry, messages) {
   const real = realMessages(messages);
   entry.head = headOf(real);
-  entry.seen = countSent(real, entry.form);
+  entry.seen = copiesOf(real, entry.form).length;
   entry.at = real.length;
 }
 
@@ -3539,35 +3571,53 @@ function outboxAdd(key, text) {
   const form = sentForm(text);
   // Sending it again is the retry: the failed copy goes.
   const list = (outbox.get(key) || []).filter(e => e.state !== 'failed' || e.form !== form);
-  // `seen` stays null until the conversation has loaded once.
-  const entry = { id: ++outboxId, text, form, state: 'sending', seen: null, head: null, at: 0 };
+  const entry = {
+    id: ++outboxId, text, form,
+    state: 'sending', // then 'sent', 'unseen' or 'failed'
+    seen: null, head: null, at: 0, // set by baseline(); `seen` is null until then
+    error: '', fresh: false, timer: 0,
+  };
   if (lastMessagesJson !== '') baseline(entry, currentMessages);
   list.push(entry);
   outbox.set(key, list);
   return entry;
 }
 
-// Drop what the transcript now holds. Newest first: of two equal texts, the one that answered
-// a prompt never arrives, and must not take the later one's place.
+// A message sent before the conversation loaded: read what is there before sending, or the
+// first load could already hold it and it would be taken for an old one.
+async function loadBaseline(entry, url) {
+  try {
+    const messages = await (await fetch(url)).json();
+    if (Array.isArray(messages)) baseline(entry, messages);
+  } catch (e) { /* still unknown: the first list the poll gets sets it */ }
+}
+
+// Drop what the transcript now holds.
 function reconcileOutbox(key, messages) {
   const list = outbox.get(key);
   if (!list) return;
   const real = realMessages(messages);
-  for (let i = list.length - 1; i >= 0; i--) {
-    const e = list[i];
-    if (e.state === 'failed') continue;
+  const head = headOf(real);
+  // Of two equal texts, the one that answered a prompt never arrives and must not take the
+  // later one's place: newest first. A failed one only gets what no other claims.
+  const order = [...list].reverse().sort((a, b) => (a.state === 'failed') - (b.state === 'failed'));
+  for (const e of order) {
     if (e.seen === null) { baseline(e, messages); continue; }
-    // Another transcript (after /clear, or a failed read): its counts say nothing about ours.
-    if (e.head !== null && e.head !== headOf(real)) continue;
-    if (countSent(real, e.form) <= e.seen) continue;
-    // One message in the transcript stands for one of ours.
+    if (!sameTranscript(e, head)) continue;
+    const copies = copiesOf(real, e.form);
+    if (copies.length <= e.seen) continue;
+    const after = copies[e.seen] + 1;
     for (const other of list) {
-      if (other !== e && other.form === e.form && other.seen !== null && other.seen <= e.seen) {
-        other.seen = e.seen + 1;
-      }
+      if (other === e) continue;
+      // What was sent later is drawn below it.
+      if (other.id > e.id && other.at < after) other.at = after;
+      // One message in the transcript stands for one of ours.
+      if (other.form === e.form && other.seen !== null && other.seen <= e.seen) other.seen = e.seen + 1;
     }
     clearTimeout(e.timer);
-    list.splice(i, 1);
+    list.splice(list.indexOf(e), 1);
+    // It got there although the send was reported as failed: don't leave it to be sent twice.
+    if (e.state === 'failed' && key === convKey() && oneLine(msgBox.value) === e.text) setBox('');
   }
 }
 
@@ -3576,7 +3626,7 @@ function withOutbox(messages, entries) {
   if (!entries.length) return messages;
   const real = realMessages(messages);
   const head = headOf(real);
-  const place = e => (e.seen !== null && (e.head === null || e.head === head))
+  const place = e => (e.seen !== null && sameTranscript(e, head))
     ? Math.min(e.at, real.length) : real.length;
   const out = [];
   for (let i = 0; i <= messages.length; i++) {
@@ -3605,8 +3655,7 @@ function sendMark(e) {
 // Redraw for a change of state, without moving someone who scrolled up.
 function redrawChat(key) {
   if (!selectedSession || key !== convKey()) return;
-  const chatArea = document.getElementById('chatArea');
-  wasAtBottom = chatArea.scrollHeight - chatArea.scrollTop - chatArea.clientHeight < 40;
+  wasAtBottom = chatAtBottom();
   renderMessages();
 }
 
@@ -3625,18 +3674,24 @@ function retrySend(id) {
   const entry = (outbox.get(convKey()) || []).find(e => e.id === id && e.state === 'failed');
   if (!entry) return;
   if (oneLine(msgBox.value) === entry.text) setBox('');
-  sendQuick(entry.text);
+  return sendTyped(entry.text);
 }
 
 // --- Sending ---
+// Where a message goes. Read before any wait: the human may open another conversation while
+// it is on its way.
+function sendTarget() {
+  const s = sessions.find(x => x.name === selectedSession);
+  return s && s.pane ? { session: s.name, window: selectedWindow } : null;
+}
+
 // The one call to /api/send. null when it was sent, else why not. A conversation on another
 // machine is sent through that machine, which can be unreachable or refuse.
-async function postSend(text) {
-  const s = sessions.find(x => x.name === selectedSession);
-  if (!s || !s.pane) return 'this session has no Claude to type into';
+async function postSend(target, text) {
+  if (!target) return 'this session has no Claude to type into';
   try {
-    const body = { session: s.name, text: text };
-    if (selectedWindow) body.window = selectedWindow;
+    const body = { session: target.session, text: text };
+    if (target.window) body.window = target.window;
     const res = await fetch('/api/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3652,18 +3707,22 @@ async function postSend(text) {
   }
 }
 
-// Send `text` to the open conversation and show it in the chat at once. Returns why it was
-// not sent, else null.
+// Send `text` to the open conversation and show it in the chat at once. Returns why, when the
+// message is left shown as not sent. Else null: it was sent, or the transcript already shows
+// it whatever the request said, or no conversation is open.
 async function sendQuick(text) {
   if (!selectedSession) return null;
   micCancel(); // also for Approve / Reject / Yes: the next words must not refill the box
   const key = convKey();
   const session = selectedSession;
+  const target = sendTarget();
+  const url = messagesUrl();
   const entry = outboxAdd(key, text);
   wasAtBottom = true;
   renderMessages();
-  const failed = await postSend(text);
-  // The transcript's own copy already replaced it: it got there, whatever the answer says.
+  if (entry.seen === null) await loadBaseline(entry, url);
+  const failed = await postSend(target, text);
+  // The transcript's own copy already replaced it.
   if (!(outbox.get(key) || []).includes(entry)) return null;
   if (failed) {
     entry.state = 'failed';
@@ -3680,16 +3739,20 @@ async function sendQuick(text) {
   return failed;
 }
 
+// Send text that came from the box, and give it back if it was not delivered, unless the box
+// holds something new or belongs to another conversation now. The bubble keeps it either way.
+async function sendTyped(text) {
+  const key = convKey();
+  const failed = await sendQuick(text);
+  if (failed && key === convKey() && !msgBox.value.trim()) setBox(text);
+}
+
 async function sendMessage() {
   const text = oneLine(msgBox.value);
   if (!text || !selectedSession) return;
   micCancel(); // or the next words heard would refill the box
   setBox('');
-  const key = convKey();
-  const failed = await sendQuick(text);
-  // Not delivered: give the text back, unless the box holds something new or belongs to
-  // another conversation now. The bubble keeps it either way.
-  if (failed && key === convKey() && !msgBox.value.trim()) setBox(text);
+  await sendTyped(text);
 }
 
 // Launch a fresh `claude` in a session whose `claude -c` exited (no conversation). A shell
@@ -3697,7 +3760,8 @@ async function sendMessage() {
 async function startClaude() {
   if (!selectedSession) return;
   micCancel();
-  await postSend('claude');
+  const failed = await postSend(sendTarget(), 'claude');
+  if (failed) alert('Could not start Claude: ' + failed);
   wasAtBottom = true;
 }
 
@@ -5395,8 +5459,7 @@ function jumpToBottom() {
 }
 
 document.getElementById('chatArea').addEventListener('scroll', () => {
-  const chatArea = document.getElementById('chatArea');
-  const atBottom = chatArea.scrollHeight - chatArea.scrollTop - chatArea.clientHeight < 40;
+  const atBottom = chatAtBottom();
   const btn = document.getElementById('jumpBottom');
   // The input bar stays put. Hiding it while scrolled up resized the chat area, which
   // changed whether we were "at the bottom", which showed it again — the view flapped.

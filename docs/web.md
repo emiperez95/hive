@@ -56,7 +56,10 @@ into some other program. Starting a todo never completes it.
   transcript files it as `queued_command`, which the chat doesn't read). After 20 s it reads "not in the
   chat yet" and goes when the conversation is entered again.
 - The message box is a `textarea` of one to five lines. Write it with `setBox`, which resizes it: a
-  write from a script fires no `input` event. Line breaks are turned to spaces on send.
+  write from a script fires no `input` event. Enter sends, also with Shift; line breaks, which only a
+  paste or dictation can put there, are turned to spaces on send.
+- The logic of both is run in node by `tests/phone_page.rs`, which takes the page's script from the
+  section comments: keep `// --- The message box ---` and `// --- Polling ---` around it.
 - Links: only `http(s)` becomes an anchor. A `localhost` link is pointed at the host the page came from.
 - The mode list (`MODES`) and the cache colours (`cacheState`) are copies of Rust tables, held equal by
   tests.

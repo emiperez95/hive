@@ -2595,8 +2595,8 @@ mod tests {
         &WEB_HTML[from..from + len]
     }
 
-    /// A tap on send must show at once: the bubble is drawn before the request is awaited,
-    /// and every message goes through the one function that does that.
+    /// A tap on send must show at once: the bubble is drawn before the request is awaited.
+    /// What the page then does with it is run for real in `tests/phone_page.rs`.
     #[test]
     fn the_phone_page_draws_a_message_before_it_is_sent() {
         let body = page_fn("async function sendQuick(");
@@ -2606,7 +2606,17 @@ mod tests {
         }
         assert_eq!(WEB_HTML.matches("fetch('/api/send'").count(), 1);
         assert!(page_fn("async function postSend(").contains("fetch('/api/send'"));
-        assert!(page_fn("async function sendMessage(").contains("sendQuick("));
+        assert!(page_fn("async function sendMessage(").contains("sendTyped("));
+        assert!(page_fn("async function sendTyped(").contains("sendQuick("));
+        // Leaving a conversation takes its failed text out of the shared box, and entering
+        // one drops what it was never going to show.
+        for function in ["function enterConversation(", "function showList("] {
+            assert!(
+                page_fn(function).contains("takeBackFailedText()"),
+                "{function}"
+            );
+        }
+        assert!(page_fn("function enterConversation(").contains("outboxDropUnseen("));
     }
 
     /// The box grows with its text. Text the page writes fires no `input` event, so every

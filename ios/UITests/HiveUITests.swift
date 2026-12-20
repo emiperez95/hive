@@ -103,6 +103,7 @@ final class HiveUITests: XCTestCase {
         waitForExpectations(timeout: 10)
         shot("7-long")
         XCTAssertGreaterThan(box.frame.height, oneLine * 2)
+        XCTAssertLessThan(box.frame.height, oneLine * 3.3, "it stops at five lines")
         XCTAssertTrue(mic.isHittable)
     }
 
