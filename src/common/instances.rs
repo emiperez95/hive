@@ -41,6 +41,9 @@ pub struct ClaudeInstance {
     pub cwd: String,
     /// Resolved Claude session id (the `<session_id>.jsonl` basename), when known.
     pub session_id: Option<String>,
+    /// True when `session_id` is the hook session of the DIRECTORY, not of this pane: the
+    /// last conversation that fired a hook there, which a window just opened is not.
+    pub session_from_cwd: bool,
     /// True when this cwd hosts more than one Claude window. A window with no pane-bound
     /// hook session can't be told apart from its siblings by cwd alone, so callers must not
     /// borrow a sibling's session/status via the cwd fallback when this is set.
@@ -147,6 +150,7 @@ pub fn detect_claude_instances(
                     pane_id: pane.id.clone(),
                     cwd: pane.cwd.clone(),
                     session_id,
+                    session_from_cwd: false,
                     cwd_shared: false,
                     pids,
                 });
@@ -154,22 +158,27 @@ pub fn detect_claude_instances(
         }
     }
 
-    // Flag cwds hosting more than one Claude window, then fill in session ids from the cwd
-    // fallback only where it's unambiguous (a single Claude window for that cwd).
+    fill_from_cwd(&mut instances, hook_index);
+    instances
+}
+
+/// Flag cwds hosting more than one Claude window, then fill in session ids from the cwd
+/// fallback only where it's unambiguous (a single Claude window for that cwd), marked as
+/// such: it is the directory's last conversation, not proven to be this window's.
+fn fill_from_cwd(instances: &mut [ClaudeInstance], hook_index: &HookIndex) {
     let mut cwd_counts: HashMap<String, usize> = HashMap::new();
-    for inst in &instances {
+    for inst in instances.iter() {
         *cwd_counts.entry(inst.cwd.clone()).or_default() += 1;
     }
-    for inst in &mut instances {
+    for inst in instances.iter_mut() {
         inst.cwd_shared = cwd_counts.get(&inst.cwd).copied().unwrap_or(0) > 1;
         if inst.session_id.is_none() && !inst.cwd_shared {
             inst.session_id = hook_index
                 .resolve(&inst.pane_id, &inst.cwd)
                 .map(|s| s.session_id.clone());
+            inst.session_from_cwd = inst.session_id.is_some();
         }
     }
-
-    instances
 }
 
 /// Detect every live Claude instance across all tmux sessions, building the heavy
@@ -209,6 +218,49 @@ mod tests {
             state.sessions.insert(s.session_id.clone(), s);
         }
         state
+    }
+
+    fn window(pane: &str, cwd: &str, session_id: Option<&str>) -> ClaudeInstance {
+        ClaudeInstance {
+            session_name: "s".into(),
+            window_index: "1".into(),
+            window_name: String::new(),
+            pane_id: pane.into(),
+            cwd: cwd.into(),
+            session_id: session_id.map(str::to_string),
+            session_from_cwd: false,
+            cwd_shared: false,
+            pids: Vec::new(),
+        }
+    }
+
+    /// An id taken from the directory's hook entry says so: the gather puts it below
+    /// what the window's own Claude says (a window just opened is not that conversation).
+    #[test]
+    fn an_id_from_the_directory_is_marked_and_one_from_the_pane_is_not() {
+        let state = state_with(vec![
+            session("a", "/one", Some("%1"), "2025-01-01T00:00:01Z"),
+            session("closed", "/two", Some("%7"), "2025-01-01T00:00:02Z"),
+            session("b", "/three", Some("%3"), "2025-01-01T00:00:03Z"),
+        ]);
+        let index = HookIndex::build(&state);
+        let mut all = vec![
+            window("%1", "/one", Some("a")),
+            window("%2", "/two", None),
+            window("%3", "/three", Some("b")),
+            window("%4", "/three", None),
+        ];
+        fill_from_cwd(&mut all, &index);
+        assert_eq!(
+            (all[0].session_id.as_deref(), all[0].session_from_cwd),
+            (Some("a"), false)
+        );
+        assert_eq!(
+            (all[1].session_id.as_deref(), all[1].session_from_cwd),
+            (Some("closed"), true)
+        );
+        // A shared directory: no borrowing at all.
+        assert!(all[3].cwd_shared && all[3].session_id.is_none() && !all[3].session_from_cwd);
     }
 
     #[test]

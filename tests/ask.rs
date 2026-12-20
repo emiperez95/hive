@@ -32,7 +32,9 @@ impl World {
         ] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
-        // Like Claude: its own session record and a transcript, both in its profile.
+        // Like Claude: its own session record and a transcript, both in its profile. Started
+        // with no id (a person's `claude`), it has a record and NO transcript: Claude writes
+        // that at the first prompt (measured with 2.1.353).
         let fake = root.join("bin/claude");
         std::fs::write(
             &fake,
@@ -47,8 +49,14 @@ while [ $# -gt 0 ]; do
 done
 slug=$(printf %s "$PWD" | tr / -)
 mkdir -p "$cfg/sessions" "$cfg/projects/$slug"
-t="$cfg/projects/$slug/$id.jsonl"
-[ -f "$t" ] || printf '{{"type":"user","cwd":"%s","sessionId":"%s","timestamp":"%s","message":{{"role":"user","content":"hi"}}}}\n' "$PWD" "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$t"
+if [ -z "$id" ]; then
+  # A person's plain `claude`: an id of its own (f0000000-…, from the pid), no transcript.
+  id=$(printf 'f0000000-0000-4000-8000-%012d' $$)
+  t=/dev/null
+else
+  t="$cfg/projects/$slug/$id.jsonl"
+fi
+[ -e "$t" ] || printf '{{"type":"user","cwd":"%s","sessionId":"%s","timestamp":"%s","message":{{"role":"user","content":"hi"}}}}\n' "$PWD" "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$t"
 printf '{{"pid":%s,"sessionId":"%s","status":"busy"}}' $$ "$id" > "$cfg/sessions/$$.json"
 sleep 600
 "#,
@@ -716,4 +724,47 @@ fn a_checkout_that_is_not_the_childs_is_never_deleted() {
     // A real linked worktree still goes.
     w.ok(&["wt", "delete", "front", "feat", "--force"]);
     assert!(!wt.exists());
+}
+
+/// A person opens `claude` beside a coordinator whose asked child has just closed: the
+/// window is a conversation of its own. It was listed as that child, under the coordinator:
+/// it has no transcript before its first prompt, and the child's was the newest one free.
+#[test]
+fn a_window_a_person_opens_is_not_the_child_that_closed_there() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("f");
+    let front = w.root.join("front");
+    // `tmux <how> -c <front> <command>`, on the private server.
+    let window = |how: &[&str], command: &str| {
+        let mut tmux = w.cmd("tmux");
+        tmux.args(how).arg("-c").arg(&front).arg(command);
+        assert!(tmux.output().unwrap().status.success());
+    };
+    let coordinator = format!("claude --session-id {MANAGER}");
+    window(&["new-session", "-d", "-s", "F front"], &coordinator);
+    let child = asked_id(&w.ok(&["ask", "front", "--from", MANAGER, "--", "x"]));
+    wait_for("the child to be seen", || {
+        w.hive(&["close", "--id", &child, "--now"]).0.then_some(())
+    });
+    assert_eq!(w.windows("F front"), 1);
+
+    window(&["new-window", "-d", "-t", "=F front:"], "claude");
+    // Its own row, not the child's: until Claude's record is there, a guess is all hive has.
+    let own = |r: &serde_json::Value| r["id"].as_str().is_some_and(|i| i.starts_with("f0000000"));
+    let (live, rows) = wait_for("the new window to have a row of its own", || {
+        let all: serde_json::Value = serde_json::from_str(&w.ok(&["overview", "--json"])).unwrap();
+        let rows = all["projects"][0]["places"][0]["conversations"].clone();
+        let rows = rows.as_array()?.clone();
+        rows.iter().any(own).then_some((all["live"].clone(), rows))
+    });
+    assert_eq!(live, 2, "{rows:#?}");
+    let row = |id: &str| rows.iter().find(|r| r["id"] == id);
+    assert_eq!(row(&child).unwrap()["state"], "closed", "{rows:#?}");
+    let new = rows.iter().find(|r| own(r)).unwrap();
+    assert!(new["spawned_by"].is_null(), "{new}");
+    assert_ne!(new["state"], "closed", "{new}");
+    // Nothing is kept for a window that may close without a word.
+    assert!(w.overlay(new["id"].as_str().unwrap()).is_null());
 }

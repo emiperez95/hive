@@ -11,15 +11,21 @@ facets, not states.
 
 `gather_conversations_inner` asks, in this order:
 
-1. **Claude's own record**, `~/.claude*/sessions/<pid>.json`, of a process in the window's tree. The
-   only source that follows `/clear`.
-2. **The hook's entry** for the pane, or for the directory when only one Claude window uses it. Gone after
-   10 idle minutes.
+1. **Claude's own record**, `~/.claude*/sessions/<pid>.json`, of a process in the window's tree, when
+   its transcript exists (in the pane's directory, or anywhere in the scan: a pane moves). The only source that follows `/clear`.
+2. **The hook's entry** for the pane. Gone after 10 idle minutes.
 3. **`--resume <id>` in the process argv.** It is the id at launch and is wrong after `/clear`, so it
    must stay below the record. With `--fork-session`, `--resume` names the *source*: the window's id
    is `--session-id` (`process::parse_resume_id`).
 4. **`claude attach`**: the window shows a background session, found through its record.
-5. **A guess**: the newest transcript of that directory that no sibling window holds, never a headless
+5. **The record again, with no transcript**: a Claude that has just started. It writes its transcript
+   at the first prompt, so until then the window is a conversation with a row and nothing on disk: no
+   title, the pane's directory, no parent saved, not in the recovery frame
+   (`ConversationRegistry::unwritten`). It must stay above the next two, which name another
+   conversation: after a `hive ask`, the child that just closed in that checkout, so the new window
+   was drawn as that child under its manager.
+6. **The hook's entry for the directory**, when only one Claude window uses it.
+7. **A guess**: the newest transcript of that directory that no sibling window holds, never a headless
    run's. Several plain `claude` in one directory can be mismatched.
 
 ## Status

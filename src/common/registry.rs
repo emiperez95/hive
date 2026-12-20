@@ -638,6 +638,9 @@ pub struct ConversationRegistry {
     /// call it too — and `conversations::persist_parents` writes them from the long-running
     /// loops. Empty in the steady state: a parent is persisted once, not every refresh.
     pub pending_parents: Vec<(String, String)>,
+    /// Live conversations with no transcript yet: a Claude that has just started writes it
+    /// at the first prompt. They have a row, and nothing that could be resumed.
+    pub unwritten: std::collections::HashSet<String>,
 }
 
 impl ConversationRegistry {
@@ -759,8 +762,12 @@ impl ConversationRegistry {
         sidecar: &ConversationSidecar,
     ) -> Self {
         use std::collections::BTreeSet;
-        // Union of every id we know about: hook status entries + on-disk transcripts.
+        // Union of every id we know about: hook status entries + on-disk transcripts + the
+        // live windows, since a Claude that just started has neither of the first two.
         let mut ids: BTreeSet<&str> = BTreeSet::new();
+        for k in live_placements.keys() {
+            ids.insert(k.as_str());
+        }
         for k in hook.sessions.keys() {
             ids.insert(k.as_str());
         }
@@ -828,6 +835,7 @@ impl ConversationRegistry {
         ConversationRegistry {
             conversations,
             pending_parents: Vec::new(),
+            unwritten: Default::default(),
         }
     }
 
@@ -1422,6 +1430,23 @@ mod tests {
             window_name: "claude".to_string(),
             pane_id: Some("%1".to_string()),
         }
+    }
+
+    /// A Claude that just started: a window, and neither a hook entry nor a transcript.
+    #[test]
+    fn a_live_window_known_from_nowhere_else_still_has_a_row() {
+        let mut placements = HashMap::new();
+        placements.insert("new".to_string(), placement("🐝 hive"));
+        let reg = ConversationRegistry::from_shadow(
+            &HookState::default(),
+            &[],
+            &placements,
+            &ConversationSidecar::default(),
+        );
+        let c = &reg.conversations["new"];
+        assert_eq!(c.lifecycle, Lifecycle::Live);
+        assert!(c.placement.is_some() && c.cwd.is_empty() && c.title.is_none());
+        assert_eq!(reg.conversations.len(), 1);
     }
 
     #[test]
