@@ -8,10 +8,10 @@ import XCTest
 final class HiveUITests: XCTestCase {
     private let heard = "hello from the app"
 
-    private func launch(base: String) -> XCUIApplication {
+    private func launch(base: String, hearing: String? = nil) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["HIVE_BASE"] = base
-        app.launchEnvironment["HIVE_FAKE_DICTATION"] = heard
+        app.launchEnvironment["HIVE_FAKE_DICTATION"] = hearing ?? heard
         app.launch()
         return app
     }
@@ -43,7 +43,7 @@ final class HiveUITests: XCTestCase {
         // A button with aria-pressed is a switch to the accessibility tree.
         let mic = web.switches["Dictate"]
         XCTAssertTrue(mic.waitForExistence(timeout: 10), "the mic button is shown inside the app")
-        let box = web.textFields.firstMatch
+        let box = web.textViews.firstMatch
         box.tap()
         // On a simulator that has just booted, keys typed before the keyboard is up are lost.
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 20))
@@ -75,6 +75,35 @@ final class HiveUITests: XCTestCase {
         // The tap puts the caret somewhere in the text, so only look for the character.
         expectation(for: NSPredicate(format: "value CONTAINS '!'"), evaluatedWith: box)
         waitForExpectations(timeout: 10)
+    }
+
+    /// Dictated text is written by the page's script, which fires no `input` event: the box
+    /// must grow all the same, or what was heard can't be read before it is sent.
+    func testLongDictationGrowsTheBox() throws {
+        guard let base = ProcessInfo.processInfo.environment["HIVE_BASE"] else {
+            throw XCTSkip("set TEST_RUNNER_HIVE_BASE to a running hive web")
+        }
+        let long = String(repeating: "please check the failing deploy and tell me what broke ", count: 6)
+            + "the end"
+        let app = launch(base: base, hearing: long)
+        let web = app.webViews.firstMatch
+        let row = web.staticTexts.matching(NSPredicate(format: "label CONTAINS 'uitest'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 30), "the test's conversation is listed")
+        row.tap()
+        let mic = web.switches["Dictate"]
+        XCTAssertTrue(mic.waitForExistence(timeout: 10))
+        let box = web.textViews.firstMatch
+        let oneLine = box.frame.height
+
+        mic.tap()
+        expectation(for: NSPredicate(format: "value == '1'"), evaluatedWith: mic)
+        waitForExpectations(timeout: 10)
+        mic.tap()
+        expectation(for: NSPredicate(format: "value == %@", long), evaluatedWith: box)
+        waitForExpectations(timeout: 10)
+        shot("7-long")
+        XCTAssertGreaterThan(box.frame.height, oneLine * 2)
+        XCTAssertTrue(mic.isHittable)
     }
 
     func testNoHiveShowsTheRetryScreen() {

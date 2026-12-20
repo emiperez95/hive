@@ -2541,6 +2541,8 @@ mod tests {
         for forbidden in [
             "sendMessage",
             "sendQuick",
+            "postSend",
+            "retrySend",
             "/api/send",
             "fetch(",
             "dispatchEvent",
@@ -2556,7 +2558,7 @@ mod tests {
             include_str!("../../ios/App/Hive.swift"),
             include_str!("../../ios/App/Dictation.swift"),
         ] {
-            for forbidden in ["api/send", "sendMessage", "sendQuick"] {
+            for forbidden in ["api/send", "sendMessage", "sendQuick", "postSend"] {
                 assert!(!swift.contains(forbidden), "the app names {forbidden}");
             }
         }
@@ -2584,6 +2586,42 @@ mod tests {
             let handler = &WEB_HTML[from..from + 220];
             assert!(handler.contains("micCancel()"), "{event}");
         }
+    }
+
+    /// The body of a top-level function of the phone page.
+    fn page_fn(start: &str) -> &'static str {
+        let from = WEB_HTML.find(start).unwrap_or_else(|| panic!("no {start}"));
+        let len = WEB_HTML[from..].find("\n}").unwrap();
+        &WEB_HTML[from..from + len]
+    }
+
+    /// A tap on send must show at once: the bubble is drawn before the request is awaited,
+    /// and every message goes through the one function that does that.
+    #[test]
+    fn the_phone_page_draws_a_message_before_it_is_sent() {
+        let body = page_fn("async function sendQuick(");
+        let sent = body.find("await postSend(").expect("sendQuick sends");
+        for first in ["outboxAdd(", "renderMessages()"] {
+            assert!(body.find(first).is_some_and(|at| at < sent), "{first}");
+        }
+        assert_eq!(WEB_HTML.matches("fetch('/api/send'").count(), 1);
+        assert!(page_fn("async function postSend(").contains("fetch('/api/send'"));
+        assert!(page_fn("async function sendMessage(").contains("sendQuick("));
+    }
+
+    /// The box grows with its text. Text the page writes fires no `input` event, so every
+    /// such write, dictation included, goes through `setBox`, which resizes it.
+    #[test]
+    fn the_phone_pages_message_box_is_resized_on_every_write() {
+        assert!(WEB_HTML.contains("<textarea id=\"msgInput\""));
+        assert!(page_fn("function setBox(").contains("fitBox()"));
+        assert!(WEB_HTML.contains("msgBox.addEventListener('input', fitBox)"));
+        assert_eq!(WEB_HTML.matches("msgBox.value = ").count(), 1);
+        assert!(!WEB_HTML.contains("getElementById('msgInput').value = "));
+        let dictation = WEB_HTML.find("window.hiveDictation = {").unwrap();
+        let end = dictation + WEB_HTML[dictation..].find("\n};").unwrap();
+        assert!(WEB_HTML[dictation..end].contains("setBox(micBefore + t)"));
+        assert!(!WEB_HTML[dictation..end].contains(".value = "));
     }
 
     #[test]

@@ -415,6 +415,33 @@
     padding: 12px 16px;
   }
 
+  /* A message sent from this page that the transcript does not hold yet. The mark sits in
+     the gap under the bubble, so nothing moves when the real message takes its place. */
+  .chat-msg.pending { position: relative; }
+  .chat-msg.sending .msg-bubble { opacity: 0.55; }
+  .chat-msg.failed .msg-bubble { border: 1px solid var(--error); }
+  .send-mark {
+    position: absolute; top: 100%; right: 4px;
+    display: flex; align-items: center; gap: 4px;
+    font-size: 10px; line-height: 14px; white-space: nowrap; color: var(--outline);
+  }
+  .send-mark .material-symbols-outlined { font-size: 13px; color: var(--primary); }
+  .send-mark.pop .material-symbols-outlined { animation: send-pop 0.35s ease-out; }
+  @keyframes send-pop { from { transform: scale(0.2); opacity: 0; } 60% { transform: scale(1.35); } }
+  .send-spin {
+    width: 8px; height: 8px; border-radius: 50%;
+    border: 1.5px solid var(--primary); border-top-color: transparent;
+    animation: send-spin 0.8s linear infinite;
+  }
+  @keyframes send-spin { to { transform: rotate(360deg); } }
+  .send-failed { margin-top: 6px; font-size: 12px; text-align: right; color: var(--error); }
+  .send-failed div { margin-top: 4px; }
+  .send-failed button {
+    margin-left: 6px; padding: 5px 12px; border-radius: 9999px; cursor: pointer;
+    border: 1px solid var(--outline-variant); background: var(--surface-container-lowest);
+    color: var(--primary); font-size: 12px; font-weight: 700;
+  }
+
   .chat-msg .role-label {
     font-size: 10px;
     font-weight: 700;
@@ -1090,6 +1117,7 @@
 
   .input-bar .input-wrap {
     flex: 1;
+    min-width: 0;
     display: flex;
     align-items: center;
     background: var(--surface-container-low);
@@ -1102,18 +1130,26 @@
     box-shadow: 0 0 0 2px rgba(0, 88, 190, 0.15);
   }
 
-  .input-bar input {
+  /* Grows with its text up to five lines, then scrolls inside: fitBox(). */
+  .input-bar textarea {
     flex: 1;
+    min-width: 0;
+    box-sizing: border-box;
+    height: 44px;
+    max-height: 132px; /* five lines of 22px and the padding */
+    overflow-y: auto;
+    resize: none;
     background: transparent;
     border: none;
-    padding: 12px 0;
+    padding: 11px 0;
     color: var(--on-surface);
     font-size: 15px;
+    line-height: 22px;
     font-family: 'Inter', sans-serif;
     outline: none;
   }
 
-  .input-bar input::placeholder {
+  .input-bar textarea::placeholder {
     color: var(--outline);
   }
 
@@ -2163,7 +2199,7 @@
       <div class="mic-note hidden" id="micNote" role="alert" onclick="micNote('')"></div>
       <div class="input-bar">
         <div class="input-wrap">
-          <input type="text" id="msgInput" placeholder="Type a message..." autocomplete="off" autocorrect="off" autocapitalize="off">
+          <textarea id="msgInput" rows="1" enterkeyhint="send" placeholder="Type a message..." autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
         </div>
         <button class="send-btn mic-btn hidden" id="micBtn" onclick="micToggle()" aria-label="Dictate" aria-pressed="false">
           <span class="material-symbols-outlined">mic</span>
@@ -3121,7 +3157,8 @@ function renderMessages() {
   const chatArea = document.getElementById('chatArea');
   const isAtBottom = chatArea.scrollHeight - chatArea.scrollTop - chatArea.clientHeight < 40;
 
-  if (currentMessages.length === 0) {
+  const shown = withOutbox(currentMessages, outbox.get(convKey()) || []);
+  if (shown.length === 0) {
     const s = sessions.find(x => x.name === selectedSession);
     if (s && s.claude_continue_failed) {
       chatArea.innerHTML =
@@ -3134,7 +3171,7 @@ function renderMessages() {
     }
   } else {
     let prevRole = '';
-    chatArea.innerHTML = currentMessages.map((m, idx) => {
+    chatArea.innerHTML = shown.map((m) => {
       // Neither of these is something a participant said, so they render full width
       // and reset the role run — the next real message re-labels itself.
       if (m.role === 'workflow') { prevRole = ''; return renderRunningCard(m.running); }
@@ -3146,10 +3183,11 @@ function renderMessages() {
       const toolsHtml = m.role === 'assistant' ? renderToolCards(m.tools) : '';
       const hasContent = textHtml || toolsHtml;
       if (!hasContent) return '';
-      return `<div class="chat-msg ${m.role}">
+      return `<div class="chat-msg ${m.role}${m.sent ? ' pending ' + m.sent.state : ''}">
         ${showLabel ? `<div class="role-label">${roleLabel}</div>` : ''}
         ${textHtml ? `<div class="msg-bubble"><div>${textHtml}</div></div>` : ''}
         ${toolsHtml}
+        ${m.sent ? sendMark(m.sent) : ''}
       </div>`;
     }).join('');
 
@@ -3205,6 +3243,7 @@ function enterConversation(name, paneId) {
   selectedSession = name;
   postWebEvent('web_view', name);
   selectedWindow = paneId || null;
+  outboxDropUnseen(convKey());
   currentMessages = [];
   lastMessagesJson = '';
   wasAtBottom = true;
@@ -3256,21 +3295,33 @@ function showDetailView() {
   document.getElementById('listView').classList.add('hidden');
   document.getElementById('detailView').classList.add('active');
   renderDetail();
+  fitBox(); // a hidden box has no height to measure
 }
 
 let lastMessagesJson = '';
 
+// Fetches are numbered so that an older answer arriving late can't undo a newer one.
+let msgFetches = 0;
+let msgApplied = 0;
+
 async function fetchMessages() {
   if (!selectedSession) return;
+  const key = convKey();
+  const n = ++msgFetches;
   try {
     const windowParam = selectedWindow ? '&window=' + encodeURIComponent(selectedWindow) : '';
     const res = await fetch('/api/messages?session=' + encodeURIComponent(selectedSession) + windowParam);
     const json = await res.text();
+    // The conversation was left in the meantime, or a later fetch already answered.
+    if (key !== convKey() || n < msgApplied) return;
+    msgApplied = n;
     if (json === lastMessagesJson) return; // No change, skip re-render
+    const messages = JSON.parse(json);
     lastMessagesJson = json;
     const chatArea = document.getElementById('chatArea');
     wasAtBottom = chatArea.scrollHeight - chatArea.scrollTop - chatArea.clientHeight < 40;
-    currentMessages = JSON.parse(json);
+    currentMessages = messages;
+    reconcileOutbox(key, messages);
     renderMessages();
   } catch (e) { /* ignore */ }
 }
@@ -3393,9 +3444,7 @@ window.hiveDictation = {
   },
   text(t, run) {
     if (run !== micRun || micState === 'idle') return;
-    const input = document.getElementById('msgInput');
-    input.value = micBefore + t;
-    input.scrollLeft = input.scrollWidth;
+    setBox(micBefore + t);
   },
   error(message, run) {
     if (run !== micRun) return;
@@ -3414,14 +3463,177 @@ if (micBridge) {
   document.getElementById('msgInput').addEventListener('input', (e) => { if (e.isTrusted) micCancel(); });
 }
 
+// --- The message box ---
+const msgBox = document.getElementById('msgInput');
+
+// As tall as its text; the CSS stops it at five lines. A chat read at the bottom stays there.
+function fitBox() {
+  const chatArea = document.getElementById('chatArea');
+  const top = chatArea.scrollTop;
+  const atBottom = chatArea.scrollHeight - top - chatArea.clientHeight < 40;
+  const inner = msgBox.scrollTop; // collapsing the box to measure it loses its scroll
+  msgBox.style.height = '';
+  if (msgBox.scrollHeight) msgBox.style.height = msgBox.scrollHeight + 'px';
+  msgBox.scrollTop = msgBox.selectionStart === msgBox.value.length ? msgBox.scrollHeight : inner;
+  chatArea.scrollTop = atBottom ? chatArea.scrollHeight : top;
+}
+
+// Every write to the box by the page: no `input` event follows one. The end stays in sight.
+function setBox(text) {
+  msgBox.value = text;
+  fitBox();
+  msgBox.scrollTop = msgBox.scrollHeight;
+}
+
+// A message is one line: a line break typed into a pane would be a key of its own.
+const oneLine = text => text.replace(/\s*[\r\n]+\s*/g, ' ').trim();
+
+msgBox.addEventListener('input', fitBox);
+window.addEventListener('resize', fitBox);
+
+// --- Messages on their way ---
+// What was sent from this page and is not in the transcript yet. The chat draws these as the
+// human's own bubbles, so a tap shows at once. Kept per conversation, in memory only.
+//   sending -> sent -> (the transcript has it: gone) | unseen
+//   sending -> failed
+// `unseen` is the quiet end for text that answered a prompt, or that Claude took in mid-turn:
+// the transcript may never show it, so it goes when the conversation is entered again.
+const outbox = new Map(); // convKey() -> entries, oldest first
+const UNSEEN_AFTER_MS = 20000;
+let outboxId = 0;
+
+function convKey() { return selectedSession + '\n' + (selectedWindow || ''); }
+
+// What two copies of a message share. The transcript keeps a slash command and a `!` line
+// as markup.
+function sentForm(text) {
+  let t = String(text);
+  if (/^\s*<command-(name|message)>/.test(t)) {
+    const name = t.match(/<command-name>([\s\S]*?)<\/command-name>/);
+    const args = t.match(/<command-args>([\s\S]*?)<\/command-args>/);
+    if (name) t = name[1] + ' ' + (args ? args[1] : '');
+  }
+  const bash = t.match(/^\s*<bash-input>([\s\S]*?)<\/bash-input>/);
+  if (bash) t = '!' + bash[1];
+  return t.replace(/\s+/g, ' ').trim();
+}
+
+const countSent = (messages, form) =>
+  messages.filter(m => m.role === 'user' && !m.task && m.text && sentForm(m.text) === form).length;
+
+// Running cards are appended by the server after the last real message.
+const realMessages = messages => messages.filter(m => m.role !== 'workflow');
+
+// Which transcript a list is, told by its first message.
+const headOf = messages => (messages.length ? messages[0].role + '\n' + (messages[0].text || '') : null);
+
+// What the chat holds as a message is sent, so it is never matched to an older identical one.
+function baseline(entry, messages) {
+  const real = realMessages(messages);
+  entry.head = headOf(real);
+  entry.seen = countSent(real, entry.form);
+  entry.at = real.length;
+}
+
+function outboxAdd(key, text) {
+  const form = sentForm(text);
+  // Sending it again is the retry: the failed copy goes.
+  const list = (outbox.get(key) || []).filter(e => e.state !== 'failed' || e.form !== form);
+  // `seen` stays null until the conversation has loaded once.
+  const entry = { id: ++outboxId, text, form, state: 'sending', seen: null, head: null, at: 0 };
+  if (lastMessagesJson !== '') baseline(entry, currentMessages);
+  list.push(entry);
+  outbox.set(key, list);
+  return entry;
+}
+
+// Drop what the transcript now holds. Newest first: of two equal texts, the one that answered
+// a prompt never arrives, and must not take the later one's place.
+function reconcileOutbox(key, messages) {
+  const list = outbox.get(key);
+  if (!list) return;
+  const real = realMessages(messages);
+  for (let i = list.length - 1; i >= 0; i--) {
+    const e = list[i];
+    if (e.state === 'failed') continue;
+    if (e.seen === null) { baseline(e, messages); continue; }
+    // Another transcript (after /clear, or a failed read): its counts say nothing about ours.
+    if (e.head !== null && e.head !== headOf(real)) continue;
+    if (countSent(real, e.form) <= e.seen) continue;
+    // One message in the transcript stands for one of ours.
+    for (const other of list) {
+      if (other !== e && other.form === e.form && other.seen !== null && other.seen <= e.seen) {
+        other.seen = e.seen + 1;
+      }
+    }
+    clearTimeout(e.timer);
+    list.splice(i, 1);
+  }
+}
+
+// The chat as drawn: each entry after the messages that were there when it was sent.
+function withOutbox(messages, entries) {
+  if (!entries.length) return messages;
+  const real = realMessages(messages);
+  const head = headOf(real);
+  const place = e => (e.seen !== null && (e.head === null || e.head === head))
+    ? Math.min(e.at, real.length) : real.length;
+  const out = [];
+  for (let i = 0; i <= messages.length; i++) {
+    for (const e of entries) {
+      if (place(e) === i) out.push({ role: 'user', text: e.text, sent: e });
+    }
+    if (i < messages.length) out.push(messages[i]);
+  }
+  return out;
+}
+
+function sendMark(e) {
+  if (e.state === 'sending') {
+    return '<div class="send-mark" role="status"><span class="send-spin"></span>Sending</div>';
+  }
+  if (e.state === 'sent') {
+    const pop = e.fresh ? ' pop' : '';
+    e.fresh = false; // the animation runs once, not at every redraw
+    return `<div class="send-mark${pop}" role="status" aria-label="Sent"><span class="material-symbols-outlined">check</span></div>`;
+  }
+  if (e.state === 'unseen') return '<div class="send-mark">Sent \u00b7 not in the chat yet</div>';
+  return `<div class="send-failed" role="alert">Not sent: ${esc(e.error)}
+    <div><button onclick="retrySend(${e.id})">Retry</button><button onclick="dismissSend(${e.id})">Dismiss</button></div></div>`;
+}
+
+// Redraw for a change of state, without moving someone who scrolled up.
+function redrawChat(key) {
+  if (!selectedSession || key !== convKey()) return;
+  const chatArea = document.getElementById('chatArea');
+  wasAtBottom = chatArea.scrollHeight - chatArea.scrollTop - chatArea.clientHeight < 40;
+  renderMessages();
+}
+
+function outboxDropUnseen(key) {
+  const list = outbox.get(key);
+  if (list) outbox.set(key, list.filter(e => e.state !== 'unseen'));
+}
+
+function dismissSend(id) {
+  const key = convKey();
+  outbox.set(key, (outbox.get(key) || []).filter(e => e.id !== id));
+  redrawChat(key);
+}
+
+function retrySend(id) {
+  const entry = (outbox.get(convKey()) || []).find(e => e.id === id && e.state === 'failed');
+  if (!entry) return;
+  if (oneLine(msgBox.value) === entry.text) setBox('');
+  sendQuick(entry.text);
+}
+
 // --- Sending ---
-async function sendQuick(text) {
-  if (!selectedSession) return;
+// The one call to /api/send. null when it was sent, else why not. A conversation on another
+// machine is sent through that machine, which can be unreachable or refuse.
+async function postSend(text) {
   const s = sessions.find(x => x.name === selectedSession);
-  if (!s || !s.pane) return;
-  micCancel(); // also for Approve / Reject / Yes: the next words must not refill the box
-  // Returns null when it was sent, else why not. A conversation on another machine is
-  // sent through that machine, which can be unreachable or refuse.
+  if (!s || !s.pane) return 'this session has no Claude to type into';
   try {
     const body = { session: s.name, text: text };
     if (selectedWindow) body.window = selectedWindow;
@@ -3440,25 +3652,52 @@ async function sendQuick(text) {
   }
 }
 
-async function sendMessage() {
-  const input = document.getElementById('msgInput');
-  const text = input.value.trim();
-  if (!text || !selectedSession) return;
-  micCancel(); // or the next words heard would refill the box
-  input.value = '';
+// Send `text` to the open conversation and show it in the chat at once. Returns why it was
+// not sent, else null.
+async function sendQuick(text) {
+  if (!selectedSession) return null;
+  micCancel(); // also for Approve / Reject / Yes: the next words must not refill the box
+  const key = convKey();
+  const session = selectedSession;
+  const entry = outboxAdd(key, text);
   wasAtBottom = true;
-  const failed = await sendQuick(text);
+  renderMessages();
+  const failed = await postSend(text);
+  // The transcript's own copy already replaced it: it got there, whatever the answer says.
+  if (!(outbox.get(key) || []).includes(entry)) return null;
   if (failed) {
-    // Not delivered: give the text back (unless something new was typed meanwhile).
-    if (!input.value.trim()) input.value = text;
-    alert('Not sent: ' + failed);
+    entry.state = 'failed';
+    entry.error = failed;
+    // Its bubble is out of sight, so say it here.
+    if (key !== convKey()) alert(`Not sent to ${session}: ${failed}`);
+  } else {
+    entry.state = 'sent';
+    entry.fresh = true;
+    entry.timer = setTimeout(() => { entry.state = 'unseen'; redrawChat(key); }, UNSEEN_AFTER_MS);
   }
+  redrawChat(key);
+  if (!failed) fetchMessages();
+  return failed;
 }
 
-// Launch a fresh `claude` in a session whose `claude -c` exited (no conversation).
+async function sendMessage() {
+  const text = oneLine(msgBox.value);
+  if (!text || !selectedSession) return;
+  micCancel(); // or the next words heard would refill the box
+  setBox('');
+  const key = convKey();
+  const failed = await sendQuick(text);
+  // Not delivered: give the text back, unless the box holds something new or belongs to
+  // another conversation now. The bubble keeps it either way.
+  if (failed && key === convKey() && !msgBox.value.trim()) setBox(text);
+}
+
+// Launch a fresh `claude` in a session whose `claude -c` exited (no conversation). A shell
+// command, not a message: it gets no bubble.
 async function startClaude() {
   if (!selectedSession) return;
-  await sendQuick('claude');
+  micCancel();
+  await postSend('claude');
   wasAtBottom = true;
 }
 
