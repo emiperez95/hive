@@ -70,7 +70,7 @@ struct Unreachable: View {
     }
 }
 
-/// The addresses, and a way to load the page again.
+/// The addresses, reading aloud (`VoiceSection`), and a way to load the page again.
 struct SettingsView: View {
     @ObservedObject var page: HivePage
     @Environment(\.dismiss) private var dismiss
@@ -93,6 +93,7 @@ struct SettingsView: View {
                 } footer: {
                     Text(page.base.map { "Showing \($0.absoluteString)" } ?? "Not connected")
                 }
+                VoiceSection(page: page)
                 Section {
                     ForEach($rows) { $row in
                         TextField("my-mac.local or 10.0.0.2", text: $row.text)
@@ -115,6 +116,8 @@ struct SettingsView: View {
                     }
                 }
             }
+            // A sample that still talks ends with the sheet.
+            .onDisappear { page.speaker.stop() }
             .navigationTitle("Hive")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
