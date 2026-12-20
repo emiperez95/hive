@@ -12,7 +12,7 @@ facets, not states.
 `gather_conversations_inner` asks, in this order:
 
 1. **Claude's own record**, `~/.claude*/sessions/<pid>.json`, of a process in the window's tree, when
-   its transcript exists. The only source that follows `/clear`.
+   its transcript exists (in the pane's directory, or anywhere in the scan: a pane moves). The only source that follows `/clear`.
 2. **The hook's entry** for the pane. Gone after 10 idle minutes.
 3. **`--resume <id>` in the process argv.** It is the id at launch and is wrong after `/clear`, so it
    must stay below the record. With `--fork-session`, `--resume` names the *source*: the window's id
@@ -20,7 +20,8 @@ facets, not states.
 4. **`claude attach`**: the window shows a background session, found through its record.
 5. **The record again, with no transcript**: a Claude that has just started. It writes its transcript
    at the first prompt, so until then the window is a conversation with a row and nothing on disk: no
-   title, the pane's directory, no parent saved. It must stay above the next two, which name another
+   title, the pane's directory, no parent saved, not in the recovery frame
+   (`ConversationRegistry::unwritten`). It must stay above the next two, which name another
    conversation: after a `hive ask`, the child that just closed in that checkout, so the new window
    was drawn as that child under its manager.
 6. **The hook's entry for the directory**, when only one Claude window uses it.

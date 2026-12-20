@@ -49,8 +49,13 @@ while [ $# -gt 0 ]; do
 done
 slug=$(printf %s "$PWD" | tr / -)
 mkdir -p "$cfg/sessions" "$cfg/projects/$slug"
-t="$cfg/projects/$slug/$id.jsonl"
-[ -z "$id" ] && id=$(printf 'f0000000-0000-4000-8000-%012d' $$) && t=/dev/null
+if [ -z "$id" ]; then
+  # A person's plain `claude`: an id of its own (f0000000-…, from the pid), no transcript.
+  id=$(printf 'f0000000-0000-4000-8000-%012d' $$)
+  t=/dev/null
+else
+  t="$cfg/projects/$slug/$id.jsonl"
+fi
 [ -e "$t" ] || printf '{{"type":"user","cwd":"%s","sessionId":"%s","timestamp":"%s","message":{{"role":"user","content":"hi"}}}}\n' "$PWD" "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$t"
 printf '{{"pid":%s,"sessionId":"%s","status":"busy"}}' $$ "$id" > "$cfg/sessions/$$.json"
 sleep 600
@@ -746,18 +751,18 @@ fn a_window_a_person_opens_is_not_the_child_that_closed_there() {
     assert_eq!(w.windows("F front"), 1);
 
     window(&["new-window", "-d", "-t", "=F front:"], "claude");
-    let rows = wait_for("the new window to be listed", || {
+    // Its own row, not the child's: until Claude's record is there, a guess is all hive has.
+    let own = |r: &serde_json::Value| r["id"].as_str().is_some_and(|i| i.starts_with("f0000000"));
+    let (live, rows) = wait_for("the new window to have a row of its own", || {
         let all: serde_json::Value = serde_json::from_str(&w.ok(&["overview", "--json"])).unwrap();
         let rows = all["projects"][0]["places"][0]["conversations"].clone();
-        (all["live"] == 2).then_some(rows)
+        let rows = rows.as_array()?.clone();
+        rows.iter().any(own).then_some((all["live"].clone(), rows))
     });
-    let rows = rows.as_array().unwrap();
+    assert_eq!(live, 2, "{rows:#?}");
     let row = |id: &str| rows.iter().find(|r| r["id"] == id);
     assert_eq!(row(&child).unwrap()["state"], "closed", "{rows:#?}");
-    let new = rows
-        .iter()
-        .find(|r| r["id"].as_str().unwrap().starts_with("f0000000"))
-        .unwrap_or_else(|| panic!("the window has no row of its own: {rows:#?}"));
+    let new = rows.iter().find(|r| own(r)).unwrap();
     assert!(new["spawned_by"].is_null(), "{new}");
     assert_ne!(new["state"], "closed", "{new}");
     // Nothing is kept for a window that may close without a word.

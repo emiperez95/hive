@@ -97,10 +97,9 @@ fn gather_conversations_inner(
     // `claimed` prevents two windows resolving to the same transcript.
     let mut claimed: HashSet<String> = HashSet::new();
 
-    // Pass 1 — EXACT ids, in the order of [`settle_window_id`]: Claude's own record for a
-    // process in the window's tree, the hook entry of the pane, `--resume <id>` from the
-    // process argv (a transcript must exist for the first and the last). All are
-    // per-window exact, so they always beat the recency guess below.
+    // Pass 1 — what the window itself says, in the order of [`WindowEvidence`]: `known`,
+    // then `claude attach`, then `unproven`. Every one beats the recency guess below.
+    let on_disk: HashSet<&str> = disk_ids.iter().map(String::as_str).collect();
     let mut pending: Vec<(Option<String>, instances::ClaudeInstance)> = Vec::new();
     // Windows whose Claude has not written a transcript yet: id → the pane's directory.
     let mut fresh: HashMap<String, String> = HashMap::new();
@@ -111,7 +110,10 @@ fn gather_conversations_inner(
             .filter(|id| registry::is_plain_id(id));
         let evidence = WindowEvidence {
             record,
-            record_has_transcript: record.is_some_and(has_transcript),
+            // In the pane's directory, else anywhere: the pane may have moved, and a
+            // conversation that has a transcript is not one that just started.
+            record_has_transcript: record
+                .is_some_and(|id| has_transcript(id) || on_disk.contains(id)),
             hook: inst.session_id.as_deref(),
             hook_from_cwd: inst.session_from_cwd,
             resume: argv()
@@ -348,6 +350,7 @@ fn gather_conversations_inner(
         }
     }
     reg.pending_parents = pending;
+    reg.unwritten = fresh.into_keys().collect();
 
     // Bound the (unbounded) on-disk Closed set: Live is always shown; a Closed
     // conversation is kept only if recently active, parented, or a pinned freeze.
@@ -689,6 +692,9 @@ pub fn live_windows(reg: &ConversationRegistry) -> Vec<WindowSeen> {
         // A remote window is not ours to restore: the machine that runs it keeps its own
         // frame, and replaying it here would open it a second time, on the wrong machine.
         .filter(|c| !c.is_remote())
+        // Nor one with no transcript: there is nothing to resume, and it must not stand
+        // in the frame for the windows a reboot closed.
+        .filter(|c| !reg.unwritten.contains(c.id.as_str()))
         .filter_map(|c| {
             let p = c.placement.as_ref()?;
             Some(WindowSeen {
