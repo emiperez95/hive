@@ -101,7 +101,7 @@ final class HivePage: NSObject, ObservableObject {
         if keep { tellReadingAgain() }
         if !keep {
             cancelDictation()
-            speaker.stop()
+            hush()
             phase = .connecting
         }
         Task {
@@ -157,7 +157,7 @@ final class HivePage: NSObject, ObservableObject {
         switch what {
         case "start":
             // The two can't share the audio session, and the microphone would hear the voice.
-            speaker.stop()
+            hush()
             run = asked
             enqueue { await $0.start(asked) }
         case "stop":
@@ -209,31 +209,57 @@ final class HivePage: NSObject, ObservableObject {
         switch what {
         case "ready": tellVoiceMode()
         case "speak":
-            speaker.stop()
+            hush()
             guard VoiceSettings.onPhone else { return say("state", "idle", asked) }
             // A recording owns the audio session; ending it here could lose its last words.
             guard run == nil else { return say("error", "Stop dictating first.", asked) }
             reading = asked
-            let began = speaker.read(text) { [weak self] in
-                guard let self, self.reading == asked else { return }
-                self.reading = nil
-                self.lastRead = asked
-                self.say("state", "idle", asked)
+            // A recording that was just cancelled gives the audio session back in a task of
+            // its own. Reading before that ends would lose the session to it.
+            let ending = cancelling
+            Task { [weak self] in
+                await ending?.value
+                self?.read(text, asked)
             }
-            if began {
-                say("state", "speaking", asked)
-            } else {
-                reading = nil
-                say("state", "idle", asked)
-            }
-        case "hush": speaker.stop()
+        case "hush": hush()
         default: break
         }
     }
 
+    /// Start the reading the page asked for, unless something ended it while it waited.
+    private func read(_ text: String, _ asked: Int) {
+        guard reading == asked, !speaker.isSpeaking else { return }
+        guard run == nil, VoiceSettings.onPhone else {
+            reading = nil
+            return say("state", "idle", asked)
+        }
+        let began = speaker.read(text) { [weak self] in
+            guard let self, self.reading == asked else { return }
+            self.reading = nil
+            self.lastRead = asked
+            self.say("state", "idle", asked)
+        }
+        if began {
+            say("state", "speaking", asked)
+        } else {
+            reading = nil
+            say("state", "idle", asked)
+        }
+    }
+
+    /// End the reading now, also one that has not begun to talk yet.
+    private func hush() {
+        if let reading, !speaker.isSpeaking {
+            self.reading = nil
+            lastRead = reading
+            say("state", "idle", reading)
+        }
+        speaker.stop()
+    }
+
     /// The setting changed, or a new page asks: does "Read Last" use the iPhone's voice?
     func tellVoiceMode() {
-        if !VoiceSettings.onPhone { speaker.stop() }
+        if !VoiceSettings.onPhone { hush() }
         call(Bridge.speech, "mode", VoiceSettings.onPhone, 0)
     }
 
@@ -334,7 +360,7 @@ extension HivePage: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         // A new page knows nothing of a recording or a reading the old one began.
         cancelDictation()
-        speaker.stop()
+        hush()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -363,7 +389,7 @@ extension HivePage: WKNavigationDelegate {
     private func failed(_ error: Error) {
         if (error as NSError).code == NSURLErrorCancelled { return }
         cancelDictation()
-        speaker.stop()
+        hush()
         phase = .unreachable
     }
 

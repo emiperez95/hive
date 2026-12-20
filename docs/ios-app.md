@@ -80,10 +80,14 @@ iPhone, nothing sent anywhere. `Speaker.swift` plays, `SpeechText.swift` prepare
   the phone's voice on in the page, so Safari and the desktop never take that path.
 - **The text is cleaned first** (`SpeechText.clean`, one function, unit-tested): emphasis and heading
   marks go, a heading or a list item becomes a sentence of its own, a code block is replaced by
-  "Code block.", a link is read as its text, a bare URL as "link to github.com", a path with two or
-  more slashes as its last part (`web.rs:120`), emoji and HTML tags are dropped. A table of up to 8
+  "Code block." (a fence closes only with its own character, at least as long), a link is read as
+  its text, a bare URL as "link to github.com", a path with two or more slashes as its last part
+  (`web.rs:120`; a path starts at a root, ends in a slash or ends in a file name, so `12/20/2026`
+  and `yes/no/maybe` stay), emoji and the usual HTML tags are dropped. Inline code keeps its words
+  as written, and other angle brackets are text (`Vec<String>`, `<project>@<remote>`). A table of up to 8
   rows is read row by row with the header's names ("File: a.rs, Lines: 10."); a longer one is only
-  announced ("Table with 9 rows."). The spoken notes are in Spanish when most of the reply is.
+  announced ("Table with 9 rows."). The spoken notes are in Spanish when most of the reply's own
+  words are.
 - **One voice per language, per sentence.** The cleaned text is cut in paragraphs and sentences.
   `NLLanguageRecognizer`, limited to English and Spanish, names each sentence's language; a sentence
   with fewer than 12 letters, or one where neither language reaches 0.6, takes the language of the
@@ -102,7 +106,8 @@ iPhone, nothing sent anywhere. `Speaker.swift` plays, `SpeechText.swift` prepare
   quieter while it reads and comes back after. `UIBackgroundModes: audio` lets a reading go on with
   the screen locked; back in front, the app tells the page again whether it still reads.
 - **Never together with the microphone.** Starting a recording stops the reading and frees the audio
-  session first. While a recording runs, "Read Last" is refused with "Stop dictating first.", since
+  session first. A reading asked for right after a recording was cancelled waits until that
+  recording has given the session back. While a recording runs, "Read Last" is refused with "Stop dictating first.", since
   ending the recording could lose its last words. Nothing in the voice's code starts the microphone
   or sends a message; a test holds it to that.
 

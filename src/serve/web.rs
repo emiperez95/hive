@@ -2753,9 +2753,11 @@ mod tests {
         }
         // A second tap stops before anything else is looked at.
         let speak = body("function speakLastMessage(");
-        assert!(
-            speak.find("if (voiceSpeaking) { stopTts(); return; }") < speak.find("phoneSpeak(")
-        );
+        let stops = speak
+            .find("if (voiceSpeaking) { stopTts(); return; }")
+            .expect("the second-tap guard");
+        let speaks = speak.find("phoneSpeak(").expect("phoneSpeak");
+        assert!(stops < speaks);
         // TLDR is the server's: it never goes to the phone's voice.
         assert!(!body("function speakTldr(").contains("phoneSpeak"));
         assert!(body("async function playTtsHls(").contains("!ttsServer"));

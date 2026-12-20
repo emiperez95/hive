@@ -75,6 +75,48 @@ final class SpeechCleaningTests: XCTestCase {
         XCTAssertEqual(SpeechText.clean("✅ Done<br>now 🚀 — 3 of 4, 100%"), "Done now — 3 of 4, 100%")
     }
 
+    func testAFenceClosesOnlyWithItsOwnKindAndLength() {
+        let nested = "Before.\n````markdown\n```bash\nrm -rf /\n```\nstill code\n````\nAfter."
+        XCTAssertEqual(SpeechText.clean(nested), "Before.\n\nCode block.\n\nAfter.")
+        XCTAssertEqual(SpeechText.clean("~~~\n```\ncode\n~~~\nAfter."), "Code block.\n\nAfter.")
+        XCTAssertEqual(SpeechText.clean("```\ncode\n``` not a close\n```\nAfter."), "Code block.\n\nAfter.")
+        XCTAssertEqual(SpeechText.clean("```ls -la``` is inline"), "ls -la is inline")
+        XCTAssertEqual(SpeechText.clean("one\r\n```\r\ncode\r\n```\r\ntwo"), "one\n\nCode block.\n\ntwo")
+    }
+
+    func testWhatLooksLikeAPathButIsNot() {
+        XCTAssertEqual(
+            SpeechText.clean("On 12/20/2026 pick yes/no/maybe, ratio 1/2/3."),
+            "On 12/20/2026 pick yes/no/maybe, ratio 1/2/3.")
+        XCTAssertEqual(SpeechText.clean("see ~/notes/today and ./a/b"), "see today and b")
+    }
+
+    func testAngleBracketsThatAreNotTags() {
+        XCTAssertEqual(
+            SpeechText.clean("Use `Vec<String>` or hive ask <project>@<remote>, a < b > c."),
+            "Use Vec<String> or hive ask <project>@<remote>, a < b > c.")
+        XCTAssertEqual(SpeechText.clean("See <https://github.com/a/b> now"), "See link to github.com now")
+        XCTAssertEqual(SpeechText.clean("a<br/>b <details><summary>More</summary>x</details>"), "a b More x")
+        XCTAssertEqual(SpeechText.clean("keep `snake_case_` and `*stars*`"), "keep snake_case_ and *stars*")
+    }
+
+    func testTableEdges() {
+        XCTAssertEqual(SpeechText.clean("|File|Lines|\n|---|---|\n||10|"), "Lines: 10.")
+        XCTAssertEqual(SpeechText.clean("| A | B |\n|---|---|"), "A, B.")
+        XCTAssertEqual(SpeechText.clean("| A | B |\n|---|---|\n| 1 | 2 | 3 |\nAfter"), "A: 1, B: 2, 3.\n\nAfter")
+        let rows = (1...8).map { "| \($0) |" }.joined(separator: "\n")
+        XCTAssertEqual(
+            SpeechText.clean("| n |\n|---|\n\(rows)").components(separatedBy: "\n\n").count, 8,
+            "eight rows are still read")
+    }
+
+    func testWithoutALanguageThereAreNoSpokenNotes() {
+        let rows = (1...9).map { "| \($0) |" }.joined(separator: "\n")
+        XCTAssertEqual(
+            SpeechText.clean("Mirá https://example.org/x\n```\nls\n```\n| n |\n|---|\n\(rows)", tongue: nil),
+            "Mirá example.org")
+    }
+
     func testNothingToReadIsEmpty() {
         XCTAssertEqual(SpeechText.clean("  \n\n---\n"), "")
         XCTAssertEqual(SpeechText.parts(of: "🚀"), [])
@@ -136,6 +178,12 @@ final class SpeechChunkTests: XCTestCase {
         let parts = SpeechText.parts(of: reply)
         XCTAssertEqual(parts.map(\.tongue), [.spanish, .spanish, .english, .spanish])
         XCTAssertEqual(parts.last?.text, "Bloque de código.", "the note is in the reply's main language")
+    }
+
+    /// The notes must not decide the language they are said in.
+    func testAShortSpanishReplyWithMuchCodeStaysSpanish() {
+        let reply = "Listo, ya quedó arreglado.\n```\na\n```\n```\nb\n```\n```\nc\n```\nhttps://example.org/x"
+        XCTAssertEqual(Set(SpeechText.parts(of: reply).map(\.tongue)), [.spanish])
     }
 }
 
@@ -215,5 +263,46 @@ final class InstalledVoiceTests: XCTestCase {
             XCTAssertFalse(voices.contains { $0.name == joke }, joke)
         }
         print("installed voices:", voices.map(\.label).sorted().joined(separator: " | "))
+    }
+}
+
+/// The real synthesizer, at no volume. What `HivePage` relies on: the end is told once.
+@MainActor
+final class SpeakerTests: XCTestCase {
+    override func setUp() { Speaker.muted = true }
+
+    func testNothingToReadDoesNotStartAndNeverEnds() {
+        let speaker = Speaker()
+        var ends = 0
+        XCTAssertFalse(speaker.read("") { ends += 1 })
+        XCTAssertFalse(speaker.read("🚀\n\n---") { ends += 1 })
+        XCTAssertFalse(speaker.isSpeaking)
+        XCTAssertEqual(ends, 0)
+    }
+
+    func testAStopEndsOnceAndANewReadingEndsTheOld() {
+        let speaker = Speaker()
+        var first = 0, second = 0
+        XCTAssertTrue(speaker.read("A long enough sentence to still be read when it is stopped.") { first += 1 })
+        XCTAssertTrue(speaker.isSpeaking)
+        XCTAssertTrue(speaker.read("Another sentence, read after the first one was replaced.") { second += 1 })
+        XCTAssertEqual([first, second], [1, 0], "the old reading ended when the new one began")
+        speaker.stop()
+        speaker.stop()
+        XCTAssertEqual([first, second], [1, 1])
+        XCTAssertFalse(speaker.isSpeaking)
+    }
+
+    func testAReadingEndsByItselfAfterItsLastPart() {
+        let speaker = Speaker()
+        let ended = expectation(description: "the end is told")
+        var ends = 0
+        speaker.read("Hello there, this is short.\n\nHola, esto es muy corto también.") {
+            ends += 1
+            ended.fulfill()
+        }
+        wait(for: [ended], timeout: 30)
+        XCTAssertEqual(ends, 1)
+        XCTAssertFalse(speaker.isSpeaking)
     }
 }

@@ -37,12 +37,15 @@ enum SpeechText {
     // MARK: - Cleaning
 
     /// Markdown → plain sentences. Paragraphs come out separated by a blank line.
-    /// `tongue` is the language of the spoken notes ("Code block.").
-    static func clean(_ markdown: String, tongue: Tongue = .english) -> String {
+    /// `tongue` is the language of the spoken notes ("Code block."). With nil there are
+    /// none: only the reply's own words, which is what the language is told from.
+    static func clean(_ markdown: String, tongue: Tongue? = .english) -> String {
         var out: [String] = []          // paragraphs
         var paragraph: [String] = []    // lines of the one being built
         var table: [[String]] = []
-        var inCode = false
+        // The fence that opened the code block being skipped: its character and length.
+        // Only the same character, at least as many times and alone on its line, closes it.
+        var fence: (mark: Character, count: Int)?
 
         func endParagraph() {
             if !paragraph.isEmpty { out.append(paragraph.joined(separator: " ")) }
@@ -55,19 +58,29 @@ enum SpeechText {
 
         for raw in markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
             let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("```") || line.hasPrefix("~~~") {
-                endParagraph()
-                endTable()
-                // One note per block, said when it opens.
-                if !inCode { out.append(tongue.codeBlock) }
-                inCode.toggle()
+            if let open = fence {
+                let run = line.prefix { $0 == open.mark }.count
+                if run >= open.count, run == line.count { fence = nil }
                 continue
             }
-            if inCode { continue }
+            if let mark = line.first, mark == "`" || mark == "~" {
+                let run = line.prefix { $0 == mark }.count
+                // A backtick fence has no backtick after it: "```a```" is inline code.
+                if run >= 3, !(mark == "`" && line.dropFirst(run).contains("`")) {
+                    endParagraph()
+                    endTable()
+                    // One note per block, said when it opens.
+                    if let tongue { out.append(tongue.codeBlock) }
+                    fence = (mark, run)
+                    continue
+                }
+            }
             if line.hasPrefix("|"), line.dropFirst().contains("|") {
                 endParagraph()
-                let cells = line.trimmingCharacters(in: CharacterSet(charactersIn: "|"))
-                    .components(separatedBy: "|").map { inline($0, tongue: tongue) }
+                // One pipe at each end frames the row; an empty cell at an edge stays a cell.
+                var row = line.dropFirst()
+                if row.hasSuffix("|") { row = row.dropLast() }
+                let cells = row.components(separatedBy: "|").map { inline($0, tongue: tongue) }
                 // The row of dashes under the header.
                 let isRule = cells.allSatisfy { !$0.isEmpty && $0.allSatisfy { "-: ".contains($0) } }
                 if !isRule { table.append(cells) }
@@ -75,9 +88,8 @@ enum SpeechText {
             }
             endTable()
             if line.isEmpty { endParagraph(); continue }
-            if line.count >= 3, Set(line.filter { $0 != " " }).isSubset(of: ["-"])
-                || Set(line.filter { $0 != " " }).isSubset(of: ["*"])
-                || Set(line.filter { $0 != " " }).isSubset(of: ["_"]) {
+            let marks = Set(line.filter { $0 != " " })
+            if line.count >= 3, marks.count == 1, let mark = marks.first, "-*_".contains(mark) {
                 endParagraph() // a horizontal rule
                 continue
             }
@@ -108,28 +120,58 @@ enum SpeechText {
     }
 
     /// The marks inside one line: emphasis, code, links, URLs, long paths, emoji.
-    static func inline(_ line: String, tongue: Tongue = .english) -> String {
-        var text = line
-        text.replace(/!\[([^\]]*)\]\([^)]*\)/) { String($0.1) }             // image → its alt text
-        text.replace(/\[([^\]]+)\]\([^)]*\)/) { String($0.1) }              // link → its text
-        text.replace(/<\/?[a-zA-Z][^>]*>/, with: " ")                        // html tags
-        text.replace(/`+([^`]*)`+/) { String($0.1) }                         // inline code keeps its words
-        text.replace(/(\*\*\*|\*\*|~~)/, with: "")
-        text.replace(/(^|[\s(])\*([^*\s][^*]*)\*/) { "\($0.1)\($0.2)" }      // *emphasis*
-        text.replace(/(^|[\s(])_{1,3}([^_\s](?:[^_]*[^_\s])?)_{1,3}(?=$|[\s).,;:!?])/) { "\($0.1)\($0.2)" }
-        text = text.split(separator: " ", omittingEmptySubsequences: true)
+    static func inline(_ line: String, tongue: Tongue? = .english) -> String {
+        // Inline code keeps its words exactly: `Vec<String>` is not a tag and `a_b_` not
+        // emphasis. The line is cut at the backticks; every second piece is code.
+        var pieces: [String] = []
+        var rest = Substring(line)
+        while let code = rest.firstMatch(of: /(`+)(.+?)\1/) {
+            pieces.append(prose(String(rest[..<code.range.lowerBound])))
+            pieces.append(String(code.2))
+            rest = rest[code.range.upperBound...]
+        }
+        pieces.append(prose(String(rest)))
+        var text = pieces.joined(separator: " ").split(separator: " ", omittingEmptySubsequences: true)
             .map { shorten(String($0), tongue: tongue) }.joined(separator: " ")
         text.unicodeScalars.removeAll { scalar in
+            // Unicode also calls digits, # and * emoji. The pictographs all come after
+            // U+238C; below it only the ones drawn as pictures by default go.
             scalar.properties.isEmojiPresentation
                 || (scalar.properties.isEmoji && scalar.value > 0x238C)
-                || scalar.value == 0xFE0F || scalar.value == 0x200D
+                || scalar.value == 0xFE0F || scalar.value == 0x200D // what glues emoji together
         }
         text.replace(/\s{2,}/, with: " ")
         return text.trimmingCharacters(in: .whitespaces)
     }
 
+    /// The tags Claude writes in a reply. Anything else in angle brackets is text:
+    /// `<project>@<remote>`, `Result<String, Error>`.
+    static let tags = /<\/?(?:br|p|div|span|b|i|u|s|em|strong|a|code|pre|kbd|sub|sup|small|mark|details|summary|img|hr|ul|ol|li|table|thead|tbody|tr|td|th|h[1-6]|blockquote)(?:\s[^>]*)?\/?>/
+        .ignoresCase()
+
+    /// The marks of a piece of a line that is not code.
+    static func prose(_ piece: String) -> String {
+        var text = piece
+        text.replace(/!\[([^\]]*)\]\([^)]*\)/) { String($0.1) }             // image → its alt text
+        text.replace(/\[([^\]]+)\]\([^)]*\)/) { String($0.1) }              // link → its text
+        text.replace(/<(https?:\/\/[^>\s]+)>/) { String($0.1) }               // <https://…> → the URL
+        text.replace(tags, with: " ")
+        text.replace(/(\*\*\*|\*\*|~~)/, with: "")
+        text.replace(/(^|[\s(])\*([^*\s][^*]*)\*/) { "\($0.1)\($0.2)" }      // *emphasis*
+        text.replace(/(^|[\s(])_{1,3}([^_\s](?:[^_]*[^_\s])?)_{1,3}(?=$|[\s).,;:!?])/) { "\($0.1)\($0.2)" }
+        return text
+    }
+
+    /// Is this word, which has two slashes or more, a path? `12/20/2026` and `yes/no/maybe`
+    /// are not: a path starts at a root, ends in a slash, or ends in a file name.
+    static func isPath(_ word: String) -> Bool {
+        if word.allSatisfy({ $0.isNumber || "/.-".contains($0) }) { return false }
+        if ["/", "~/", "./", "../"].contains(where: word.hasPrefix) || word.hasSuffix("/") { return true }
+        return word.firstMatch(of: /[^\/]\.[A-Za-z][A-Za-z0-9]{0,5}(?::\d+)*$/) != nil
+    }
+
     /// One word: a URL becomes "link to github.com", a long path its last part.
-    static func shorten(_ word: String, tongue: Tongue = .english) -> String {
+    static func shorten(_ word: String, tongue: Tongue? = .english) -> String {
         // Keep what surrounds the word: "(see https://x.y/z)." still ends the sentence.
         let opening = String(word.prefix { "([\"'<".contains($0) })
         var core = String(word.dropFirst(opening.count))
@@ -141,10 +183,10 @@ enum SpeechText {
         if core.hasPrefix("http://") || core.hasPrefix("https://") {
             guard let host = URLComponents(string: core)?.host, !host.isEmpty else { return word }
             let short = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-            return "\(opening)\(tongue.link) \(short)\(closing)"
+            return "\(opening)\(tongue.map { $0.link + " " } ?? "")\(short)\(closing)"
         }
         let parts = core.split(separator: "/", omittingEmptySubsequences: false)
-        if parts.count >= 3, let last = parts.last(where: { !$0.isEmpty }) {
+        if parts.count >= 3, isPath(core), let last = parts.last(where: { !$0.isEmpty }) {
             // "src/serve/web.rs:120" → "web.rs:120"; "and/or" has one slash and stays.
             return "\(opening)\(last)\(closing)"
         }
@@ -152,11 +194,11 @@ enum SpeechText {
     }
 
     /// A small table is read row by row with the header's names; a big one is announced.
-    static func read(table: [[String]], tongue: Tongue) -> [String] {
+    static func read(table: [[String]], tongue: Tongue?) -> [String] {
         guard let header = table.first else { return [] }
         let rows = Array(table.dropFirst())
         if rows.isEmpty { return [header.filter { !$0.isEmpty }.joined(separator: ", ") + "."] }
-        if rows.count > tableRowsRead { return [tongue.table(rows: rows.count)] }
+        if rows.count > tableRowsRead { return tongue.map { [$0.table(rows: rows.count)] } ?? [] }
         return rows.map { row in
             let cells = row.enumerated().compactMap { index, cell -> String? in
                 if cell.isEmpty { return nil }
@@ -184,11 +226,6 @@ enum SpeechText {
         // Close odds are a guess: let the neighbours decide.
         guard max(english, spanish) >= 0.6 else { return nil }
         return english >= spanish ? .english : .spanish
-    }
-
-    /// The language most of the text is in; English when it can't be told.
-    static func mainTongue(_ text: String, detect: (String) -> Tongue? = SpeechText.detect) -> Tongue {
-        detect(text) ?? .english
     }
 
     static func sentences(_ paragraph: String) -> [String] {
@@ -230,7 +267,8 @@ enum SpeechText {
     /// A reply as it came from Claude → what is read.
     static func parts(of markdown: String) -> [Chunk] {
         // The language of the whole decides the spoken notes and the first short sentence.
-        let main = mainTongue(clean(markdown))
+        // It is told from the reply's own words: English notes would tip a short Spanish one.
+        let main = detect(clean(markdown, tongue: nil)) ?? .english
         return chunks(clean(markdown, tongue: main), fallback: main)
     }
 }

@@ -34,6 +34,12 @@ struct VoiceSection: View {
                         ForEach(ranked) { Text($0.label).tag($0.id) }
                     }
                     .pickerStyle(.navigationLink)
+                    // A chosen voice that was deleted in iOS since: back to the best one.
+                    .onAppear {
+                        let chosen = tongue == .english ? english : spanish
+                        guard !chosen.isEmpty, !ranked.contains(where: { $0.id == chosen }) else { return }
+                        if tongue == .english { english = "" } else { spanish = "" }
+                    }
                     Button("Play sample", systemImage: "play.circle") { page.speaker.sample(tongue) }
                         .disabled(ranked.isEmpty)
                 }

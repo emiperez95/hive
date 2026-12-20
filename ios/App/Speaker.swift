@@ -33,8 +33,9 @@ enum VoiceSettings {
 @MainActor
 final class Speaker: NSObject {
     private let synthesizer = AVSpeechSynthesizer()
-    /// The last part of the reading that runs now. Nil when nothing is read.
-    private var last: ObjectIdentifier?
+    /// The last part of the reading that runs now. Nil when nothing is read. Kept alive
+    /// here, so no later utterance can get its address while it is compared by identity.
+    private var last: AVSpeechUtterance?
     private var onEnd: (() -> Void)?
     private var interruption: NSObjectProtocol?
 
@@ -115,7 +116,7 @@ final class Speaker: NSObject {
             if Self.muted { utterance.volume = 0 }
             utterances.append(utterance)
         }
-        last = utterances.last.map(ObjectIdentifier.init)
+        last = utterances.last
         self.onEnd = onEnd
         utterances.forEach(synthesizer.speak)
         return true
@@ -134,22 +135,28 @@ final class Speaker: NSObject {
         last = nil
         let done = onEnd
         onEnd = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        } catch {
+            // Right after a stop the synthesizer may still hold it. A recording sets its own
+            // category and activates again, so all that is lost is other audio staying quiet.
+            print("hive: the playback session was not given back: \(error.localizedDescription)")
+        }
         done?()
     }
 
     fileprivate func finished(_ utterance: ObjectIdentifier) {
-        if utterance == last { ended() }
+        if let last, ObjectIdentifier(last) == utterance { ended() }
     }
 
     /// The UI test runs with no sound: the reading takes its time, but nobody hears it.
-    private static var muted: Bool {
+    static var muted: Bool = {
         #if DEBUG
         ProcessInfo.processInfo.environment["HIVE_MUTE_VOICE"] != nil
         #else
         false
         #endif
-    }
+    }()
 }
 
 extension Speaker: AVSpeechSynthesizerDelegate {
