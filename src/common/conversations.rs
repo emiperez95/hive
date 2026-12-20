@@ -97,25 +97,28 @@ fn gather_conversations_inner(
     // `claimed` prevents two windows resolving to the same transcript.
     let mut claimed: HashSet<String> = HashSet::new();
 
-    // Pass 1 — EXACT ids: Claude's own record for a process in the window's tree,
-    // else the hook-resolved id, else `--resume <id>` from the process argv (each
-    // validated: the transcript must exist). All are per-window exact, so they
-    // always beat the recency guess below.
+    // Pass 1 — EXACT ids, in the order of [`settle_window_id`]: Claude's own record for a
+    // process in the window's tree, the hook entry of the pane, `--resume <id>` from the
+    // process argv (a transcript must exist for the first and the last). All are
+    // per-window exact, so they always beat the recency guess below.
     let mut pending: Vec<(Option<String>, instances::ClaudeInstance)> = Vec::new();
+    // Windows whose Claude has not written a transcript yet: id → the pane's directory.
+    let mut fresh: HashMap<String, String> = HashMap::new();
     for mut inst in instances {
         let argv = || inst.pids.iter().filter_map(|pid| cmdlines.get(pid));
-        // Claude's own record first: it follows `/clear`, which the hook entry (pruned
-        // after 10 min idle) and argv (`--resume <id>` is the LAUNCH id) do not.
         let has_transcript = |id: &str| jsonl::find_jsonl_by_session_id(&inst.cwd, id).is_some();
-        let mut sid = claude_sessions::session_in_tree(&claude_records, &inst.pids)
-            .filter(|id| has_transcript(id))
-            .map(str::to_string)
-            .or_else(|| inst.session_id.clone())
-            .or_else(|| {
-                argv()
-                    .find_map(|cmd| parse_resume_id(cmd))
-                    .filter(|id| has_transcript(id))
-            });
+        let record = claude_sessions::session_in_tree(&claude_records, &inst.pids)
+            .filter(|id| registry::is_plain_id(id));
+        let evidence = WindowEvidence {
+            record,
+            record_has_transcript: record.is_some_and(has_transcript),
+            hook: inst.session_id.as_deref(),
+            hook_from_cwd: inst.session_from_cwd,
+            resume: argv()
+                .find_map(|cmd| parse_resume_id(cmd))
+                .filter(|id| has_transcript(id)),
+        };
+        let mut sid = evidence.known();
         // `claude attach <job>`: the window is a viewer onto a background session
         // whose process lives outside tmux, so neither the id nor the process that
         // writes the transcript is in this pane's tree. Claude's record links them;
@@ -137,6 +140,13 @@ fn gather_conversations_inner(
                 if !inst.pids.contains(&pid) {
                     inst.pids.push(pid);
                 }
+            }
+        }
+        // Still nothing: a Claude that has only just started, or a directory's hook entry.
+        if sid.is_none() {
+            sid = evidence.unproven();
+            if let (Some(id), true) = (&sid, evidence.is_fresh()) {
+                fresh.insert(id.clone(), inst.cwd.clone());
             }
         }
         if let Some(s) = &sid {
@@ -184,6 +194,14 @@ fn gather_conversations_inner(
     }
 
     let mut reg = ConversationRegistry::from_shadow(&hook, &disk_ids, &live_placements, &sidecar);
+    // A conversation with no transcript has no launch directory on record: its pane's.
+    for (id, cwd) in &fresh {
+        if let Some(c) = reg.conversations.get_mut(id) {
+            if c.cwd.is_empty() {
+                c.cwd = cwd.clone();
+            }
+        }
+    }
 
     // Enrich every conversation from its transcript: last-activity and title where the hook
     // side has none, and — for ALL of them — the home cwd. The transcript's launch dir beats
@@ -323,7 +341,9 @@ fn gather_conversations_inner(
             registered,
         );
         c.parent = settled.parent;
-        if let Some(p) = settled.persist {
+        // Not for a window nobody has typed in yet: closed like that, it leaves no
+        // transcript, and the overlay would keep an entry for nothing.
+        if let Some(p) = settled.persist.filter(|_| !fresh.contains_key(id)) {
             pending.push((id.clone(), p));
         }
     }
@@ -367,6 +387,50 @@ fn gather_conversations_inner(
     }
 
     reg
+}
+
+/// What says which conversation a window runs, before any guess.
+///
+/// A Claude that has just started has a record and no transcript: it writes the transcript
+/// at the first prompt. Such a window runs a NEW conversation. Left to the recency guess it
+/// was listed as the newest transcript of its directory that no other window holds — after
+/// a `hive ask`, the child that had just closed there, drawn under its manager.
+struct WindowEvidence<'a> {
+    /// The id in Claude's record of a process in the window's tree.
+    record: Option<&'a str>,
+    record_has_transcript: bool,
+    /// The hook entry: of the pane, or of the directory when `hook_from_cwd`.
+    hook: Option<&'a str>,
+    hook_from_cwd: bool,
+    /// `--resume <id>` in the argv, when that transcript exists.
+    resume: Option<String>,
+}
+
+impl WindowEvidence<'_> {
+    /// The record names a conversation that has no transcript yet.
+    fn is_fresh(&self) -> bool {
+        self.record.is_some() && !self.record_has_transcript
+    }
+
+    /// The id that is certain: the record's when its transcript exists (it follows
+    /// `/clear`), else the pane's hook entry, else the launch id. The hook and the launch
+    /// id stay above a record without a transcript: after `/clear` the window is listed as
+    /// the conversation it left until the new one has a prompt.
+    fn known(&self) -> Option<String> {
+        let record = self.record.filter(|_| self.record_has_transcript);
+        let pane_hook = self.hook.filter(|_| !self.hook_from_cwd);
+        record
+            .or(pane_hook)
+            .map(str::to_string)
+            .or_else(|| self.resume.clone())
+    }
+
+    /// When nothing is certain (and the window is no `claude attach`): the record's own id
+    /// though no transcript exists, and only then the last conversation that fired a hook
+    /// in the directory, which is somebody else's when this Claude has just started.
+    fn unproven(&self) -> Option<String> {
+        self.record.or(self.hook).map(str::to_string)
+    }
 }
 
 /// Convert a JSONL-parsed [`ClaudeStatus`] to a wire [`SessionStatus`]. Shared by
@@ -808,6 +872,53 @@ pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -
 mod tests {
     use super::*;
     use crate::common::claude_sessions::{ClaudeSession, ClaudeSessionStatus};
+
+    fn evidence<'a>(
+        record: Option<(&'a str, bool)>,
+        hook: Option<(&'a str, bool)>,
+        resume: Option<&str>,
+    ) -> WindowEvidence<'a> {
+        WindowEvidence {
+            record: record.map(|r| r.0),
+            record_has_transcript: record.is_some_and(|r| r.1),
+            hook: hook.map(|h| h.0),
+            hook_from_cwd: hook.is_some_and(|h| h.1),
+            resume: resume.map(str::to_string),
+        }
+    }
+
+    /// A Claude that just started names itself, and nothing else names it: not the
+    /// directory's last hook entry (a child that closed there), not the recency guess.
+    #[test]
+    fn a_started_claude_with_no_transcript_is_its_own_conversation() {
+        let e = evidence(Some(("new", false)), None, None);
+        assert_eq!(e.known(), None);
+        assert_eq!(e.unproven().as_deref(), Some("new"));
+        assert!(e.is_fresh());
+
+        let e = evidence(Some(("new", false)), Some(("closed-child", true)), None);
+        assert_eq!(e.known(), None);
+        assert_eq!(e.unproven().as_deref(), Some("new"));
+    }
+
+    /// The order that was there: the record with a transcript first (it follows
+    /// `/clear`), then the pane's hook entry, then the launch id.
+    #[test]
+    fn what_is_certain_beats_a_record_without_a_transcript() {
+        let e = evidence(Some(("b", true)), Some(("a", false)), Some("a"));
+        assert_eq!(e.known().as_deref(), Some("b"));
+        assert!(!e.is_fresh());
+        // After `/clear`, before the first prompt: still the conversation it left.
+        let e = evidence(Some(("b", false)), Some(("a", false)), None);
+        assert_eq!(e.known().as_deref(), Some("a"));
+        let e = evidence(Some(("b", false)), None, Some("a"));
+        assert_eq!(e.known().as_deref(), Some("a"));
+        // No record at all: the directory's hook entry, as before.
+        let e = evidence(None, Some(("a", true)), None);
+        assert_eq!(e.known(), None);
+        assert_eq!(e.unproven().as_deref(), Some("a"));
+        assert!(!e.is_fresh());
+    }
 
     fn claude(status: ClaudeSessionStatus) -> ClaudeSession {
         ClaudeSession {

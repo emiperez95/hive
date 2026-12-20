@@ -41,6 +41,9 @@ pub struct ClaudeInstance {
     pub cwd: String,
     /// Resolved Claude session id (the `<session_id>.jsonl` basename), when known.
     pub session_id: Option<String>,
+    /// True when `session_id` is the hook session of the DIRECTORY, not of this pane: the
+    /// last conversation that fired a hook there, which a window just opened is not.
+    pub session_from_cwd: bool,
     /// True when this cwd hosts more than one Claude window. A window with no pane-bound
     /// hook session can't be told apart from its siblings by cwd alone, so callers must not
     /// borrow a sibling's session/status via the cwd fallback when this is set.
@@ -147,6 +150,7 @@ pub fn detect_claude_instances(
                     pane_id: pane.id.clone(),
                     cwd: pane.cwd.clone(),
                     session_id,
+                    session_from_cwd: false,
                     cwd_shared: false,
                     pids,
                 });
@@ -166,6 +170,7 @@ pub fn detect_claude_instances(
             inst.session_id = hook_index
                 .resolve(&inst.pane_id, &inst.cwd)
                 .map(|s| s.session_id.clone());
+            inst.session_from_cwd = inst.session_id.is_some();
         }
     }
 

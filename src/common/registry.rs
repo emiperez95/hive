@@ -759,8 +759,12 @@ impl ConversationRegistry {
         sidecar: &ConversationSidecar,
     ) -> Self {
         use std::collections::BTreeSet;
-        // Union of every id we know about: hook status entries + on-disk transcripts.
+        // Union of every id we know about: hook status entries + on-disk transcripts + the
+        // live windows, since a Claude that just started has neither of the first two.
         let mut ids: BTreeSet<&str> = BTreeSet::new();
+        for k in live_placements.keys() {
+            ids.insert(k.as_str());
+        }
         for k in hook.sessions.keys() {
             ids.insert(k.as_str());
         }
