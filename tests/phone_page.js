@@ -1,5 +1,5 @@
-// Runs the phone page's own message box, outbox and fetching code against a stand-in DOM and
-// dashboard. Started by tests/phone_page.rs with the path of src/serve/web.html.
+// Runs the phone page's own message box, outbox, fetching and Attention list code against a
+// stand-in DOM and dashboard. Started by tests/phone_page.rs with the path of src/serve/web.html.
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -82,7 +82,114 @@ function open(messages = [], { loaded = true } = {}) {
   return world;
 }
 
+const listCode = section('// --- Attention order ---', 'async function fetchProjects()')
+  + section('// --- The list tabs ---', 'function esc(s)');
+
+// The session list of a page that just loaded, over `stored` (its localStorage). Rows are drawn as
+// their titles, headings as `# Name · n`.
+function openList(sessions, stored = new Map()) {
+  const element = () => ({
+    innerHTML: '', textContent: '', scrollTop: 0, attributes: {},
+    setAttribute(name, value) { this.attributes[name] = value; },
+    classList: { toggle() {} },
+  });
+  const elements = { sessionList: element(), attentionTab: element(), attentionArrow: element() };
+  const context = vm.createContext({
+    document: { getElementById: id => elements[id], querySelectorAll: () => [] },
+    localStorage: {
+      getItem: k => (stored.has(k) ? stored.get(k) : null),
+      setItem: (k, v) => stored.set(k, String(v)),
+    },
+    JSON, String,
+  });
+  vm.runInContext(`
+    var listTab = 'attention', sessions = ${JSON.stringify(sessions)};
+    const extractEmoji = name => ({ emoji: '', rest: name });
+    const renderConvRow = (s, w) => w.title + ';';
+    const renderFolds = () => '';
+    const fetchConversations = () => {}, fetchProjects = () => {};
+    const renderList = () => { if (listTab === 'attention') renderAttentionList(); };
+  ` + listCode + 'renderList();', context);
+  const run = js => vm.runInContext(js, context);
+  return {
+    stored,
+    run,
+    tap: tab => run(`switchListTab('${tab}')`),
+    rows: () => elements.sessionList.innerHTML
+      .replace(/<div class="section-header">(.*?)<\/div>/g, '# $1;').split(';').filter(Boolean),
+    label: () => elements.attentionTab.attributes['aria-label'],
+    arrow: () => elements.attentionArrow.textContent,
+    list: elements.sessionList,
+  };
+}
+
+// Ranks run across sessions, so the order inside a tier is not the order of arrival.
+const row = (title, attention, attention_rank) => ({ title, attention, attention_rank });
+const live = () => [
+  { name: 'a', windows: [row('idle new', 2, 4), row('blocked new', 0, 1), row('working', 3, 5)] },
+  { name: 'b', windows: [row('blocked old', 0, 0), row('idle old', 2, 2), row('idle mid', 2, 3)] },
+  { name: 'muted', skipped: true, windows: [row('skipped', 0, null)] },
+];
+const oldestFirst = [
+  '# Needs you · 2', 'blocked old', 'blocked new',
+  '# Idle · 3', 'idle old', 'idle mid', 'idle new',
+  '# Working · 1', 'working',
+];
+const newestFirstRows = [
+  '# Needs you · 2', 'blocked new', 'blocked old',
+  '# Idle · 3', 'idle new', 'idle mid', 'idle old',
+  '# Working · 1', 'working',
+];
+
 const tests = {
+  async 'a tap on the open Attention tab mirrors each tier, and a second one goes back'() {
+    const p = openList(live());
+    assert.deepEqual(p.rows(), oldestFirst);
+    assert.equal(p.label(), 'Attention, oldest first');
+    assert.equal(p.arrow(), 'arrow_upward');
+    p.list.scrollTop = 300;
+    p.tap('attention');
+    assert.deepEqual(p.rows(), newestFirstRows);
+    assert.equal(p.label(), 'Attention, newest first');
+    assert.equal(p.arrow(), 'arrow_downward');
+    assert.equal(p.list.scrollTop, 0);
+    p.tap('attention');
+    assert.deepEqual(p.rows(), oldestFirst);
+    assert.equal(p.arrow(), 'arrow_upward');
+  },
+
+  async 'the reversed order holds between renders, and a render leaves the scroll alone'() {
+    const p = openList(live());
+    p.tap('attention');
+    p.list.scrollTop = 120;
+    p.run('renderList()');
+    p.run('renderList()');
+    assert.deepEqual(p.rows(), newestFirstRows);
+    assert.equal(p.list.scrollTop, 120);
+  },
+
+  async 'coming from another tab only switches to Attention'() {
+    const p = openList(live());
+    p.tap('projects');
+    p.tap('projects');
+    p.tap('attention');
+    assert.deepEqual(p.rows(), oldestFirst);
+    p.tap('attention');
+    p.tap('active');
+    p.tap('attention');
+    assert.deepEqual(p.rows(), newestFirstRows);
+  },
+
+  async 'the order survives a reload'() {
+    const stored = new Map();
+    openList(live(), stored).tap('attention');
+    const reloaded = openList(live(), stored);
+    assert.deepEqual(reloaded.rows(), newestFirstRows);
+    assert.equal(reloaded.label(), 'Attention, newest first');
+    reloaded.tap('attention');
+    assert.deepEqual(openList(live(), stored).rows(), oldestFirst);
+  },
+
   async 'an older identical message does not count as the new one'() {
     const w = open([user('go'), claude('done')]);
     await w.send('go');

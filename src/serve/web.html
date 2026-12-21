@@ -1947,6 +1947,7 @@
   .hdr-btn.muted { background: var(--tertiary-fixed); color: var(--on-tertiary-fixed); }
   .header-icon { display: none; }
   .list-tab { padding: 8px 4px; white-space: nowrap; }
+  .tab-order.material-symbols-outlined { font-size: 14px; margin-left: 2px; vertical-align: -2px; }
   .session-list { padding-bottom: 104px; }
   .conv-row .meta span { white-space: nowrap; flex-shrink: 0; }
   .conv-row .meta span:first-child { flex-shrink: 1; }
@@ -2139,7 +2140,7 @@
       </div>
     </div>
     <div class="list-tabs">
-      <button class="list-tab active" data-tab="attention" onclick="switchListTab('attention')">Attention</button>
+      <button class="list-tab active" id="attentionTab" data-tab="attention" onclick="switchListTab('attention')" aria-label="Attention, oldest first">Attention<span class="material-symbols-outlined tab-order" id="attentionArrow" aria-hidden="true">arrow_upward</span></button>
       <button class="list-tab" data-tab="active" onclick="switchListTab('active')">Live</button>
       <button class="list-tab" data-tab="projects" onclick="switchListTab('projects')">Projects</button>
       <button class="list-tab" data-tab="resume" onclick="switchListTab('resume')">Resume</button>
@@ -3871,9 +3872,13 @@ function retryConversations() {
   fetchConversations();
 }
 
-// Switch the session list between the live Active view and the Resume view.
+// --- The list tabs ---
+// A tap on the open Attention tab flips its order; coming from another tab only switches.
 function switchListTab(tab) {
-  if (tab === listTab) return;
+  if (tab === listTab) {
+    if (tab === 'attention') flipAttentionOrder();
+    return;
+  }
   listTab = tab;
   for (const el of document.querySelectorAll('.list-tab')) {
     el.classList.toggle('active', el.dataset.tab === tab);
@@ -4849,6 +4854,25 @@ function renderFolds() {
   }
   return h;
 }
+// --- Attention order ---
+// Tapping the Attention tab while it is open reverses the rows inside each tier, so the newest is
+// first. The tiers stay where they are. The choice is remembered on this device.
+const ATTENTION_ORDER_KEY = 'hive.attentionNewestFirst';
+let newestFirst = false;
+try { newestFirst = localStorage.getItem(ATTENTION_ORDER_KEY) === '1'; } catch (e) {}
+function paintAttentionOrder() {
+  document.getElementById('attentionTab').setAttribute('aria-label',
+    newestFirst ? 'Attention, newest first' : 'Attention, oldest first');
+  document.getElementById('attentionArrow').textContent = newestFirst ? 'arrow_downward' : 'arrow_upward';
+}
+function flipAttentionOrder() {
+  newestFirst = !newestFirst;
+  try { localStorage.setItem(ATTENTION_ORDER_KEY, newestFirst ? '1' : '0'); } catch (e) {}
+  paintAttentionOrder();
+  renderList();
+  document.getElementById('sessionList').scrollTop = 0;
+}
+paintAttentionOrder();
 function renderAttentionList() {
   const el = document.getElementById('sessionList');
   const rows = [];
@@ -4862,6 +4886,8 @@ function renderAttentionList() {
   for (let t = 0; t < 4; t++) {
     const mine = rows.filter(r => (r.w.attention || 0) === t);
     if (!mine.length) continue;
+    // The server's order mirrored, not a second ranking: the two orders are exact opposites.
+    if (newestFirst) mine.reverse();
     html += `<div class="section-header">${names[t]} · ${mine.length}</div>`;
     html += mine.map(r => renderConvRow(r.s, r.w, extractEmoji(r.s.name).rest || r.s.name)).join('');
   }
