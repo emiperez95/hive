@@ -10,9 +10,16 @@ enum Bridge {
     /// The page's object the app calls: `state(s, run)`, `text(t, run)`, `error(message, run)`.
     /// The page drops a call whose `run` is not its current recording.
     static let page = "hiveDictation"
+    /// Reading aloud. The page posts `{do: "ready" | "speak" | "hush", run: n, text: …}` to
+    /// this handler. `run` numbers the reading.
+    static let voice = "hiveVoice"
+    /// The page's object for it: `mode(phone)` says whether "Read Last" uses the iPhone's
+    /// voice, `state("speaking" | "idle", run)` and `error(message, run)` follow a reading.
+    static let speech = "hiveSpeech"
 }
 
-/// hive's dashboard in a web view, and the bridge that lets the page use the microphone.
+/// hive's dashboard in a web view, and the bridge that lets the page use the microphone
+/// and the iPhone's voices.
 ///
 /// The app only fills the message box. It never sends: sending types into a Claude and can
 /// answer an open permission prompt, so that stays a tap on the page's own button.
@@ -32,6 +39,12 @@ final class HivePage: NSObject, ObservableObject {
 
     let view: WKWebView
     private let dictation = Dictation()
+    /// Reads replies aloud. The settings sheet plays its samples through it too.
+    let speaker = Speaker()
+    /// The reading the page asked for that still runs, and the last one that ended: the
+    /// page is told again when the app comes back, in case it slept through the end.
+    private var reading: Int?
+    private var lastRead: Int?
     /// start and stop run one after the other, in the order the page asked. A cancel does
     /// not wait in this line: it must be able to end a start or a stop that hangs.
     private var queue: Task<Void, Never>?
@@ -51,6 +64,7 @@ final class HivePage: NSObject, ObservableObject {
         view = WKWebView(frame: .zero, configuration: config)
         super.init()
         config.userContentController.add(Weak(self), name: Bridge.handler)
+        config.userContentController.add(Weak(self), name: Bridge.voice)
         view.navigationDelegate = self
         view.uiDelegate = self
         view.allowsBackForwardNavigationGestures = true
@@ -84,8 +98,10 @@ final class HivePage: NSObject, ObservableObject {
         let mine = attempt
         probing = true
         let keep = keepPage && phase == .page
+        if keep { tellReadingAgain() }
         if !keep {
             cancelDictation()
+            hush()
             phase = .connecting
         }
         Task {
@@ -140,6 +156,8 @@ final class HivePage: NSObject, ObservableObject {
     fileprivate func asked(_ what: String, run asked: Int) {
         switch what {
         case "start":
+            // The two can't share the audio session, and the microphone would hear the voice.
+            hush()
             run = asked
             enqueue { await $0.start(asked) }
         case "stop":
@@ -184,12 +202,92 @@ final class HivePage: NSObject, ObservableObject {
         }
     }
 
-    /// Call one function of the page's object. The text travels as an argument, never as
-    /// part of the script.
+    // MARK: - Reading aloud
+
+    /// What the page asked of the iPhone's voice. Nothing in here starts the microphone.
+    fileprivate func voiceAsked(_ what: String, run asked: Int, text: String) {
+        switch what {
+        case "ready": tellVoiceMode()
+        case "speak":
+            hush()
+            guard VoiceSettings.onPhone else { return say("state", "idle", asked) }
+            // A recording owns the audio session; ending it here could lose its last words.
+            guard run == nil else { return say("error", "Stop dictating first.", asked) }
+            reading = asked
+            // A recording that was just cancelled gives the audio session back in a task of
+            // its own. Reading before that ends would lose the session to it.
+            let ending = cancelling
+            Task { [weak self] in
+                await ending?.value
+                self?.read(text, asked)
+            }
+        case "hush": hush()
+        default: break
+        }
+    }
+
+    /// Start the reading the page asked for, unless something ended it while it waited.
+    private func read(_ text: String, _ asked: Int) {
+        guard reading == asked, !speaker.isSpeaking else { return }
+        guard run == nil, VoiceSettings.onPhone else {
+            reading = nil
+            return say("state", "idle", asked)
+        }
+        let began = speaker.read(text) { [weak self] in
+            guard let self, self.reading == asked else { return }
+            self.reading = nil
+            self.lastRead = asked
+            self.say("state", "idle", asked)
+        }
+        if began {
+            say("state", "speaking", asked)
+        } else {
+            reading = nil
+            say("state", "idle", asked)
+        }
+    }
+
+    /// End the reading now, also one that has not begun to talk yet.
+    private func hush() {
+        if let reading, !speaker.isSpeaking {
+            self.reading = nil
+            lastRead = reading
+            say("state", "idle", reading)
+        }
+        speaker.stop()
+    }
+
+    /// The setting changed, or a new page asks: does "Read Last" use the iPhone's voice?
+    func tellVoiceMode() {
+        if !VoiceSettings.onPhone { hush() }
+        call(Bridge.speech, "mode", VoiceSettings.onPhone, 0)
+    }
+
+    /// A reading goes on with the screen locked, but the page sleeps then and may miss
+    /// its end.
+    private func tellReadingAgain() {
+        if let reading {
+            say("state", "speaking", reading)
+        } else if let lastRead {
+            say("state", "idle", lastRead)
+        }
+    }
+
+    private func say(_ function: String, _ value: String, _ run: Int) {
+        call(Bridge.speech, function, value, run)
+    }
+
     private func tell(_ function: String, _ value: String, _ run: Int) {
+        call(Bridge.page, function, value, run)
+    }
+
+    /// Call one function of one of the page's objects. The text travels as an argument,
+    /// never as part of the script.
+    private func call(_ object: String, _ function: String, _ value: Any, _ run: Int) {
         view.callAsyncJavaScript(
-            "window.\(Bridge.page) && window.\(Bridge.page)[name](value, run)",
-            arguments: ["name": function, "value": value, "run": run], in: nil, in: .page
+            "window[object] && window[object][name](value, run)",
+            arguments: ["object": object, "name": function, "value": value, "run": run],
+            in: nil, in: .page
         ) { result in
             if case .failure(let error) = result {
                 print("hive: the page did not take \(function): \(error.localizedDescription)")
@@ -229,15 +327,21 @@ private final class Weak: NSObject, WKScriptMessageHandler {
     init(_ page: HivePage) { self.page = page }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        // Only hive's own page, in its main frame, may ask for the microphone.
+        // Only hive's own page, in its main frame, may ask for the microphone or the voice.
         guard message.frameInfo.isMainFrame,
               let body = message.body as? [String: Any], let what = body["do"] as? String
         else { return }
         let run = (body["run"] as? NSNumber)?.intValue ?? 0
+        let text = body["text"] as? String ?? ""
+        let voice = message.name == Bridge.voice
         let from = message.frameInfo.request.url
         Task { @MainActor in
             guard let page, Hive.isHive(from, base: page.base) else { return }
-            page.asked(what, run: run)
+            if voice {
+                page.voiceAsked(what, run: run, text: text)
+            } else {
+                page.asked(what, run: run)
+            }
         }
     }
 }
@@ -254,8 +358,9 @@ extension HivePage: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        // A new page knows nothing of a recording the old one began.
+        // A new page knows nothing of a recording or a reading the old one began.
         cancelDictation()
+        hush()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -284,6 +389,7 @@ extension HivePage: WKNavigationDelegate {
     private func failed(_ error: Error) {
         if (error as NSError).code == NSURLErrorCancelled { return }
         cancelDictation()
+        hush()
         phase = .unreachable
     }
 

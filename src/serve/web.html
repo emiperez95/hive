@@ -3890,7 +3890,10 @@ function esc(s) {
 }
 
 // --- TTS ---
+// ttsEnabled: the bar may show. Either hive's server has a TTS host (ttsServer), or the
+// iPhone app reads with the phone's own voice (phoneVoice, below).
 let ttsEnabled = false;
+let ttsServer = false;
 let ttsAudio = null;
 
 // Persistent audio element in the DOM — iOS needs this for reliable playback.
@@ -3902,11 +3905,17 @@ async function initTts() {
   try {
     const res = await fetch('/api/config');
     const cfg = await res.json();
-    ttsEnabled = cfg.tts === true;
-    if (ttsEnabled) {
-      document.getElementById('ttsBar').classList.add('visible');
-    }
-  } catch (e) { /* TTS stays disabled */ }
+    ttsServer = cfg.tts === true;
+  } catch (e) { /* the server's TTS stays disabled */ }
+  ttsAvailability();
+}
+
+// Show the bar and its buttons for what can read now. TLDR needs the server's summary.
+function ttsAvailability() {
+  ttsEnabled = ttsServer || phoneVoice;
+  const hasAssistant = currentMessages.some(m => m.role === 'assistant' && m.text);
+  document.getElementById('ttsBar').classList.toggle('visible', ttsEnabled && (hasAssistant || !selectedSession));
+  if (!ttsActiveBtn) document.getElementById('tldrBtn').style.display = ttsServer ? '' : 'none';
 }
 
 let ttsGenerating = false;
@@ -3925,7 +3934,7 @@ function resetTtsBtn() {
   tldrBtn.querySelector('.tts-label').textContent = 'TLDR';
   tldrBtn.querySelector('.tts-icon').textContent = 'summarize';
   tldrBtn.classList.remove('loading', 'busy-state');
-  tldrBtn.style.display = '';
+  tldrBtn.style.display = ttsServer ? '' : 'none';
   ttsGenerating = false;
   ttsActiveBtn = null;
 }
@@ -3949,13 +3958,67 @@ function stopTts() {
   cancelTtsSession();
   ttsCachedText = null;
   ttsCachedUrl = null;
+  phoneHush();
   resetTtsBtn();
 }
+
+// --- The iPhone's own voice (inside the iPhone app only: docs/ios-app.md) ---
+// The app reads the text aloud on the phone, with no server. It tells the page whether
+// its setting says so (mode), and when a reading starts and ends (state). In Safari and on
+// the desktop there is no bridge: phoneVoice stays false and nothing changes.
+const voiceBridge = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hiveVoice) || null;
+let phoneVoice = false;   // the app's setting: "Read Last" uses the iPhone's voice
+let voiceRun = 0;         // this reading's number: the app's calls for an older one are dropped
+let voiceSpeaking = false;
+
+function voicePost(what, text) {
+  try { voiceBridge.postMessage({ do: what, run: voiceRun, text: text || '' }); return true; } catch (e) { return false; }
+}
+
+function phoneSpeak(text) {
+  voiceRun += 1;
+  if (!voicePost('speak', text)) return;
+  voiceSpeaking = true;
+  ttsActiveBtn = 'ttsBtn';
+  const btn = document.getElementById('ttsBtn');
+  btn.classList.add('busy-state');
+  btn.querySelector('.tts-label').textContent = 'Stop';
+  btn.querySelector('.tts-icon').textContent = 'stop_circle';
+  document.getElementById('tldrBtn').style.display = 'none';
+}
+
+// Stop the phone's voice at once. The caller puts the buttons back.
+function phoneHush() {
+  if (!voiceBridge || !voiceSpeaking) return;
+  voiceSpeaking = false;
+  voicePost('hush');
+}
+
+// What the app calls.
+window.hiveSpeech = {
+  mode(phone) {
+    phoneVoice = phone === true;
+    if (!phoneVoice && voiceSpeaking) { voiceSpeaking = false; resetTtsBtn(); }
+    ttsAvailability();
+  },
+  state(s, run) {
+    if (run !== voiceRun || !voiceSpeaking) return;
+    if (s !== 'speaking') { voiceSpeaking = false; resetTtsBtn(); }
+  },
+  error(message, run) {
+    if (run !== voiceRun) return;
+    voiceSpeaking = false;
+    resetTtsBtn();
+    micNote(String(message || 'Reading aloud failed.'));
+  },
+};
+
+if (voiceBridge) voicePost('ready');
 
 async function playTtsHls(text, btnId) {
   // Stop if already playing
   if (!ttsPlayer.paused) { stopTts(); return; }
-  if (!selectedSession || !ttsEnabled || ttsGenerating) return;
+  if (!selectedSession || !ttsServer || ttsGenerating) return;
   if (!text || !text.trim()) return;
 
   const btn = document.getElementById(btnId);
@@ -4039,8 +4102,11 @@ async function playTtsHls(text, btnId) {
 }
 
 function speakLastMessage() {
+  // A second tap stops the phone's voice.
+  if (voiceSpeaking) { stopTts(); return; }
   const lastAssistant = [...currentMessages].reverse().find(m => m.role === 'assistant' && m.text);
   if (!lastAssistant) return;
+  if (phoneVoice) { phoneSpeak(lastAssistant.text); return; }
   playTtsHls(lastAssistant.text, 'ttsBtn');
 }
 

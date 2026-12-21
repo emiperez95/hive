@@ -31,6 +31,8 @@ targets:
         NSLocalNetworkUsageDescription: Hive shows the dashboard that runs on your Mac.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        # Reading aloud goes on with the screen locked.
+        UIBackgroundModes: [audio]
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

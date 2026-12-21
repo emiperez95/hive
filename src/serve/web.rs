@@ -2634,6 +2634,135 @@ mod tests {
         assert!(!WEB_HTML[dictation..end].contains(".value = "));
     }
 
+    /// Reading aloud with the iPhone's voice has its own pair of names, and fails as
+    /// quietly as the microphone's when they differ: the bar just never shows.
+    #[test]
+    fn the_phone_page_and_the_ios_app_use_the_same_voice_names() {
+        let swift = include_str!("../../ios/App/HivePage.swift");
+        let name = |constant: &str| {
+            let start = format!("static let {constant} = \"");
+            let rest = swift.split(&start).nth(1).expect("the constant in Bridge");
+            rest.split('"').next().unwrap().to_string()
+        };
+        let handler = name("voice");
+        let page = name("speech");
+        assert!(
+            WEB_HTML.contains(&format!("window.webkit.messageHandlers.{handler})")),
+            "web.html looks for the voice under another handler name than {handler}"
+        );
+        assert!(
+            WEB_HTML.contains(&format!("window.{page} = {{")),
+            "web.html defines another object than {page} for the app to call"
+        );
+        for word in ["ready", "speak", "hush"] {
+            assert!(
+                WEB_HTML.contains(&format!("voicePost('{word}'")),
+                "page never posts {word}"
+            );
+            assert!(
+                swift.contains(&format!("case \"{word}\"")),
+                "app ignores {word}"
+            );
+        }
+        let block = block_of("window.hiveSpeech = {");
+        for (function, call) in [
+            ("mode", "call(Bridge.speech, \"mode\""),
+            ("state", "say(\"state\""),
+            ("error", "say(\"error\""),
+        ] {
+            assert!(swift.contains(call), "app never calls {function}");
+            assert!(
+                block.contains(&format!("\n  {function}(")),
+                "page has no {function}"
+            );
+        }
+    }
+
+    /// From `start` to the `\n};` that closes it.
+    fn block_of(start: &str) -> &'static str {
+        let from = WEB_HTML.find(start).unwrap_or_else(|| panic!("no {start}"));
+        let len = WEB_HTML[from..].find("\n};").unwrap();
+        &WEB_HTML[from..from + len]
+    }
+
+    /// The voice only plays. Neither the page's side nor the app's may send a message or
+    /// switch the microphone on.
+    #[test]
+    fn reading_aloud_never_sends_and_never_starts_dictation() {
+        let block = block_of("window.hiveSpeech = {");
+        for forbidden in [
+            "sendMessage",
+            "sendQuick",
+            "/api/send",
+            "fetch(",
+            "dispatchEvent",
+            ".click(",
+            "submit",
+            "micToggle",
+            "micPost",
+        ] {
+            assert!(!block.contains(forbidden), "hiveSpeech uses {forbidden}");
+        }
+        for swift in [
+            include_str!("../../ios/App/Speaker.swift"),
+            include_str!("../../ios/App/SpeechText.swift"),
+            include_str!("../../ios/App/VoiceChoice.swift"),
+            include_str!("../../ios/App/VoiceSection.swift"),
+        ] {
+            for forbidden in [
+                "api/send",
+                "sendMessage",
+                "sendQuick",
+                "Dictation(",
+                "dictation.",
+                "AVAudioEngine",
+                ".record",
+            ] {
+                assert!(!swift.contains(forbidden), "the voice names {forbidden}");
+            }
+        }
+        // In the app, the only thing a voice request does to a recording is refuse.
+        let page = include_str!("../../ios/App/HivePage.swift");
+        let from = page.find("fileprivate func voiceAsked(").unwrap();
+        let asked = &page[from..from + page[from..].find("\n    }\n").unwrap()];
+        for forbidden in ["dictation", "enqueue", "start(", "run = "] {
+            assert!(!asked.contains(forbidden), "voiceAsked uses {forbidden}");
+        }
+    }
+
+    /// Safari and the desktop have no bridge, so nothing may switch the phone's voice on
+    /// but the app's own call. Leaving a conversation stops the voice like the server's.
+    #[test]
+    fn the_phone_voice_is_only_on_inside_the_app_and_stops_with_the_conversation() {
+        let sets: Vec<_> = WEB_HTML.match_indices("phoneVoice = ").collect();
+        assert_eq!(sets.len(), 2, "the declaration and hiveSpeech.mode");
+        assert!(WEB_HTML.contains("let phoneVoice = false;"));
+        assert!(block_of("window.hiveSpeech = {").contains("phoneVoice = phone === true;"));
+        // Without the bridge nothing is posted, also not by a stop.
+        assert!(WEB_HTML.contains("if (voiceBridge) voicePost('ready');"));
+        assert!(WEB_HTML.contains("if (!voiceBridge || !voiceSpeaking) return;"));
+
+        let body = |start: &str| {
+            let from = WEB_HTML.find(start).unwrap_or_else(|| panic!("no {start}"));
+            let len = WEB_HTML[from..].find("\n}").unwrap();
+            &WEB_HTML[from..from + len]
+        };
+        assert!(body("function stopTts(").contains("phoneHush()"));
+        for function in ["function enterConversation(", "function showList("] {
+            assert!(body(function).contains("stopTts()"), "{function}");
+        }
+        // A second tap stops before anything else is looked at.
+        let speak = body("function speakLastMessage(");
+        let stops = speak
+            .find("if (voiceSpeaking) { stopTts(); return; }")
+            .expect("the second-tap guard");
+        let speaks = speak.find("phoneSpeak(").expect("phoneSpeak");
+        assert!(stops < speaks);
+        // TLDR is the server's: it never goes to the phone's voice.
+        assert!(!body("function speakTldr(").contains("phoneSpeak"));
+        assert!(body("async function playTtsHls(").contains("!ttsServer"));
+    }
+
     #[test]
     fn focus_wait_returns_at_once_when_already_past() {
         let f = FocusSignal::default();
