@@ -47,6 +47,10 @@ into some other program. Starting a todo never completes it.
 
 - `web.html` is the phone page. **The history entry is the state**: every overlay is in `OVERLAY_IDS` and
   opens through `openOverlay`, or closing it leaves the conversation.
+- **The Attention tab, tapped while it is open, turns its order around**: newest first inside each tier,
+  the tiers unmoved. It is the server's rank mirrored, never a second ranking, and only this page does it. A row
+  with no rank stays last in both orders.
+  The choice stays on the device (`hive.attentionNewestFirst`); the tab's arrow shows it.
 - The mic button and the gear in the header show only inside the iPhone app, which fills the message
   box and never sends: see [ios-app.md](ios-app.md).
 - **A sent message is drawn at once**, from the page's own list (`outbox`, in memory, per session and
