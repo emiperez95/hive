@@ -87,7 +87,7 @@ const listCode = section('// --- Attention order ---', 'async function fetchProj
 
 // The session list of a page that just loaded, over `stored` (its localStorage). Rows are drawn as
 // their titles, headings as `# Name · n`.
-function openList(sessions, stored = new Map()) {
+function openList(sessions, stored = new Map(), { loaded = true, storage = true } = {}) {
   const element = () => ({
     innerHTML: '', textContent: '', scrollTop: 0, attributes: {},
     setAttribute(name, value) { this.attributes[name] = value; },
@@ -97,19 +97,25 @@ function openList(sessions, stored = new Map()) {
   const context = vm.createContext({
     document: { getElementById: id => elements[id], querySelectorAll: () => [] },
     localStorage: {
-      getItem: k => (stored.has(k) ? stored.get(k) : null),
-      setItem: (k, v) => stored.set(k, String(v)),
+      getItem: k => {
+        if (!storage) throw new Error('storage is off');
+        return stored.has(k) ? stored.get(k) : null;
+      },
+      setItem: (k, v) => {
+        if (!storage) throw new Error('storage is off');
+        stored.set(k, String(v));
+      },
     },
     JSON, String,
   });
   vm.runInContext(`
-    var listTab = 'attention', sessions = ${JSON.stringify(sessions)};
+    var listTab = 'attention', lastSyncAt = ${loaded ? 1 : 0}, sessions = ${JSON.stringify(sessions)};
     const extractEmoji = name => ({ emoji: '', rest: name });
     const renderConvRow = (s, w) => w.title + ';';
     const renderFolds = () => '';
     const fetchConversations = () => {}, fetchProjects = () => {};
     const renderList = () => { if (listTab === 'attention') renderAttentionList(); };
-  ` + listCode + 'renderList();', context);
+  ` + listCode + (loaded ? 'renderList();' : ''), context);
   const run = js => vm.runInContext(js, context);
   return {
     stored,
@@ -126,17 +132,20 @@ function openList(sessions, stored = new Map()) {
 // Ranks run across sessions, so the order inside a tier is not the order of arrival.
 const row = (title, attention, attention_rank) => ({ title, attention, attention_rank });
 const live = () => [
-  { name: 'a', windows: [row('idle new', 2, 4), row('blocked new', 0, 1), row('working', 3, 5)] },
-  { name: 'b', windows: [row('blocked old', 0, 0), row('idle old', 2, 2), row('idle mid', 2, 3)] },
+  { name: 'a', windows: [row('idle new', 2, 6), row('blocked new', 0, 1), row('working', 3, 7)] },
+  { name: 'b', windows: [row('blocked old', 0, 0), row('idle old', 2, 4), row('idle mid', 2, 5)] },
+  { name: 'c', windows: [row('review new', 1, 3), row('review old', 1, 2)] },
   { name: 'muted', skipped: true, windows: [row('skipped', 0, null)] },
 ];
 const oldestFirst = [
   '# Needs you · 2', 'blocked old', 'blocked new',
+  '# Ready for review · 2', 'review old', 'review new',
   '# Idle · 3', 'idle old', 'idle mid', 'idle new',
   '# Working · 1', 'working',
 ];
 const newestFirstRows = [
   '# Needs you · 2', 'blocked new', 'blocked old',
+  '# Ready for review · 2', 'review new', 'review old',
   '# Idle · 3', 'idle new', 'idle mid', 'idle old',
   '# Working · 1', 'working',
 ];
@@ -168,6 +177,59 @@ const tests = {
     assert.equal(p.list.scrollTop, 120);
   },
 
+  async 'a refresh that lists the sessions in another order moves nothing'() {
+    const p = openList(live());
+    p.tap('attention');
+    const refreshed = live().reverse().map(s => ({ ...s, windows: s.windows.reverse() }));
+    p.run(`sessions = ${JSON.stringify(refreshed)}; renderList()`);
+    assert.deepEqual(p.rows(), newestFirstRows);
+    // A newer arrival goes to the top of its tier, the others stay as they were.
+    refreshed.push({ name: 'd', windows: [row('idle newest', 2, 8)] });
+    p.run(`sessions = ${JSON.stringify(refreshed)}; renderList()`);
+    assert.deepEqual(p.rows(), newestFirstRows.flatMap(r =>
+      r === '# Idle · 3' ? ['# Idle · 4', 'idle newest'] : [r]));
+  },
+
+  async 'a row the server left unranked stays at the end in both orders'() {
+    const silent = { name: 'away', windows: [row('gone one', 0, null), row('gone two', 0)] };
+    const p = openList([silent, ...live()]);
+    const needsYou = () => p.rows().slice(1, 5);
+    assert.deepEqual(needsYou(), ['blocked old', 'blocked new', 'gone one', 'gone two']);
+    p.tap('attention');
+    assert.deepEqual(needsYou(), ['blocked new', 'blocked old', 'gone one', 'gone two']);
+  },
+
+  async 'a tap before the first answer keeps the loading text and still counts'() {
+    const p = openList([], new Map(), { loaded: false });
+    p.list.innerHTML = 'Loading sessions...';
+    p.tap('attention');
+    assert.equal(p.list.innerHTML, 'Loading sessions...');
+    assert.equal(p.label(), 'Attention, newest first');
+    p.run(`lastSyncAt = 1; sessions = ${JSON.stringify(live())}; renderList()`);
+    assert.deepEqual(p.rows(), newestFirstRows);
+  },
+
+  async 'without storage the tap still flips'() {
+    const p = openList(live(), new Map(), { storage: false });
+    assert.deepEqual(p.rows(), oldestFirst);
+    p.tap('attention');
+    assert.deepEqual(p.rows(), newestFirstRows);
+    p.tap('attention');
+    assert.deepEqual(p.rows(), oldestFirst);
+  },
+
+  // The stand-in DOM makes up its elements, so the real markup is read here: the script
+  // dereferences both ids as it loads.
+  async 'the Attention tab, and no other, carries the order mark'() {
+    const tabs = page.match(/<button class="list-tab[^>]*>.*?<\/button>/g);
+    const marked = tabs.filter(t => t.includes('tab-order'));
+    assert.equal(marked.length, 1);
+    assert.match(marked[0], /id="attentionTab"/);
+    assert.match(marked[0], /data-tab="attention"/);
+    assert.match(marked[0], /aria-label="Attention, oldest first"/);
+    assert.match(marked[0], /id="attentionArrow" aria-hidden="true"/);
+  },
+
   async 'coming from another tab only switches to Attention'() {
     const p = openList(live());
     p.tap('projects');
@@ -183,6 +245,7 @@ const tests = {
   async 'the order survives a reload'() {
     const stored = new Map();
     openList(live(), stored).tap('attention');
+    assert.equal(stored.get('hive.attentionNewestFirst'), '1');
     const reloaded = openList(live(), stored);
     assert.deepEqual(reloaded.rows(), newestFirstRows);
     assert.equal(reloaded.label(), 'Attention, newest first');

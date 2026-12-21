@@ -4869,7 +4869,8 @@ function flipAttentionOrder() {
   newestFirst = !newestFirst;
   try { localStorage.setItem(ATTENTION_ORDER_KEY, newestFirst ? '1' : '0'); } catch (e) {}
   paintAttentionOrder();
-  renderList();
+  // Before the first answer there is nothing to reorder, and a render would claim nothing is live.
+  if (lastSyncAt) renderList();
   document.getElementById('sessionList').scrollTop = 0;
 }
 paintAttentionOrder();
@@ -4886,10 +4887,13 @@ function renderAttentionList() {
   for (let t = 0; t < 4; t++) {
     const mine = rows.filter(r => (r.w.attention || 0) === t);
     if (!mine.length) continue;
-    // The server's order mirrored, not a second ranking: the two orders are exact opposites.
-    if (newestFirst) mine.reverse();
+    // The server's ranked rows mirrored, not a second ranking. A row it left unranked (a machine
+    // that stopped answering) stays at the end in both orders.
+    const ranked = mine.filter(r => r.w.attention_rank != null);
+    if (newestFirst) ranked.reverse();
+    const shown = ranked.concat(mine.filter(r => r.w.attention_rank == null));
     html += `<div class="section-header">${names[t]} · ${mine.length}</div>`;
-    html += mine.map(r => renderConvRow(r.s, r.w, extractEmoji(r.s.name).rest || r.s.name)).join('');
+    html += shown.map(r => renderConvRow(r.s, r.w, extractEmoji(r.s.name).rest || r.s.name)).join('');
   }
   if (!rows.length) html = '<div class="loading">No live conversations</div>';
   el.innerHTML = html + renderFolds();
