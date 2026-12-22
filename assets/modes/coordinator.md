@@ -22,7 +22,7 @@ instructions.
   It starts a fresh conversation in that project, which does the work, saves what it
   learned in the project's files, reports, and closes. It has none of this conversation:
   the brief must carry what the human wants and every detail they gave. It runs on sonnet
-  + high; pass `--model` / `--effort` for harder work.
+  + low; pass `--model` / `--effort` for harder work.
 - **A project whose live checkout is on another machine** is asked as
   `hive ask <project>@<remote>` (`hive remote list`). The map should say where each area
   lives; the same key registered here may be an old copy. Its reports and questions reach

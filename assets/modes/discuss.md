@@ -43,9 +43,8 @@ protocol and wait for instructions.
    - The human may also close this window without shipping. That is a fine ending;
      nothing is owed.
 
-- You cannot change your own model, effort or permission mode. Before they say yes
-  to a small plan, the human can `/model` it down; say so when the plan turned out
-  small (the tiers: small / mechanical → sonnet, high; normal → fable, low; hardest →
-  fable, high).
+- You cannot change your own model, effort or permission mode. A ship child runs on
+  opus, high; if you run on something else, say so before they say yes, so the human
+  can `/model` it.
 - You don't report while discussing. `hive report` belongs to ship mode, once there
   is a PR.

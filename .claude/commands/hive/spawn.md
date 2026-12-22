@@ -26,8 +26,8 @@ BRIEF
 - `--ship` starts it in SHIP mode (auto permissions): it builds, tests, opens and reviews
   a PR, reports `PR #N`, and removes its own worktree. Use it when the arguments say
   ship / PR, or this conversation is in orchestrator mode.
-- `--discuss` (never with `--ship`) starts it in DISCUSS mode (auto permissions, fable +
-  low unless `--model` / `--effort`): the human talks the feature through in the child's
+- `--discuss` (never with `--ship`) starts it in DISCUSS mode (auto permissions, opus +
+  high unless `--model` / `--effort`): the human talks the feature through in the child's
   window and it switches itself to ship once they agree. Use it only when asked to talk
   something through in a child; the text after `--` is just the seed of what was said so
   far. Add `--switch` so the human lands in it.

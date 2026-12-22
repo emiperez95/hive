@@ -347,7 +347,7 @@ fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
         line.starts_with(&format!("default|{}/net|", w.root.display())),
         "{line}"
     );
-    for flag in ["--model opus", "--effort high", "--permission-mode auto"] {
+    for flag in ["--model opus", "--effort low", "--permission-mode auto"] {
         assert!(line.contains(flag), "no {flag} in {line}");
     }
     assert!(!line.contains("-c "), "{line}");
@@ -382,7 +382,7 @@ fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
     for id in [&a, &b] {
         let line = &w.started(id, 1)[0];
         assert!(line.contains("/home/.claude-work|"), "{line}");
-        assert!(line.contains("--model sonnet --effort high"), "{line}");
+        assert!(line.contains("--model sonnet --effort low"), "{line}");
         assert_eq!(w.overlay(id)["reports_to"], MANAGER);
     }
     assert_eq!(w.windows("B books"), 3);
@@ -413,7 +413,7 @@ fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
     let line = w.read(&format!("home/.hive/cache/inbox/{MANAGER}.jsonl"));
     assert!(!line.contains("\"git\""), "{line}");
     let kids = w.ok(&["children", "--id", MANAGER]);
-    assert!(kids.contains("net") && kids.contains("opus/high"), "{kids}");
+    assert!(kids.contains("net") && kids.contains("opus/low"), "{kids}");
 
     // ── Its checkout can't be deleted with it; its window can be closed ──
     let no = wait_for("the child to be seen", || {

@@ -130,7 +130,7 @@ context, becomes the ship child.
   starts and launches with `--permission-mode auto` (same rule as ship: unless the
   project's startup command picks a mode) — auto so it can explore and try things
   freely while discussing. `--ship` and `--discuss` exclude each other (clap).
-- **No tier needed**: it defaults to fable + low (`DISCUSS_MODEL` / `DISCUSS_EFFORT`);
+- **No tier needed**: it defaults to opus + high (`DISCUSS_MODEL` / `DISCUSS_EFFORT`);
   `--model` / `--effort` override, with ship's validation, ship's floor (haiku refused,
   also when the project's startup sets it — the child ships later) and the same
   `model` / `effort` overlay fields.
@@ -170,7 +170,7 @@ answer back, with no branch or worktree: for areas that are files and notes, not
 
 - `hive ask <project>` starts a fresh conversation in the project's own checkout, in `task`
   mode, reporting to the asker. It runs under the TARGET's auth profile (crossing profiles is
-  allowed on purpose), sonnet + high by default, `--permission-mode auto`.
+  allowed on purpose), sonnet + low by default, `--permission-mode auto`.
 - `task.md`: read the project's docs, do the brief, save what lasts in the project's files,
   report once with the answer itself, `hive close`. Code is changed right there too; a
   worktree and a ship child only when that project's CLAUDE.md asks for that flow.
@@ -207,7 +207,7 @@ answer back, with no branch or worktree: for areas that are files and notes, not
 6. `hive report -- PR #N: <one line> …`.
 7. `hive close --delete-worktree`.
 - Delegate down: mechanical work (renames, file moves, screenshots, running and
-  summarising tests) goes to subagents with an explicit cheaper `model` (haiku, low);
+  summarising tests) goes to subagents with an explicit cheaper `model` (sonnet, low);
   the judgment stays with the child.
 - Spawn children only for truly independent parts; merge them into your branch yourself;
   one PR per feature. Never remove yourself while your children are out.

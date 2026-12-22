@@ -382,7 +382,7 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
         )),
         "{line}"
     );
-    assert!(line.contains("--model sonnet --effort high"), "{line}");
+    assert!(line.contains("--model sonnet --effort low"), "{line}");
     assert_eq!(w.overlay("b", &child)["reports_to"], manager.as_str());
     let here = w.overlay("a", &child);
     assert_eq!(here["reports_to"], manager.as_str());
