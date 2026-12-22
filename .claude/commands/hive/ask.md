@@ -25,7 +25,7 @@ BRIEF
 - `--plan` starts it in plan mode: it looks, presents a plan, and does nothing until the
   human approves it in its window. Use it for cleanups and purchases, and when the human
   wants to review first. You can't approve it for them: tell them which window.
-- It runs under that project's auth profile, in auto permission mode, on sonnet + high
+- It runs under that project's auth profile, in auto permission mode, on sonnet + low
   unless `--model` / `--effort` say otherwise. `--switch` moves the tmux client to it.
 - Several independent requests: one `hive ask` each. Never two that edit the same files at
   once: they share the checkout. Run them one after the other.

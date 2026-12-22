@@ -41,7 +41,7 @@ mode is off", stop following this protocol and wait for instructions.
    change to a shipping child, `hive wait --any`, and pass its result on:
 
    ```bash
-   hive spawn <this project> <branch> --ship --model sonnet --effort high -- '<brief>'
+   hive spawn <this project> <branch> --ship --model opus --effort high -- '<brief>'
    ```
 7. **Report ONCE, with the answer itself**: `hive report -- '<answer>'` (`-` reads a long
    one from stdin). The manager relays it to a human who sees nothing else from here, so

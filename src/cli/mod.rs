@@ -218,16 +218,16 @@ pub enum Command {
         /// Discuss mode: the human talks the feature through in the child's window
         /// (the text after `--` is only the seed). The child explores and keeps a plan,
         /// and switches itself to ship mode once the human says yes. Started with
-        /// `--permission-mode auto`; fable + low unless --model / --effort say otherwise.
+        /// `--permission-mode auto`; opus + high unless --model / --effort say otherwise.
         #[arg(long)]
         discuss: bool,
-        /// Model the child's `claude` runs on (an alias like sonnet / fable, or a full
+        /// Model the child's `claude` runs on (an alias like sonnet / opus, or a full
         /// id). Required with --ship; haiku is refused there and with --discuss: the
         /// floor is sonnet.
         /// A model the project's startup command already sets is kept.
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
-        /// Effort for the child's `claude`. Required with --ship (--discuss: low)
+        /// Effort for the child's `claude`. Required with --ship (--discuss: high)
         #[arg(long, value_enum, ignore_case = true)]
         effort: Option<crate::cli::spawn::Effort>,
         /// The brief — the new conversation's first message (`-` reads stdin)
@@ -237,7 +237,7 @@ pub enum Command {
     /// Hand a piece of work to a FRESH conversation in a project's own checkout, another
     /// project's or this one's — no worktree, no branch — and get its answer back as a
     /// report (`/hive:ask`). It runs under that project's auth profile, in auto permission
-    /// mode (see --plan), sonnet + high unless told otherwise. Moves no tmux client.
+    /// mode (see --plan), sonnet + low unless told otherwise. Moves no tmux client.
     /// Refused when Claude was never told to trust that folder.
     Ask {
         /// Registered project (the asking one is fine), or a registered worktree of one
@@ -258,7 +258,7 @@ pub enum Command {
         /// already sets is kept.
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
-        /// Effort it runs on (default: high)
+        /// Effort it runs on (default: low)
         #[arg(long, value_enum, ignore_case = true)]
         effort: Option<crate::cli::spawn::Effort>,
         /// The id to start it under — set by the machine that asks over ssh

@@ -67,13 +67,11 @@ impl Effort {
 /// spawn without them is where an orchestrator learns it, like the workflow tiering
 /// hook's denial. A test holds `assets/modes/orchestrator.md` to the same pairs.
 pub const SHIP_TIER_RUBRIC: &str = "\
-| Feature                                                    | Child         | It delegates to |
-| small / mechanical (copy, a flag, a one-file fix, config)  | sonnet, high  | haiku, low      |
-| normal feature                                             | fable, low    | haiku or sonnet |
-| hardest (concurrency, state/data migrations, irreversible) | fable, high   | haiku or sonnet |
+Run a ship child on opus, high (`--model opus --effort high`), whatever the size of the
+feature. It hands gathering, tool and mechanical work to subagents on sonnet, low.
 
 The floor is sonnet: a ship child is the judgment layer (minor fix or escalate, which
-review findings are real), so haiku is for the work it hands down, never for the child.";
+review findings are real), so haiku never runs one.";
 
 /// Below the ship floor: any haiku, alias or full id.
 fn below_ship_floor(model: &str) -> bool {
@@ -81,9 +79,9 @@ fn below_ship_floor(model: &str) -> bool {
 }
 
 /// What a `--discuss` child runs on when nothing is asked: it explores and judges, and
-/// it is the ship child later — the rubric's "normal feature" row.
-pub const DISCUSS_MODEL: &str = "fable";
-pub const DISCUSS_EFFORT: Effort = Effort::Low;
+/// it is the ship child later, so it runs on the ship child's pair.
+pub const DISCUSS_MODEL: &str = "opus";
+pub const DISCUSS_EFFORT: Effort = Effort::High;
 
 impl SpawnArgs {
     /// The mode the child starts in. clap refuses `--ship` with `--discuss`.
@@ -113,8 +111,7 @@ fn floor_refusal(model: &str, from_project: bool) -> anyhow::Error {
     anyhow!(
         "{whose}haiku can't run a ship child (or a discuss child, which becomes one): \
          the child is the judgment layer (it decides \
-         minor vs escalate and judges review findings) — the floor is sonnet. Give haiku \
-         the mechanical work the child delegates.\n\n{SHIP_TIER_RUBRIC}"
+         minor vs escalate and judges review findings) — the floor is sonnet.\n\n{SHIP_TIER_RUBRIC}"
     )
 }
 
@@ -131,13 +128,12 @@ pub(crate) fn check_tier(
     let model = model.map(str::trim);
     if mode == Some(Mode::Ship) && (model.is_none() || effort.is_none()) {
         bail!(
-            "a ship child needs an explicit model and effort — add --model <m> --effort <e>, \
-             picked for the feature:\n\n{SHIP_TIER_RUBRIC}"
+            "a ship child needs an explicit model and effort — add --model <m> --effort <e>:\n\n{SHIP_TIER_RUBRIC}"
         );
     }
     let Some(m) = model else { return Ok(None) };
     if m.is_empty() {
-        bail!("--model is empty — name a model `claude --model` takes (sonnet, fable, a full id)");
+        bail!("--model is empty — name a model `claude --model` takes (sonnet, opus, a full id)");
     }
     // A leading `-` would be read by `claude` as another option.
     if m.starts_with('-')
@@ -158,7 +154,7 @@ fn floored(mode: Option<Mode>) -> bool {
     matches!(mode, Some(Mode::Ship | Mode::Discuss))
 }
 
-/// A discuss child's tier: what was asked, else fable + low.
+/// A discuss child's tier: what was asked, else opus + high.
 fn discuss_defaults(
     model: Option<String>,
     effort: Option<Effort>,
@@ -323,7 +319,7 @@ pub struct AskArgs {
 /// What an asked conversation runs on when nothing is asked: it looks things up and
 /// edits notes, and it has to judge what needs a human's yes.
 pub const ASK_MODEL: &str = "sonnet";
-pub const ASK_EFFORT: Effort = Effort::High;
+pub const ASK_EFFORT: Effort = Effort::Low;
 
 /// `hive ask`: [`run_spawn`] without the worktree. The child is a new window of the
 /// project's own session, in its own checkout, in `task` mode.
@@ -1882,7 +1878,7 @@ mod tests {
             let err = check_tier(Some(Mode::Ship), m, e).unwrap_err().to_string();
             assert!(err.contains("--model") && err.contains("--effort"), "{err}");
             assert!(
-                err.contains("normal feature") && err.contains("fable, low"),
+                err.contains("opus, high") && err.contains("sonnet, low"),
                 "{err}"
             );
         }
@@ -1924,15 +1920,15 @@ mod tests {
     }
 
     #[test]
-    fn a_discuss_child_runs_in_auto_mode_on_fable_low_unless_told_otherwise() {
+    fn a_discuss_child_runs_in_auto_mode_on_opus_high_unless_told_otherwise() {
         // Neither flag is needed, and what was asked wins over the default.
         assert_eq!(check_tier(Some(Mode::Discuss), None, None).unwrap(), None);
         let (m, e) = discuss_defaults(None, None);
-        assert_eq!((m.as_deref(), e), (Some("fable"), Some(Effort::Low)));
+        assert_eq!((m.as_deref(), e), (Some("opus"), Some(Effort::High)));
         let (m, e) = discuss_defaults(Some("sonnet".into()), None);
-        assert_eq!((m.as_deref(), e), (Some("sonnet"), Some(Effort::Low)));
-        let (m, e) = discuss_defaults(None, Some(Effort::High));
-        assert_eq!((m.as_deref(), e), (Some("fable"), Some(Effort::High)));
+        assert_eq!((m.as_deref(), e), (Some("sonnet"), Some(Effort::High)));
+        let (m, e) = discuss_defaults(None, Some(Effort::Low));
+        assert_eq!((m.as_deref(), e), (Some("opus"), Some(Effort::Low)));
 
         let args = |ship, discuss| SpawnArgs {
             project: "hive".into(),
@@ -1965,12 +1961,12 @@ mod tests {
         assert_eq!(
             c.command,
             format!(
-                "claude --permission-mode auto --model fable --effort low --session-id {ID} 'x'"
+                "claude --permission-mode auto --model opus --effort high --session-id {ID} 'x'"
             )
         );
         // Recorded for `hive children` and replayed on resume, like a ship child's.
-        assert_eq!(c.tier.model.as_deref(), Some("fable"));
-        assert_eq!(c.tier.effort.as_deref(), Some("low"));
+        assert_eq!(c.tier.model.as_deref(), Some("opus"));
+        assert_eq!(c.tier.effort.as_deref(), Some("high"));
         // The project's permission mode is kept.
         assert_eq!(
             spawn_command(
@@ -1995,7 +1991,7 @@ mod tests {
             assert!(err.contains("discuss child"), "{m}: {err}");
         }
         assert!(check_tier(Some(Mode::Discuss), Some("sonnet"), None).is_ok());
-        // …and for what RUNS: the project's own haiku beats the fable default.
+        // …and for what RUNS: the project's own haiku beats the opus default.
         let (m, e) = discuss_defaults(None, None);
         let r = resolve_tier(
             Some("claude --model haiku"),
@@ -2012,15 +2008,9 @@ mod tests {
     #[test]
     fn the_orchestrator_protocol_carries_the_same_rubric() {
         let md = crate::common::modes::ORCHESTRATOR_MD;
-        for (model, effort) in [("sonnet", "high"), ("fable", "low"), ("fable", "high")] {
-            assert!(
-                SHIP_TIER_RUBRIC.contains(&format!("{model}, {effort}")),
-                "{model}/{effort}"
-            );
-            assert!(
-                md.contains(&format!("--model {model} --effort {effort}")),
-                "orchestrator.md lacks {model}/{effort}"
-            );
+        for rubric in [SHIP_TIER_RUBRIC, md] {
+            assert!(rubric.contains("--model opus --effort high"), "{rubric}");
+            assert!(rubric.contains("sonnet, low"), "{rubric}");
         }
         assert!(md.contains("floor is sonnet"));
     }

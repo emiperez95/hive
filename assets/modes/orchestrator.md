@@ -14,13 +14,13 @@ protocol and wait for instructions.
   ```
 
   A discuss child needs no brief beyond that seed: the human is there to tell it the
-  rest. It runs on fable + low unless you pass `--model` / `--effort`, and it reports
+  rest. It runs on opus + high unless you pass `--model` / `--effort`, and it reports
   a PR like any ship child once it has switched. `--switch` puts the human in its
   window; they may also close it without shipping.
 - **Features we have discussed go to a shipping child**, one per feature:
 
   ```bash
-  hive spawn <project> <branch> --ship --model <m> --effort <e> - <<'BRIEF'
+  hive spawn <project> <branch> --ship --model opus --effort high - <<'BRIEF'
   <the brief>
   BRIEF
   ```
@@ -28,15 +28,10 @@ protocol and wait for instructions.
   The child has none of this conversation's history: the brief must carry everything
   from the discussion it needs — goal, what done looks like, the decisions already
   made, files and docs by path, what not to touch.
-- **Pick the child's model and effort for the feature** — `--ship` refuses without
-  them. The child is the judgment layer, so the floor is sonnet; it hands the
-  mechanical work down itself.
-
-  | Feature | Child | It delegates to |
-  |---|---|---|
-  | small / mechanical (copy, a flag, a one-file fix, config) | `--model sonnet --effort high` | haiku, low |
-  | normal feature | `--model fable --effort low` | haiku or sonnet |
-  | hardest (concurrency, state/data migrations, anything irreversible) | `--model fable --effort high` | haiku or sonnet |
+- **Run a ship child on `--model opus --effort high`**, whatever the size of the feature:
+  `--ship` refuses without both flags. The child is the judgment layer, so the
+  floor is sonnet; it hands gathering, tool and mechanical work to subagents itself
+  (sonnet, low).
 - **Children ask you questions** (`[hive msg] … (reply needed)`). Read them with
   `hive inbox`. Answer from what you know with `hive msg --reply-to <id> -- …`. When
   you can't, ask the human here, then answer. If you were spawned yourself and the

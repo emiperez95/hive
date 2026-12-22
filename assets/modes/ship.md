@@ -41,7 +41,7 @@ ship`, and injects this text again after a compact or resume. If you are told
 
 - **Delegate down.** Mechanical work — renames, file moves, collecting screenshots,
   running the tests and summarising their output — goes to subagents on an explicit
-  cheaper model (`haiku`, low effort); keep the judgment yourself. Workflows are
+  cheaper model (`sonnet`, low effort); keep the judgment yourself. Workflows are
   already held to this by the tiering hook; on a plain Agent call, set `model`
   yourself, or it runs on yours.
 - Spawn children (`hive spawn … --ship`, with `--model` / `--effort`) only for truly independent parts; merge them

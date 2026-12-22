@@ -634,7 +634,7 @@ fn a_ship_spawn_without_a_model_refuses_with_the_rubric() {
         assert!(!output.status.success(), "{args:?} should fail");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("--model"), "{args:?}: {stderr}");
-        assert!(stderr.contains("fable, low"), "no rubric: {stderr}");
+        assert!(stderr.contains("opus, high"), "no rubric: {stderr}");
     }
     let output = hive_cmd()
         .args([
