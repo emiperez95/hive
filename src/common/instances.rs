@@ -186,14 +186,19 @@ fn fill_from_cwd(instances: &mut [ClaudeInstance], hook_index: &HookIndex) {
 /// per-refresh use, where the caller should reuse a long-lived `System` and build the
 /// indexes once. Returns empty if tmux isn't running.
 pub fn detect_all_instances() -> Vec<ClaudeInstance> {
-    let Ok(sessions) = crate::common::tmux::get_tmux_sessions() else {
+    detect_instances_in(&crate::common::tmux::get_tmux_sessions().unwrap_or_default())
+}
+
+/// [`detect_all_instances`] over a listing the caller already has.
+pub fn detect_instances_in(sessions: &[TmuxSession]) -> Vec<ClaudeInstance> {
+    if sessions.is_empty() {
         return Vec::new();
-    };
+    }
     let sys = System::new_all();
     let children_map = build_children_map();
     let hook_state = HookState::load();
     let hook_index = HookIndex::build(&hook_state);
-    detect_claude_instances(&sessions, &sys, &children_map, &hook_index)
+    detect_claude_instances(sessions, &sys, &children_map, &hook_index)
 }
 
 #[cfg(test)]

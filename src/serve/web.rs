@@ -22,7 +22,6 @@ use serde::Deserialize;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use sysinfo::System;
@@ -190,7 +189,7 @@ pub fn ensure_web_autostart() {
     }
     // `new-session` on an existing name is a harmless no-op error (we already
     // returned when the server was up); ignore the status either way.
-    let _ = Command::new("tmux")
+    let _ = crate::common::tmux::command()
         .args(["new-session", "-d", "-s", WEB_SESSION, &cmd])
         .status();
 }
@@ -840,7 +839,7 @@ pub fn run_web_server(
                         &placement.session_name,
                         &placement.window_index,
                     );
-                    let ok = std::process::Command::new("tmux")
+                    let ok = crate::common::tmux::command()
                         .args(["kill-window", "-t", &target])
                         .output()
                         .is_ok_and(|o| o.status.success());

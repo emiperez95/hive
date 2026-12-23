@@ -2,7 +2,44 @@
 
 use crate::common::types::ProcessInfo;
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::process::Command;
 use sysinfo::{Pid, System};
+
+/// A command spawned by the absolute path PATH gives for `name`.
+///
+/// On macOS a bare name costs one process per PATH entry tried: `posix_spawnp` calls
+/// `posix_spawn` for each directory, and the kernel makes the process before it finds the
+/// file missing. With `ps` in the sixth entry one call used six pids. So what runs on a
+/// refresh loop goes through here (tmux: `tmux::command`, git: `gitcmd::read_only`).
+///
+/// Looked up on every call, never cached: it is a few `stat`s against a process, and
+/// `hive web` runs for weeks, so a remembered path could outlive the file.
+pub fn command(name: &str) -> Command {
+    match find_on_path(name) {
+        Some(path) => Command::new(path),
+        None => Command::new(name),
+    }
+}
+
+/// The program `name` in the first PATH directory that has it.
+pub fn find_on_path(name: &str) -> Option<PathBuf> {
+    find_in(&std::env::var_os("PATH")?, name)
+}
+
+/// [`find_on_path`] with PATH given. Like the shell it passes over a directory, or a file
+/// that cannot be run, of that name. Relative entries are skipped: the child may be started
+/// in another directory.
+fn find_in(path: &OsStr, name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
 
 /// Check if a process is Claude Code based on name/command
 pub fn is_claude_process(proc: &ProcessInfo) -> bool {
@@ -48,10 +85,7 @@ pub fn is_claude_process(proc: &ProcessInfo) -> bool {
 /// Build this once per gather pass and reuse via `collect_descendants` to avoid
 /// re-spawning `ps` for every pane.
 pub fn build_children_map() -> HashMap<u32, Vec<u32>> {
-    let output = match std::process::Command::new("ps")
-        .args(["-eo", "pid,ppid"])
-        .output()
-    {
+    let output = match command("ps").args(["-eo", "pid,ppid"]).output() {
         Ok(o) if o.status.success() => o,
         _ => return HashMap::new(),
     };
@@ -74,7 +108,7 @@ pub fn build_children_map() -> HashMap<u32, Vec<u32>> {
 /// this recovers `claude --resume <session_id>` — the per-window conversation id
 /// that survives hook-state pruning. `-ww` disables width truncation.
 pub fn build_cmdline_map() -> HashMap<u32, String> {
-    let output = match std::process::Command::new("ps")
+    let output = match command("ps")
         .args(["-axww", "-o", "pid=,command="])
         .output()
     {
@@ -203,6 +237,49 @@ pub fn get_process_info(sys: &System, pid: u32) -> Option<ProcessInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_is_found_like_the_shell_finds_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("hive-find-{}", std::process::id()));
+        let dir = |n: &str| root.join(n);
+        std::fs::create_dir_all(dir("a-directory/tool")).unwrap();
+        for (d, mode) in [
+            ("not-executable", 0o644),
+            ("first", 0o755),
+            ("second", 0o755),
+        ] {
+            std::fs::create_dir_all(dir(d)).unwrap();
+            std::fs::write(dir(d).join("tool"), "").unwrap();
+            let perms = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(dir(d).join("tool"), perms).unwrap();
+        }
+        let path = |dirs: &[&str]| {
+            let dirs = dirs.iter().map(|d| match *d {
+                "" | "." => PathBuf::from(d),
+                d => dir(d),
+            });
+            std::env::join_paths(dirs).unwrap()
+        };
+        let all = path(&[
+            "",
+            ".",
+            "missing",
+            "a-directory",
+            "not-executable",
+            "first",
+            "second",
+        ]);
+        assert_eq!(find_in(&all, "tool"), Some(dir("first").join("tool")));
+        // The file went away (an upgrade, an uninstall): the next call finds the other one.
+        std::fs::remove_file(dir("first").join("tool")).unwrap();
+        assert_eq!(find_in(&all, "tool"), Some(dir("second").join("tool")));
+        assert_eq!(
+            find_in(&path(&["a-directory", "not-executable"]), "tool"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn make_proc(name: &str, command: &str) -> ProcessInfo {
         ProcessInfo {

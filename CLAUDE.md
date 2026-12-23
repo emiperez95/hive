@@ -166,6 +166,9 @@ every profile, never edit one (`hive fork` copies one into another profile).
   CPU reads as zero.
 - The gather does no network and no git. The only git in the 1 s loop is the cached probe of idle
   windows (`annotate_attention`). A slow web request answers from its own thread: the loop is serial.
+- What runs on a refresh loop or a polled request is spawned with `tmux::command()` or
+  `process::command(name)`, never by bare name: on macOS that costs one process per PATH entry
+  tried. One call for a whole listing, never one per session or window.
 - The hook runs on every prompt and tool call: keep it fast and never let it fail.
 - macOS-only code is behind `#[cfg(target_os = "macos")]` with a stub, since CI also builds on Linux.
 - `-f` belongs to the global `hive --filter`: clap panics when a subcommand that claims it runs.

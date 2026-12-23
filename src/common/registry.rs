@@ -641,6 +641,11 @@ pub struct ConversationRegistry {
     /// Live conversations with no transcript yet: a Claude that has just started writes it
     /// at the first prompt. They have a row, and nothing that could be resumed.
     pub unwritten: std::collections::HashSet<String>,
+    /// The tmux listing the placements were read from: every session here except hive's own,
+    /// with or without a Claude. Kept so that the session view of one refresh
+    /// (`serve::server::gather_active_views`) does not list tmux a second time, and cannot
+    /// disagree with the placements. Never another machine's sessions.
+    pub tmux_sessions: Vec<crate::common::types::TmuxSession>,
 }
 
 impl ConversationRegistry {
@@ -836,6 +841,7 @@ impl ConversationRegistry {
             conversations,
             pending_parents: Vec::new(),
             unwritten: Default::default(),
+            tmux_sessions: Vec::new(),
         }
     }
 

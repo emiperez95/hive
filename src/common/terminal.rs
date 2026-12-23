@@ -85,7 +85,7 @@ pub fn detect() -> Option<Terminal> {
     {
         return Some(t);
     }
-    let out = std::process::Command::new("tmux")
+    let out = crate::common::tmux::command()
         .args([
             "list-clients",
             "-F",

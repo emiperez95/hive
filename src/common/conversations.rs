@@ -8,7 +8,6 @@
 //! TUI used to own this; it moved here for the web port.
 
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
 
 use anyhow::{anyhow, Result};
 use sysinfo::System;
@@ -93,7 +92,8 @@ fn gather_conversations_inner(
     // per-window conversation id that survives hook-state pruning.
     let cmdlines = build_cmdline_map();
     let claude_records = claude_sessions::load_all();
-    let instances = instances::detect_all_instances();
+    let sessions = crate::common::tmux::get_tmux_sessions().unwrap_or_default();
+    let instances = instances::detect_instances_in(&sessions);
     // `claimed` prevents two windows resolving to the same transcript.
     let mut claimed: HashSet<String> = HashSet::new();
 
@@ -351,6 +351,7 @@ fn gather_conversations_inner(
     }
     reg.pending_parents = pending;
     reg.unwritten = fresh.into_keys().collect();
+    reg.tmux_sessions = sessions;
 
     // Bound the (unbounded) on-disk Closed set: Live is always shown; a Closed
     // conversation is kept only if recently active, parented, or a pinned freeze.
@@ -629,14 +630,14 @@ pub fn start_in_session(session: &str, prompt: Option<&str>) -> Result<String> {
         activate_project(&t.project);
     }
     let tmux_target = crate::common::tmux::exact(session);
-    let alive = Command::new("tmux")
+    let alive = crate::common::tmux::command()
         .args(["has-session", "-t", &tmux_target])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
 
     if alive {
-        let mut cmd = Command::new("tmux");
+        let mut cmd = crate::common::tmux::command();
         cmd.args(["new-window", "-t", &tmux_target]);
         if let Some(t) = &target {
             cmd.args(["-c", &t.cwd]);
@@ -647,7 +648,7 @@ pub fn start_in_session(session: &str, prompt: Option<&str>) -> Result<String> {
         if !cmd.output().map(|o| o.status.success()).unwrap_or(false) {
             return Err(anyhow!("failed to open a new window in '{session}'"));
         }
-        let _ = Command::new("tmux")
+        let _ = crate::common::tmux::command()
             .args([
                 "send-keys",
                 "-t",
@@ -832,7 +833,7 @@ pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -
         ),
     };
     let tmux_target = crate::common::tmux::exact(&target);
-    let alive = Command::new("tmux")
+    let alive = crate::common::tmux::command()
         .args(["has-session", "-t", &tmux_target])
         .output()
         .map(|o| o.status.success())
@@ -840,7 +841,7 @@ pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -
 
     if alive {
         // Add a window to the existing session and resume in it.
-        let mut cmd = Command::new("tmux");
+        let mut cmd = crate::common::tmux::command();
         cmd.args(["new-window", "-t", &tmux_target, "-c", &c.cwd]);
         for (k, v) in &env {
             cmd.arg("-e").arg(format!("{k}={v}"));
@@ -856,7 +857,7 @@ pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -
         // new-window made it the session's current window; type the resume into its
         // active PANE. `exact` alone is a session target — send-keys rejects it and
         // the window would sit at a bare shell (see `tmux::exact_active_pane`).
-        let _ = Command::new("tmux")
+        let _ = crate::common::tmux::command()
             .args([
                 "send-keys",
                 "-t",

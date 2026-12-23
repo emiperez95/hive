@@ -1122,6 +1122,7 @@ fn filter_registry(
     ConversationRegistry {
         pending_parents: Vec::new(),
         unwritten: reg.unwritten.clone(),
+        tmux_sessions: reg.tmux_sessions.clone(),
         conversations: reg
             .conversations
             .iter()
@@ -7376,6 +7377,7 @@ mod tests {
         ConversationRegistry {
             pending_parents: Vec::new(),
             unwritten: Default::default(),
+            tmux_sessions: Vec::new(),
             conversations: convs
                 .into_iter()
                 .map(|c| (c.id.as_str().to_string(), c))

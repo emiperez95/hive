@@ -72,7 +72,7 @@ fn notify_linux(title: &str, message: &str) -> bool {
 
 /// Fallback notification via tmux display-message
 fn notify_tmux(message: &str) {
-    let _ = Command::new("tmux")
+    let _ = crate::common::tmux::command()
         .args(["display-message", "-d", "3000", message])
         .output();
 }

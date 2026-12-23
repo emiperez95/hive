@@ -3,7 +3,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Command;
 
 /// Port configuration for a project
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -439,7 +438,7 @@ pub fn ensure_tmux_session(
     // Exact match: a bare `-t` falls back to prefix matching, so "📊 Avateen" would
     // report "already exists" on the strength of "📊 Avateen Hub" and never create
     // the session (see `tmux::exact`).
-    let exists = Command::new("tmux")
+    let exists = crate::common::tmux::command()
         .args([
             "has-session",
             "-t",
@@ -450,7 +449,7 @@ pub fn ensure_tmux_session(
         .unwrap_or(false);
 
     if !exists {
-        let mut cmd = Command::new("tmux");
+        let mut cmd = crate::common::tmux::command();
         cmd.args(["new-session", "-d"]);
         let env_strings: Vec<String> = env.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
         for es in &env_strings {
@@ -467,7 +466,7 @@ pub fn ensure_tmux_session(
             // Active-pane target, not the bare session target: send-keys can't
             // resolve `=name` (see `tmux::exact_active_pane`), which left every
             // freshly-created session sitting at a shell with no startup command.
-            let typed = Command::new("tmux")
+            let typed = crate::common::tmux::command()
                 .args([
                     "send-keys",
                     "-t",
