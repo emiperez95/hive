@@ -6,6 +6,9 @@
 //!
 //! Needs `tmux` on PATH: skipped with a message without it, a failure in CI.
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -157,7 +160,7 @@ esac
             .env_remove("CLAUDE_PID")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("CLAUDE_CONFIG_DIR");
-        c
+        support::isolated(c)
     }
 
     fn hive(&self, m: &str, args: &[&str]) -> (bool, String) {
@@ -222,9 +225,8 @@ esac
 
 impl Drop for World {
     fn drop(&mut self) {
-        // Scoped by TMUX_TMPDIR with $TMUX removed: the private servers only.
-        for m in ["a", "b"] {
-            let _ = self.cmd(m, "tmux").arg("kill-server").output();
+        for m in ["ta", "tb"] {
+            support::kill_server(&self.root.join(m));
         }
         // A relay still running (it polls every second here) sees its remote gone, and stops.
         let _ = std::fs::remove_dir_all(&self.root);

@@ -189,7 +189,8 @@ pub fn detect_all_instances() -> Vec<ClaudeInstance> {
     detect_instances_in(&crate::common::tmux::get_tmux_sessions().unwrap_or_default())
 }
 
-/// [`detect_all_instances`] over a listing the caller already has.
+/// [`detect_all_instances`] over a listing the caller already has: the gather calls it on
+/// every refresh and keeps the listing for the session view.
 pub fn detect_instances_in(sessions: &[TmuxSession]) -> Vec<ClaudeInstance> {
     if sessions.is_empty() {
         return Vec::new();

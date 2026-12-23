@@ -131,7 +131,7 @@ pub(crate) fn detect() -> Theme {
 /// watches this and asks again when it flips. `AppleInterfaceStyle` is absent
 /// (non-zero exit) in light mode.
 pub(crate) fn os_dark() -> bool {
-    std::process::Command::new("defaults")
+    crate::common::process::command("defaults")
         .args(["read", "-g", "AppleInterfaceStyle"])
         .output()
         .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"Dark"))

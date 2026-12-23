@@ -5,11 +5,11 @@
 //! These tests run the actual compiled binary, so they don't need tmux.
 //! They only test commands that are safe to run without side effects.
 
-use std::process::Command;
+#[path = "support/mod.rs"]
+mod support;
 
-fn hive_cmd() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_hive"))
-}
+use std::process::Command;
+use support::hive_cmd;
 
 // --- Version & Help ---
 

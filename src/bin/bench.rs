@@ -13,10 +13,10 @@ use clap::Parser;
 use hive::common::chrome::{get_chrome_tabs, match_tabs_to_ports};
 use hive::common::ports::get_listening_ports_for_pids;
 use hive::common::process::{build_children_map, collect_descendants};
+use hive::common::tmux::get_tmux_sessions;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::Instant;
 use sysinfo::System;
 
@@ -206,13 +206,8 @@ fn run_refresh_cycle() -> Metrics {
 
     // 2. tmux discovery
     let tmux_start = Instant::now();
-    let sessions_output = Command::new("tmux")
-        .args(["list-sessions", "-F", "#{session_name}"])
-        .output()
-        .expect("tmux list-sessions failed");
-
-    let sessions_str = String::from_utf8_lossy(&sessions_output.stdout);
-    let session_count = sessions_str.lines().count();
+    let sessions = get_tmux_sessions().expect("tmux list-panes failed");
+    let session_count = sessions.len();
 
     let mut window_count = 0;
     let mut pane_count = 0;
@@ -220,39 +215,13 @@ fn run_refresh_cycle() -> Metrics {
     let mut all_pids: Vec<u32> = Vec::new();
     let children_map = build_children_map();
 
-    for session in sessions_str.lines() {
-        let windows_output = Command::new("tmux")
-            .args(["list-windows", "-t", session, "-F", "#{window_index}"])
-            .output()
-            .expect("tmux list-windows failed");
-
-        for window in String::from_utf8_lossy(&windows_output.stdout).lines() {
-            window_count += 1;
-            let target = format!("{}:{}", session, window);
-            let panes_output = Command::new("tmux")
-                .args([
-                    "list-panes",
-                    "-t",
-                    &target,
-                    "-F",
-                    "#{pane_pid}\t#{pane_current_path}",
-                ])
-                .output()
-                .expect("tmux list-panes failed");
-
-            for line in String::from_utf8_lossy(&panes_output.stdout).lines() {
-                pane_count += 1;
-                let mut parts = line.split('\t');
-                if let Some(pid_str) = parts.next() {
-                    if let Ok(pid) = pid_str.parse::<u32>() {
-                        all_pids.push(pid);
-                        collect_descendants(&children_map, pid, &mut all_pids);
-                    }
-                }
-                if let Some(cwd) = parts.next() {
-                    pane_cwds.push(cwd.to_string());
-                }
-            }
+    for window in sessions.iter().flat_map(|s| &s.windows) {
+        window_count += 1;
+        for pane in &window.panes {
+            pane_count += 1;
+            all_pids.push(pane.pid);
+            collect_descendants(&children_map, pane.pid, &mut all_pids);
+            pane_cwds.push(pane.cwd.clone());
         }
     }
     let tmux_ms = tmux_start.elapsed().as_secs_f64() * 1000.0;

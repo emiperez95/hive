@@ -135,7 +135,7 @@ pub fn run_wt_new(
             .iter()
             .map(|(k, v)| format!("{}={}", k, v))
             .collect();
-        let mut tmux_cmd = std::process::Command::new("tmux");
+        let mut tmux_cmd = crate::common::tmux::command();
         tmux_cmd.args(["new-session", "-d"]);
         for es in &env_strings {
             tmux_cmd.arg("-e").arg(es);
@@ -195,7 +195,7 @@ pub fn run_wt_new(
                 Some(p) => format!("{} {}", base_cmd, crate::common::tmux::prompt_arg(p)),
                 None => base_cmd,
             };
-            let _ = std::process::Command::new("tmux")
+            let _ = crate::common::tmux::command()
                 .args([
                     "send-keys",
                     "-t",

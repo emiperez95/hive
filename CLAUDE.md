@@ -70,8 +70,12 @@ every profile, never edit one (`hive fork` copies one into another profile).
 
 - **Never touch the user's tmux server in a test or an experiment**: their conversations run in it.
   Isolate with `tmux -L <name>`, or set `TMUX_TMPDIR` **and unset `TMUX`**. With `TMUX` still set,
-  `TMUX_TMPDIR` is ignored and `kill-server` hits the real one. hive spawns a bare `tmux`, so only
+  `TMUX_TMPDIR` is ignored and `kill-server` hits the real one. hive passes no `-L`, so only
   the second form isolates a `hive` process.
+- **tmux falls back to the user's server without a word when `TMUX_TMPDIR` names a missing directory.** A test
+  that removed its directory before its `kill-server` ended every conversation once. End a server by its
+  socket (`-S`), before its directory goes. Tests take their commands and that kill from
+  `tests/support/`, which refuses a shared server. In `src/`, tmux is only started by `tmux::command()`.
 - **Every target that names a session goes through `common/tmux.rs`.** tmux matches a bare name by
   prefix, so `-t "📊 Avateen"` can kill `📊 Avateen Hub`, and `[key]` reads as a pattern.
   - session: `exact` · window: `exact_window` · pane: `exact_pane`

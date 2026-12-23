@@ -1024,7 +1024,7 @@ pub fn run_web_server(
                     eprintln!("  TTS HLS: requesting | {} chars input", text_len);
                     let start = std::time::Instant::now();
 
-                    let output = std::process::Command::new("curl")
+                    let output = crate::common::process::command("curl")
                         .args([
                             "-s",
                             "--max-time",
@@ -1056,7 +1056,7 @@ pub fn run_web_server(
                                 let playlist_url = format!("{}{}", host, playlist_path);
                                 for _ in 0..30 {
                                     std::thread::sleep(Duration::from_millis(500));
-                                    if let Ok(check) = std::process::Command::new("curl")
+                                    if let Ok(check) = crate::common::process::command("curl")
                                         .args(["-s", "--max-time", "2", &playlist_url])
                                         .output()
                                     {
@@ -1893,7 +1893,7 @@ pub fn run_web_server(
                         let sid = req.get("session_id")?.as_str()?;
                         let url = format!("{}/hls/{}", host, sid);
                         eprintln!("  TTS cancel: {}", sid);
-                        let _ = std::process::Command::new("curl")
+                        let _ = crate::common::process::command("curl")
                             .args(["-s", "-X", "DELETE", &url])
                             .output();
                         Some(r#"{"ok":true}"#.to_string())
@@ -2081,7 +2081,7 @@ pub fn run_web_server(
                         "video/MP2T"
                     };
 
-                    match std::process::Command::new("curl")
+                    match crate::common::process::command("curl")
                         .args(["-s", "--max-time", "10", &tts_url])
                         .output()
                     {

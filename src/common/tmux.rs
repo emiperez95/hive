@@ -4,6 +4,8 @@ use crate::common::config::is_hidden_session;
 use crate::common::types::{TmuxPane, TmuxSession, TmuxWindow};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Exact-match tmux target for a session name.
@@ -47,12 +49,40 @@ pub fn exact_active_pane(session: &str) -> String {
     format!("={session}:")
 }
 
-/// A `tmux` command, spawned by absolute path so that it costs one process, not one per
-/// PATH entry (see [`crate::common::process::command`]). Everything `hive web` can run
-/// goes through here. Which server it reaches is still the environment's to say
-/// (`TMUX`, `TMUX_TMPDIR`), so a test isolates it as before.
+/// A `tmux` command. Every tmux call in hive goes through here, for two reasons:
+///
+/// - It is spawned by absolute path, so that it costs one process, not one per PATH entry
+///   (see [`crate::common::process::command`]).
+/// - It never reaches a server it was not pointed at. Which one it talks to is the
+///   environment's to say (`TMUX`, `TMUX_TMPDIR`), but tmux falls back to the one in `/tmp`
+///   **without a word** when `TMUX_TMPDIR` names a directory that is gone. A hive that
+///   outlived a private server would then act on the user's own; here it fails instead.
+///
+/// In unit tests it reaches no server at all.
 pub fn command() -> Command {
-    Command::new(resolve_tmux_path())
+    let mut c = Command::new(resolve_tmux_path());
+    if cfg!(test) {
+        c.args(["-S", "/nonexistent/hive-unit-tests"]);
+    } else if let Some(socket) = lost_socket(
+        std::env::var_os("TMUX").as_deref(),
+        std::env::var_os("TMUX_TMPDIR").as_deref(),
+    ) {
+        c.arg("-S").arg(socket);
+    }
+    c
+}
+
+/// The socket to insist on when `TMUX_TMPDIR` names a directory that is not there: tmux
+/// would use `/tmp`. `None` = tmux's own choice is right (`$TMUX` names a socket by path,
+/// which has no fallback).
+fn lost_socket(tmux: Option<&OsStr>, tmpdir: Option<&OsStr>) -> Option<PathBuf> {
+    if tmux.is_some_and(|t| !t.is_empty()) {
+        return None;
+    }
+    let dir = Path::new(tmpdir.filter(|d| !d.is_empty())?);
+    // SAFETY: no arguments, cannot fail.
+    let uid = unsafe { libc::getuid() };
+    (!dir.is_dir()).then(|| dir.join(format!("tmux-{uid}")).join("default"))
 }
 
 /// Get all tmux sessions with their windows and panes, in one `list-panes -a`.
@@ -75,6 +105,9 @@ pub fn get_tmux_sessions() -> Result<Vec<TmuxSession>> {
 /// Group a `list-panes -a` listing, which tmux prints session by session and window by
 /// window, keeping its order. The directory is the last field because it is the one that
 /// can hold a tab: tmux takes none in a session or window name.
+///
+/// A session with `:` in its name is listed without its windows. No target names them:
+/// `=a:1` is window 1 of session `a`, and an action on it would hit that one.
 fn parse_sessions(listing: &str) -> Vec<TmuxSession> {
     let mut sessions: Vec<TmuxSession> = Vec::new();
     for line in listing.lines() {
@@ -97,7 +130,7 @@ fn parse_sessions(listing: &str) -> Vec<TmuxSession> {
                 windows: Vec::new(),
             });
         }
-        let Some(current) = sessions.last_mut() else {
+        let Some(current) = sessions.last_mut().filter(|_| !session.contains(':')) else {
             continue;
         };
         if current.windows.last().is_none_or(|w| w.index != window) {
@@ -495,10 +528,8 @@ pub fn get_other_client_sessions() -> HashSet<String> {
 ///
 /// A terminal launching hive directly — Ghostty's `initial-command`, a new
 /// split's command — hands it the bare launchd PATH (`/usr/bin:/bin:…`, no
-/// Homebrew). Only the final `attach` resolved tmux by absolute path; the other
-/// call sites spawn a bare `tmux`, which then fails silently: measured, `hive
-/// start` saw 0 live sessions and fell through to the picker, and the sidebar's
-/// clicks switched nothing. Fixing PATH once at startup covers all of them.
+/// Homebrew). [`command`] looks in the usual places too, but what hive starts by name
+/// (`git`, `claude`) and a tmux server started from here only have this PATH.
 ///
 /// The locale matters just as much: with no UTF-8 in `LC_ALL` / `LC_CTYPE` /
 /// `LANG`, tmux prints every non-ASCII character as `_` — `⛅ AWS Hub` comes
@@ -777,9 +808,22 @@ pub fn clean_claude_title(title: &str) -> String {
 mod tests {
     use super::{
         cat_arg, clean_claude_title, exact, exact_active_pane, exact_pane, exact_window,
-        parse_clients, parse_sessions, pick_client, prompt_arg_in, sh_quote, write_prompt_file,
-        INLINE_PROMPT_MAX,
+        lost_socket, parse_clients, parse_sessions, pick_client, prompt_arg_in, sh_quote,
+        write_prompt_file, INLINE_PROMPT_MAX,
     };
+
+    #[test]
+    fn a_private_server_that_is_gone_is_never_swapped_for_the_shared_one() {
+        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        let lost = lost_socket(None, os("/nonexistent/x")).unwrap();
+        assert!(lost.starts_with("/nonexistent/x") && lost.ends_with("default"));
+        assert_eq!(lost_socket(os(""), os("/nonexistent/x")), Some(lost));
+        // tmux's own choice stands: a directory that is there, none given, or `$TMUX` set.
+        assert_eq!(lost_socket(None, os("/")), None);
+        assert_eq!(lost_socket(None, None), None);
+        assert_eq!(lost_socket(None, os("")), None);
+        assert_eq!(lost_socket(os("/s,1,0"), os("/nonexistent/x")), None);
+    }
 
     #[test]
     fn one_listing_gives_every_session_window_and_pane_in_order() {
@@ -813,13 +857,13 @@ mod tests {
     fn a_listing_keeps_odd_names_and_directories_and_drops_a_broken_line() {
         // A linked window is listed under both sessions; a directory may hold a tab.
         let got = parse_sessions(
-            "🌿 [hive] fix/a:b\t0\t\t0\t%1\t10\t/a\tb\n\
+            "🌿 [hive] fix/a b\t0\t\t0\t%1\t10\t/a\tb\n\
              not a pane line\n\
-             🌿 [hive] fix/a:b\t1\tw\t0\t%2\tnot-a-pid\t/c\n\
+             🌿 [hive] fix/a b\t1\tw\t0\t%2\tnot-a-pid\t/c\n\
              grouped\t0\t\t0\t%1\t10\t/a\tb\n",
         );
         let names: Vec<&str> = got.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["🌿 [hive] fix/a:b", "grouped"]);
+        assert_eq!(names, ["🌿 [hive] fix/a b", "grouped"]);
         for s in &got {
             assert_eq!(s.windows.len(), 1);
             assert_eq!(s.windows[0].name, "");
@@ -829,6 +873,16 @@ mod tests {
                 ("0", "%1", 10, "/a\tb")
             );
         }
+    }
+
+    #[test]
+    fn a_session_no_target_can_name_is_listed_without_windows() {
+        let got = parse_sessions("a:1\t0\tw\t0\t%1\t10\t/a\nb\t0\tw\t0\t%2\t11\t/b\n");
+        let shape: Vec<(&str, usize)> = got
+            .iter()
+            .map(|s| (s.name.as_str(), s.windows.len()))
+            .collect();
+        assert_eq!(shape, [("a:1", 0), ("b", 1)]);
     }
 
     #[test]

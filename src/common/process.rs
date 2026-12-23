@@ -15,7 +15,8 @@ use sysinfo::{Pid, System};
 /// refresh loop goes through here (tmux: `tmux::command`, git: `gitcmd::read_only`).
 ///
 /// Looked up on every call, never cached: it is a few `stat`s against a process, and
-/// `hive web` runs for weeks, so a remembered path could outlive the file.
+/// `hive web` runs for weeks, so a remembered path could outlive the file. Not found: the
+/// bare name, as before.
 pub fn command(name: &str) -> Command {
     match find_on_path(name) {
         Some(path) => Command::new(path),
@@ -29,16 +30,19 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
 }
 
 /// [`find_on_path`] with PATH given. Like the shell it passes over a directory, or a file
-/// that cannot be run, of that name. Relative entries are skipped: the child may be started
-/// in another directory.
+/// this user cannot run, of that name. Unlike it, it skips relative entries: the child may
+/// be started in another directory.
 fn find_in(path: &OsStr, name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::ffi::OsStrExt;
+    let can_run = |p: &PathBuf| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            // SAFETY: a NUL-terminated string that outlives the call.
+            .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0)
+    };
     std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
-        .find(|p| {
-            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .find(|p| p.is_file() && can_run(p))
 }
 
 /// Check if a process is Claude Code based on name/command
@@ -244,8 +248,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!("hive-find-{}", std::process::id()));
         let dir = |n: &str| root.join(n);
         std::fs::create_dir_all(dir("a-directory/tool")).unwrap();
+        // 0o611: others may run it, its owner may not.
         for (d, mode) in [
             ("not-executable", 0o644),
+            ("not-for-us", 0o611),
             ("first", 0o755),
             ("second", 0o755),
         ] {
@@ -254,19 +260,12 @@ mod tests {
             let perms = std::fs::Permissions::from_mode(mode);
             std::fs::set_permissions(dir(d).join("tool"), perms).unwrap();
         }
-        let path = |dirs: &[&str]| {
-            let dirs = dirs.iter().map(|d| match *d {
-                "" | "." => PathBuf::from(d),
-                d => dir(d),
-            });
-            std::env::join_paths(dirs).unwrap()
-        };
+        let path = |dirs: &[&str]| std::env::join_paths(dirs.iter().map(|d| dir(d))).unwrap();
         let all = path(&[
-            "",
-            ".",
             "missing",
             "a-directory",
             "not-executable",
+            "not-for-us",
             "first",
             "second",
         ]);
@@ -274,9 +273,14 @@ mod tests {
         // The file went away (an upgrade, an uninstall): the next call finds the other one.
         std::fs::remove_file(dir("first").join("tool")).unwrap();
         assert_eq!(find_in(&all, "tool"), Some(dir("second").join("tool")));
+        assert_eq!(find_in(&path(&["a-directory", "not-for-us"]), "tool"), None);
+        // Unit tests run in the crate root, where `scripts` holds a script that can be run.
+        let script = "deploy-homeserver.sh";
+        let scripts = std::env::current_dir().unwrap().join("scripts");
+        assert_eq!(find_in(OsStr::new("scripts"), script), None);
         assert_eq!(
-            find_in(&path(&["a-directory", "not-executable"]), "tool"),
-            None
+            find_in(scripts.as_os_str(), script),
+            Some(scripts.join(script))
         );
         let _ = std::fs::remove_dir_all(&root);
     }

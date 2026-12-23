@@ -828,7 +828,8 @@ mod tests {
                 .arg("-c")
                 .arg(c.replace("'ssh'", ssh))
                 .env("HIVE_RETRY_WAIT", "0")
-                .env_remove("TMUX")
+                // The script marks its window with a tmux option: no server is there.
+                .env("TMUX", "/nonexistent/socket,1,0")
                 .env_remove("TMUX_PANE")
                 .stdin(std::process::Stdio::null())
                 .output()
@@ -864,7 +865,8 @@ mod tests {
                 .arg("-c")
                 .arg(c.replace("'ssh'", &ssh))
                 .env("HIVE_RETRY_WAIT", "0")
-                .env_remove("TMUX")
+                // The script marks its window with a tmux option: no server is there.
+                .env("TMUX", "/nonexistent/socket,1,0")
                 .env_remove("TMUX_PANE")
                 .stdin(std::process::Stdio::null())
                 .output()
