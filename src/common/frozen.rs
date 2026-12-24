@@ -350,9 +350,9 @@ pub fn restore_session_name(
 fn thawed_window_name(title: Option<&str>, recorded: &str) -> Option<String> {
     use crate::common::tmux::{is_automatic_window_name, window_name_arg};
     title.and_then(window_name_arg).or_else(|| {
-        (!is_automatic_window_name(recorded))
-            .then(|| window_name_arg(recorded))
-            .flatten()
+        Some(recorded)
+            .filter(|name| !is_automatic_window_name(name))
+            .and_then(window_name_arg)
     })
 }
 

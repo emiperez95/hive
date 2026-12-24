@@ -776,7 +776,7 @@ pub fn sync_window_name_for_pane(pane: &str) {
         ])
         .output();
     let _ = Command::new("tmux")
-        .args(["rename-window", "-t", window_id, &name])
+        .args(["rename-window", "-t", window_id, "--", &name])
         .output();
 }
 
@@ -787,10 +787,32 @@ const WINDOW_NAME_MAX: usize = 60;
 /// `new-session -n` or `rename-window`. `None` when there is nothing to name it with.
 ///
 /// tmux reads that argument as a format (`#S` becomes the session's name), so `#` is
-/// doubled. A window named this way keeps the name: tmux turns `automatic-rename` off.
+/// doubled, except before a `[`: tmux keeps `#[` for styles and leaves every `#` there as
+/// written. A window named this way keeps the name: tmux turns `automatic-rename` off.
 pub fn window_name_arg(title: &str) -> Option<String> {
-    let name: String = title.trim().chars().take(WINDOW_NAME_MAX).collect();
-    (!name.is_empty()).then(|| name.replace('#', "##"))
+    let name = cap_window_name(title);
+    let mut arg = String::with_capacity(name.len());
+    let mut rest = name.as_str();
+    while let Some(at) = rest.find('#') {
+        let (before, from) = rest.split_at(at);
+        let after = from.trim_start_matches('#');
+        let run = &from[..from.len() - after.len()];
+        arg.push_str(before);
+        arg.push_str(run);
+        if !after.starts_with('[') {
+            arg.push_str(run);
+        }
+        rest = after;
+    }
+    arg.push_str(rest);
+    (!arg.is_empty()).then_some(arg)
+}
+
+/// `title` within [`WINDOW_NAME_MAX`], with no space left at the cut: the hook compares
+/// this with the name the window has, and a difference would rename it on every event.
+fn cap_window_name(title: &str) -> String {
+    let cut: String = title.trim().chars().take(WINDOW_NAME_MAX).collect();
+    cut.trim_end().to_string()
 }
 
 /// Whether tmux made up this window name from the program in it (`automatic-rename`): the
@@ -825,7 +847,7 @@ pub fn clean_claude_title(title: &str) -> String {
             .unwrap_or("")
     };
 
-    stripped.chars().take(WINDOW_NAME_MAX).collect::<String>()
+    cap_window_name(stripped)
 }
 
 #[cfg(test)]
@@ -982,10 +1004,24 @@ mod tests {
             window_name_arg(" Review #S and #(id) ").as_deref(),
             Some("Review ##S and ##(id)")
         );
+        // `#[` is a style: tmux does not halve what stands before the bracket.
+        for style in ["Fix #[derive]", "Fix ##[derive]"] {
+            assert_eq!(window_name_arg(style).as_deref(), Some(style));
+        }
+        assert_eq!(window_name_arg("a# b##").as_deref(), Some("a## b####"));
         // The cap counts the characters shown, not the doubled ones.
         let name = window_name_arg(&"#".repeat(100)).unwrap();
         assert_eq!(name.len(), 120);
         assert_eq!(window_name_arg("  "), None);
+    }
+
+    /// The mirror compares the cleaned title with the window's name: a space at the cut
+    /// that only one of them dropped would rename the window on every hook.
+    #[test]
+    fn a_title_cut_at_a_space_is_the_name_the_window_gets() {
+        let clean = clean_claude_title(&format!("✳ {} tail", "a".repeat(59)));
+        assert_eq!(clean, "a".repeat(59));
+        assert_eq!(window_name_arg(&clean), Some(clean));
     }
 
     #[test]

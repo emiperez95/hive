@@ -4,7 +4,7 @@
 //! Needs `tmux` on PATH: skipped with a message without it, a failure in CI.
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -124,6 +124,15 @@ impl World {
             .env("SHELL", "/bin/sh")
             .env("TMUX_TMPDIR", self.root.join("tmux"))
             .env("HIVE_NO_NOTIFY", "1")
+            // Without a UTF-8 locale tmux prints the glyph in a pane's title as `_`.
+            .env(
+                "LC_ALL",
+                if cfg!(target_os = "macos") {
+                    "en_US.UTF-8"
+                } else {
+                    "C.UTF-8"
+                },
+            )
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
             .env_remove("CLAUDE_PID")
@@ -228,6 +237,8 @@ fn no_tmux() -> bool {
 
 const FORK: &str = "107e1f46-1111-4111-8111-111111111111";
 const PLAIN: &str = "71f98227-1111-4111-8111-111111111111";
+/// A flag, a format and a style, to tmux.
+const ODD: &str = "-x #S #[derive]";
 const FROZEN: &str = "a0598b12-1111-4111-8111-111111111111";
 
 #[test]
@@ -237,7 +248,7 @@ fn a_reopened_conversation_lands_in_its_worktrees_session_under_its_title() {
     }
     let mut w = World::new();
     w.transcript(FORK, "Summary", 22);
-    w.transcript(PLAIN, "Audit #S run", 0);
+    w.transcript(PLAIN, ODD, 0);
     w.transcript(FROZEN, "Mistral", 0);
     w.cache_file(
         "frozen.json",
@@ -258,26 +269,23 @@ fn a_reopened_conversation_lands_in_its_worktrees_session_under_its_title() {
         )
     };
 
-    // Its cwd is 374KB into the transcript; the session is not running, so it is created.
-    assert_eq!(w.post("/api/resume", serde_json::json!({ "id": FORK })), ok);
+    // Frozen while tmux still called its window `claude`; its session is gone.
+    let thaw = w.post("/api/thaw", serde_json::json!({ "key": FROZEN }));
+    assert_eq!(thaw, ok);
+    assert_eq!(w.resumed(FROZEN), started(FROZEN));
+    assert_eq!(w.windows(), ["Mistral|0"]);
+
+    // Its cwd is 374KB into the transcript, and the session has to be created again.
+    w.tmux(&["kill-session", "-t", &format!("={SESSION}")]);
+    let resume = |id: &str| w.post("/api/resume", serde_json::json!({ "id": id }));
+    assert_eq!(resume(FORK), ok);
     assert_eq!(w.resumed(FORK), started(FORK));
     assert_eq!(w.windows(), ["Summary|0"]);
 
-    // Into the running session, with a title that reads as a tmux format.
-    assert_eq!(
-        w.post("/api/resume", serde_json::json!({ "id": PLAIN })),
-        ok
-    );
+    // Into the running session, with a title made of what tmux would read as its own.
+    assert_eq!(resume(PLAIN), ok);
     assert_eq!(w.resumed(PLAIN), started(PLAIN));
-    assert_eq!(w.windows(), ["Summary|0", "Audit #S run|0"]);
-
-    // Frozen while tmux still called its window `claude`.
-    assert_eq!(
-        w.post("/api/thaw", serde_json::json!({ "key": FROZEN })),
-        ok
-    );
-    assert_eq!(w.resumed(FROZEN), started(FROZEN));
-    assert_eq!(w.windows()[2], "Mistral|0");
+    assert_eq!(w.windows(), ["Summary|0".into(), format!("{ODD}|0")]);
 
     // A window opened by hand has the name tmux made up, until a hook sees the title.
     let pane = w.tmux(&[
@@ -289,8 +297,9 @@ fn a_reopened_conversation_lands_in_its_worktrees_session_under_its_title() {
         "-t",
         &format!("={SESSION}"),
     ]);
-    w.tmux(&["select-pane", "-t", &pane, "-T", "✳ By hand"]);
-    assert!(w.windows()[3].ends_with("|1"), "{:?}", w.windows());
+    // `-T` is a format too, hence the doubled `#`.
+    w.tmux(&["select-pane", "-t", &pane, "-T", "✳ -x ##S #[derive]"]);
+    assert!(w.windows()[2].ends_with("|1"), "{:?}", w.windows());
     let mut hook = w
         .cmd(env!("CARGO_BIN_EXE_hive"))
         .args(["hook", "UserPromptSubmit"])
@@ -305,14 +314,30 @@ fn a_reopened_conversation_lands_in_its_worktrees_session_under_its_title() {
     });
     writeln!(hook.stdin.take().unwrap(), "{event}").unwrap();
     assert!(hook.wait().unwrap().success());
-    assert_eq!(w.windows()[3], "By hand|0");
+    assert_eq!(w.windows()[2], format!("{ODD}|0"));
 }
 
-/// The check that keeps this file off the tmux server of whoever runs it.
+/// What keeps the tests off the tmux server of whoever runs them. Nothing is started.
+fn isolated_with(tmpdir: &str) {
+    let mut c = Command::new("tmux");
+    c.env_remove("TMUX").env("TMUX_TMPDIR", tmpdir);
+    support::isolated(c);
+}
+
 #[test]
 #[should_panic(expected = "must remove $TMUX")]
 fn a_command_that_keeps_tmux_is_refused() {
-    let mut c = Command::new("tmux");
-    c.env("TMUX_TMPDIR", Path::new("/tmp"));
-    support::isolated(c);
+    support::isolated(Command::new("tmux"));
+}
+
+#[test]
+#[should_panic(expected = "TMUX_TMPDIR must be")]
+fn a_tmux_directory_that_is_gone_is_refused() {
+    isolated_with("/tmp/hive-no-such-directory");
+}
+
+#[test]
+#[should_panic(expected = "TMUX_TMPDIR must be")]
+fn the_shared_tmux_directory_is_refused() {
+    isolated_with("/tmp");
 }
