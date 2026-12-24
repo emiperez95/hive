@@ -320,16 +320,22 @@ pub fn read_conversation_meta_full(path: &Path) -> ConversationMeta {
     // scanned as cwd-less, which leaves it unplaceable (no parent → "(unassigned)")
     // and unrecoverable (nothing to `-c` into). Keep reading past the preamble, but
     // stop as soon as the cwd is known and the title window is behind us.
+    //
+    // `HEAD_BYTES` bounds the search for titles only, never the one for the cwd: a fork
+    // of a long conversation opened with 22 snapshots, 384KB before its first cwd, and
+    // could not be reopened ("no target session"). Every transcript names its cwd at some
+    // point, so `PREAMBLE_BYTES` is only there for a file that isn't one.
     const HEAD_BYTES: usize = 256 * 1024;
+    const PREAMBLE_BYTES: usize = 32 * 1024 * 1024;
     const TITLE_LINES: usize = 40;
     if let Ok(file) = fs::File::open(path) {
-        let mut budget = HEAD_BYTES;
+        let mut read = 0usize;
         for (i, line) in BufReader::new(file)
             .lines()
             .map_while(Result::ok)
             .enumerate()
         {
-            // Read the line BEFORE spending its bytes. Decrementing first meant a
+            // Read the line BEFORE counting its bytes. Counting first meant a
             // single line bigger than the remaining budget was skipped whole rather
             // than ending the scan after it — and the first substantive entry is
             // exactly where the cwd lives. Measured: one transcript opens with a
@@ -351,11 +357,12 @@ pub fn read_conversation_meta_full(path: &Path) -> ConversationMeta {
                     ai = Some(t);
                 }
             }
-            budget = budget.saturating_sub(line.len() + 1);
-            if budget == 0 {
-                break;
-            }
-            if cwd.is_some() && i >= TITLE_LINES {
+            read += line.len() + 1;
+            let done = match cwd {
+                Some(_) => i >= TITLE_LINES || read >= HEAD_BYTES,
+                None => read >= PREAMBLE_BYTES,
+            };
+            if done {
                 break;
             }
         }
@@ -515,7 +522,8 @@ pub fn scan_all_disk_conversations() -> Vec<DiskConversation> {
 /// (v5: the scan records `last_entry`, the last real entry's time, and the mtime is
 /// its own `mtime` field, the reuse key only.)
 /// (v6: the scan records `cache`, when the prompt cache expires.)
-const SCAN_PARSER_VERSION: u32 = 6;
+/// (v7: the byte budget no longer ends the search for the cwd, only the one for titles.)
+const SCAN_PARSER_VERSION: u32 = 7;
 
 /// The on-disk scan cache: id → last scan result. Keyed reuse hinges on each entry's
 /// `mtime`, so an unchanged transcript is never re-parsed.
@@ -2217,6 +2225,32 @@ mod tests {
             "cwd must be found behind the preamble"
         );
         assert_eq!(title.as_deref(), Some("Claude code artifact review"));
+    }
+
+    /// The same preamble, past the byte budget too: a fork of a long conversation opened
+    /// with 22 snapshots of 17KB, its first cwd 384KB in, and no reopen could place it.
+    #[test]
+    fn the_cwd_is_found_behind_a_preamble_larger_than_the_head_budget() {
+        let dir = std::env::temp_dir().join(format!("hive-bigpreamble-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fork.jsonl");
+        let snapshot = format!(
+            "{{\"type\":\"file-history-snapshot\",\"snapshot\":\"{}\"}}\n",
+            "x".repeat(17 * 1024)
+        );
+        let mut body = String::from("{\"type\":\"custom-title\",\"customTitle\":\"Summary\"}\n");
+        body.push_str(&snapshot.repeat(22));
+        assert!(body.len() > 256 * 1024);
+        body.push_str("{\"type\":\"system\",\"cwd\":\"/home/u/wt/music/feat/audits\"}\n");
+        // Far enough that the tail read can't be what finds the title.
+        body.push_str(&snapshot.repeat(10));
+        std::fs::write(&path, body).unwrap();
+
+        let (cwd, title) = read_conversation_meta(&path);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(cwd.as_deref(), Some("/home/u/wt/music/feat/audits"));
+        assert_eq!(title.as_deref(), Some("Summary"));
     }
 
     #[test]

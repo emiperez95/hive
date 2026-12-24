@@ -758,9 +758,12 @@ pub fn sync_window_name_for_pane(pane: &str) {
     let clean = clean_claude_title(title);
     // Nothing usable, or already correct — leave tmux alone (no churn from the spinner glyph,
     // which animates every frame but cleans to the same stable text).
-    if clean.is_empty() || clean == current_name {
+    if clean == current_name {
         return;
     }
+    let Some(name) = window_name_arg(&clean) else {
+        return;
+    };
 
     // Take ownership of the window name so tmux's automatic-rename doesn't revert it.
     let _ = Command::new("tmux")
@@ -773,8 +776,51 @@ pub fn sync_window_name_for_pane(pane: &str) {
         ])
         .output();
     let _ = Command::new("tmux")
-        .args(["rename-window", "-t", window_id, &clean])
+        .args(["rename-window", "-t", window_id, "--", &name])
         .output();
+}
+
+/// Longest window name we'll set, in characters (keeps the tmux status line tidy).
+const WINDOW_NAME_MAX: usize = 60;
+
+/// A conversation's title as the name of its window: the argument of `new-window -n`,
+/// `new-session -n` or `rename-window`. `None` when there is nothing to name it with.
+///
+/// tmux reads that argument as a format (`#S` becomes the session's name), so `#` is
+/// doubled, except before a `[`: tmux keeps `#[` for styles and leaves every `#` there as
+/// written. A window named this way keeps the name: tmux turns `automatic-rename` off.
+pub fn window_name_arg(title: &str) -> Option<String> {
+    let name = cap_window_name(title);
+    let mut arg = String::with_capacity(name.len());
+    let mut rest = name.as_str();
+    while let Some(at) = rest.find('#') {
+        let (before, from) = rest.split_at(at);
+        let after = from.trim_start_matches('#');
+        let run = &from[..from.len() - after.len()];
+        arg.push_str(before);
+        arg.push_str(run);
+        if !after.starts_with('[') {
+            arg.push_str(run);
+        }
+        rest = after;
+    }
+    arg.push_str(rest);
+    (!arg.is_empty()).then_some(arg)
+}
+
+/// `title` within [`WINDOW_NAME_MAX`], with no space left at the cut: the hook compares
+/// this with the name the window has, and a difference would rename it on every event.
+fn cap_window_name(title: &str) -> String {
+    let cut: String = title.trim().chars().take(WINDOW_NAME_MAX).collect();
+    cut.trim_end().to_string()
+}
+
+/// Whether tmux made up this window name from the program in it (`automatic-rename`): the
+/// shell, `claude`, or the version number Claude's binary is called by (`2.1.319`). Such a
+/// name says nothing about the conversation, so it is not one to give back to a window.
+pub fn is_automatic_window_name(name: &str) -> bool {
+    matches!(name, "claude" | "zsh" | "bash" | "sh" | "fish")
+        || (name.contains('.') && name.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
 /// Strip Claude's leading status glyph from a pane title and cap its length, producing a
@@ -784,9 +830,6 @@ pub fn sync_window_name_for_pane(pane: &str) {
 /// frame like `⠂`) followed by a space. The glyph is only stripped when the first character
 /// isn't part of a normal word, so a plainly-titled pane is left intact.
 pub fn clean_claude_title(title: &str) -> String {
-    /// Longest window name we'll set, in characters (keeps the tmux status line tidy).
-    const MAX_LEN: usize = 60;
-
     let trimmed = title.trim();
     let first = match trimmed.chars().next() {
         Some(c) => c,
@@ -804,14 +847,15 @@ pub fn clean_claude_title(title: &str) -> String {
             .unwrap_or("")
     };
 
-    stripped.chars().take(MAX_LEN).collect::<String>()
+    cap_window_name(stripped)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         cat_arg, clean_claude_title, exact, exact_active_pane, exact_pane, exact_window,
-        parse_clients, pick_client, prompt_arg_in, sh_quote, write_prompt_file, INLINE_PROMPT_MAX,
+        is_automatic_window_name, parse_clients, pick_client, prompt_arg_in, sh_quote,
+        window_name_arg, write_prompt_file, INLINE_PROMPT_MAX,
     };
 
     #[test]
@@ -951,6 +995,43 @@ mod tests {
         assert_eq!(clean_claude_title("   "), "");
         // A lone glyph with no following text strips to empty.
         assert_eq!(clean_claude_title("✳ "), "");
+    }
+
+    #[test]
+    fn a_title_becomes_a_window_name_tmux_will_not_expand() {
+        assert_eq!(window_name_arg("Summary").as_deref(), Some("Summary"));
+        assert_eq!(
+            window_name_arg(" Review #S and #(id) ").as_deref(),
+            Some("Review ##S and ##(id)")
+        );
+        // `#[` is a style: tmux does not halve what stands before the bracket.
+        for style in ["Fix #[derive]", "Fix ##[derive]"] {
+            assert_eq!(window_name_arg(style).as_deref(), Some(style));
+        }
+        assert_eq!(window_name_arg("a# b##").as_deref(), Some("a## b####"));
+        // The cap counts the characters shown, not the doubled ones.
+        let name = window_name_arg(&"#".repeat(100)).unwrap();
+        assert_eq!(name.len(), 120);
+        assert_eq!(window_name_arg("  "), None);
+    }
+
+    /// The mirror compares the cleaned title with the window's name: a space at the cut
+    /// that only one of them dropped would rename the window on every hook.
+    #[test]
+    fn a_title_cut_at_a_space_is_the_name_the_window_gets() {
+        let clean = clean_claude_title(&format!("✳ {} tail", "a".repeat(59)));
+        assert_eq!(clean, "a".repeat(59));
+        assert_eq!(window_name_arg(&clean), Some(clean));
+    }
+
+    #[test]
+    fn a_name_tmux_made_up_is_told_from_a_title() {
+        for made_up in ["claude", "zsh", "2.1.319"] {
+            assert!(is_automatic_window_name(made_up), "{made_up}");
+        }
+        for title in ["Summary", "claude hooks", "v2.1", "2026", ""] {
+            assert!(!is_automatic_window_name(title), "{title}");
+        }
     }
 
     #[test]
