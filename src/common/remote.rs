@@ -942,9 +942,11 @@ mod tests {
         let (new, old) = (dir.join("new"), dir.join("old"));
         std::fs::create_dir_all(&new).unwrap();
         std::fs::create_dir_all(&old).unwrap();
+        // A pid above any system's limit: on Linux the script reads `/proc/<pid>/exe`, and a
+        // plain number was once a real process of the CI machine.
         let script = |who: &str| {
             format!(
-                "#!/bin/sh\ncase \"$1\" in display-message) echo 4242;; show) ;; \
+                "#!/bin/sh\ncase \"$1\" in display-message) echo 999999999;; show) ;; \
                  *) echo \"{who}: $*\" >> '{}';; esac\n",
                 dir.join("calls").display()
             )
@@ -960,7 +962,7 @@ mod tests {
             let _ = std::fs::remove_file(dir.join("calls"));
             std::fs::write(
                 new.join("lsof"),
-                format!("#!/bin/sh\necho p4242\necho n{server_binary}\n"),
+                format!("#!/bin/sh\necho p999999999\necho n{server_binary}\n"),
             )
             .unwrap();
             std::fs::set_permissions(new.join("lsof"), std::fs::Permissions::from_mode(0o755))
