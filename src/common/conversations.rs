@@ -22,7 +22,9 @@ use crate::common::ports::get_listening_ports_for_pids;
 use crate::common::process::{
     build_cmdline_map, get_process_info, parse_attach_id, parse_resume_id,
 };
-use crate::common::projects::{activate_project, ensure_tmux_session, ProjectRegistry};
+use crate::common::projects::{
+    activate_project, ensure_tmux_session, ensure_tmux_session_named, ProjectRegistry,
+};
 use crate::common::registry::{
     self, Conversation, ConversationRegistry, ConversationSidecar, ConversationStatus, Lifecycle,
     TmuxPlacement,
@@ -838,6 +840,11 @@ pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -
         .map(|o| o.status.success())
         .unwrap_or(false);
 
+    // Named here: a resumed Claude fires no hook that sees its title before its next prompt.
+    let window_name = c
+        .title
+        .as_deref()
+        .and_then(crate::common::tmux::window_name_arg);
     if alive {
         // Add a window to the existing session and resume in it.
         let mut cmd = Command::new("tmux");
@@ -845,10 +852,8 @@ pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -
         for (k, v) in &env {
             cmd.arg("-e").arg(format!("{k}={v}"));
         }
-        if let Some(title) = &c.title {
-            if !title.is_empty() {
-                cmd.args(["-n", title]);
-            }
+        if let Some(name) = &window_name {
+            cmd.args(["-n", name]);
         }
         if !cmd.output().map(|o| o.status.success()).unwrap_or(false) {
             return Err(anyhow!("failed to open a new window in '{target}'"));
@@ -865,7 +870,13 @@ pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -
                 "Enter",
             ])
             .output();
-    } else if !ensure_tmux_session(&target, &c.cwd, Some(&startup), &env) {
+    } else if !ensure_tmux_session_named(
+        &target,
+        &c.cwd,
+        Some(&startup),
+        &env,
+        window_name.as_deref(),
+    ) {
         return Err(anyhow!("failed to create session '{target}'"));
     }
 

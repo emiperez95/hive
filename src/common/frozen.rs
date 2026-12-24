@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::common::persistence::cache_dir;
-use crate::common::projects::ensure_tmux_session;
+use crate::common::projects::ensure_tmux_session_named;
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -344,6 +344,27 @@ pub fn restore_session_name(
         .unwrap_or_else(|| entry.session_name.clone())
 }
 
+/// What to call the window a thaw opens: the conversation's title now, else the name the
+/// window had when it was frozen, unless tmux had made that one up (`claude`, `2.1.319`).
+/// Such a name given back with `-n` would stay.
+fn thawed_window_name(title: Option<&str>, recorded: &str) -> Option<String> {
+    use crate::common::tmux::{is_automatic_window_name, window_name_arg};
+    title.and_then(window_name_arg).or_else(|| {
+        (!is_automatic_window_name(recorded))
+            .then(|| window_name_arg(recorded))
+            .flatten()
+    })
+}
+
+/// The title in the transcript this entry resumes: the copy in its own profile.
+fn title_on_disk(entry: &FrozenEntry) -> Option<String> {
+    let id = entry.claude_session_id.as_deref()?;
+    crate::common::jsonl::transcripts_of(id)
+        .into_iter()
+        .find(|p| crate::common::fork::config_dir_of(p) == entry.claude_config_dir)
+        .and_then(|p| crate::common::jsonl::read_conversation_meta(&p).1)
+}
+
 /// Thaw a frozen window: re-add it to its session (or recreate the session) and resume.
 ///
 /// Returns the session name to switch to. The entry is removed only on success.
@@ -401,12 +422,13 @@ pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
         .map(|o| o.status.success())
         .unwrap_or(false);
 
+    let window_name = thawed_window_name(title_on_disk(&entry).as_deref(), &entry.window_name);
     if session_alive {
         // Add a new window to the existing session and resume in it.
         let mut cmd = Command::new("tmux");
         cmd.args(["new-window", "-t", &tmux_target]);
-        if !entry.window_name.is_empty() {
-            cmd.args(["-n", &entry.window_name]);
+        if let Some(name) = &window_name {
+            cmd.args(["-n", name]);
         }
         cmd.args(["-c", &entry.cwd]);
         // New windows inherit the session environment, but pass it explicitly too in case the
@@ -443,7 +465,13 @@ pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
             Some(dir) => vec![("CLAUDE_CONFIG_DIR".to_string(), dir.clone())],
             None => Vec::new(),
         };
-        if !ensure_tmux_session(&session_name, &entry.cwd, Some(&startup), &env) {
+        if !ensure_tmux_session_named(
+            &session_name,
+            &entry.cwd,
+            Some(&startup),
+            &env,
+            window_name.as_deref(),
+        ) {
             return Err(anyhow!("Failed to recreate session '{}'", session_name));
         }
     }
@@ -502,6 +530,18 @@ mod tests {
 
     use crate::common::projects::{ProjectConfig, ProjectRegistry};
     use crate::common::worktree::{WorktreeEntry, WorktreeState};
+
+    #[test]
+    fn a_thawed_window_is_named_after_the_conversation_not_its_program() {
+        let name = |title, recorded| thawed_window_name(title, recorded);
+        assert_eq!(name(Some("Mistral"), "claude").as_deref(), Some("Mistral"));
+        // Renamed while frozen, or since the window last showed it: the title wins.
+        assert_eq!(name(Some("New"), "Old").as_deref(), Some("New"));
+        assert_eq!(name(None, "Old").as_deref(), Some("Old"));
+        // Nothing to say: left to tmux, so the hook's mirror still finds it unpinned.
+        assert_eq!(name(None, "2.1.263"), None);
+        assert_eq!(name(None, ""), None);
+    }
 
     /// Two worktrees of one project, each with its own registered tmux session — the
     /// shape that produced the real mis-restore (a sos-avatar conversation frozen from
