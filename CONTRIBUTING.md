@@ -38,8 +38,10 @@ Tests are:
 Install the dev build locally for manual testing:
 
 ```bash
-cargo install --path . --root ~/.local
+cargo install --path . --root ~/.local --profile local
 ```
+
+`--profile local` takes about 30% less time than the release settings.
 
 Then exercise your change via `hive setup`, `hive <subcommand>`, or the TUI. For isolated setup/uninstall tests, use the pattern from `/tmp/hive-a5/env.sh` (see [docs/publish-plan.md](./docs/publish-plan.md) — temporary HOME + isolated tmux socket).
 

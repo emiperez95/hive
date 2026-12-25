@@ -150,7 +150,8 @@ a fake ssh). Over the ssh the remote already has: no web endpoint, no API auth.
 - A laptop that sleeps: the relay's ssh fails, backs off, and resumes; not tried.
 
 **Keeping the two in step**: `hive remote list` shows the hive installed on each remote (over ssh) next
-to this machine's. `scripts/deploy-homeserver.sh`, run here after `cargo install`, puts this machine's
+to this machine's. `scripts/deploy-homeserver.sh`, run here after a plain `cargo install`
+(no `--profile`: it copies whatever is installed), puts this machine's
 binary there: it refuses while a Claude process runs there, backs up to `~/hive-backup-<time>` (binary,
 `settings.json`, `.tmux.conf`, commands, modes, config, the LaunchAgent plist), copies the binary under a
 new name and renames it in (a new inode: macOS can kill a process whose binary was overwritten in place,

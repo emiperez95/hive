@@ -2,7 +2,7 @@
 # Put THIS machine's installed hive on another Mac of the same architecture where hive is a
 # binary copied into ~/.local/bin, and `hive web` may be kept up by a LaunchAgent.
 #
-#   cargo install --path . --root ~/.local     # first, here
+#   cargo install --path . --root ~/.local     # first, here (the release build: no --profile)
 #   scripts/deploy-homeserver.sh [options]
 #
 #   --host <ssh target>   the machine (default: homeserver)

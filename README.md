@@ -55,6 +55,8 @@ cd hive
 cargo install --path . --root ~/.local
 ```
 
+To rebuild after each change, add `--profile local`: it takes about 30% less time.
+
 ### Update
 
 ```bash

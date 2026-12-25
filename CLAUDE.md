@@ -14,11 +14,14 @@ cargo build
 cargo test                                  # common/ + ipc/ run twice (lib and bin targets)
 cargo clippy --all-targets -- -D warnings
 cargo fmt                                   # CI fails on unformatted code
-cargo install --path . --root ~/.local      # how changes are tried by hand
+cargo install --path . --root ~/.local --profile local   # how changes are tried by hand
 hive setup                                  # hooks, tmux keys, slash commands, mode protocols
 hive --help                                 # every command; `hive <cmd> --help` for its flags
 ```
 
+- `--profile local` is `release` with a faster build (`Cargo.toml` says why it is not `incremental`).
+  A plain `cargo install` is the published build: use that before `scripts/deploy-homeserver.sh`, which
+  copies whatever is installed.
 - A pre-commit hook (`.githooks/`) bumps the patch version. Never bump it by hand.
 - Stage files by name, never `git add -A`.
 - After an install, a running `hive web` is still the old build. When it was autostarted (hidden tmux
