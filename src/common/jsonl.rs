@@ -723,17 +723,75 @@ pub fn resolve_jsonl_path(cwd: &str, session_id: Option<&str>) -> Option<PathBuf
     find_latest_jsonl_for_cwd(cwd)
 }
 
-/// Read the last N lines of a file efficiently
-pub fn read_last_lines(path: &PathBuf, n: usize) -> Vec<String> {
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return Vec::new(),
+/// What [`read_last_lines`] reads first. The last 40 lines of half the transcripts fit in
+/// 64 KB, of three quarters in 128 KB; the largest measured took 1.3 MB.
+const LAST_LINES_STEP: u64 = 128 * 1024;
+
+/// How far back [`read_last_lines`] goes at most: several times the longest line seen (3.4 MB).
+const LAST_LINES_CAP: u64 = 32 * 1024 * 1024;
+
+/// The last `n` lines of a file, newest first, read from its end: a transcript grows to
+/// tens of MB and this runs on every refresh. Fewer than `n` when the file has fewer, or
+/// when they don't fit in [`LAST_LINES_CAP`]; never a line without its beginning.
+pub fn read_last_lines(path: &Path, n: usize) -> Vec<String> {
+    fs::File::open(path)
+        .and_then(|mut f| last_lines(&mut f, n, LAST_LINES_STEP, LAST_LINES_CAP))
+        .unwrap_or_default()
+}
+
+/// [`read_last_lines`] over anything seekable. One line can be larger than any fixed tail
+/// (an image, a long tool result), so it goes further back, twice as far each time, until
+/// `n` lines are whole.
+fn last_lines<F: Read + Seek>(
+    file: &mut F,
+    n: usize,
+    mut step: u64,
+    cap: u64,
+) -> std::io::Result<Vec<String>> {
+    let end = file.seek(SeekFrom::End(0))?;
+    let floor = end.saturating_sub(cap);
+    let mut start = end;
+    let mut tail: Vec<u8> = Vec::new();
+    // `n` lines are whole when `n` newlines stand before them. The file's last byte only
+    // ends the last line, so it is not counted.
+    let newlines = |tail: &[u8]| {
+        let before_last = &tail[..tail.len().saturating_sub(1)];
+        before_last.iter().filter(|b| **b == b'\n').count()
     };
+    while start > floor && newlines(&tail) < n {
+        let from = start.saturating_sub(step).max(floor);
+        let mut chunk = vec![0; (start - from) as usize];
+        file.seek(SeekFrom::Start(from))?;
+        file.read_exact(&mut chunk)?;
+        chunk.append(&mut tail);
+        tail = chunk;
+        start = from;
+        step *= 2;
+    }
+    let mut lines = whole_lines(&tail, start > 0);
+    lines.reverse();
+    lines.truncate(n);
+    Ok(lines)
+}
 
-    let reader = BufReader::new(file);
-    let lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
-
-    lines.into_iter().rev().take(n).collect()
+/// The lines in the last bytes of a file. `cut`: the bytes start inside the file, so the
+/// first line is partial and goes.
+///
+/// Bytes first, text second: a cut lands anywhere, a multibyte character included, and
+/// goes with the partial line. Bytes that are not text cost only themselves; decoding that
+/// stops at the first bad line would lose every line after it.
+fn whole_lines(bytes: &[u8], cut: bool) -> Vec<String> {
+    let mut rest = bytes;
+    if cut {
+        match rest.iter().position(|b| *b == b'\n') {
+            Some(nl) => rest = &rest[nl + 1..],
+            None => return Vec::new(),
+        }
+    }
+    String::from_utf8_lossy(rest)
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 /// Parse Claude status from a list of jsonl entries (pure function, testable)
@@ -889,25 +947,11 @@ fn read_tail_lines(path: &PathBuf, max_bytes: u64) -> Vec<String> {
         return Vec::new();
     }
 
-    // Bytes first, text second. The seek lands anywhere, a multibyte character
-    // included; decoding line by line then failed on that first partial line and
-    // `map_while` dropped every complete line after it — the whole tail.
     let mut bytes = Vec::new();
     if file.read_to_end(&mut bytes).is_err() {
         return Vec::new();
     }
-    let mut rest: &[u8] = &bytes;
-    if seek_pos > 0 {
-        // Skip the first partial line if we didn't start at the beginning
-        match rest.iter().position(|b| *b == b'\n') {
-            Some(nl) => rest = &rest[nl + 1..],
-            None => return Vec::new(),
-        }
-    }
-    String::from_utf8_lossy(rest)
-        .lines()
-        .map(str::to_string)
-        .collect()
+    whole_lines(&bytes, seek_pos > 0)
 }
 
 /// A message in the conversation (user or assistant).
@@ -3065,5 +3109,128 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
         assert!(d.headless);
         assert_eq!(d.cache, None);
+    }
+
+    /// What `read_last_lines` did before: the whole file, then its last lines.
+    fn last_lines_of_whole(text: &str, n: usize) -> Vec<String> {
+        BufReader::new(text.as_bytes())
+            .lines()
+            .map_while(Result::ok)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .take(n)
+            .collect()
+    }
+
+    /// A file that counts the bytes read from it.
+    struct Counted(std::io::Cursor<Vec<u8>>, usize);
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let got = self.0.read(buf)?;
+            self.1 += got;
+            Ok(got)
+        }
+    }
+
+    impl Seek for Counted {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    #[test]
+    fn the_last_lines_read_from_the_end_are_those_of_the_whole_file() {
+        let huge = "é".repeat(300);
+        let texts = [
+            String::new(),
+            "\n".into(),
+            "\n\n\n".into(),
+            "one".into(),
+            "one\n".into(),
+            // The last line is still being written.
+            "one\ntwo\nthr".into(),
+            "one\r\ntwo\r\n".into(),
+            "a\n\nb\n\n\nc\n".into(),
+            // Many of the step sizes cut a character in two.
+            "día 日本語 🐝\nñandú 🐝🐝\n語\n".into(),
+            // One line larger than many steps: first, in the middle, last.
+            format!("{huge}\nb\nc\n"),
+            format!("a\n{huge}\nc\n"),
+            format!("a\nb\n{huge}\n"),
+            format!("a\n{huge}\n{huge}"),
+        ];
+        for text in &texts {
+            for n in 0..6 {
+                for step in 1..40 {
+                    let mut file = std::io::Cursor::new(text.as_bytes());
+                    assert_eq!(
+                        last_lines(&mut file, n, step, u64::MAX).unwrap(),
+                        last_lines_of_whole(text, n),
+                        "n={n} step={step} text={text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_lines_do_not_cost_the_whole_file() {
+        let line = format!("{}\n", "x".repeat(99));
+        let mut file = Counted(std::io::Cursor::new(line.repeat(10_000).into()), 0);
+        let lines = last_lines(&mut file, 40, 1_000, u64::MAX).unwrap();
+        assert_eq!(lines.len(), 40);
+        // 1,000 + 2,000 + 4,000 bytes: the first total that holds 40 whole lines.
+        assert_eq!(file.1, 7_000);
+    }
+
+    #[test]
+    fn at_the_cap_only_whole_lines_are_returned() {
+        let text = format!("first\n{}\nsecond\nthird\n", "é".repeat(500));
+        let last = |cap| last_lines(&mut std::io::Cursor::new(text.as_bytes()), 40, 8, cap);
+        // The cap falls inside the long line, in the middle of a character too.
+        for cap in 14..900 {
+            assert_eq!(last(cap).unwrap(), ["third", "second"], "cap={cap}");
+        }
+        // Inside the last line: nothing is whole.
+        assert!(last(4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_open_plan_behind_a_line_larger_than_the_first_step_is_found() {
+        let result = "é".repeat(LAST_LINES_STEP as usize);
+        let text = format!(
+            "{}\n{}\n{}\n",
+            r#"{"type":"assistant","timestamp":"2026-12-04T16:39:47Z","message":{"content":[{"type":"tool_use","name":"ExitPlanMode"}]}}"#,
+            format_args!(r#"{{"type":"attachment","text":"{result}"}}"#),
+            r#"{"type":"mode"}"#,
+        );
+        let mut file = std::io::Cursor::new(text);
+        let mut entries: Vec<JsonlEntry> =
+            last_lines(&mut file, 40, LAST_LINES_STEP, LAST_LINES_CAP)
+                .unwrap()
+                .iter()
+                .map(|l| parse_entry(l))
+                .collect();
+        entries.reverse();
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(
+            parse_status_from_entries(&entries).0,
+            ClaudeStatus::PlanReview
+        ));
+        assert!(read_last_lines(Path::new("/nonexistent/hive.jsonl"), 40).is_empty());
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_cost_only_themselves() {
+        // They used to end the read, which hid every line after them.
+        for step in 1..20 {
+            let mut file = std::io::Cursor::new(b"one\nb\xffd\nthree\n");
+            assert_eq!(
+                last_lines(&mut file, 3, step, u64::MAX).unwrap(),
+                ["three", "b\u{FFFD}d", "one"]
+            );
+        }
     }
 }
