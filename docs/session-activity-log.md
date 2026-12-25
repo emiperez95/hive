@@ -223,7 +223,7 @@ Deferred:
 Built and installed:
 
 - `common/activity.rs` — the append-only `activity.jsonl` sink (`ActivityEntry`, `append_event`,
-  `log_window_close/freeze/thaw`, `log_session_kill`, `load_activity_entries`) plus
+  `log_window_close/freeze/thaw`, `log_session_kill`, `ActivityLog`) plus
   `compute_stats(days) → StatsSummary` shared by CLI and web.
 - Lifecycle wiring: `window_open` (on first-seen sid inside `record_window_seen`),
   `window_close` (new `SessionEnd` branch in `cli/hook.rs`), `window_freeze`/`window_thaw`
@@ -309,7 +309,7 @@ with the next event (closed by `blur`/`web_blur`), summing per session. Two laye
 handling:
 
 - **Machine sleep is subtracted precisely** from each interval, read from the OS at report time
-  — `common/machine.rs::sleep_intervals` parses `pmset -g log` (macOS; no-op stub elsewhere).
+  — `common/machine.rs::read_sleep_log` parses `pmset -g log` (macOS; no-op stub elsewhere).
   A `Sleep` domain line opens an asleep span, the next `Wake`/`DarkWake` closes it (exact domain
   match on the tab-delimited field, so `Wake Requests`/`WakeTime` lookalikes are ignored). This
   nails the closed-lid-overnight case exactly — no daemon, no sleep hook.

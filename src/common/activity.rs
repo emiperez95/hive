@@ -24,8 +24,12 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
+use crate::common::machine::{self, SleepLog};
 use crate::common::persistence::cache_dir;
 
 /// Drop snapshot entries whose `last_seen` is older than this many days. Bounds the file so a
@@ -542,19 +546,85 @@ pub fn log_collapse() {
     append_event(&ActivityEntry::new(EVENT_COLLAPSE, Utc::now()));
 }
 
-/// Read the whole activity log, skipping any unparseable lines. Oldest-first (file order).
-pub fn load_activity_entries() -> Vec<ActivityEntry> {
-    let Some(path) = log_file_path() else {
-        return Vec::new();
-    };
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    content
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<ActivityEntry>(l).ok())
-        .collect()
+/// One log line with its time parsed.
+struct LoggedEvent {
+    at: DateTime<Utc>,
+    entry: ActivityEntry,
+}
+
+/// `activity.jsonl` as read so far: every parsed line, oldest first (file order).
+///
+/// The file only grows, so [`refresh`](Self::refresh) parses just what was appended since the
+/// last call. Unparseable lines are skipped.
+#[derive(Default)]
+struct ActivityLog {
+    events: Vec<LoggedEvent>,
+    /// Bytes read so far. Always the end of a complete line.
+    offset: u64,
+    /// Device and inode of the file those bytes came from.
+    file: (u64, u64),
+    /// The last line read, newline included. Lines carry a microsecond timestamp, so finding
+    /// it again right before `offset` tells an appended file from a rewritten one.
+    last_line: Vec<u8>,
+}
+
+impl ActivityLog {
+    /// Take in the lines appended since the last call, or the whole file if it is not the
+    /// file that was read before: shorter, replaced or rewritten.
+    fn refresh(&mut self, path: &Path) {
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    *self = Self::default();
+                }
+                return;
+            }
+        };
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        let id = (meta.dev(), meta.ino());
+        if self.file != id || meta.len() < self.offset || !self.last_line_still_in(&mut file) {
+            *self = Self {
+                file: id,
+                ..Self::default()
+            };
+        }
+
+        let mut added = Vec::new();
+        if file.seek(SeekFrom::Start(self.offset)).is_err() || file.read_to_end(&mut added).is_err()
+        {
+            return;
+        }
+        // A line still being written has no newline yet: leave it for the next call.
+        let Some(end) = added.iter().rposition(|&b| b == b'\n') else {
+            return;
+        };
+        let complete = &added[..=end];
+        self.events
+            .extend(complete.split(|&b| b == b'\n').filter_map(parse_event));
+        self.offset += complete.len() as u64;
+        let last_start = complete[..end]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |nl| nl + 1);
+        self.last_line = complete[last_start..].to_vec();
+    }
+
+    fn last_line_still_in(&self, file: &mut std::fs::File) -> bool {
+        let mut found = vec![0; self.last_line.len()];
+        file.seek(SeekFrom::Start(self.offset - self.last_line.len() as u64))
+            .and_then(|_| file.read_exact(&mut found))
+            .is_ok()
+            && found == self.last_line
+    }
+}
+
+fn parse_event(line: &[u8]) -> Option<LoggedEvent> {
+    let entry: ActivityEntry = serde_json::from_slice(line).ok()?;
+    let at = DateTime::parse_from_rfc3339(&entry.ts).ok()?.to_utc();
+    Some(LoggedEvent { at, entry })
 }
 
 /// One day's window-open tally, for the stats bar chart.
@@ -590,6 +660,9 @@ pub struct StatsSummary {
     pub recent_sessions: Vec<ActivityEntry>,
     /// Most recent web-viewing events (web_view/web_blur), newest first.
     pub recent_web: Vec<ActivityEntry>,
+    /// Up to when the time fields below are counted (RFC 3339): as far as machine sleep is
+    /// known. `None` until the first reading of the power log, and those fields are empty.
+    pub time_until: Option<String>,
     /// Active time per session from the tmux focus stream (seconds, desc). Crash/sleep-robust
     /// via per-interval caps — see [`accumulate_time`].
     pub active_by_session: Vec<SessionTime>,
@@ -629,125 +702,139 @@ pub struct SessionTime {
 }
 
 /// Sum active time per session from an ordered (oldest-first) event slice: each `focus_ev`
-/// (which carries the session) opens an interval closed by the next focus or a `blur_ev`; a
-/// still-open interval is closed at `now`. From each interval we subtract the machine-sleep
-/// time that fell inside it (`sleeps`, from the OS log) and then clamp the remainder to
-/// [`INTERVAL_CAP_SECS`]. Returns (per-session desc, total secs).
+/// (which carries the session) opens an interval closed by the next focus or a `blur_ev`. Time
+/// is counted up to `sleep.known_until`: a still-open interval is closed there and later events
+/// are left for a later reading, so a total never holds time that turns out to be sleep. From
+/// each interval we subtract the machine-sleep time that fell inside it and then clamp the
+/// remainder to [`INTERVAL_CAP_SECS`]. Returns (per-session desc, total secs).
 fn accumulate_time(
-    events: &[ActivityEntry],
+    events: &[&LoggedEvent],
     focus_ev: &str,
     blur_ev: &str,
-    sleeps: &[(DateTime<Utc>, DateTime<Utc>)],
-    now: DateTime<Utc>,
+    sleep: &SleepLog,
 ) -> (Vec<SessionTime>, i64) {
-    let mut totals: HashMap<String, i64> = HashMap::new();
-    let mut cur: Option<(String, DateTime<Utc>)> = None;
-    let close = |totals: &mut HashMap<String, i64>,
-                 cur: Option<(String, DateTime<Utc>)>,
-                 at: DateTime<Utc>| {
-        if let Some((sess, start)) = cur {
-            let raw = (at - start).num_seconds();
-            let slept: i64 = sleeps
-                .iter()
-                .map(|(ss, se)| overlap_secs(start, at, *ss, *se))
-                .sum();
-            let dur = (raw - slept).clamp(0, INTERVAL_CAP_SECS);
-            *totals.entry(sess).or_default() += dur;
-        }
+    let awake_secs = |start: DateTime<Utc>, at: DateTime<Utc>| {
+        let raw = (at - start).num_seconds();
+        let first = sleep.spans.partition_point(|(_, end)| *end <= start);
+        let slept: i64 = sleep.spans[first..]
+            .iter()
+            .take_while(|(ss, _)| *ss < at)
+            .map(|(ss, se)| overlap_secs(start, at, *ss, *se))
+            .sum();
+        (raw - slept).clamp(0, INTERVAL_CAP_SECS)
     };
-    for e in events {
-        let is_focus = e.event == focus_ev;
-        if !is_focus && e.event != blur_ev {
+    let mut totals: HashMap<&str, i64> = HashMap::new();
+    let mut cur: Option<(&str, DateTime<Utc>)> = None;
+    for LoggedEvent { at, entry } in events {
+        let is_focus = entry.event == focus_ev;
+        if (!is_focus && entry.event != blur_ev) || *at > sleep.known_until {
             continue;
         }
-        let Some(t) = DateTime::parse_from_rfc3339(&e.ts)
-            .ok()
-            .map(|x| x.with_timezone(&Utc))
-        else {
-            continue;
-        };
-        close(&mut totals, cur.take(), t);
+        if let Some((sess, start)) = cur.take() {
+            *totals.entry(sess).or_default() += awake_secs(start, *at);
+        }
         if is_focus {
-            if let Some(sess) = e.session.clone() {
-                cur = Some((sess, t));
-            }
+            cur = entry.session.as_deref().map(|sess| (sess, *at));
         }
     }
-    close(&mut totals, cur.take(), now);
+    if let Some((sess, start)) = cur {
+        *totals.entry(sess).or_default() += awake_secs(start, sleep.known_until);
+    }
 
     let total: i64 = totals.values().sum();
     let mut per: Vec<SessionTime> = totals
         .into_iter()
-        .map(|(session, secs)| SessionTime { session, secs })
+        .map(|(session, secs)| SessionTime {
+            session: session.to_string(),
+            secs,
+        })
         .collect();
-    per.sort_by_key(|a| std::cmp::Reverse(a.secs));
+    per.sort_by(|a, b| b.secs.cmp(&a.secs).then_with(|| a.session.cmp(&b.session)));
     (per, total)
 }
 
-/// Compute a usage summary over the last `days` days (clamped to ≥ 1).
+/// Longest lookback, 100 years: in effect the whole log.
+pub const ALL_TIME_DAYS: i64 = 36_500;
+
+/// Compute a usage summary over the last `days` days (at least 1). Waits for the power log,
+/// which takes seconds: for a one-shot command. A server uses [`compute_stats_nowait`].
 pub fn compute_stats(days: i64) -> StatsSummary {
-    use std::collections::BTreeMap;
-    let days = days.max(1);
-    let cutoff = Utc::now() - chrono::Duration::days(days);
+    stats_with(days, Some(&machine::read_sleep_log()))
+}
 
-    let recent_window: Vec<ActivityEntry> = load_activity_entries()
-        .into_iter()
-        .filter(|e| {
-            DateTime::parse_from_rfc3339(&e.ts)
-                .map(|t| t.with_timezone(&Utc) >= cutoff)
-                .unwrap_or(false)
-        })
-        .collect();
+/// [`compute_stats`] on what is already known about sleep, so it never waits for the power
+/// log. The time fields reach only to [`StatsSummary::time_until`].
+pub fn compute_stats_nowait(days: i64) -> StatsSummary {
+    stats_with(days, machine::known_sleep_log().as_deref())
+}
 
-    let count = |name: &str| recent_window.iter().filter(|e| e.event == name).count();
+fn stats_with(days: i64, sleep: Option<&SleepLog>) -> StatsSummary {
+    // Kept for the life of the process: `hive web` is asked again every few seconds.
+    static LOG: Mutex<Option<ActivityLog>> = Mutex::new(None);
+    let mut log = LOG.lock().unwrap_or_else(PoisonError::into_inner);
+    let log = log.get_or_insert_with(ActivityLog::default);
+    if let Some(path) = log_file_path() {
+        log.refresh(&path);
+    }
+    let open_now = OpenWindowsState::load().windows.len();
+    summarize(&log.events, days, Utc::now(), sleep, open_now)
+}
 
+/// The aggregation itself, over events that are already read.
+fn summarize(
+    events: &[LoggedEvent],
+    days: i64,
+    now: DateTime<Utc>,
+    sleep: Option<&SleepLog>,
+    open_now: usize,
+) -> StatsSummary {
+    use std::collections::{BTreeMap, BTreeSet};
+    let days = days.clamp(1, ALL_TIME_DAYS);
+    let cutoff = now - chrono::Duration::days(days);
+    let window: Vec<&LoggedEvent> = events.iter().filter(|e| e.at >= cutoff).collect();
+
+    let mut counts: HashMap<&str, usize> = HashMap::new();
     let mut by_day: BTreeMap<String, usize> = BTreeMap::new();
-    for e in recent_window
-        .iter()
-        .filter(|e| e.event == EVENT_WINDOW_OPEN)
-    {
-        if let Ok(t) = DateTime::parse_from_rfc3339(&e.ts) {
-            let day = t.with_timezone(&Utc).format("%Y-%m-%d").to_string();
-            *by_day.entry(day).or_default() += 1;
+    let mut web_sessions: BTreeSet<&str> = BTreeSet::new();
+    for LoggedEvent { at, entry } in &window {
+        *counts.entry(&entry.event).or_default() += 1;
+        match entry.event.as_str() {
+            EVENT_WINDOW_OPEN => {
+                *by_day.entry(at.format("%Y-%m-%d").to_string()).or_default() += 1;
+            }
+            EVENT_WEB_VIEW => web_sessions.extend(entry.session.as_deref()),
+            _ => {}
         }
     }
+    let count = |name: &str| counts.get(name).copied().unwrap_or(0);
 
-    let is_web = |e: &&ActivityEntry| e.event == EVENT_WEB_VIEW || e.event == EVENT_WEB_BLUR;
-    let recent_sessions: Vec<ActivityEntry> = recent_window
-        .iter()
-        .rev()
-        .filter(|e| !is_web(e))
-        .take(20)
-        .cloned()
-        .collect();
-    let recent_web: Vec<ActivityEntry> = recent_window
-        .iter()
-        .rev()
-        .filter(is_web)
-        .take(20)
-        .cloned()
-        .collect();
+    let recent = |web: bool| -> Vec<ActivityEntry> {
+        window
+            .iter()
+            .rev()
+            .map(|e| &e.entry)
+            .filter(|e| matches!(e.event.as_str(), EVENT_WEB_VIEW | EVENT_WEB_BLUR) == web)
+            .take(20)
+            .cloned()
+            .collect()
+    };
 
-    // Distinct sessions viewed in the web dashboard.
-    let web_sessions = recent_window
-        .iter()
-        .filter(|e| e.event == EVENT_WEB_VIEW)
-        .filter_map(|e| e.session.as_deref())
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
-
-    // Active time per session. Subtract actual machine-sleep (from the OS log, read once) so
-    // closed-lid time isn't counted; the interval cap is only a backstop for the rest.
-    let now = Utc::now();
-    let sleeps = crate::common::machine::sleep_intervals(cutoff);
-    let slept_secs: i64 = sleeps
-        .iter()
-        .map(|(s, e)| overlap_secs(*s, *e, cutoff, now))
-        .sum();
-    let (active_by_session, active_total_secs) =
-        accumulate_time(&recent_window, EVENT_FOCUS, EVENT_BLUR, &sleeps, now);
-    let (web_by_session, web_total_secs) =
-        accumulate_time(&recent_window, EVENT_WEB_VIEW, EVENT_WEB_BLUR, &sleeps, now);
+    // Active time per session. Subtract actual machine-sleep (from the OS log) so closed-lid
+    // time isn't counted; the interval cap is only a backstop for the rest.
+    let time = |focus_ev, blur_ev| {
+        sleep.map_or_else(Default::default, |sleep| {
+            accumulate_time(&window, focus_ev, blur_ev, sleep)
+        })
+    };
+    let (active_by_session, active_total_secs) = time(EVENT_FOCUS, EVENT_BLUR);
+    let (web_by_session, web_total_secs) = time(EVENT_WEB_VIEW, EVENT_WEB_BLUR);
+    let slept_secs = sleep.map_or(0, |sleep| {
+        sleep
+            .spans
+            .iter()
+            .map(|(s, e)| overlap_secs(*s, *e, cutoff, sleep.known_until))
+            .sum()
+    });
 
     StatsSummary {
         days,
@@ -758,14 +845,15 @@ pub fn compute_stats(days: i64) -> StatsSummary {
         killed: count(EVENT_SESSION_KILL),
         switches: count(EVENT_FOCUS),
         web_views: count(EVENT_WEB_VIEW),
-        web_sessions,
-        open_now: OpenWindowsState::load().windows.len(),
+        web_sessions: web_sessions.len(),
+        open_now,
         opens_by_day: by_day
             .into_iter()
             .map(|(day, count)| DayCount { day, count })
             .collect(),
-        recent_sessions,
-        recent_web,
+        recent_sessions: recent(false),
+        recent_web: recent(true),
+        time_until: sleep.map(|sleep| sleep.known_until.to_rfc3339()),
         active_by_session,
         active_total_secs,
         web_by_session,
@@ -1035,29 +1123,38 @@ mod tests {
         assert_eq!(back.windows, state.windows);
     }
 
-    fn ev(event: &str, session: Option<&str>, at: &str) -> ActivityEntry {
-        ActivityEntry {
-            ts: at.to_string(),
-            event: event.to_string(),
-            session: session.map(|s| s.to_string()),
-            window: None,
-            sid: None,
-            client: None,
-            title: None,
-            reason: None,
+    fn ev(event: &str, session: Option<&str>, at: &str) -> LoggedEvent {
+        LoggedEvent {
+            at: ts(at),
+            entry: ActivityEntry {
+                ts: at.to_string(),
+                ..ActivityEntry::new(event, ts(at)).with("", session.unwrap_or(""), "", "")
+            },
+        }
+    }
+
+    fn sleep_log(spans: &[(&str, &str)], known_until: DateTime<Utc>) -> SleepLog {
+        SleepLog {
+            spans: spans.iter().map(|(s, e)| (ts(s), ts(e))).collect(),
+            known_until,
         }
     }
 
     #[test]
     fn accumulate_time_attributes_switches_blur_and_caps() {
         let now = ts("2026-07-02T12:00:00Z");
-        let events = vec![
+        let events = [
             ev(EVENT_FOCUS, Some("A"), "2026-07-02T10:00:00Z"), // A opens
             ev(EVENT_FOCUS, Some("B"), "2026-07-02T10:05:00Z"), // switch → A gets 5m
             ev(EVENT_BLUR, None, "2026-07-02T10:07:00Z"),       // blur → B gets 2m, stop
             ev(EVENT_FOCUS, Some("A"), "2026-07-02T11:00:00Z"), // A again, no close → 60m capped to 30m
         ];
-        let (per, total) = accumulate_time(&events, EVENT_FOCUS, EVENT_BLUR, &[], now);
+        let (per, total) = accumulate_time(
+            &events.iter().collect::<Vec<_>>(),
+            EVENT_FOCUS,
+            EVENT_BLUR,
+            &sleep_log(&[], now),
+        );
         let secs = |s: &str| per.iter().find(|x| x.session == s).unwrap().secs;
         assert_eq!(secs("A"), 5 * 60 + 60 * 60); // 5m + the 60m open interval (under 2h cap)
         assert_eq!(secs("B"), 2 * 60);
@@ -1069,10 +1166,203 @@ mod tests {
     fn accumulate_time_subtracts_machine_sleep() {
         let now = ts("2026-07-02T12:00:00Z");
         // One focus interval 10:00 → now(12:00) = 120m raw; machine slept 10:30–11:30 (60m).
-        let events = vec![ev(EVENT_FOCUS, Some("A"), "2026-07-02T10:00:00Z")];
-        let sleeps = vec![(ts("2026-07-02T10:30:00Z"), ts("2026-07-02T11:30:00Z"))];
-        let (per, total) = accumulate_time(&events, EVENT_FOCUS, EVENT_BLUR, &sleeps, now);
+        let events = [ev(EVENT_FOCUS, Some("A"), "2026-07-02T10:00:00Z")];
+        let sleep = sleep_log(&[("2026-07-02T10:30:00Z", "2026-07-02T11:30:00Z")], now);
+        let (per, total) = accumulate_time(
+            &events.iter().collect::<Vec<_>>(),
+            EVENT_FOCUS,
+            EVENT_BLUR,
+            &sleep,
+        );
         assert_eq!(per[0].secs, 60 * 60); // 120m − 60m slept = 60m
         assert_eq!(total, 60 * 60);
+    }
+
+    /// Prometheus reads any decrease of a counter as a reset. The machine sleeps with a window
+    /// focused: the total must not hold that sleep at any reading, or the next takes it back.
+    #[test]
+    fn active_time_never_falls_as_sleep_becomes_known() {
+        let events = [
+            ev(EVENT_FOCUS, Some("A"), "2026-07-02T10:00:00Z"),
+            ev(EVENT_FOCUS, Some("B"), "2026-07-02T19:05:00Z"),
+        ];
+        let events: Vec<_> = events.iter().collect();
+        let night = ("2026-07-02T10:30:00Z", "2026-07-02T19:00:00Z");
+        let mut last = 0;
+        for (spans, known_until, a_mins) in [
+            (&[][..], "2026-07-02T10:20:00Z", 20),
+            // Asked just after the wake, which the power log had not written yet.
+            (&[][..], "2026-07-02T10:30:00Z", 30),
+            (&[night][..], "2026-07-02T19:03:00Z", 33),
+            (&[night][..], "2026-07-02T19:15:00Z", 35),
+        ] {
+            let sleep = sleep_log(spans, ts(known_until));
+            let (per, total) = accumulate_time(&events, EVENT_FOCUS, EVENT_BLUR, &sleep);
+            let a = per.iter().find(|s| s.session == "A").unwrap().secs;
+            assert_eq!(a, a_mins * 60, "known until {known_until}");
+            assert!(total >= last, "fell at {known_until}");
+            last = total;
+        }
+    }
+
+    #[test]
+    fn time_is_left_out_until_sleep_is_known() {
+        let now = ts("2026-07-02T12:00:00Z");
+        let events = [ev(EVENT_FOCUS, Some("A"), "2026-07-02T10:00:00Z")];
+        let stats = summarize(&events, 7, now, None, 0);
+        assert_eq!(stats.switches, 1);
+        assert_eq!(stats.time_until, None);
+        assert!(stats.active_by_session.is_empty());
+        assert_eq!(stats.active_total_secs, 0);
+    }
+
+    /// A log file of its own, removed with the test.
+    struct LogFile(PathBuf);
+
+    impl LogFile {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("hive-log-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir.join("activity.jsonl"))
+        }
+
+        fn append(&self, bytes: &[u8]) {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.0)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+        }
+
+        /// What a reader that never saw this file before makes of it.
+        fn read_whole(&self) -> ActivityLog {
+            let mut log = ActivityLog::default();
+            log.refresh(&self.0);
+            log
+        }
+    }
+
+    impl Drop for LogFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
+    fn sessions(log: &ActivityLog) -> Vec<&str> {
+        log.events
+            .iter()
+            .map(|e| e.entry.session.as_deref().unwrap_or(""))
+            .collect()
+    }
+
+    fn focus_line(session: &str, at: &str) -> String {
+        entry_line(&ev(EVENT_FOCUS, Some(session), at).entry).unwrap()
+    }
+
+    /// Reading the log piece by piece gives the numbers of one full read, wherever a read
+    /// happens to fall: also in the middle of a line, or of a character.
+    #[test]
+    fn incremental_stats_equal_a_full_compute() {
+        let kinds = [
+            EVENT_WINDOW_OPEN,
+            EVENT_FOCUS,
+            EVENT_WEB_VIEW,
+            EVENT_BLUR,
+            EVENT_FOCUS,
+            EVENT_WEB_BLUR,
+            EVENT_WINDOW_FREEZE,
+            EVENT_WINDOW_THAW,
+            EVENT_FOCUS,
+            EVENT_SESSION_KILL,
+            EVENT_WINDOW_CLOSE,
+        ];
+        let start = ts("2026-07-01T00:00:00Z");
+        let mut bytes = Vec::new();
+        for i in 0..400_i64 {
+            let at = start + chrono::Duration::seconds(i * 997);
+            let session = format!("🐝 proj-{}", i % 7);
+            let entry = ActivityEntry::new(kinds[i as usize % kinds.len()], at)
+                .with("sid", &session, "1", "título");
+            bytes.extend(entry_line(&entry).unwrap().into_bytes());
+            match i {
+                100 => bytes.extend(b"{\"ts\":\"glued\"}{\"ts\":\"line\"}\n"),
+                200 => bytes.extend(b"\xff not utf-8\n\n"),
+                _ => {}
+            }
+        }
+        let now = start + chrono::Duration::seconds(400 * 997);
+        let sleep = sleep_log(
+            &[
+                ("2026-07-02T01:00:00Z", "2026-07-02T06:30:00Z"),
+                ("2026-07-03T02:00:00Z", "2026-07-03T02:10:00Z"),
+            ],
+            now,
+        );
+
+        let file = LogFile::new("incremental");
+        let mut log = ActivityLog::default();
+        for piece in bytes.chunks(331) {
+            file.append(piece);
+            log.refresh(&file.0);
+            let full = file.read_whole();
+            assert_eq!(log.offset, full.offset);
+            for days in [1, 3, ALL_TIME_DAYS] {
+                let json = |events: &[LoggedEvent]| {
+                    serde_json::to_value(summarize(events, days, now, Some(&sleep), 3)).unwrap()
+                };
+                assert_eq!(json(&log.events), json(&full.events), "{days} days");
+            }
+        }
+        assert_eq!(log.events.len(), 400);
+        assert_eq!(log.offset, bytes.len() as u64);
+    }
+
+    #[test]
+    fn only_appended_lines_are_parsed_again() {
+        let file = LogFile::new("appended");
+        file.append(focus_line("A", "2026-07-02T10:00:00Z").as_bytes());
+        let mut log = file.read_whole();
+        // Marks what was parsed before: a reread would bring the name in the file back.
+        log.events[0].entry.session = Some("kept".into());
+        log.refresh(&file.0);
+        file.append(focus_line("B", "2026-07-02T10:01:00Z").as_bytes());
+        log.refresh(&file.0);
+        assert_eq!(sessions(&log), ["kept", "B"]);
+    }
+
+    #[test]
+    fn a_shrunk_replaced_rewritten_or_deleted_log_is_read_again() {
+        let file = LogFile::new("replaced");
+        let line = |s: &str, min: u32| focus_line(s, &format!("2026-07-02T10:{min:02}:00Z"));
+        file.append((line("A", 0) + &line("B", 1)).as_bytes());
+        let mut log = file.read_whole();
+        assert_eq!(sessions(&log), ["A", "B"]);
+
+        // Shorter.
+        std::fs::write(&file.0, line("C", 2)).unwrap();
+        log.refresh(&file.0);
+        assert_eq!(sessions(&log), ["C"]);
+
+        // Rewritten in place, and longer than what was read.
+        std::fs::write(&file.0, line("D", 3) + &line("E", 4)).unwrap();
+        log.refresh(&file.0);
+        assert_eq!(sessions(&log), ["D", "E"]);
+
+        // Another file under the name, whose last line is where it was.
+        let other = file.0.with_extension("new");
+        std::fs::write(&other, line("F", 3) + &line("E", 4)).unwrap();
+        std::fs::rename(&other, &file.0).unwrap();
+        log.refresh(&file.0);
+        assert_eq!(sessions(&log), ["F", "E"]);
+
+        std::fs::remove_file(&file.0).unwrap();
+        log.refresh(&file.0);
+        assert!(log.events.is_empty());
+        file.append(line("G", 5).as_bytes());
+        log.refresh(&file.0);
+        assert_eq!(sessions(&log), ["G"]);
     }
 }

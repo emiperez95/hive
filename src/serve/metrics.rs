@@ -10,7 +10,7 @@
 //! open, how long each project was actually worked on, how much worktree debt has accumulated —
 //! into the same Grafana as Claude Code's native `claude_code.*` cost and token metrics.
 
-use crate::common::activity;
+use crate::common::activity::{self, StatsSummary};
 use crate::common::frozen::FrozenState;
 use crate::common::projects::ProjectRegistry;
 use crate::common::registry::ConversationRegistry;
@@ -137,11 +137,6 @@ impl RegistrySnapshot {
     }
 }
 
-/// Lookback for the counter series. The activity log is append-only, so "all time" is what
-/// gives counters their required monotonicity — a rolling window would sawtooth as events age
-/// out and Prometheus would read every decrease as a counter reset.
-const ALL_TIME_DAYS: i64 = 36_500;
-
 /// Escape a Prometheus label value: backslash, double-quote and newline are the only characters
 /// the text format reserves. Session names are user-authored and routinely contain emoji and
 /// spaces, both of which are fine unescaped (the format is UTF-8).
@@ -170,8 +165,18 @@ fn scalar(out: &mut String, name: &str, help: &str, kind: &str, value: impl std:
 /// `snapshot` carries the conversation-registry aggregates. It is `None` when no gather has
 /// happened yet (first second of `hive web`) or in tests — those series are simply omitted
 /// rather than reported as zero, so a missing gather can't be mistaken for "no conversations".
+///
+/// The counters look back over the whole activity log. It is append-only, so "all time" is
+/// what gives them their required monotonicity — a rolling window would sawtooth as events age
+/// out and Prometheus would read every decrease as a counter reset.
 pub fn render(snapshot: Option<&RegistrySnapshot>) -> String {
-    let stats = activity::compute_stats(ALL_TIME_DAYS);
+    exposition(
+        &activity::compute_stats_nowait(activity::ALL_TIME_DAYS),
+        snapshot,
+    )
+}
+
+fn exposition(stats: &StatsSummary, snapshot: Option<&RegistrySnapshot>) -> String {
     let mut out = String::with_capacity(8192);
 
     // ---- Lifecycle counters -------------------------------------------------------------
@@ -246,33 +251,33 @@ pub fn render(snapshot: Option<&RegistrySnapshot>) -> String {
 
     // ---- Active time per project --------------------------------------------------------
     // Seconds of real focused work, machine-sleep already subtracted. A counter so Prometheus
-    // can rate() it into "hours worked per day per project".
-    let _ = writeln!(
-        out,
-        "# HELP hive_active_seconds_total Focused tmux time per session (seconds, sleep-adjusted)."
-    );
-    let _ = writeln!(out, "# TYPE hive_active_seconds_total counter");
-    for entry in &stats.active_by_session {
-        let _ = writeln!(
-            out,
-            "hive_active_seconds_total{{session=\"{}\"}} {}",
-            escape_label(&entry.session),
-            entry.secs
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "# HELP hive_web_seconds_total Time spent viewing each session in the web dashboard (seconds)."
-    );
-    let _ = writeln!(out, "# TYPE hive_web_seconds_total counter");
-    for entry in &stats.web_by_session {
-        let _ = writeln!(
-            out,
-            "hive_web_seconds_total{{session=\"{}\"}} {}",
-            escape_label(&entry.session),
-            entry.secs
-        );
+    // can rate() it into "hours worked per day per project". Omitted until sleep is known:
+    // counted without it, the series would start too high and then fall, which reads as a
+    // counter reset.
+    if stats.time_until.is_some() {
+        for (name, help, sessions) in [
+            (
+                "hive_active_seconds_total",
+                "Focused tmux time per session (seconds, sleep-adjusted).",
+                &stats.active_by_session,
+            ),
+            (
+                "hive_web_seconds_total",
+                "Time spent viewing each session in the web dashboard (seconds).",
+                &stats.web_by_session,
+            ),
+        ] {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} counter");
+            for entry in sessions {
+                let _ = writeln!(
+                    out,
+                    "{name}{{session=\"{}\"}} {}",
+                    escape_label(&entry.session),
+                    entry.secs
+                );
+            }
+        }
     }
 
     // ---- Worktree debt ------------------------------------------------------------------
@@ -521,6 +526,26 @@ mod tests {
         // Absent gather must not read as "zero conversations".
         let text = render(None);
         assert!(!text.contains("hive_conversations"));
+    }
+
+    /// Counted without sleep, these would start too high and fall once it is known, and a
+    /// falling counter reads as a reset. So: nothing at all, not a zero either.
+    #[test]
+    fn time_series_are_omitted_until_sleep_is_known() {
+        let mut stats = activity::compute_stats_nowait(1);
+        stats.active_by_session = vec![activity::SessionTime {
+            session: "🐝 hive".to_string(),
+            secs: 60,
+        }];
+        stats.time_until = None;
+        let text = exposition(&stats, None);
+        assert!(!text.contains("hive_active_seconds_total"));
+        assert!(!text.contains("hive_web_seconds_total"));
+        assert!(text.contains("hive_windows_opened_total"));
+
+        stats.time_until = Some("2026-07-02T12:00:00+00:00".to_string());
+        let text = exposition(&stats, None);
+        assert!(text.contains("hive_active_seconds_total{session=\"🐝 hive\"} 60\n"));
     }
 
     fn conv(id: &str, live: bool, parent: Option<&str>) -> Conversation {
