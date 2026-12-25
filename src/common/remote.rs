@@ -971,7 +971,7 @@ mod tests {
                 .arg("-c")
                 .arg(attach_script("s", "0"))
                 .env("PATH", format!("{}:/usr/bin:/bin", new.display()))
-                .env_remove("TMUX")
+                .env("TMUX", "/nonexistent/socket,1,0")
                 .status()
                 .unwrap()
                 .success();
@@ -1027,7 +1027,7 @@ mod tests {
                 .arg(attach_script("🛰 Argus", "2"))
                 .env("HOME", &dir)
                 .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-                .env_remove("TMUX")
+                .env("TMUX", "/nonexistent/socket,1,0")
                 .env("CLIP", clip)
                 .status()
                 .unwrap()

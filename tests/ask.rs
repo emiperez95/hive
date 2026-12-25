@@ -460,7 +460,7 @@ fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
     std::fs::write(
         &tmux,
         format!(
-            "#!/bin/sh\n[ \"$1\" = send-keys ] && exit 1\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *' send-keys '*) exit 1;; esac\nexec '{}' \"$@\"\n",
             real.display()
         ),
     )

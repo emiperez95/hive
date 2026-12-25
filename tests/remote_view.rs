@@ -958,8 +958,6 @@ fn web_bind_loopback_is_not_reachable_on_the_lan_address() {
     let mut child = hive_cmd()
         .args(["web", "--port", &port.to_string(), "--bind", "127.0.0.1"])
         .env("HOME", &home)
-        .env_remove("TMUX")
-        .env("TMUX_TMPDIR", &home)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1063,7 +1061,16 @@ fn a_refresh_lists_tmux_once_whatever_the_number_of_windows() {
         (calls.matches("list-panes -a").count() >= 3).then_some(calls)
     });
 
-    let count = |what: &str| calls.lines().filter(|l| l.starts_with(what)).count();
+    let count = |what: &str| {
+        // Every call names its socket first.
+        let sub = |l: &str| {
+            l.split_once("/default ")
+                .expect("no socket named")
+                .1
+                .starts_with(what)
+        };
+        calls.lines().filter(|l| sub(l)).count()
+    };
     // `display-message` is asked once per refresh; the log may start or end inside one.
     assert!(
         count("list-panes") <= count("display-message") + 1,

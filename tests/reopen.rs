@@ -336,42 +336,100 @@ fn a_tmux_directory_that_is_gone_is_refused() {
     isolated_with("/tmp/hive-no-such-directory");
 }
 
-/// `kill_server` ends what `server_sockets` gives it and looks nowhere else. Only the
+fn refusal(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
+    let panic = std::panic::catch_unwind(f).expect_err("it was accepted");
+    panic.downcast_ref::<String>().unwrap().clone()
+}
+
+/// `kill_server` ends what `server_socket` gives it and looks nowhere else. Only the
 /// second is called here: if the refusal broke, a kill would reach the real server.
 #[test]
-fn a_shared_tmux_directory_is_refused_also_through_a_link() {
+fn a_shared_tmux_server_is_refused_also_through_a_link() {
     let own =
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("own-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&own);
-    std::fs::create_dir_all(own.join("tmux-1")).unwrap();
+    // SAFETY: no arguments, cannot fail.
+    let sockets = own.join(format!("tmux-{}", unsafe { libc::getuid() }));
+    std::fs::create_dir_all(&sockets).unwrap();
     let link = own.join("link");
     std::os::unix::fs::symlink("/tmp", &link).unwrap();
 
-    for shared in [
+    let shared = "is a shared tmux directory";
+    for dir in [
         "/tmp".into(),
         "/tmp/../tmp/".into(),
         std::env::temp_dir(),
-        link,
+        link.clone(),
     ] {
-        let why = |r: std::thread::Result<()>| {
-            let panic = r.expect_err(&format!("{shared:?} was accepted"));
-            panic.downcast_ref::<String>().unwrap().clone()
-        };
-        let sockets = why(std::panic::catch_unwind(|| {
-            support::server_sockets(&shared);
-        }));
-        assert!(sockets.contains("is a shared tmux directory"), "{sockets}");
-        let command = why(std::panic::catch_unwind(|| {
-            isolated_with(shared.to_str().unwrap())
-        }));
-        assert!(command.contains("is a shared tmux directory"), "{command}");
+        let kill = refusal(|| drop(support::server_socket(&dir)));
+        assert!(kill.contains(shared), "{dir:?}: {kill}");
+        let command = refusal(|| isolated_with(dir.to_str().unwrap()));
+        assert!(command.contains(shared), "{dir:?}: {command}");
     }
+    // The directory of the tmux the tests were started under.
+    let inherited = refusal(|| drop(support::own_dir_in(&own, Some(own.clone()))));
+    assert!(inherited.contains(shared), "{inherited}");
+    assert!(support::own_dir_in(&own, Some(link.clone())).is_some());
 
     // Its own directory: the socket when there is one, and nothing once it is gone.
-    assert!(support::server_sockets(&own).is_empty());
-    std::fs::write(own.join("tmux-1/default"), "").unwrap();
-    let found = support::server_sockets(&own);
-    assert_eq!(found, [own.canonicalize().unwrap().join("tmux-1/default")]);
+    assert_eq!(support::server_socket(&own), None);
+    let socket = sockets.join("default");
+    std::fs::write(&socket, "").unwrap();
+    let real = own.canonicalize().unwrap();
+    let found = support::server_socket(&own).unwrap();
+    assert_eq!(found, real.join(socket.strip_prefix(&own).unwrap()));
+
+    // The socket, or its directory, is a link to another one.
+    let elsewhere = own.join("elsewhere");
+    std::fs::rename(&sockets, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &sockets).unwrap();
+    let linked = "a link to another server's socket";
+    assert!(refusal(|| drop(support::server_socket(&own))).contains(linked));
+    std::fs::remove_file(&sockets).unwrap();
+    std::fs::create_dir(&sockets).unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("default"), &socket).unwrap();
+    assert!(refusal(|| drop(support::server_socket(&own))).contains(linked));
+
     std::fs::remove_dir_all(&own).unwrap();
-    assert!(support::server_sockets(&own).is_empty());
+    assert_eq!(support::server_socket(&own), None);
+}
+
+/// hive names the socket of its private server itself, so that tmux never looks for one: not
+/// when the directory is there (it could go before tmux looks), nor when it is gone. The
+/// `tmux` here only notes how it was called.
+#[test]
+fn hive_names_the_socket_of_a_private_server() {
+    let root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for d in ["bin", "home", "there"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let root = root.canonicalize().unwrap();
+    let (fake, log) = (root.join("bin/tmux"), root.join("calls"));
+    let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display());
+    std::fs::write(&fake, script).unwrap();
+    let ok = Command::new("chmod").arg("+x").arg(&fake).status();
+    assert!(ok.unwrap().success());
+    for dir in ["there", "gone"] {
+        let _ = std::fs::remove_file(&log);
+        let out = support::hive_cmd()
+            .args(["overview", "--json"])
+            .env("HOME", root.join("home"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            )
+            .env("TMUX_TMPDIR", root.join(dir))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        // SAFETY: no arguments, cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let socket = format!("-S {}/{dir}/tmux-{uid}/default ", root.display());
+        assert!(!calls.is_empty());
+        assert!(calls.lines().all(|l| l.starts_with(&socket)), "{calls}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }

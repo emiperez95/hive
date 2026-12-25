@@ -224,12 +224,15 @@ esac
 
 impl Drop for World {
     fn drop(&mut self) {
+        // A relay still running (it polls every second here) sees its remote gone, and stops.
+        // Before anything else goes: without `b/.local/bin/hive` its next pass would run the
+        // hive installed on this machine, which may be a build that lets tmux fall back.
+        let _ = std::fs::remove_file(self.root.join("a/.hive/config.toml"));
+        let _ = std::fs::remove_file(self.root.join("bin/ssh"));
+        std::thread::sleep(Duration::from_secs(3));
         for m in ["ta", "tb"] {
             support::kill_server(&self.root.join(m));
         }
-        // A relay still running (it polls every second here) sees its remote gone, and stops.
-        let _ = std::fs::remove_dir_all(&self.root);
-        std::thread::sleep(Duration::from_secs(3));
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }

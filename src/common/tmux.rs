@@ -56,14 +56,15 @@ pub fn exact_active_pane(session: &str) -> String {
 /// - It never reaches a server it was not pointed at. Which one it talks to is the
 ///   environment's to say (`TMUX`, `TMUX_TMPDIR`), but tmux falls back to the one in `/tmp`
 ///   **without a word** when `TMUX_TMPDIR` names a directory that is gone. A hive that
-///   outlived a private server would then act on the user's own; here it fails instead.
+///   outlived a private server would then act on the user's own; with the socket named
+///   here ([`private_socket`]) it fails instead, whenever the directory went.
 ///
 /// In unit tests it reaches no server at all.
 pub fn command() -> Command {
     let mut c = Command::new(resolve_tmux_path());
     if cfg!(test) {
         c.args(["-S", "/nonexistent/hive-unit-tests"]);
-    } else if let Some(socket) = lost_socket(
+    } else if let Some(socket) = private_socket(
         std::env::var_os("TMUX").as_deref(),
         std::env::var_os("TMUX_TMPDIR").as_deref(),
     ) {
@@ -72,17 +73,28 @@ pub fn command() -> Command {
     c
 }
 
-/// The socket to insist on when `TMUX_TMPDIR` names a directory that is not there: tmux
-/// would use `/tmp`. `None` = tmux's own choice is right (`$TMUX` names a socket by path,
-/// which has no fallback; like tmux, one that is empty or starts with a comma names none).
-fn lost_socket(tmux: Option<&OsStr>, tmpdir: Option<&OsStr>) -> Option<PathBuf> {
+/// The socket tmux means by `TMUX_TMPDIR`, for `-S`, which has no fallback. `None` = none
+/// is given, or `$TMUX` names one by path (one that is empty or starts with a comma names
+/// none, to tmux too).
+///
+/// With `-S` tmux neither makes the socket's directory nor checks that it is private, so
+/// both are done here. One that is not private is left to tmux, which refuses it and says so.
+fn private_socket(tmux: Option<&OsStr>, tmpdir: Option<&OsStr>) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     if tmux.is_some_and(|t| !matches!(t.as_encoded_bytes().first(), None | Some(b','))) {
         return None;
     }
     let dir = Path::new(tmpdir.filter(|d| !d.is_empty())?);
     // SAFETY: no arguments, cannot fail.
     let uid = unsafe { libc::getuid() };
-    (!dir.is_dir()).then(|| dir.join(format!("tmux-{uid}")).join("default"))
+    // Resolved, as tmux does: the panes get this path in `$TMUX`.
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let dir = dir.join(format!("tmux-{uid}"));
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    let private = std::fs::symlink_metadata(&dir).map_or(true, |m| {
+        m.is_dir() && m.uid() == uid && m.mode() & 0o007 == 0
+    });
+    private.then(|| dir.join("default"))
 }
 
 /// Get all tmux sessions with their windows and panes, in one `list-panes -a`.
@@ -851,24 +863,76 @@ pub fn clean_claude_title(title: &str) -> String {
 mod tests {
     use super::{
         cat_arg, clean_claude_title, exact, exact_active_pane, exact_pane, exact_window,
-        is_automatic_window_name, lost_socket, parse_clients, parse_sessions, pick_client,
+        is_automatic_window_name, parse_clients, parse_sessions, pick_client, private_socket,
         prompt_arg_in, sh_quote, window_name_arg, write_prompt_file, INLINE_PROMPT_MAX,
     };
 
     #[test]
-    fn a_private_server_that_is_gone_is_never_swapped_for_the_shared_one() {
+    fn a_private_server_is_named_by_its_socket_also_once_it_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
         let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
-        let lost = lost_socket(None, os("/nonexistent/x")).unwrap();
-        assert!(lost.starts_with("/nonexistent/x") && lost.ends_with("default"));
+        let root = std::env::temp_dir().join(format!("hive-socket-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let of = |tmux| private_socket(tmux, Some(root.as_os_str()));
+
+        // The directory of a first start is made, for its owner only.
+        let socket = of(None).unwrap();
+        let dir = socket.parent().unwrap();
+        assert!(socket.starts_with(root.canonicalize().unwrap()) && socket.ends_with("default"));
+        let mode = |m| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
         for names_none in ["", ",1,0"] {
-            let got = lost_socket(os(names_none), os("/nonexistent/x"));
-            assert_eq!(got.as_ref(), Some(&lost), "TMUX={names_none:?}");
+            let got = of(os(names_none));
+            assert_eq!(got.as_ref(), Some(&socket), "TMUX={names_none:?}");
         }
-        // tmux's own choice stands: a directory that is there, none given, or `$TMUX` set.
-        assert_eq!(lost_socket(None, os("/")), None);
-        assert_eq!(lost_socket(None, None), None);
-        assert_eq!(lost_socket(None, os("")), None);
-        assert_eq!(lost_socket(os("/s,1,0"), os("/nonexistent/x")), None);
+        // One that others can enter is tmux's to refuse.
+        mode(0o707);
+        assert_eq!(of(None), None);
+        mode(0o700);
+        // tmux's own choice stands: `$TMUX` names a socket, or no directory is given.
+        assert_eq!(of(os("/s,1,0")), None);
+        assert_eq!(private_socket(None, None), None);
+        assert_eq!(private_socket(None, os("")), None);
+
+        std::fs::remove_dir_all(&root).unwrap();
+        let gone = of(None).unwrap();
+        assert!(gone.starts_with(&root) && gone.ends_with("default"));
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn unit_tests_reach_no_server() {
+        let c = super::command();
+        let args: Vec<_> = c.get_args().collect();
+        assert_eq!(args, ["-S", "/nonexistent/hive-unit-tests"]);
+    }
+
+    /// A tmux started any other way than through [`super::command`] can fall back to the
+    /// user's server.
+    #[test]
+    fn nothing_in_src_starts_tmux_by_its_name() {
+        fn scan(dir: &std::path::Path, found: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    scan(&p, found);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let bare = |l: &str| {
+                        l.contains(concat!("Command::new(\"", "tmux\")"))
+                            || l.contains(concat!("process::command(\"", "tmux\")"))
+                    };
+                    let lines = text.lines().enumerate().filter(|(_, l)| bare(l));
+                    found.extend(lines.map(|(i, _)| format!("{}:{}", p.display(), i + 1)));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        scan(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(found.is_empty(), "use tmux::command(): {found:?}");
     }
 
     #[test]

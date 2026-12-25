@@ -248,7 +248,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("hive-find-{}", std::process::id()));
         let dir = |n: &str| root.join(n);
         std::fs::create_dir_all(dir("a-directory/tool")).unwrap();
-        // 0o611: others may run it, its owner may not.
+        // 0o611: others may run it, its owner may not. Root may, on Linux.
         for (d, mode) in [
             ("not-executable", 0o644),
             ("not-for-us", 0o611),
@@ -260,12 +260,14 @@ mod tests {
             let perms = std::fs::Permissions::from_mode(mode);
             std::fs::set_permissions(dir(d).join("tool"), perms).unwrap();
         }
+        // SAFETY: no arguments, cannot fail.
+        let root_user = unsafe { libc::geteuid() } == 0;
         let path = |dirs: &[&str]| std::env::join_paths(dirs.iter().map(|d| dir(d))).unwrap();
         let all = path(&[
             "missing",
             "a-directory",
             "not-executable",
-            "not-for-us",
+            if root_user { "missing" } else { "not-for-us" },
             "first",
             "second",
         ]);
@@ -273,7 +275,10 @@ mod tests {
         // The file went away (an upgrade, an uninstall): the next call finds the other one.
         std::fs::remove_file(dir("first").join("tool")).unwrap();
         assert_eq!(find_in(&all, "tool"), Some(dir("second").join("tool")));
-        assert_eq!(find_in(&path(&["a-directory", "not-for-us"]), "tool"), None);
+        assert_eq!(
+            find_in(&path(&["a-directory", "not-executable"]), "tool"),
+            None
+        );
         // Unit tests run in the crate root, where `scripts` holds a script that can be run.
         let script = "deploy-homeserver.sh";
         let scripts = std::env::current_dir().unwrap().join("scripts");
