@@ -103,7 +103,19 @@ Prometheus text, scraped. Not pushed over OTLP, which needs an async runtime.
 - Counters cover all time. A rolling window would read as counter resets.
 - Status labels carry no payload (`needs_permission`, not the tool name), or the series multiply.
 - Remote rows are not counted: each machine reports its own.
-- `pmset -g log` takes about two seconds, so `common/machine.rs` caches it for five minutes.
+- A scrape answers from its own thread, on a copy of the snapshot: it never holds the request loop or the
+  data thread. So does `/api/stats`, which shares its numbers.
+- **No request waits for `pmset -g log`** (about three seconds of CPU). `machine::known_sleep_log` returns the
+  last reading and starts the next in the background once that one is five minutes old. Only `hive stats`
+  waits for its own.
+- Active and web time are counted **up to the last reading, never past it**: time after it may turn out to
+  be sleep, and taking it back would make a counter fall, which reads as a reset. So these two series
+  move in steps of about five minutes, and are **left out** until the first reading is there (a few seconds
+  after the first scrape). `/api/stats` says how far they reach in `time_until`, `null` before the first.
+- `activity.jsonl` is parsed once per process: `ActivityLog` keeps the parsed lines and reads on from the
+  last complete one. A file that shrank, was replaced or no longer has that line there is read again whole.
+- macOS keeps about a week of `pmset` log. A sleep older than that is no longer subtracted, so an interval that
+  held it grows again, by at most the two-hour cap.
 
 ## Chrome tabs (`hive open`, ports)
 

@@ -2,7 +2,8 @@
 //!
 //! Phase 3a covers lifecycle events (open/close/freeze/thaw/kill) → counts and per-day opens.
 //! Time-per-session lands in Phase 3b once focus events are logged. The aggregation lives in
-//! `common::activity::compute_stats` so this and the web `/api/stats` endpoint agree.
+//! `common::activity` and is shared with the web `/api/stats` endpoint. This one waits for the
+//! OS power log; the web counts time only up to its last reading, so its figures can lag.
 
 use anyhow::Result;
 

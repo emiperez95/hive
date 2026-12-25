@@ -281,9 +281,7 @@ fn git_dir_mtimes(git_dir: &str) -> (Option<std::time::SystemTime>, Option<std::
 /// repository.
 ///
 /// Cached in memory for the process's lifetime, keyed on the git dir's index and
-/// HEAD mtimes with a [`MAX_AGE`] ceiling — the same shape as `machine.rs`'s
-/// `pmset` memoization, and for the same reason: cheap enough once, too slow on a
-/// loop.
+/// HEAD mtimes with a [`MAX_AGE`] ceiling: cheap enough once, too slow on a loop.
 pub fn health_for_cwd(cwd: &str) -> Option<WorktreeHealth> {
     let key = cwd.to_string();
     if let Ok(map) = cache().lock() {
