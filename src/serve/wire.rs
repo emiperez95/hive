@@ -3,7 +3,8 @@
 //!
 //! - **Nothing changed → `304`, no body.** Every answer has an `ETag`; the page sends back the
 //!   one it holds. For the lists the tag covers what a person reads, not the figures that move
-//!   every second ([`sessions_tag`]). The page asks for a full list every 15 s for those.
+//!   every second ([`sessions_tag`]). For those the page asks for the full list from time to
+//!   time: `/api/active` every 15 s, the others every 60 s.
 //! - **A chat grew → only its new messages.** The answer names checkpoints, "the first `n`
 //!   messages hash to `h`" ([`Parts::checkpoints`]), and the page sends them back. Where one
 //!   still holds here, the messages before it are left out. Nothing is remembered per client,
@@ -11,8 +12,8 @@
 //!   goes out whole.
 //! - **The rest is compressed**, once per body, not once per request ([`gzipped`]).
 //!
-//! All of it is asked for in request headers: an older page, the sidebar and another machine's
-//! hive send none of them and get the plain, full answer.
+//! All of it is asked for in request headers. An older page, the sidebar and another machine's
+//! hive don't send the tags or checkpoints and get the full answer (a browser's compressed).
 
 use crate::common::jsonl;
 use crate::ipc::messages::SessionStatus;
@@ -25,7 +26,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
-use tiny_http::{Header, Request, Response};
+use tiny_http::{Header, Method, Request, Response};
 
 /// Checkpoints of the messages a chat client holds; it repeats what it was last sent.
 const HAVE: &str = "X-Hive-Have";
@@ -34,7 +35,7 @@ const FROM: &str = "X-Hive-From";
 
 /// Below this, compression saves less than a packet.
 const GZIP_MIN: usize = 1024;
-/// How many compressed bodies are kept: the pages, the lists and a few chats.
+/// How many compressed bodies are kept: the pages, the slow lists and a few chats.
 const GZIP_KEPT: usize = 16;
 /// How many transcripts are kept as read.
 const CHATS_KEPT: usize = 4;
@@ -63,7 +64,11 @@ impl Asked {
                 .unwrap_or_default()
         };
         Asked {
-            etags: header("If-None-Match"),
+            // An action has been done by the time it is answered: "you have that" would hide it.
+            etags: match request.method() {
+                Method::Get | Method::Head => header("If-None-Match"),
+                _ => String::new(),
+            },
             have: header(HAVE),
             gzip: takes_gzip(&header("Accept-Encoding")),
         }
@@ -103,6 +108,8 @@ fn reply(
     body: impl FnOnce() -> String,
 ) -> Reply {
     let held = asked.holds(&tag);
+    // A weak tag is a list with figures that move: its next body is another one.
+    let comes_again = !tag.starts_with("W/");
     let mut headers = vec![
         ("ETag", tag),
         ("Cache-Control", cache.to_string()),
@@ -118,7 +125,7 @@ fn reply(
     headers.push(("Content-Type", mime.to_string()));
     let body = body();
     if asked.gzip && body.len() >= GZIP_MIN {
-        if let Some(small) = gzipped(body.as_bytes()) {
+        if let Some(small) = gzipped(body.as_bytes(), comes_again) {
             headers.push(("Content-Encoding", "gzip".to_string()));
             return Reply {
                 status: 200,
@@ -183,8 +190,8 @@ fn weak_tag(view: &impl Serialize) -> String {
     format!("W/{}", exact_tag(&text))
 }
 
-/// A busy row is stamped by every tool call, and no list shows that time or its cache: it
-/// shows how long the row has been busy.
+/// A busy row is stamped by every tool call. The lists show how long it has been busy
+/// instead, so its last use and its cache may be as old as the last full list.
 fn busy(status: Option<&SessionStatus>) -> bool {
     status.is_some_and(|s| *s != SessionStatus::Waiting)
 }
@@ -195,10 +202,7 @@ pub fn sessions_tag(sessions: &[SessionView]) -> String {
     let still: Vec<SessionView> = sessions
         .iter()
         .map(|s| {
-            let mut s = SessionView {
-                processes: Vec::new(),
-                ..s.clone()
-            };
+            let mut s = s.clone();
             s.cpu = 0.0;
             s.mem_kb = 0;
             // The windows carry it; no list shows the session's own.
@@ -258,9 +262,9 @@ pub fn conversations_tag(convs: &[ConversationView]) -> String {
 
 type Kept = ((usize, u64), Arc<Vec<u8>>);
 
-/// `body` compressed, from the last few when it was compressed before: several clients, and
-/// one that asks again, cost one compression per change.
-fn gzipped(body: &[u8]) -> Option<Arc<Vec<u8>>> {
+/// `body` compressed. With `keep` it is kept for the next one who asks: a page or a chat costs
+/// one compression per change, however many ask.
+fn gzipped(body: &[u8], keep: bool) -> Option<Arc<Vec<u8>>> {
     static KEPT: Mutex<VecDeque<Kept>> = Mutex::new(VecDeque::new());
     let key = (body.len(), sum(body));
     if let Ok(kept) = KEPT.lock() {
@@ -268,17 +272,15 @@ fn gzipped(body: &[u8]) -> Option<Arc<Vec<u8>>> {
             return Some(Arc::clone(small));
         }
     }
-    let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(GZIP_LEVEL));
+    let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     z.write_all(body).ok()?;
     let small = Arc::new(z.finish().ok()?);
-    if let Ok(mut kept) = KEPT.lock() {
+    if let Some(mut kept) = KEPT.lock().ok().filter(|_| keep) {
         kept.push_front((key, Arc::clone(&small)));
         kept.truncate(GZIP_KEPT);
     }
     Some(small)
 }
-
-const GZIP_LEVEL: u32 = 6;
 
 // ── Chats ───────────────────────────────────────────────────────────────────
 
@@ -371,8 +373,15 @@ pub fn chat(request: Request, parts: &Parts, extra: &[String]) {
 /// long transcript that changed takes a while to read), and only for a session that is live:
 /// the launch of a killed Claude never gets its notification and would read "running" forever.
 pub fn local_chat(request: Request, cwd: &str, session_id: Option<&str>) {
-    let parts = jsonl::resolve_jsonl_path(cwd, session_id).map(|p| transcript_parts(&p));
-    let parts = parts.unwrap_or_else(|| Arc::new(Parts::new(Vec::new())));
+    let parts = match jsonl::resolve_jsonl_path(cwd, session_id).map(|p| transcript_parts(&p)) {
+        Some(Ok(parts)) => parts,
+        // Not an empty chat: the page keeps what it shows when the answer is no list.
+        Some(Err(e)) => {
+            let error = format!("cannot read the transcript: {e}");
+            return json(request, serde_json::json!({ "error": error }).to_string());
+        }
+        None => Arc::new(Parts::new(Vec::new())),
+    };
     // In-flight launches have no transcript entry, so they ride along as synthetic trailing
     // entries: the live cards at the end of the chat. Read every time, since a workflow's
     // progress is in another file than the transcript.
@@ -391,23 +400,24 @@ struct ReadChat {
 }
 
 /// The messages of one transcript, read again only when the file changed. The lock is held
-/// while it is read, so clients that ask for the same chat at once read it once.
-fn transcript_parts(path: &Path) -> Arc<Parts> {
+/// while it is read, so clients that ask for the same chat at once read it once. Another chat
+/// waits meanwhile, as all of them did when this ran on the request loop. A failed read is
+/// never kept: the next poll tries again.
+fn transcript_parts(path: &Path) -> std::io::Result<Arc<Parts>> {
     static CHATS: Mutex<VecDeque<ReadChat>> = Mutex::new(VecDeque::new());
+    let mut chats = CHATS.lock().unwrap_or_else(|e| e.into_inner());
     // Taken before the read: a line written meanwhile leaves an old stamp on new content,
     // which costs one more read, never a missed line.
-    let stamp = std::fs::metadata(path)
-        .and_then(|m| Ok((m.len(), m.modified()?)))
-        .ok();
-    let mut chats = CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let meta = std::fs::metadata(path)?;
+    let stamp = (meta.len(), meta.modified()?);
     if let Some(i) = chats.iter().position(|c| c.path == path) {
-        if let Some(c) = chats.remove(i).filter(|c| Some(c.stamp) == stamp) {
+        if let Some(c) = chats.remove(i).filter(|c| c.stamp == stamp) {
             let parts = Arc::clone(&c.parts);
             chats.push_front(c);
-            return parts;
+            return Ok(parts);
         }
     }
-    let messages = jsonl::read_conversation_messages(path).unwrap_or_default();
+    let messages = jsonl::read_conversation_messages(path)?;
     let parts = Arc::new(Parts::new(
         messages
             .into_iter()
@@ -415,15 +425,13 @@ fn transcript_parts(path: &Path) -> Arc<Parts> {
             .filter_map(|m| serde_json::to_string(&m).ok())
             .collect(),
     ));
-    if let Some(stamp) = stamp {
-        chats.push_front(ReadChat {
-            path: path.to_path_buf(),
-            stamp,
-            parts: Arc::clone(&parts),
-        });
-        chats.truncate(CHATS_KEPT);
-    }
-    parts
+    chats.push_front(ReadChat {
+        path: path.to_path_buf(),
+        stamp,
+        parts: Arc::clone(&parts),
+    });
+    chats.truncate(CHATS_KEPT);
+    Ok(parts)
 }
 
 #[cfg(test)]
@@ -519,8 +527,18 @@ mod tests {
     #[test]
     fn the_same_body_is_compressed_once() {
         let body = "once ".repeat(1000);
-        let first = gzipped(body.as_bytes()).unwrap();
-        assert!(Arc::ptr_eq(&first, &gzipped(body.as_bytes()).unwrap()));
+        let first = gzipped(body.as_bytes(), true).unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &gzipped(body.as_bytes(), true).unwrap()
+        ));
+        // One that never comes again takes no place from those that do.
+        let body = "moving ".repeat(1000);
+        let first = gzipped(body.as_bytes(), false).unwrap();
+        assert!(!Arc::ptr_eq(
+            &first,
+            &gzipped(body.as_bytes(), false).unwrap()
+        ));
     }
 
     #[test]
@@ -620,11 +638,11 @@ mod tests {
             format!("{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{t}\"}}}}\n")
         };
         std::fs::write(&path, line("one")).unwrap();
-        let first = transcript_parts(&path);
+        let first = transcript_parts(&path).unwrap();
         assert_eq!(first.messages.len(), 1);
-        assert!(Arc::ptr_eq(&first, &transcript_parts(&path)));
+        assert!(Arc::ptr_eq(&first, &transcript_parts(&path).unwrap()));
         std::fs::write(&path, line("one") + &line("two")).unwrap();
-        let grown = transcript_parts(&path);
+        let grown = transcript_parts(&path).unwrap();
         assert_eq!(grown.messages.len(), 2);
         assert_eq!(
             grown.held(&first.checkpoints()),
@@ -632,7 +650,123 @@ mod tests {
             "one message has no checkpoint"
         );
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(transcript_parts(&path).messages.is_empty());
+        assert!(transcript_parts(&path).is_err());
+    }
+
+    /// Kept as an empty chat, a failed read would blank it until the file changed.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_read_is_an_error_and_is_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hive-wire-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        std::fs::write(
+            &path,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+        )
+        .unwrap();
+        let mode = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        // Root reads it all the same.
+        if std::fs::read(&path).is_err() {
+            assert!(transcript_parts(&path).is_err());
+        }
+        mode(0o600);
+        assert_eq!(transcript_parts(&path).unwrap().messages.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_action_is_answered_whatever_tag_is_sent() {
+        let of = |method| {
+            let request: Request = tiny_http::TestRequest::new()
+                .with_method(method)
+                .with_header(Header::from_bytes("If-None-Match", "\"a\"").unwrap())
+                .into();
+            Asked::of(&request).holds("\"a\"")
+        };
+        assert!(of(Method::Get));
+        assert!(!of(Method::Post));
+    }
+
+    /// `row` with `fields` written over it.
+    fn with(row: &serde_json::Value, fields: serde_json::Value) -> serde_json::Value {
+        let mut row = row.clone();
+        for (k, v) in fields.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        row
+    }
+
+    #[test]
+    fn the_boards_tag_covers_the_card_and_not_its_clock() {
+        use serde_json::json;
+        let tag = |row: serde_json::Value| {
+            board_tag(&[serde_json::from_value::<BoardCard>(row).unwrap()])
+        };
+        let idle = json!({
+            "id": "i", "short_id": "i", "stage": "now", "kind": "live", "attention": 2,
+            "status": "Waiting", "state_secs": 3, "last_activity": "2026-12-01T00:00:00Z",
+        });
+        let busy = with(&idle, json!({"status": "Working"}));
+        let used = json!({"last_activity": "2026-12-02T00:00:00Z"});
+        assert_eq!(
+            tag(idle.clone()),
+            tag(with(&idle, json!({"state_secs": 9})))
+        );
+        assert_eq!(tag(busy.clone()), tag(with(&busy, used.clone())));
+        for change in [
+            used,
+            json!({"status": "Working"}),
+            json!({"title": "t"}),
+            json!({"stage": "waiting"}),
+            json!({"stage_note": "n"}),
+            json!({"mode": "ship"}),
+            json!({"kind": "frozen"}),
+            json!({"unseen": true}),
+            json!({"attention": 1}),
+            json!({"attention_rank": 1}),
+        ] {
+            assert_ne!(
+                tag(idle.clone()),
+                tag(with(&idle, change.clone())),
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_conversations_tag_covers_the_row_and_not_its_load() {
+        use serde_json::json;
+        let tag = |row: serde_json::Value| {
+            conversations_tag(&[serde_json::from_value::<ConversationView>(row).unwrap()])
+        };
+        let idle = json!({
+            "id": "i", "short_id": "i", "lifecycle": "live", "status": "Waiting",
+            "last_activity": "2026-12-01T00:00:00Z",
+        });
+        let busy = with(&idle, json!({"status": "Working"}));
+        let used = json!({"last_activity": "2026-12-02T00:00:00Z"});
+        let load = json!({"cpu": 9.0, "mem_kb": 9});
+        assert_eq!(tag(idle.clone()), tag(with(&idle, load)));
+        assert_eq!(tag(busy.clone()), tag(with(&busy, used.clone())));
+        for change in [
+            used,
+            json!({"status": "Working"}),
+            json!({"title": "t"}),
+            json!({"lifecycle": "closed"}),
+            json!({"frozen": true}),
+            json!({"frozen_note": "n"}),
+            json!({"note": "n"}),
+            json!({"parent": "p"}),
+        ] {
+            assert_ne!(
+                tag(idle.clone()),
+                tag(with(&idle, change.clone())),
+                "{change}"
+            );
+        }
     }
 
     fn session(status: &str) -> SessionView {

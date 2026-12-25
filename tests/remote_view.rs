@@ -624,6 +624,12 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
         assert_eq!(tail[0], list[list.len() - 1]);
         assert_eq!(tail[1]["text"], "one more");
     }
+    // The list leaves the processes out; the info window still gets them.
+    let active = get_json(pb, "/api/active");
+    let row = session(&active, SESSION).unwrap();
+    assert_eq!(row["processes"], serde_json::json!([]));
+    let info = get_json(pb, "/api/session-info?session=%F0%9F%90%9D%20work");
+    assert!(!info["processes"].as_array().unwrap().is_empty(), "{info}");
     // The pages and the lists: the same tag again is a 304, and gzip only for who takes it.
     let (_, h, plain) = ask(pa, "/", &[]);
     assert!(!h.contains_key("content-encoding"));

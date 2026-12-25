@@ -31,14 +31,15 @@ by default, because it listens on the LAN **with no login**.
 ## What an answer costs (`serve/wire.rs`)
 
 The phone page polls all the time, often over mobile data. Everything here is asked for in request
-headers, so an older page, the sidebar and another machine's hive get the plain, full answer.
+headers. An older page, the sidebar and another machine's hive send no tag, and get the full answer.
 
 - **Unchanged is a `304`.** Pages, lists and chats carry an `ETag`. The page keeps the text and sends the tag
   itself (`pollText`, `readChat`). JSON is `no-store` and pages are `no-cache`, so no browser cache, nor the iPhone
   app's, answers for hive.
 - **The tag of a list covers what a person reads.** CPU, memory, `state_secs` and a busy window's last tool call are
   left out (`sessions_tag`, `board_tag`, `conversations_tag`), or it would never match. The page counts ages on by
-  itself (`tickAges`) and asks for the whole list every 15 s, which bounds how old those figures get. A new field
+  itself (`tickAges`) and asks for the whole list from time to time, which bounds how old those figures get: 15 s
+  for `/api/active`, 60 s for the others. A new field
   that moves by itself must be left out there too. One that a person must see at once must not.
 - **An open chat gets only what is new.** `X-Hive-Have` carries checkpoints, `<n>.<hash of the first n messages>`, at
   1, 16 and 256 messages before the end. The page sends back what it was given; where one still holds,
@@ -46,10 +47,13 @@ headers, so an older page, the sidebar and another machine's hive get the plain,
   shorter one or an old message that changed fails the hash and goes out whole. The page puts the tail on the
   messages it held **when it asked**, so answers that cross are harmless.
 - The page keeps the last four chats in memory: going back to one is a `304`.
-- **One poll at a time**: the timers skip while an answer is awaited (15 s at most), or a slow connection carries
-  the same download several times.
-- gzip above 1 KB, kept by body: one compression per change, not per request.
+- **One poll at a time per endpoint**: a timer skips while an answer is awaited (5 s at most, 15 s for a chat that comes
+  whole), or a slow connection carries the same download several times. Fetches are numbered: one asked for
+  earlier never replaces a later one.
+- gzip above 1 KB. Pages and chats are kept compressed, so they cost one compression per change. The full body of a list
+  with moving figures is another one each second, so it is compressed each time it goes out.
 - A transcript is parsed again only when its size or time changed. `/api/messages` answers from its own thread.
+  A transcript that can't be read is an error, never an empty chat: the page keeps what it shows.
 - **`processes` is always empty in `/api/active`**; the info window reads them from `/api/session-info`. The field stays,
   because sidebars of older builds refuse a list without it.
 - A chat on another machine is fetched from it whole at each poll; the saving is between here and the phone.
@@ -96,8 +100,7 @@ into some other program. Starting a todo never completes it.
   write from a script fires no `input` event. Enter sends, also with Shift; line breaks, which only a
   paste or dictation can put there, are turned to spaces on send.
 - The logic of these, and of the polling, is run in node by `tests/phone_page.rs`, which takes the page's script from the
-  section comments: keep `// --- The open chat ---`, `// --- The message box ---`, `// --- Polling ---` and
-  `// --- Polled lists ---`.
+  section comments: keep them (`// --- … ---`). The test names one that is gone.
 - Links: only `http(s)` becomes an anchor. A `localhost` link is pointed at the host the page came from.
 - The mode list (`MODES`) and the cache colours (`cacheState`) are copies of Rust tables, held equal by
   tests.

@@ -515,7 +515,7 @@ pub fn run_web_server(
                             Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() })
                                 .to_string(),
                         };
-                        respond_json(request, json);
+                        wire::json(request, json);
                     });
                     continue;
                 } else if method == Method::Get && PROXIED_GETS.contains(&path) && by_session {
@@ -943,7 +943,7 @@ pub fn run_web_server(
                 std::thread::spawn(move || {
                     let summary = crate::common::activity::compute_stats_nowait(days);
                     let json = serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string());
-                    respond_json(request, json);
+                    wire::json(request, json);
                 });
             }
 
@@ -2157,11 +2157,6 @@ fn project_artifacts_json(project: &str, convs: &[ConversationView]) -> String {
         "groups": groups,
     })
     .to_string()
-}
-
-/// Answer with a JSON body (the forwarded requests answer from their own threads).
-fn respond_json(request: tiny_http::Request, json: String) {
-    wire::json(request, json);
 }
 
 /// Read the request body once. The remote gate has usually read it already (to look for a

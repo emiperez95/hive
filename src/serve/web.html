@@ -2660,7 +2660,7 @@ function renderTaskCard(t) {
 }
 
 // Elapsed ticks client-side from the launch timestamp. Deliberately NOT sent by the
-// server: fetchMessages skips re-rendering when the JSON is byte-identical, and a
+// server: fetchMessages draws nothing when the server says the chat is the same, and a
 // server-side clock would differ every 2s and re-render the whole chat each poll.
 function tickElapsed() {
   for (const el of document.querySelectorAll('.wf-elapsed[data-start]')) {
@@ -3320,10 +3320,16 @@ let msgApplied = 0;
 
 // A poll that is still waiting for its answer. Another one would ask for the same data again,
 // which on a slow connection is all it carries. Not for ever: a request can hang.
-const WAIT_LIMIT_MS = 15000;
-let msgAskedAt = 0;      // 0: none is waiting
-let sessionsAskedAt = 0;
-const stillWaiting = at => at > 0 && Date.now() - at < WAIT_LIMIT_MS;
+// It is not cut off, only no longer waited for. Most answers are small; a chat that is not held
+// here comes whole.
+const WAIT_LIMIT_MS = 5000;
+const WHOLE_CHAT_LIMIT_MS = 15000;
+const stillWaiting = (at, limit) => at > 0 && Date.now() - at < limit;
+let msgAskedAt = 0; // 0: none is waiting
+const listsAskedAt = new Map(); // url -> when
+const waitingForMessages = () =>
+  stillWaiting(msgAskedAt, heldChats.has(convKey()) ? WAIT_LIMIT_MS : WHOLE_CHAT_LIMIT_MS);
+const waitingForList = url => stillWaiting(listsAskedAt.get(url) || 0, WAIT_LIMIT_MS);
 
 // Where the open conversation's messages are read.
 function messagesUrl() {
@@ -3353,12 +3359,13 @@ async function fetchMessages() {
   const n = ++msgFetches;
   msgAskedAt = Date.now();
   try {
-    const chat = await readChat(messagesUrl(), heldChats.get(key));
+    const held = heldChats.get(key);
+    const chat = await readChat(messagesUrl(), held);
     // The conversation was left in the meantime, or a later fetch already answered.
     if (key !== convKey() || n < msgApplied) return;
     msgApplied = n;
     if (!chat) return; // an error answer: keep what is on screen
-    if (chat === shownChat || (shownChat && chat.etag && chat.etag === shownChat.etag)) return;
+    if (shownChat && (chat === held || (chat.etag && chat.etag === shownChat.etag))) return;
     holdChat(key, chat);
     shownChat = chat;
     wasAtBottom = chatAtBottom();
@@ -3372,7 +3379,13 @@ async function fetchMessages() {
 
 function startMessagePolling() {
   stopMessagePolling();
-  msgPollTimer = setInterval(() => { if (!stillWaiting(msgAskedAt)) fetchMessages(); }, 2000);
+  msgPollTimer = setInterval(() => { if (!waitingForMessages()) fetchMessages(); }, 2000);
+}
+
+// What was asked before a pause, or on another network, may never answer.
+function forgetWaits() {
+  msgAskedAt = 0;
+  listsAskedAt.clear();
 }
 
 function stopMessagePolling() {
@@ -3405,9 +3418,10 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) { postWebEvent('web_blur', null, true); micCancel(); }
   else {
     postWebEvent('web_view', selectedSession);
-    msgAskedAt = sessionsAskedAt = 0; // what was asked before the pause may never answer
+    forgetWaits();
   }
 });
+window.addEventListener('online', forgetWaits);
 window.addEventListener('pagehide', () => { postWebEvent('web_blur', null, true); micCancel(); });
 
 // --- Dictation (inside the iPhone app only: docs/ios-app.md) ---
@@ -3819,14 +3833,21 @@ const polled = new Map(); // url -> { text, etag, at }
 async function pollText(url, last, fullEvery = 60000) {
   const p = polled.get(url);
   const same = p && p.etag && last && p.text === last && Date.now() - p.at < fullEvery;
-  const res = await fetch(url, { cache: 'no-store', headers: same ? { 'If-None-Match': p.etag } : {} });
-  if (same && res.status === 304) return last;
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  const text = await res.text();
-  polled.set(url, { text, etag: res.headers.get('ETag') || '', at: Date.now() });
-  return text;
+  const at = Date.now();
+  listsAskedAt.set(url, at);
+  try {
+    const headers = same ? { 'If-None-Match': p.etag } : {};
+    const res = await fetch(url, { cache: 'no-store', headers });
+    if (same && res.status === 304) return last;
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const text = await res.text();
+    polled.set(url, { text, etag: res.headers.get('ETag') || '', at: Date.now() });
+    return text;
+  } finally {
+    if (listsAskedAt.get(url) === at) listsAskedAt.delete(url);
+  }
 }
-// The list's CPU and memory, and how long a row has been busy, are this old at most.
+// The list's CPU and memory are this old at most.
 const SESSIONS_FULL_EVERY_MS = 15000;
 let sessionsAt = 0; // when `sessions` was read: its `state_secs` count on from here
 
@@ -3861,39 +3882,37 @@ function markOffline() {
   if (listTab === 'resume' && !conversationsLoaded) renderList();
 }
 
+// Numbered like the chat's fetches: a list asked for earlier never replaces a later one.
+let sessionFetches = 0;
+let sessionsApplied = 0;
+
 async function fetchSessions() {
-  const asked = sessionsAskedAt = Date.now();
+  const n = ++sessionFetches;
+  // An action empties `lastFrozenJson`: what was asked before it doesn't count.
+  if (!lastFrozenJson || !waitingForList('/api/frozen')) fetchFrozen();
   try {
-    // Active view now comes from the conversation model (/api/active). Same
-    // SessionView shape as the old /api/sessions, so rendering is unchanged.
+    // Active view comes from the conversation model (/api/active).
     const json = await pollText('/api/active', lastSessionsJson, SESSIONS_FULL_EVERY_MS);
-
-    // Frozen windows are polled alongside sessions.
-    let frJson = '[]';
-    try { frJson = await pollText('/api/frozen', lastFrozenJson); } catch (e) { /* keep last */ }
-
-    if (json !== lastSessionsJson) { sessions = JSON.parse(json); sessionsAt = Date.now(); }
-    if (frJson !== lastFrozenJson) frozenList = JSON.parse(frJson);
+    if (n < sessionsApplied) return;
+    const changed = json !== lastSessionsJson;
+    if (changed) { sessions = JSON.parse(json); sessionsAt = Date.now(); }
+    sessionsApplied = n;
     // Only after a parse that actually yielded data — a reachable server returning
     // garbage is not "connected", and marking it so would suppress the banner forever.
     markOnline();
+    lastSessionsJson = json;
 
-    // Only re-render the list when either set actually changed. (The Resume tab
-    // renders from `conversations`, refreshed separately by fetchConversations.)
-    if (listTab !== 'resume' && (json !== lastSessionsJson || frJson !== lastFrozenJson)) {
-      renderList();
-    } else {
-      tickAges();
-    }
-    if (json !== lastSessionsJson) refreshInfoMode();
+    // Only re-render the list when it changed. (The Resume tab renders from
+    // `conversations`, refreshed separately by fetchConversations.)
+    if (changed && listTab !== 'resume') renderList();
+    else tickAges();
+    if (changed) refreshInfoMode();
     checkPendingOpen();
     if (auxTick++ % 3 === 0) fetchAux();
-    lastSessionsJson = json;
-    lastFrozenJson = frJson;
 
     // The resumable set changes slowly and is only visible on the Resume tab, so
     // poll it only while that tab is showing.
-    if (listTab === 'resume') fetchConversations();
+    if (listTab === 'resume' && !waitingForList('/api/conversations')) fetchConversations();
 
     // In detail view, only update badges (not chat — that has its own poll)
     if (selectedSession) {
@@ -3901,20 +3920,36 @@ async function fetchSessions() {
       if (obj) updateDetailBadges(obj);
     }
   } catch (e) {
-    markOffline();
-  } finally {
-    if (asked === sessionsAskedAt) sessionsAskedAt = 0;
+    if (n >= sessionsApplied) markOffline();
   }
+}
+
+// Frozen windows, polled with the sessions but on their own: neither waits for the other.
+let frozenFetches = 0;
+let frozenApplied = 0;
+async function fetchFrozen() {
+  const n = ++frozenFetches;
+  try {
+    const json = await pollText('/api/frozen', lastFrozenJson);
+    if (n < frozenApplied) return;
+    frozenApplied = n;
+    if (json === lastFrozenJson) return;
+    frozenList = JSON.parse(json);
+    lastFrozenJson = json;
+    // Before the first list there is nothing to draw it with.
+    if (lastSyncAt && listTab !== 'resume') renderList();
+  } catch (e) { /* keep last */ }
 }
 
 // Fetch closed/resumable conversations for the Resume tab (own cadence).
 async function fetchConversations() {
   try {
     const json = await pollText('/api/conversations', lastConversationsJson);
-    if (json !== lastConversationsJson) conversations = JSON.parse(json);
+    const changed = json !== lastConversationsJson;
+    if (changed) conversations = JSON.parse(json);
     conversationsLoaded = true;
     conversationsFailed = false;
-    if (json !== lastConversationsJson) {
+    if (changed) {
       lastConversationsJson = json;
       if (listTab === 'resume') renderList();
     }
@@ -5091,6 +5126,7 @@ async function fetchAmbient() {
 // Slower-moving data the list decorates itself with: mute flags, board titles, projects.
 async function fetchAux() {
   fetchAmbient();
+  if (waitingForList('/api/board')) return;
   try {
     const j = await pollText('/api/board', lastBoardJson);
     if (j !== lastBoardJson) {
@@ -5676,7 +5712,7 @@ updateAppHeight();
 // Start polling
 fetchAux();
 fetchSessions();
-pollTimer = setInterval(() => { if (!stillWaiting(sessionsAskedAt)) fetchSessions(); }, 1500);
+pollTimer = setInterval(() => { if (!waitingForList('/api/active')) fetchSessions(); }, 1500);
 // Warm the resumable set once at startup so the Resume tab paints on first tap
 // instead of opening on a spinner. It's only refetched while that tab is showing.
 fetchConversations();
