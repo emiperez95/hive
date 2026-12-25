@@ -17,7 +17,6 @@
 //! window index must be digits, and the host must be a configured remote.
 
 use anyhow::{anyhow, bail, Result};
-use std::process::Command;
 
 use crate::common::config::{HiveConfig, RemoteConfig, REMOTE_SESSION};
 use crate::common::registry::{bare_session_name, remote_session_name, Conversation};
@@ -63,7 +62,7 @@ fn is_index(s: &str) -> bool {
 /// The attach windows open on this machine: (local window index, listed session name,
 /// remote window index). No network — it is what `__hive_remote` holds right now.
 pub fn attach_windows() -> Vec<(String, String, String)> {
-    let out = Command::new("tmux")
+    let out = crate::common::tmux::command()
         .args([
             "list-windows",
             "-t",
@@ -125,7 +124,7 @@ fn should_allow_clipboard(current: &str) -> bool {
 /// other machine's clipboard. `get-clipboard off` (tmux ≥ 3.6, ignored where unknown) keeps
 /// it one way: a program in a pane may set the clipboard, never read it.
 fn allow_remote_clipboard() {
-    let tmux = |args: &[&str]| Command::new("tmux").args(args).output();
+    let tmux = |args: &[&str]| crate::common::tmux::command().args(args).output();
     let current = tmux(&["show", "-sv", "set-clipboard"])
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
@@ -281,7 +280,7 @@ pub struct AttachWindow {
 
 /// Every attach window open on this machine, with whether it has given up.
 pub fn attach_window_states() -> Vec<AttachWindow> {
-    let out = Command::new("tmux")
+    let out = crate::common::tmux::command()
         .args([
             "list-windows",
             "-t",
@@ -409,7 +408,7 @@ pub fn close_idle_windows(
         let Some(w) = windows.iter().find(|w| w.index == index) else {
             continue;
         };
-        let _ = Command::new("tmux")
+        let _ = crate::common::tmux::command()
             .args(["kill-window", "-t", &w.id])
             .status();
     }
@@ -464,7 +463,7 @@ pub fn open_window(
     // Every time: either tmux server may have restarted since the last open.
     allow_remote_clipboard();
 
-    let tmux = |args: &[&str]| Command::new("tmux").args(args).output();
+    let tmux = |args: &[&str]| crate::common::tmux::command().args(args).output();
     let session_alive = tmux(&["has-session", "-t", &exact(REMOTE_SESSION)])
         .map(|o| o.status.success())
         .unwrap_or(false);
@@ -577,7 +576,7 @@ pub fn close_window(listed_session: &str, window_index: &str) -> bool {
     for (idx, session, remote_idx) in attach_windows() {
         if session == listed_session && remote_idx == window_index {
             let target = crate::common::tmux::exact_window(REMOTE_SESSION, &idx);
-            closed |= Command::new("tmux")
+            closed |= crate::common::tmux::command()
                 .args(["kill-window", "-t", &target])
                 .status()
                 .map(|s| s.success())
@@ -604,7 +603,7 @@ fn session_name_to_window_name(value: &str) -> Option<String> {
 /// user's config is read, never written. Best effort: a failure leaves the plain name.
 fn name_status_after_window(session: &str) {
     let tmux = |args: &[&str]| {
-        Command::new("tmux")
+        crate::common::tmux::command()
             .args(args)
             .output()
             .ok()
@@ -639,6 +638,7 @@ fn name_status_after_window(session: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     /// The view session's name ends in the remote shell's pid: `…_2_4711 ;` → `…_2_PID ;`.
     fn without_pid(calls: &str) -> String {
@@ -828,7 +828,8 @@ mod tests {
                 .arg("-c")
                 .arg(c.replace("'ssh'", ssh))
                 .env("HIVE_RETRY_WAIT", "0")
-                .env_remove("TMUX")
+                // The script marks its window with a tmux option: no server is there.
+                .env("TMUX", "/nonexistent/socket,1,0")
                 .env_remove("TMUX_PANE")
                 .stdin(std::process::Stdio::null())
                 .output()
@@ -864,7 +865,8 @@ mod tests {
                 .arg("-c")
                 .arg(c.replace("'ssh'", &ssh))
                 .env("HIVE_RETRY_WAIT", "0")
-                .env_remove("TMUX")
+                // The script marks its window with a tmux option: no server is there.
+                .env("TMUX", "/nonexistent/socket,1,0")
                 .env_remove("TMUX_PANE")
                 .stdin(std::process::Stdio::null())
                 .output()
@@ -940,9 +942,11 @@ mod tests {
         let (new, old) = (dir.join("new"), dir.join("old"));
         std::fs::create_dir_all(&new).unwrap();
         std::fs::create_dir_all(&old).unwrap();
+        // A pid above any system's limit: on Linux the script reads `/proc/<pid>/exe`, and a
+        // plain number was once a real process of the CI machine.
         let script = |who: &str| {
             format!(
-                "#!/bin/sh\ncase \"$1\" in display-message) echo 4242;; show) ;; \
+                "#!/bin/sh\ncase \"$1\" in display-message) echo 999999999;; show) ;; \
                  *) echo \"{who}: $*\" >> '{}';; esac\n",
                 dir.join("calls").display()
             )
@@ -958,7 +962,7 @@ mod tests {
             let _ = std::fs::remove_file(dir.join("calls"));
             std::fs::write(
                 new.join("lsof"),
-                format!("#!/bin/sh\necho p4242\necho n{server_binary}\n"),
+                format!("#!/bin/sh\necho p999999999\necho n{server_binary}\n"),
             )
             .unwrap();
             std::fs::set_permissions(new.join("lsof"), std::fs::Permissions::from_mode(0o755))
@@ -967,7 +971,7 @@ mod tests {
                 .arg("-c")
                 .arg(attach_script("s", "0"))
                 .env("PATH", format!("{}:/usr/bin:/bin", new.display()))
-                .env_remove("TMUX")
+                .env("TMUX", "/nonexistent/socket,1,0")
                 .status()
                 .unwrap()
                 .success();
@@ -1023,7 +1027,7 @@ mod tests {
                 .arg(attach_script("🛰 Argus", "2"))
                 .env("HOME", &dir)
                 .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-                .env_remove("TMUX")
+                .env("TMUX", "/nonexistent/socket,1,0")
                 .env("CLIP", clip)
                 .status()
                 .unwrap()

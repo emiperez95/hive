@@ -279,7 +279,7 @@ fn close_subject(
         return Ok(());
     }
     let target = exact_window(&p.session_name, &p.window_index);
-    let ok = std::process::Command::new("tmux")
+    let ok = crate::common::tmux::command()
         .args(["kill-window", "-t", &target])
         .output()
         .is_ok_and(|o| o.status.success());
@@ -528,7 +528,7 @@ fn defer(args: &[&str]) -> Result<()> {
         &rest.join(" "),
         &sh_quote(&log.to_string_lossy()),
     );
-    let ok = std::process::Command::new("tmux")
+    let ok = crate::common::tmux::command()
         .args(["run-shell", "-b", &cmd])
         .status()
         .is_ok_and(|s| s.success());

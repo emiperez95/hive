@@ -15,7 +15,6 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Command;
 
 use crate::common::persistence::cache_dir;
 use crate::common::projects::ensure_tmux_session_named;
@@ -146,7 +145,7 @@ impl FrozenState {
 
 /// `CLAUDE_CONFIG_DIR` in a tmux environment (`scope`: `-t =<session>` or `-g`).
 fn env_config_dir(scope: &[&str]) -> Option<String> {
-    let out = Command::new("tmux")
+    let out = crate::common::tmux::command()
         .arg("show-environment")
         .args(scope)
         .arg("CLAUDE_CONFIG_DIR")
@@ -237,7 +236,7 @@ pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
     // session on this tmux server must stop here: otherwise it leaves a frozen entry for a
     // window that was never ours. That is exactly what a remote row's placement
     // (`"<session> @<host>"`) is, should one ever get past the callers' own checks.
-    let here = Command::new("tmux")
+    let here = crate::common::tmux::command()
         .args([
             "has-session",
             "-t",
@@ -307,7 +306,7 @@ pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
     // Kill just this window — frees the Claude process. The conversation JSONL on disk is
     // untouched, so it stays resumable.
     let win_target = crate::common::tmux::exact_window(&target.session_name, &target.window_index);
-    let killed = Command::new("tmux")
+    let killed = crate::common::tmux::command()
         .args(["kill-window", "-t", &win_target])
         .output()
         .map(|o| o.status.success())
@@ -416,7 +415,7 @@ pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
     // Exact match — a bare `-t` prefix-matches a longer session name (see `tmux::exact`),
     // which would thaw the window into a different project's session.
     let tmux_target = crate::common::tmux::exact(&session_name);
-    let session_alive = Command::new("tmux")
+    let session_alive = crate::common::tmux::command()
         .args(["has-session", "-t", &tmux_target])
         .output()
         .map(|o| o.status.success())
@@ -425,7 +424,7 @@ pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
     let window_name = thawed_window_name(title_on_disk(&entry).as_deref(), &entry.window_name);
     if session_alive {
         // Add a new window to the existing session and resume in it.
-        let mut cmd = Command::new("tmux");
+        let mut cmd = crate::common::tmux::command();
         cmd.args(["new-window", "-t", &tmux_target]);
         if let Some(name) = &window_name {
             cmd.args(["-n", name]);
@@ -456,7 +455,7 @@ pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
         } else {
             crate::common::tmux::exact_active_pane(&session_name)
         };
-        let _ = Command::new("tmux")
+        let _ = crate::common::tmux::command()
             .args(["send-keys", "-t", &keys_to, &startup, "Enter"])
             .output();
     } else {

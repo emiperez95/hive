@@ -22,7 +22,6 @@ use serde::Deserialize;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use sysinfo::System;
@@ -190,7 +189,7 @@ pub fn ensure_web_autostart() {
     }
     // `new-session` on an existing name is a harmless no-op error (we already
     // returned when the server was up); ignore the status either way.
-    let _ = Command::new("tmux")
+    let _ = crate::common::tmux::command()
         .args(["new-session", "-d", "-s", WEB_SESSION, &cmd])
         .status();
 }
@@ -840,7 +839,7 @@ pub fn run_web_server(
                         &placement.session_name,
                         &placement.window_index,
                     );
-                    let ok = std::process::Command::new("tmux")
+                    let ok = crate::common::tmux::command()
                         .args(["kill-window", "-t", &target])
                         .output()
                         .is_ok_and(|o| o.status.success());
@@ -1025,7 +1024,7 @@ pub fn run_web_server(
                     eprintln!("  TTS HLS: requesting | {} chars input", text_len);
                     let start = std::time::Instant::now();
 
-                    let output = std::process::Command::new("curl")
+                    let output = crate::common::process::command("curl")
                         .args([
                             "-s",
                             "--max-time",
@@ -1057,7 +1056,7 @@ pub fn run_web_server(
                                 let playlist_url = format!("{}{}", host, playlist_path);
                                 for _ in 0..30 {
                                     std::thread::sleep(Duration::from_millis(500));
-                                    if let Ok(check) = std::process::Command::new("curl")
+                                    if let Ok(check) = crate::common::process::command("curl")
                                         .args(["-s", "--max-time", "2", &playlist_url])
                                         .output()
                                     {
@@ -1894,7 +1893,7 @@ pub fn run_web_server(
                         let sid = req.get("session_id")?.as_str()?;
                         let url = format!("{}/hls/{}", host, sid);
                         eprintln!("  TTS cancel: {}", sid);
-                        let _ = std::process::Command::new("curl")
+                        let _ = crate::common::process::command("curl")
                             .args(["-s", "-X", "DELETE", &url])
                             .output();
                         Some(r#"{"ok":true}"#.to_string())
@@ -2082,7 +2081,7 @@ pub fn run_web_server(
                         "video/MP2T"
                     };
 
-                    match std::process::Command::new("curl")
+                    match crate::common::process::command("curl")
                         .args(["-s", "--max-time", "10", &tts_url])
                         .output()
                     {

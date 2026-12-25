@@ -55,7 +55,7 @@ pub fn run_fork(args: ForkArgs) -> Result<()> {
     // client acts on whichever one tmux guesses.
     if args.switch && std::env::var_os("TMUX").is_some() {
         if let Some(pane) = &forked.pane {
-            let _ = std::process::Command::new("tmux")
+            let _ = crate::common::tmux::command()
                 .args(["select-window", "-t", pane])
                 .output();
         }

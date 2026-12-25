@@ -128,7 +128,7 @@ impl WorktreeState {
             // Rename tmux session if it exists. Exact target: a bare `-t` prefix-matches,
             // so an old-format session that's NOT running would rename whichever live
             // session happens to share its prefix (see `tmux::exact`).
-            let _ = std::process::Command::new("tmux")
+            let _ = crate::common::tmux::command()
                 .args([
                     "rename-session",
                     "-t",

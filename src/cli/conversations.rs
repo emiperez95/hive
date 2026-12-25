@@ -10,7 +10,6 @@
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1122,6 +1121,7 @@ fn filter_registry(
     ConversationRegistry {
         pending_parents: Vec::new(),
         unwritten: reg.unwritten.clone(),
+        tmux_sessions: reg.tmux_sessions.clone(),
         conversations: reg
             .conversations
             .iter()
@@ -2064,8 +2064,7 @@ fn attach_or_switch(session: &str) {
         switch_to_session(session);
     } else {
         use std::os::unix::process::CommandExt;
-        let tmux = crate::common::tmux::resolve_tmux_path();
-        let _ = Command::new(tmux)
+        let _ = crate::common::tmux::command()
             .args(["attach-session", "-t", &exact(session)])
             .exec();
     }
@@ -2161,7 +2160,7 @@ fn run_conversations_tui(opts: &ConvOptions) -> Result<()> {
             );
             unskip_session(&f.session);
             if let Some(pane) = &f.pane {
-                let _ = Command::new("tmux")
+                let _ = crate::common::tmux::command()
                     .args(["select-window", "-t", pane])
                     .output();
             }
@@ -6511,14 +6510,14 @@ fn open_new_conversation(session: &str, cwd: &str, env: &[(String, String)]) -> 
     // Exact target throughout: `-t "📊 Avateen"` prefix-matches "📊 Avateen Hub", which
     // put the new window (and the switch) in the wrong project's session.
     let target = exact(session);
-    let alive = Command::new("tmux")
+    let alive = crate::common::tmux::command()
         .args(["has-session", "-t", &target])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
 
     if alive {
-        let mut cmd = Command::new("tmux");
+        let mut cmd = crate::common::tmux::command();
         cmd.args(["new-window", "-t", &target, "-c", cwd]);
         for (k, v) in env {
             cmd.arg("-e").arg(format!("{k}={v}"));
@@ -6528,7 +6527,7 @@ fn open_new_conversation(session: &str, cwd: &str, env: &[(String, String)]) -> 
         }
         // Session target for new-window, ACTIVE-PANE target for send-keys: `=name`
         // is not a pane and send-keys would fail, leaving a bare shell.
-        let _ = Command::new("tmux")
+        let _ = crate::common::tmux::command()
             .args([
                 "send-keys",
                 "-t",
@@ -6557,7 +6556,7 @@ fn connect_worktree(project: &str, branch: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("unknown worktree '{project}/{branch}'"))?;
     let session = entry.session_name.clone();
 
-    let alive = Command::new("tmux")
+    let alive = crate::common::tmux::command()
         .args(["has-session", "-t", &exact(&session)])
         .output()
         .map(|o| o.status.success())
@@ -6611,7 +6610,7 @@ fn close_conversation(conv: &Conversation) -> Result<String> {
     } else {
         exact_window(&p.session_name, &p.window_index)
     };
-    let ok = Command::new("tmux")
+    let ok = crate::common::tmux::command()
         .args(["kill-window", "-t", &target])
         .output()
         .map(|o| o.status.success())
@@ -7376,6 +7375,7 @@ mod tests {
         ConversationRegistry {
             pending_parents: Vec::new(),
             unwritten: Default::default(),
+            tmux_sessions: Vec::new(),
             conversations: convs
                 .into_iter()
                 .map(|c| (c.id.as_str().to_string(), c))

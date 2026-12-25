@@ -659,7 +659,7 @@ pub fn spawn_detached(args: &[&str]) -> Result<()> {
             rest.join(" "),
             sh_quote(&log.to_string_lossy())
         );
-        let ok = std::process::Command::new("tmux")
+        let ok = crate::common::tmux::command()
             .args(["run-shell", "-b", &cmd])
             .status()
             .is_ok_and(|s| s.success());

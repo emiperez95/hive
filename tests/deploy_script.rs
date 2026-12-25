@@ -3,6 +3,8 @@
 //! PATH the script gives the server. Nothing here reaches a real server, this machine's
 //! launchd or its tmux server (`TMUX_TMPDIR` is private, `$TMUX` removed).
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -81,8 +83,8 @@ impl Server {
 
     fn deploy(&self, args: &[&str]) -> (i32, String) {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/deploy-homeserver.sh");
-        let out = Command::new("bash")
-            .arg(script)
+        let mut c = Command::new("bash");
+        c.arg(script)
             .args(args)
             .env("HIVE_DEPLOY_SSH", self.root.join("bin/ssh"))
             .env("HIVE_DEPLOY_SCP", self.root.join("bin/scp"))
@@ -96,10 +98,10 @@ impl Server {
             )
             .env("HIVE_DEPLOY_VERIFY_SECS", "10")
             .env("HOME", self.root.join("here"))
+            .env("TMUX_TMPDIR", self.root.join("tmux"))
             .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .output()
-            .unwrap();
+            .env_remove("TMUX_PANE");
+        let out = support::isolated(c).output().unwrap();
         (
             out.status.code().unwrap_or(-1),
             format!(

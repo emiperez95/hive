@@ -24,7 +24,6 @@
 //! `process::parse_resume_id` attribute the window to the fork instead of its source.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{anyhow, Result};
 
@@ -347,7 +346,7 @@ pub fn fork(
 /// live session, or a session (re)created for it.
 pub(crate) fn launch(dst: &ForkTarget, command: &str) -> Result<Option<String>> {
     let target = exact(&dst.session);
-    let alive = Command::new("tmux")
+    let alive = crate::common::tmux::command()
         .args(["has-session", "-t", &target])
         .output()
         .map(|o| o.status.success())
@@ -366,7 +365,7 @@ pub(crate) fn launch(dst: &ForkTarget, command: &str) -> Result<Option<String>> 
         // `-d` + the reported pane id, not "the session's current window": the source
         // is usually sitting in this very session, and the window must not be taken
         // from under it (nor the keys typed into it).
-        let mut cmd = Command::new("tmux");
+        let mut cmd = crate::common::tmux::command();
         cmd.args(["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", &target]);
         cmd.args(["-c", &dst.cwd]);
         for (k, v) in &dst.env {
@@ -379,7 +378,7 @@ pub(crate) fn launch(dst: &ForkTarget, command: &str) -> Result<Option<String>> 
         }
         id
     };
-    let ok = Command::new("tmux")
+    let ok = crate::common::tmux::command()
         .args(["send-keys", "-t", &pane, command, "Enter"])
         .output()
         .map(|o| o.status.success())

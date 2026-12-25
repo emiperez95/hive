@@ -5,11 +5,10 @@
 //! These tests run the actual compiled binary, so they don't need tmux.
 //! They only test commands that are safe to run without side effects.
 
-use std::process::Command;
+mod support;
 
-fn hive_cmd() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_hive"))
-}
+use std::process::Command;
+use support::hive_cmd;
 
 // --- Version & Help ---
 
@@ -807,11 +806,10 @@ fn a_message_is_owed_until_it_is_answered_and_the_answer_reaches_the_sender() {
 fn overview_and_read_show_a_conversation_and_change_nothing() {
     let home = std::env::temp_dir().join(format!("hive-overview-test-{}", std::process::id()));
     std::fs::remove_dir_all(&home).ok();
-    let tmux = home.join("tmux");
     let root = home.join("garden");
     let slug = home.join(".claude-work/projects/garden");
     let cache = home.join(".hive/cache");
-    for d in [&tmux, &root, &slug, &cache] {
+    for d in [&root, &slug, &cache] {
         std::fs::create_dir_all(d).unwrap();
     }
     const ID: &str = "11111111-2222-4333-8444-555555555555";
@@ -869,11 +867,7 @@ fn overview_and_read_show_a_conversation_and_change_nothing() {
         let out = hive_cmd()
             .args(args)
             .env("HOME", &home)
-            .env("TMUX_TMPDIR", &tmux)
             .env("HIVE_REMINDERS_CMD", &*reminders.borrow())
-            .env_remove("TMUX")
-            .env_remove("CLAUDE_PID")
-            .env_remove("CLAUDE_CODE_SESSION_ID")
             .output()
             .unwrap();
         (
