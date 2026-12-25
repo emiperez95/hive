@@ -44,7 +44,7 @@ hive msg --reply-to <id> [--wait] -- <text>                          # to = the 
 hive inbox [--all] [--peek]                                          # adds "owed replies" section
 hive wait --reply <id>                                               # new wait mode, beside --all / --any
 hive mode <orchestrator|coordinator|discuss|ship|off> [--id <conv>]
-hive ask <project[/branch]>[@remote] [--plan] [--model m] [--effort e] [--from id] [--switch] -- <brief>   # see task / coordinator
+hive ask <project[/branch]>[@remote] [--plan | --plan-mode] [--model m] [--effort e] [--from id] [--switch] -- <brief>   # see task / coordinator
 hive close --delete-worktree                                         # deferred like close
 ```
 
@@ -52,6 +52,8 @@ hive close --delete-worktree                                         # deferred 
   (it is `hive wait --reply <id>` deferred, same two-step as `hive wait`).
 - `hive report` stays, as a shorthand: a message to `parent` with the git facts. Its
   observable behaviour must not change (children report exactly as today).
+- **`--reply-to` with the id of a question you sent yourself** settles it: it goes to whoever was asked, and
+  they no longer owe a reply. For a child whose question the human answered in its own window.
 - **Addresses** (v1): full id, short id, `parent`, `child:<branch>`, `child:<project>` (one started by `hive ask`). Resolved and
   validated like every other id (`resolve_id`); the inbox file name is only ever a full id.
 - `hive close --delete-worktree`: after the turn ends, close the window, then
@@ -174,8 +176,11 @@ answer back, with no branch or worktree: for areas that are files and notes, not
 - `task.md`: read the project's docs, do the brief, save what lasts in the project's files,
   report once with the answer itself, `hive close`. Code is changed right there too; a
   worktree and a ship child only when that project's CLAUDE.md asks for that flow.
-- `--plan` starts it in plan mode. The human approves the plan in the child's window, and that
-  is the yes for exactly what it lists. A thaw replays the mode it is in by then.
+- `--plan`: it sends its plan to the manager as a question that starts with `PLAN:`, the manager
+  shows it to the human and passes their words back. `--plan-mode`: Claude's own plan mode, for
+  risky work; the human approves in the child's window, and the manager is told that a plan waits
+  there (`PLAN WAITING:`). Either yes is for exactly what the plan lists
+  ([children.md](children.md#ask)).
 - A folder Claude doesn't trust yet under the target's profile: nothing starts, and the human
   is told to open Claude there once. Another asked child still out in the same checkout: a note.
 - `coordinator.md`: route by the map in its own project's CLAUDE.md; answer from an area's
@@ -184,7 +189,7 @@ answer back, with no branch or worktree: for areas that are files and notes, not
   independent; one combined answer; `hive wait` only when nothing is open with the human.
 - **The permission limits are in both**: free to look things up and edit the area's own files;
   the human's yes, through the manager, for what leaves the machine, spends money or deletes.
-  The manager never gives that yes itself.
+  The manager never gives that yes itself, nor the yes to a plan.
 - **The report has no git facts**: the checkout is shared and what is dirty there may be
   someone else's. The inbox says so instead.
 - `hive close --delete-worktree` refuses for such a child, whatever its mode.

@@ -10,7 +10,7 @@ use crate::common::fork::{launch, new_uuid, ForkSource, ForkTarget};
 use crate::common::modes::Mode;
 use crate::common::projects::ProjectRegistry;
 use crate::common::registry::{resolve_parent, Conversation, ConversationSidecar, SpawnInfo};
-use crate::common::reports::{self, short, Gate, GitFacts, Inbox, Report};
+use crate::common::reports::{self, short, Gate, GitFacts, Inbox, OpenAsk, PlanVia, Report};
 use crate::common::tmux::{
     cat_arg, exact_window, prompt_dir, sh_quote, write_prompt_file, TYPED_COMMAND_MAX,
 };
@@ -306,8 +306,8 @@ pub struct AskArgs {
     pub switch: bool,
     pub model: Option<String>,
     pub effort: Option<Effort>,
-    /// Start in plan mode: the human approves the plan in the child's window.
-    pub plan: bool,
+    /// The human approves a plan first, and where (`--plan`, `--plan-mode`).
+    pub plan: Option<PlanVia>,
     pub brief: Option<String>,
     /// The id to start it under, minted by the machine that asked
     /// (`hive ask <project>@<remote>`), which records the child before it starts.
@@ -370,9 +370,9 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
         .projects
         .get(project)
         .and_then(|c| c.startup_command.clone());
-    if args.plan && skips_permissions(startup.as_deref()) {
+    if args.plan == Some(PlanVia::Window) && skips_permissions(startup.as_deref()) {
         bail!(
-            "--plan can't hold in '{}': its startup command skips all permission checks \
+            "--plan-mode can't hold in '{}': its startup command skips all permission checks \
              (--dangerously-skip-permissions). Nothing was started.",
             args.key
         );
@@ -392,7 +392,14 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
         }
         None => new_uuid()?,
     };
-    let prompt = reports::ask_brief(&manager, &dst.cwd, &args.key, &task, args.plan);
+    let prompt = reports::ask_brief(
+        &manager,
+        &dst.cwd,
+        &args.key,
+        &task,
+        args.plan,
+        &dst.session,
+    );
     // Two asks into a project with no session yet would both try to create it.
     let lock = crate::common::persistence::lock_cache_file("ask.lock", Duration::from_secs(20));
     // Under the lock, so that two asks at once see each other.
@@ -414,10 +421,10 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
         startup: startup.as_deref(),
         prompt: &prompt,
         mode: Some(Mode::Task),
-        permission: if args.plan {
-            Permission::Plan
-        } else {
-            Permission::Auto
+        permission: match args.plan {
+            Some(PlanVia::Window) => Permission::Plan,
+            Some(PlanVia::Manager) => Permission::NotPlan,
+            None => Permission::Auto,
         },
         tier: Tier {
             model: Some(&model),
@@ -454,10 +461,7 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
     );
     println!("  its answer arrives as `[hive report]`, its questions as `[hive msg]` — read");
     println!("  both with `hive inbox`; `hive children` shows where it stands");
-    if args.plan {
-        println!("  plan mode: it does nothing until the human approves its plan in that window —");
-        println!("  tell them to go there; you can't approve it for them");
-    }
+    print_plan_note(args.plan, "that window");
     if let Some(note) = trust_note {
         println!("  note: {note}");
     }
@@ -536,9 +540,12 @@ fn run_ask_remote(args: AskArgs, key: String, remote: String) -> Result<()> {
         "--effort",
         effort.name(),
     ];
-    if args.plan {
-        words.push("--plan");
-    }
+    let (flag, rules) = plan_words(args.plan, hello.plan_to_manager, &project.session);
+    words.extend(flag);
+    let task = match rules {
+        Some(rules) => format!("{}\n\n{rules}", task.trim_end()),
+        None => task,
+    };
     words.push("-");
     let started = relay::ssh(
         &r,
@@ -589,9 +596,7 @@ fn run_ask_remote(args: AskArgs, key: String, remote: String) -> Result<()> {
     );
     println!("  a relay on this machine fetches its reports and questions over ssh; they");
     println!("  arrive as usual — `hive inbox`, `hive children`, `hive msg --reply-to`");
-    if args.plan {
-        println!("  plan mode: the human approves its plan in its window on @{remote}");
-    }
+    print_plan_note(args.plan, &format!("its window on @{remote}"));
     if !hello.tmux_server {
         println!("  note: no tmux server was running on @{remote}; this ask started one from ssh");
         if !hello.credentials_file && cfg!(target_os = "macos") {
@@ -607,6 +612,42 @@ fn run_ask_remote(args: AskArgs, key: String, remote: String) -> Result<()> {
         println!("  @{remote}: {}", line.trim());
     }
     Ok(())
+}
+
+/// What the manager must know about a child that plans first: whose yes it is.
+fn print_plan_note(plan: Option<PlanVia>, window: &str) {
+    match plan {
+        Some(PlanVia::Manager) => {
+            println!(
+                "  plan first: its plan comes to you as a message (`PLAN: …`). Show it to the"
+            );
+            println!("  human and send back their own words; you can't approve it for them");
+        }
+        Some(PlanVia::Window) => {
+            println!("  plan mode: it does nothing until the human approves its plan in {window}.");
+            println!("  It tells you when the plan is there; you can't approve it for them");
+        }
+        None => {}
+    }
+}
+
+/// The flag the remote's `hive ask` gets for `plan`, and the rules to add to the brief when
+/// its own hive would not say them. To one from before `--plan-mode` (`knows` false), `--plan`
+/// means Claude's plan mode, with nothing sent to the manager.
+fn plan_words(
+    plan: Option<PlanVia>,
+    knows: bool,
+    session: &str,
+) -> (Option<&'static str>, Option<String>) {
+    let Some(via) = plan else {
+        return (None, None);
+    };
+    match (via, knows) {
+        (PlanVia::Manager, true) => (Some("--plan"), None),
+        (PlanVia::Window, true) => (Some("--plan-mode"), None),
+        (PlanVia::Manager, false) => (None, Some(reports::plan_rules(via, session))),
+        (PlanVia::Window, false) => (Some("--plan"), Some(reports::plan_rules(via, session))),
+    }
 }
 
 /// Refuses a folder where the child would sit at Claude's trust dialog with nobody
@@ -807,6 +848,9 @@ enum Permission {
     Unset,
     /// Auto, unless the project's startup command picks a mode.
     Auto,
+    /// Auto, also over a project that starts in plan mode (any other mode it picks is kept):
+    /// the plan is approved through the manager, which can't end Claude's plan mode.
+    NotPlan,
     /// Plan, whatever the project picks: the human asked to approve first.
     Plan,
 }
@@ -980,6 +1024,12 @@ fn spawn_command(
     let ours = match permission {
         Permission::Auto if !sets_flag(&words, "--permission-mode") => Some("auto"),
         // After the project's own flag, if any: Claude takes the last one (measured).
+        Permission::NotPlan
+            if !sets_flag(&words, "--permission-mode")
+                || permission_mode.as_deref() == Some("plan") =>
+        {
+            Some("auto")
+        }
         Permission::Plan => Some("plan"),
         _ => None,
     };
@@ -1468,6 +1518,13 @@ fn render_msg(r: &Report) -> String {
         s.push_str(&format!(
             "\n   answer: hive msg --reply-to {id} -- '<your answer>'\n"
         ));
+        if r.is_plan() {
+            s.push_str(
+                "   It is a plan, and only the human can approve it: show it to them, ask, and \
+                 answer with\n   exactly what they say. Their yes covers what it lists, nothing \
+                 more.\n",
+            );
+        }
     }
     s
 }
@@ -1482,7 +1539,7 @@ enum ChildRun {
     Closed,
     /// In a window, waiting on a human decision.
     Blocked,
-    /// In a window, its plan waiting for the human's approval (`hive ask --plan`).
+    /// In a window, its plan waiting for the human's approval (`hive ask --plan-mode`).
     PlanWaiting,
     /// In a window, turn ended.
     Idle,
@@ -1533,6 +1590,49 @@ fn child_state(run: ChildRun, reported: Option<&str>) -> String {
     }
 }
 
+/// [`child_state`], with the question it waits on when it rests on one. `window`: where it
+/// runs, said when the human has to go there.
+fn child_line(
+    run: ChildRun,
+    reported: Option<&str>,
+    ask: Option<&OpenAsk>,
+    window: Option<&str>,
+) -> String {
+    let state = child_state(run, reported);
+    match (run, ask, window) {
+        (ChildRun::PlanWaiting, _, Some(w)) => format!("{state} ({w})"),
+        (ChildRun::Idle | ChildRun::Frozen, Some(ask), _) => format!(
+            "{}, {}",
+            state.trim_end_matches(" — NOT reported"),
+            ask.describe()
+        ),
+        _ => state,
+    }
+}
+
+/// A child on another machine: what its machine sent. `plan_up`: how long ago its last word
+/// was that a plan waits in its window.
+fn remote_child_line(
+    reported: Option<&str>,
+    ended: bool,
+    ask: Option<&OpenAsk>,
+    plan_up: Option<&str>,
+) -> String {
+    let state = match (reported, ended) {
+        (Some(ago), _) => format!("reported {ago}"),
+        (None, true) => return "ended — NOT reported".into(),
+        (None, false) => "out".into(),
+    };
+    match (ask, plan_up) {
+        (Some(ask), _) => format!("{state} — {}", ask.describe()),
+        (None, Some(ago)) => {
+            format!("{state} — said {ago} that its plan waits for the human, in its window there")
+        }
+        (None, None) if reported.is_some() => state,
+        (None, None) => "out — no report yet".into(),
+    }
+}
+
 /// The line `hive children` ends with for a manager that ran `hive wait`.
 fn wait_line(wait: &reports::Wait, a: &reports::Assessment) -> String {
     let out: Vec<&str> = a.out().iter().map(|c| c.place.as_str()).collect();
@@ -1563,15 +1663,23 @@ pub fn run_children(id: Option<String>) -> Result<()> {
     crate::common::relay::ensure(&manager);
     let reg = crate::common::conversations::gather_conversations();
     kids.sort_by_key(|(id, o)| (o.parent.clone(), (*id).clone()));
+    let (entries, sent) =
+        Inbox::of(&manager).map_or_else(|_| Default::default(), |i| (i.load(), i.load_sent()));
+    let asks = reports::open_asks(&entries, &sent);
+    let ago = |at: &str| crate::common::frozen::relative_time(at).trim().to_string();
     for (id, o) in kids {
+        let reported = o.reported_at.as_deref().map(ago);
+        let ask = asks.get(id);
         if let Some(host) = &o.remote {
             // Nothing here runs under its id: its state is what its machine sent.
-            let ago = |at: &str| crate::common::frozen::relative_time(at).trim().to_string();
-            let state = match (&o.reported_at, &o.ended_at) {
-                (Some(at), _) => format!("reported {}", ago(at)),
-                (None, Some(_)) => "ended — NOT reported".to_string(),
-                (None, None) => "out — no report yet".to_string(),
-            };
+            let last = entries.iter().flatten().rfind(|r| r.child == **id);
+            let plan_up = last.filter(|r| r.says_plan_waits()).map(|r| ago(&r.at));
+            let state = remote_child_line(
+                reported.as_deref(),
+                o.ended_at.is_some(),
+                ask,
+                plan_up.as_deref(),
+            );
             println!(
                 "{}  {:<28}  {:<12}  {state}",
                 short(id),
@@ -1585,21 +1693,18 @@ pub fn run_children(id: Option<String>) -> Result<()> {
             .and_then(|c| c.parent.clone())
             .or_else(|| o.parent.clone())
             .unwrap_or_else(|| "(no project)".into());
+        let window = conv
+            .and_then(|c| c.placement.as_ref())
+            .map(|p| format!("'{}' window {}", p.session_name, p.window_index));
         println!(
             "{}  {:<28}  {:<12}  {}",
             short(id),
             place,
             tier_label(o.model.as_deref(), o.effort.as_deref()),
-            child_state(
-                child_run(conv),
-                o.reported_at
-                    .as_deref()
-                    .map(|at| crate::common::frozen::relative_time(at).trim().to_string())
-                    .as_deref()
-            )
+            child_line(child_run(conv), reported.as_deref(), ask, window.as_deref())
         );
     }
-    let unread = Inbox::of(&manager).map_or(0, |i| i.load().len().saturating_sub(i.state().read));
+    let unread = Inbox::of(&manager).map_or(0, |i| entries.len().saturating_sub(i.state().read));
     if unread > 0 {
         println!("\n{unread} unread report(s) — `hive inbox`");
     }
@@ -1741,6 +1846,18 @@ mod tests {
             )
         );
         assert_eq!(c.permission_mode.as_deref(), Some("plan"));
+        // One approved through the manager is never in it; another mode the project picks stays.
+        for (own, want) in [
+            (None, "auto"),
+            (Some("claude --permission-mode plan"), "auto"),
+            (Some("claude --permission-mode=plan"), "auto"),
+            (Some("claude --permission-mode acceptEdits"), "acceptEdits"),
+        ] {
+            let c = spawn_command(own, ID, "'x'", Permission::NotPlan, Tier::default());
+            assert_eq!(c.permission_mode.as_deref(), Some(want), "{own:?}");
+            let last = format!("--permission-mode {want} --session-id {ID} 'x'");
+            assert!(c.command.ends_with(&last), "{}", c.command);
+        }
         assert!(skips_permissions(Some(
             "claude --dangerously-skip-permissions"
         )));
@@ -2122,5 +2239,75 @@ mod tests {
             "blocked — needs a human"
         );
         assert_eq!(child_run(None), Gone);
+    }
+
+    #[test]
+    fn a_child_that_waits_for_an_answer_says_for_what() {
+        use ChildRun::*;
+        let ask = |plan| OpenAsk {
+            id: "m_1".into(),
+            plan,
+        };
+        let line = |run, ask: Option<&OpenAsk>| child_line(run, None, ask, Some("'F' window 2"));
+        assert_eq!(
+            line(Frozen, Some(&ask(true))),
+            "frozen, waiting for the human's answer to its plan (m_1)"
+        );
+        // Opened by hand: the question is still there.
+        assert_eq!(
+            line(Idle, Some(&ask(false))),
+            "idle, waiting for a reply (m_1)"
+        );
+        assert_eq!(
+            child_line(Frozen, Some("2m ago"), Some(&ask(false)), None),
+            "reported 2m ago · frozen, waiting for a reply (m_1)"
+        );
+        assert_eq!(
+            line(PlanWaiting, None),
+            "waiting for the human to approve its plan, in its window ('F' window 2)"
+        );
+        // At work, or over: the state says more than an old question.
+        assert_eq!(line(Working, Some(&ask(true))), "working");
+        assert_eq!(line(Closed, Some(&ask(true))), "closed — NOT reported");
+
+        assert_eq!(
+            remote_child_line(None, false, None, None),
+            "out — no report yet"
+        );
+        assert_eq!(
+            remote_child_line(None, false, Some(&ask(true)), None),
+            "out — waiting for the human's answer to its plan (m_1)"
+        );
+        assert_eq!(
+            remote_child_line(None, false, None, Some("5m ago")),
+            "out — said 5m ago that its plan waits for the human, in its window there"
+        );
+        assert_eq!(
+            remote_child_line(Some("1h ago"), false, None, None),
+            "reported 1h ago"
+        );
+        assert_eq!(
+            remote_child_line(None, true, Some(&ask(true)), None),
+            "ended — NOT reported"
+        );
+    }
+
+    /// `--plan` meant Claude's plan mode before `--plan-mode` existed, and that hive says
+    /// nothing to the manager: the rules travel in the brief instead.
+    #[test]
+    fn an_older_remote_is_asked_for_the_same_plan() {
+        use PlanVia::*;
+        assert_eq!(plan_words(None, false, "S"), (None, None));
+        assert_eq!(plan_words(Some(Manager), true, "S"), (Some("--plan"), None));
+        assert_eq!(
+            plan_words(Some(Window), true, "S"),
+            (Some("--plan-mode"), None)
+        );
+        let (flag, rules) = plan_words(Some(Manager), false, "S");
+        assert_eq!(flag, None);
+        assert!(rules.unwrap().starts_with("PLAN FIRST"));
+        let (flag, rules) = plan_words(Some(Window), false, "S");
+        assert_eq!(flag, Some("--plan"));
+        assert!(rules.unwrap().contains("in tmux session S'"));
     }
 }

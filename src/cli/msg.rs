@@ -32,19 +32,27 @@ pub fn run_msg(args: MsgArgs) -> Result<()> {
             if !reports::is_msg_id(rid) {
                 bail!("'{rid}' is not a message id (m_…)");
             }
-            let orig = Inbox::of(&me)?
-                .load()
-                .into_iter()
-                .flatten()
-                .find(|r| r.id.as_deref() == Some(rid.as_str()))
-                .ok_or_else(|| anyhow!("no message {rid} in the inbox of {}", short(&me)))?;
-            if !is_uuidish(&orig.child) {
-                bail!("{rid} came from hive itself — there is no one to reply to");
-            }
+            let inbox = Inbox::of(&me)?;
+            let is_it = |r: &Report| r.id.as_deref() == Some(rid.as_str());
+            let received = inbox.load().into_iter().flatten().find(is_it);
+            // Its own question: this closes it for whoever was asked (`reports::owed`).
+            let own = || inbox.load_sent().into_iter().find(is_it);
+            let orig = received.or_else(own).ok_or_else(|| {
+                anyhow!("{} neither received nor sent a message {rid}", short(&me))
+            })?;
             let thread = orig.thread.clone().or(orig.id.clone());
             // A line the relay brought in from another machine is answered there.
             via = orig.host.clone();
-            (orig.child, thread, Some(rid.clone()))
+            let to = if orig.child == me {
+                orig.to
+                    .ok_or_else(|| anyhow!("{rid} does not say who it was sent to"))?
+            } else {
+                orig.child
+            };
+            if !is_uuidish(&to) {
+                bail!("{rid} came from hive itself — there is no one to reply to");
+            }
+            (to, thread, Some(rid.clone()))
         }
         None => {
             let addr = args.to.as_deref().ok_or_else(|| {

@@ -237,17 +237,23 @@ pub enum Command {
     /// Hand a piece of work to a FRESH conversation in a project's own checkout, another
     /// project's or this one's — no worktree, no branch — and get its answer back as a
     /// report (`/hive:ask`). It runs under that project's auth profile, in auto permission
-    /// mode (see --plan), sonnet + low unless told otherwise. Moves no tmux client.
+    /// mode (but see --plan-mode), sonnet + low unless told otherwise. Moves no tmux client.
     /// Refused when Claude was never told to trust that folder.
     Ask {
         /// Registered project (the asking one is fine), or a registered worktree of one
         /// (`project/branch`). `<project>@<remote>` asks a project registered on another
         /// machine (`hive remote list`), over ssh
         project: String,
-        /// Start it in plan mode: it looks, presents a plan, and the human approves it in
-        /// its window before it does anything
-        #[arg(long)]
+        /// Plan first: it looks, sends its plan to the manager as a message, and does
+        /// nothing until the human's yes comes back. Its instructions hold it to that, not
+        /// a lock: see --plan-mode for risky work
+        #[arg(long, conflicts_with = "plan_mode")]
         plan: bool,
+        /// Start it in Claude's own plan mode, for risky work (clean-ups, deletions,
+        /// purchases): Claude blocks it until the human approves the plan in the child's
+        /// window. It tells the manager when the plan is there
+        #[arg(long)]
+        plan_mode: bool,
         /// The manager it reports to (default: the Claude conversation running this)
         #[arg(long, value_name = "ID")]
         from: Option<String>,
@@ -288,7 +294,8 @@ pub enum Command {
     Msg {
         /// Who to: a conversation id, `parent` or `child:<branch>` (not with --reply-to)
         to: Option<String>,
-        /// Answer message <ID> (from your inbox); goes to whoever sent it
+        /// Answer message <ID> (from your inbox); goes to whoever sent it. With the id of a
+        /// question you sent: it is settled, and no longer waits for a reply
         #[arg(long, value_name = "ID")]
         reply_to: Option<String>,
         /// The recipient owes a reply

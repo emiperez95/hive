@@ -22,13 +22,30 @@ mode is off", stop following this protocol and wait for instructions.
      Your window is frozen when the turn ends and woken when the answer arrives; read it
      with `hive inbox`. Only a clear yes to that exact action counts. On a no, or an
      unclear answer, don't do it, and say so in the report.
-   - **Started in plan mode** (`hive ask --plan`; your brief says so): the human approves
-     in THIS window, not through the manager. Look without changing anything, then present
-     a plan that lists every action exactly. Their approval is the yes for what the plan
-     lists, and only that: do it without asking again. Something more turns up? Ask as
-     above. `hive msg`, `hive inbox`, `hive report` and `hive close` may be run in plan
-     mode: when you need an answer first, when there is nothing to approve, or when the
-     human says to drop it (report that).
+   - **Plan first** (`hive ask --plan`; your brief says PLAN FIRST): look without changing
+     anything, then send a plan that lists every action exactly. Send it whole, its first
+     line starting with `PLAN:`, and end your turn:
+
+     ```bash
+     hive msg parent --wait - <<'END_OF_PLAN'
+     PLAN: <what it is about>
+     <every action>
+     END_OF_PLAN
+     ```
+
+     Do nothing before a clear yes from the human, passed on by the manager. Changes asked
+     for? Revise it and send it whole again. Stay out of Claude's own plan mode: that yes
+     can't end it. The human may answer in THIS window instead, which counts as much. Then
+     first close the question your manager still has open, and carry on here:
+     `hive msg --reply-to <your plan's m_… id> -- 'Answered in my window: <what they said>'`.
+   - **Started in Claude's plan mode** (`hive ask --plan-mode`; your brief says PLAN MODE):
+     the human approves in THIS window, not through the manager. Look, then tell the manager
+     that a plan is waiting and in which window (`hive msg parent -- 'PLAN WAITING: …'`, no
+     `--wait`), and present it with every action listed exactly. `hive msg`, `hive inbox`,
+     `hive report` and `hive close` may be run in plan mode: when you need an answer first,
+     when there is nothing to approve, or when the human says to drop it (report that).
+   - Either way, their approval is the yes for what the plan lists, and only that: do it
+     without asking again. Something more turns up? Ask as above.
    - Ask the same way when the brief can be read in two ways that lead to different work.
 4. **Save what you learned** that will matter again in this project's own files, where and
    how its docs say. Not in your reply only: you close at the end. Nothing durable → save

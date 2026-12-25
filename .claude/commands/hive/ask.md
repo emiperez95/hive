@@ -1,6 +1,6 @@
 ---
 description: Ask a project (another one, or this one) to do something — a fresh conversation in its own checkout (no branch, no worktree) does it, reports the answer back here and closes
-argument-hint: "<project> [--plan] [--model <m>] [--effort <e>] [--switch] <what you want>"
+argument-hint: "<project> [--plan | --plan-mode] [--model <m>] [--effort <e>] [--switch] <what you want>"
 allowed-tools: Bash(hive ask:*), Bash(hive children:*), Bash(hive inbox:*), Bash(hive msg:*), Bash(hive project list:*)
 ---
 
@@ -12,7 +12,7 @@ Arguments: `$ARGUMENTS`
 ## What to run
 
 ```bash
-hive ask <project> [--plan] [--model <m>] [--effort <e>] [--switch] - <<'BRIEF'
+hive ask <project> [--plan | --plan-mode] [--model <m>] [--effort <e>] [--switch] - <<'BRIEF'
 <the brief>
 BRIEF
 ```
@@ -22,9 +22,9 @@ BRIEF
   subject; ask when it isn't clear. Work no project owns goes to this one.
   `<project>@<remote>` asks a project registered on another machine (`hive remote list`),
   over ssh; its answer and questions come back here the same way.
-- `--plan` starts it in plan mode: it looks, presents a plan, and does nothing until the
-  human approves it in its window. Use it for cleanups and purchases, and when the human
-  wants to review first. You can't approve it for them: tell them which window.
+- `--plan` when the human wants to review first: it looks, sends its plan here and does
+  nothing until their yes. `--plan-mode` for risky work (clean-ups, deletions, purchases):
+  Claude itself blocks it until the human approves the plan in its own window.
 - It runs under that project's auth profile, in auto permission mode, on sonnet + low
   unless `--model` / `--effort` say otherwise. `--switch` moves the tmux client to it.
 - Several independent requests: one `hive ask` each. Never two that edit the same files at
@@ -48,4 +48,8 @@ what needs the human's yes; don't write that yourself.
 - A question arrives as `[hive msg]`: run `hive inbox`, answer with `hive msg --reply-to
   <id> -- '<answer>'`. If it asks to send, publish, spend or delete something, only the
   human can say yes: ask them, and pass on what they said.
+- A plan arrives as a message that starts with `PLAN:`. Show it to the human, whole or as a
+  short version that leaves out no action and offers the full text, and ask. Never approve
+  it yourself: answer with exactly what they said, changes included. `PLAN WAITING:` means
+  that they approve in the child's window: tell them which.
 - `hive children` shows where each one stands.
