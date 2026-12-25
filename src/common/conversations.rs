@@ -256,7 +256,7 @@ fn gather_conversations_inner(
         {
             c.status = None;
         }
-        if c.status.is_none() {
+        if c.status.is_none() && transcript_has_a_say(fp, c.last_activity.is_some()) {
             if let Some(js) = jsonl::get_claude_status_from_jsonl_for(&c.cwd, Some(&sid)) {
                 let status = convert_claude_to_session_status(&js.status);
                 c.status = Some(ConversationStatus {
@@ -493,6 +493,24 @@ fn cap_at_idle(last_activity: Option<String>, idle_since_ms: Option<i64>) -> Opt
     match known {
         Some(t) if t <= idle => last_activity,
         _ => Some(idle.to_rfc3339()),
+    }
+}
+
+/// Whether the transcript of a conversation with no hook status can still change its row.
+///
+/// Claude's `busy`, `idle` and `shell` replace whatever the transcript says
+/// ([`reconcile_with_claude`]), so it is read only for a time of last use that nothing else
+/// gave. `waiting` does not say for what: an open plan or question is named in the
+/// transcript. Most open windows are idle without a hook entry, and each one read here is
+/// read again on every refresh.
+fn transcript_has_a_say(
+    claude: Option<&claude_sessions::ClaudeSession>,
+    has_last_activity: bool,
+) -> bool {
+    use claude_sessions::ClaudeSessionStatus as Cs;
+    match claude.and_then(|c| c.status) {
+        Some(Cs::Busy | Cs::Idle | Cs::Shell) => !has_last_activity,
+        Some(Cs::Waiting) | None => true,
     }
 }
 
@@ -1084,6 +1102,43 @@ mod tests {
             });
             assert!(!read, "{status:?} must not read the transcript");
         }
+    }
+
+    #[test]
+    fn the_transcript_is_skipped_only_where_it_cannot_change_the_row() {
+        let settled = [
+            ClaudeSessionStatus::Busy,
+            ClaudeSessionStatus::Idle,
+            ClaudeSessionStatus::Shell,
+        ];
+        for status in settled {
+            let record = claude(status);
+            assert!(!transcript_has_a_say(Some(&record), true), "{status:?}");
+            // Its last entry is the only time of last use there is.
+            assert!(transcript_has_a_say(Some(&record), false), "{status:?}");
+            // What makes the skip safe: nothing a transcript can say survives.
+            let unread = reconcile_with_claude(&record, None, no_summary);
+            for said in [
+                ClaudeStatus::Waiting,
+                ClaudeStatus::PlanReview,
+                ClaudeStatus::QuestionAsked,
+                ClaudeStatus::EditApproval("a.rs".into()),
+                ClaudeStatus::NeedsPermission("Bash: ls".into(), None),
+                ClaudeStatus::Unknown,
+            ] {
+                let said = convert_claude_to_session_status(&said);
+                assert_eq!(
+                    reconcile_with_claude(&record, Some(said), no_summary),
+                    unread
+                );
+            }
+        }
+        // `waiting` needs it for what is asked; without a record it is all there is.
+        assert!(transcript_has_a_say(
+            Some(&claude(ClaudeSessionStatus::Waiting)),
+            true
+        ));
+        assert!(transcript_has_a_say(None, true));
     }
 
     // ── The remote view: local actions never take a remote row ──

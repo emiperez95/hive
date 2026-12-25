@@ -11,11 +11,11 @@
 
 use clap::Parser;
 use hive::common::chrome::{get_chrome_tabs, match_tabs_to_ports};
+use hive::common::jsonl::read_last_lines;
 use hive::common::ports::get_listening_ports_for_pids;
 use hive::common::process::{build_children_map, collect_descendants};
 use hive::common::tmux::get_tmux_sessions;
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::time::Instant;
 use sysinfo::System;
@@ -183,16 +183,6 @@ fn find_latest_jsonl(projects_path: &PathBuf) -> Option<PathBuf> {
         })
         .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
         .map(|e| e.path())
-}
-
-fn read_last_lines(path: &PathBuf, n: usize) -> Vec<String> {
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return Vec::new(),
-    };
-    let reader = BufReader::new(file);
-    let lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
-    lines.into_iter().rev().take(n).collect()
 }
 
 fn run_refresh_cycle() -> Metrics {

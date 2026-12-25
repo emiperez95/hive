@@ -38,6 +38,12 @@ Claude's record decides when there is one (`reconcile_with_claude`); hive only a
 - `shell` = idle with background work. The summary comes from the transcript, read only in this case.
 - The files have **no heartbeat**, so age says nothing. A record counts only when its pid is in the
   window's process tree (`index_confirmed`). An unknown status drops the record.
+- **The transcript is read only where it can change the row** (`transcript_has_a_say`): this runs on every
+  refresh, for every window with no hook entry, which is most of them. Under `busy`, `idle` or `shell` that
+  is only when nothing else gave a time of last use. Under `waiting`, or without a record, always: it names
+  the open plan or question.
+- **It is read from its end** (`read_last_lines`), never whole: 40 lines, going further back until they are
+  complete, at most 32 MB. A fixed tail is not enough: one line can be MBs (an image, a tool result).
 - Without a record, a background launch with no completion notice counts as running: for a dev server,
   forever.
 
