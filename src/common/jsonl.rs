@@ -777,9 +777,9 @@ fn last_lines<F: Read + Seek>(
 /// The lines in the last bytes of a file. `cut`: the bytes start inside the file, so the
 /// first line is partial and goes.
 ///
-/// Bytes first, text second. A cut lands anywhere, a multibyte character included; decoding
-/// line by line then failed on that first partial line and `map_while` dropped every
-/// complete line after it — the whole tail.
+/// Bytes first, text second: a cut lands anywhere, a multibyte character included, and
+/// goes with the partial line. Bytes that are not text cost only themselves; decoding that
+/// stops at the first bad line would lose every line after it.
 fn whole_lines(bytes: &[u8], cut: bool) -> Vec<String> {
     let mut rest = bytes;
     if cut {
@@ -3153,7 +3153,7 @@ mod tests {
             "one\ntwo\nthr".into(),
             "one\r\ntwo\r\n".into(),
             "a\n\nb\n\n\nc\n".into(),
-            // Every step size cuts some character in two.
+            // Many of the step sizes cut a character in two.
             "día 日本語 🐝\nñandú 🐝🐝\n語\n".into(),
             // One line larger than many steps: first, in the middle, last.
             format!("{huge}\nb\nc\n"),

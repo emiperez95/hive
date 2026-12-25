@@ -490,11 +490,11 @@ fn cap_at_idle(last_activity: Option<String>, idle_since_ms: Option<i64>) -> Opt
 
 /// Whether the transcript of a conversation with no hook status can still change its row.
 ///
-/// Claude's `busy`, `idle` and `shell` replace whatever the transcript says
-/// ([`reconcile_with_claude`]), so it is read only for a time of last use that nothing else
-/// gave. `waiting` does not say for what: an open plan or question is named in the
-/// transcript. Most open windows are idle without a hook entry, and each one read here is
-/// read again on every refresh.
+/// Claude's `busy`, `idle` and `shell` replace the status a transcript shows
+/// ([`reconcile_with_claude`], which reads the summary of `shell` by itself), so it is read
+/// only for a time of last use that nothing else gave. `waiting` does not say for what: an
+/// open plan or question is named in the transcript. Most open windows are idle without a
+/// hook entry, and each one read here is read again on every refresh.
 fn transcript_has_a_say(
     claude: Option<&claude_sessions::ClaudeSession>,
     has_last_activity: bool,
