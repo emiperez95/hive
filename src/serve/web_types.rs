@@ -13,6 +13,10 @@ fn is_zero(v: &u32) -> bool {
     *v == 0
 }
 
+fn left_out<S: serde::Serializer>(_: &[ProcessView], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(std::iter::empty::<ProcessView>())
+}
+
 /// One session as exposed to the web dashboard.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionView {
@@ -26,7 +30,10 @@ pub struct SessionView {
     pub mem_kb: u64,
     /// Listening TCP ports
     pub ports: Vec<u16>,
-    /// Process info for display
+    /// Process info for the info window, which reads it from `/api/session-info`. The list is
+    /// polled and never shows it, and it was most of its bytes, so it goes out empty. Not
+    /// absent: a sidebar of an older build that is still running refuses a list without it.
+    #[serde(default, serialize_with = "left_out")]
     pub processes: Vec<ProcessView>,
     /// Working directory (from first pane)
     pub cwd: Option<String>,

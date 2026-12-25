@@ -1,7 +1,7 @@
 # The dashboard: `hive web`, the board, usage, metrics, Chrome tabs
 
 Code: `serve/web.rs` (HTTP, endpoints), `serve/server.rs` (views, attention), `serve/dispatch.rs` (todo →
-work), `serve/metrics.rs`, `serve/*.html`, `board-common.{css,js}`, `common/usage.rs`, `common/conv_work.rs`,
+work), `serve/metrics.rs`, `serve/wire.rs` (tags, compression, chats in parts), `serve/*.html`, `board-common.{css,js}`, `common/usage.rs`, `common/conv_work.rs`,
 `common/chrome.rs`. The endpoints are the `match` in `web.rs`.
 
 ```bash
@@ -27,6 +27,39 @@ by default, because it listens on the LAN **with no login**.
   [remote-view.md](remote-view.md).
 - The data thread also writes the recovery frame and the cached parents, so it is what keeps both right
   when no TUI is open.
+
+## What an answer costs (`serve/wire.rs`)
+
+The phone page polls all the time, often over mobile data. Everything here is asked for in request
+headers. An older page, the sidebar and another machine's hive send no tag, and get the full answer.
+
+- **Unchanged is a `304`.** Pages, lists and chats carry an `ETag`. The page keeps the text and sends the tag
+  itself (`pollText`, `readChat`). JSON is `no-store` and pages are `no-cache`, so no browser cache, nor the iPhone
+  app's, answers for hive.
+- **The tag of a list covers what a person reads.** CPU, memory, `state_secs` and a busy window's last tool call are
+  left out (`sessions_tag`, `board_tag`, `conversations_tag`), or it would never match. The page counts ages on by
+  itself (`tickAges`) and asks for the whole list from time to time, which bounds how old those figures get: 15 s
+  for `/api/active`, 60 s for the others. A new field
+  that moves by itself must be left out there too. One that a person must see at once must not.
+- **An open chat gets only what is new.** `X-Hive-Have` carries checkpoints, `<n>.<hash of the first n messages>`, at
+  1, 16 and 256 messages before the end. The page sends back what it was given; where one still holds,
+  the body starts at message `X-Hive-From`. The server remembers nothing per client. Another transcript, a
+  shorter one or an old message that changed fails the hash and goes out whole. The page puts the tail on the
+  messages it held **when it asked**, so answers that cross are harmless.
+- The page keeps the last four chats in memory: going back to one is a `304`.
+- **One poll at a time per endpoint**: a timer skips while an answer is awaited (5 s at most, 15 s for a chat that comes
+  whole), or a slow connection carries the same download several times. Fetches are numbered: one asked for
+  earlier never replaces a later one.
+- gzip above 1 KB. Pages and chats are kept compressed, so they cost one compression per change. The full body of a list
+  with moving figures is another one each second, so it is compressed each time it goes out.
+- A transcript is parsed again only when its size or time changed. `/api/messages` answers from its own thread.
+  A transcript that can't be read is an error, never an empty chat: the page keeps what it shows.
+- **`processes` is always empty in `/api/active`**; the info window reads them from `/api/session-info`. The field stays,
+  because sidebars of older builds refuse a list without it.
+- A chat on another machine is fetched from it whole at each poll; the saving is between here and the phone.
+
+Measured for one minute of the real page (18 sessions): an idle chat of 270 messages 4.4 MB → 31 KB, one of
+3000 messages 95 MB → 31 KB, one being written to 4.3 MB → 46 KB, the list 783 KB → 23 KB.
 
 ## Endpoint rules
 
@@ -66,8 +99,8 @@ into some other program. Starting a todo never completes it.
 - The message box is a `textarea` of one to five lines. Write it with `setBox`, which resizes it: a
   write from a script fires no `input` event. Enter sends, also with Shift; line breaks, which only a
   paste or dictation can put there, are turned to spaces on send.
-- The logic of both is run in node by `tests/phone_page.rs`, which takes the page's script from the
-  section comments: keep `// --- The message box ---` and `// --- Polling ---` around it.
+- The logic of these, and of the polling, is run in node by `tests/phone_page.rs`, which takes the page's script from the
+  section comments: keep them (`// --- … ---`). The test names one that is gone.
 - Links: only `http(s)` becomes an anchor. A `localhost` link is pointed at the host the page came from.
 - The mode list (`MODES`) and the cache colours (`cacheState`) are copies of Rust tables, held equal by
   tests.
