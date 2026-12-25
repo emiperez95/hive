@@ -16,6 +16,10 @@ by default, because it listens on the LAN **with no login**.
 
 - **One data thread** gathers once a second, then publishes projections (active, conversations, metrics,
   registry). Handlers read those. One that is polled must never gather.
+- **A refresh starts about 7 processes, whatever the number of windows** (one `list-panes -a`, two `ps`,
+  and four small tmux questions), plus one `capture-pane` per session without a Claude, and a git probe
+  when an idle tree changed. The gather leaves its tmux listing on the registry (`tmux_sessions`), and the
+  active view reads that one. It was about 320 with a call per window and bare command names.
 - **The request loop is serial.** Anything slow (a long-poll, the branch namer, a forwarded request)
   answers from its own thread, or every client stalls.
 - This machine's export (`/api/registry`) is taken **before** other machines' rows are merged in.

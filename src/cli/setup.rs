@@ -266,7 +266,7 @@ fn ensure_tmux_focus_hooks(binary_str: &str, home: &std::path::Path) {
     let persisted = ensure_line_in_file(&tmux_conf, TMUX_CONF_MARKER, &block);
 
     // Apply to the running server immediately.
-    let live = std::process::Command::new("tmux")
+    let live = crate::common::tmux::command()
         .args(["source-file", &conf_path.to_string_lossy()])
         .stderr(std::process::Stdio::null())
         .status()
@@ -365,7 +365,7 @@ pub fn run_setup(yes: bool) -> Result<()> {
     }
 
     // Check tmux keybindings
-    let tmux_keys = std::process::Command::new("tmux")
+    let tmux_keys = crate::common::tmux::command()
         .args(["list-keys"])
         .output()
         .ok()
@@ -760,7 +760,7 @@ pub fn run_setup(yes: bool) -> Result<()> {
                 // stderr is suppressed because tmux prints "no server
                 // running on ..." once per invocation; we surface a
                 // single friendly line from the `failed` branch below.
-                match std::process::Command::new("tmux")
+                match crate::common::tmux::command()
                     .args(&args)
                     .stderr(std::process::Stdio::null())
                     .status()
@@ -946,13 +946,13 @@ pub fn run_uninstall(yes: bool) -> Result<()> {
 
     if read_yn(yes)? {
         for key in &["s", "d", "a"] {
-            let _ = std::process::Command::new("tmux")
+            let _ = crate::common::tmux::command()
                 .args(["unbind-key", key])
                 .stderr(std::process::Stdio::null())
                 .status();
         }
         for key in &["C-n", "C-p", "C-\\", "C-g"] {
-            let _ = std::process::Command::new("tmux")
+            let _ = crate::common::tmux::command()
                 .args(["unbind-key", "-n", key])
                 .stderr(std::process::Stdio::null())
                 .status();
@@ -976,7 +976,7 @@ pub fn run_uninstall(yes: bool) -> Result<()> {
             "client-detached",
             "client-focus-out",
         ] {
-            let _ = std::process::Command::new("tmux")
+            let _ = crate::common::tmux::command()
                 .args(["set-hook", "-gu", hook])
                 .stderr(std::process::Stdio::null())
                 .status();

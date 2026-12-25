@@ -11,7 +11,7 @@ use crate::common::persistence::{load_session_todos, load_skipped_sessions};
 use crate::common::process::get_process_info;
 use crate::common::projects::ProjectRegistry;
 use crate::common::registry::{Conversation, ConversationRegistry, Stage};
-use crate::common::tmux::{get_other_client_sessions, get_tmux_sessions};
+use crate::common::tmux::get_other_client_sessions;
 use crate::ipc::messages::SessionStatus;
 use crate::serve::web_types::{
     BoardCard, ConversationView, PlacementView, ProcessView, SessionView, WindowView,
@@ -198,10 +198,6 @@ pub(crate) fn build_board(
 /// registry sample; `sys` (kept alive by the caller for CPU deltas) is used only
 /// to build the per-process breakdown for the info modal.
 pub(crate) fn gather_active_views(reg: &ConversationRegistry, sys: &System) -> Vec<SessionView> {
-    let sessions = match get_tmux_sessions() {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
     let other_client_sessions = get_other_client_sessions();
     let skipped_sessions = load_skipped_sessions();
     let auto_approve_sessions = crate::common::persistence::load_auto_approve_sessions();
@@ -222,7 +218,7 @@ pub(crate) fn gather_active_views(reg: &ConversationRegistry, sys: &System) -> V
     }
 
     let mut results = Vec::new();
-    for session in &sessions {
+    for session in &reg.tmux_sessions {
         let is_auto_approve = auto_approve_sessions.contains(&session.name);
 
         let mut session_convs = convs_by_session.remove(&session.name).unwrap_or_default();

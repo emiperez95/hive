@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 /// A `git -C <dir> <args…>` that takes no lock, writes nothing and runs no
 /// config-defined program.
 pub fn read_only(dir: &str, args: &[&str]) -> Command {
-    let mut c = Command::new("git");
+    let mut c = crate::common::process::command("git");
     c.env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "-c",

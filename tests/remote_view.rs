@@ -9,14 +9,13 @@
 //! Needs `tmux` on PATH. Without it the test is skipped with a message, except in CI,
 //! where a missing tmux is a failure (the workflow installs it).
 
+mod support;
+
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn hive_cmd() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_hive"))
-}
+use support::hive_cmd;
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -114,7 +113,7 @@ impl Home {
             .env_remove("CLAUDE_PID")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("CLAUDE_CONFIG_DIR");
-        c
+        support::isolated(c)
     }
 
     fn tmux(&self, args: &[&str]) -> String {
@@ -241,13 +240,7 @@ impl Home {
 impl Drop for Home {
     fn drop(&mut self) {
         self.stop_web();
-        // Scoped by TMUX_TMPDIR with $TMUX removed: this machine's private server only.
-        let _ = self
-            .env(Command::new("tmux"))
-            .arg("kill-server")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        support::kill_server(&self.tmux);
     }
 }
 
@@ -965,8 +958,6 @@ fn web_bind_loopback_is_not_reachable_on_the_lan_address() {
     let mut child = hive_cmd()
         .args(["web", "--port", &port.to_string(), "--bind", "127.0.0.1"])
         .env("HOME", &home)
-        .env_remove("TMUX")
-        .env("TMUX_TMPDIR", &home)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -984,4 +975,111 @@ fn web_bind_loopback_is_not_reachable_on_the_lan_address() {
     let _ = std::fs::remove_dir_all(&home);
     assert!(up, "reachable on loopback");
     assert!(on_lan.is_err(), "must not answer on {lan}:{port}");
+}
+
+/// What a refresh of `hive web` costs in tmux processes: one listing, and nothing per
+/// session or per window. A `tmux` first on PATH notes how it was called.
+#[test]
+fn a_refresh_lists_tmux_once_whatever_the_number_of_windows() {
+    let Some(real) = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .map(|d| d.join("tmux"))
+            .find(|t| t.is_file())
+    }) else {
+        assert!(std::env::var_os("CI").is_none(), "tmux is missing in CI");
+        eprintln!("skipped: needs tmux");
+        return;
+    };
+    let root = std::fs::canonicalize("/tmp")
+        .unwrap()
+        .join(format!("hive-spawns-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    // Before the home, so that it is dropped after it: the server goes first.
+    let _cleanup = RemoveDir(root.clone());
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = root.join("calls");
+    let script = |name: &str, text: String| {
+        std::fs::write(bin.join(name), text).unwrap();
+        let ok = Command::new("chmod").arg("+x").arg(bin.join(name)).status();
+        assert!(ok.unwrap().success());
+    };
+    script(
+        "tmux",
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            real.display()
+        ),
+    );
+    script(
+        "claude",
+        "#!/bin/sh\nmkdir -p \"$HOME/.claude/sessions\"\n\
+         printf '{\"pid\":%s,\"sessionId\":\"%s\",\"status\":\"idle\"}' $$ \"$2\" \
+         > \"$HOME/.claude/sessions/$$.json\"\nsleep 600\n"
+            .to_string(),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut h = Home::new(&root, "h", &path);
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for s in 0..3 {
+        for w in 0..3 {
+            let id = format!("00000000-0000-4000-8000-0000000000{s}{w}");
+            h.run_claude(&format!("📊 [p] {s}"), &id, &work);
+        }
+    }
+    h.tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        "shell",
+        "-c",
+        work.to_str().unwrap(),
+    ]);
+    h.start_web();
+
+    let port = h.port;
+    let active = wait_for("every window listed", || {
+        let v = get_json(port, "/api/active");
+        let all = (0..3)
+            .all(|s| session(&v, &format!("📊 [p] {s}")).is_some_and(|s| window_ids(s).len() == 3));
+        all.then_some(v)
+    });
+    // A session with no Claude is listed too, with its directory.
+    let shell = session(&active, "shell").expect("the bare session is listed");
+    assert!(window_ids(shell).is_empty());
+    assert_eq!(shell["cwd"], work.to_str().unwrap());
+
+    std::fs::write(&log, "").unwrap();
+    let calls = wait_for("three refreshes", || {
+        let calls = std::fs::read_to_string(&log).unwrap();
+        (calls.matches("list-panes -a").count() >= 3).then_some(calls)
+    });
+
+    let count = |what: &str| {
+        // Every call names its socket first.
+        let sub = |l: &str| {
+            l.split_once("/default ")
+                .expect("no socket named")
+                .1
+                .starts_with(what)
+        };
+        calls.lines().filter(|l| sub(l)).count()
+    };
+    // `display-message` is asked once per refresh; the log may start or end inside one.
+    assert!(
+        count("list-panes") <= count("display-message") + 1,
+        "tmux listed more than once per refresh:\n{calls}"
+    );
+    // The bare session's one `capture-pane` included, 9 windows in 4 sessions.
+    let refreshes = count("list-panes -a");
+    assert!(
+        calls.lines().count() <= 7 * (refreshes + 1),
+        "more tmux calls than a refresh needs:\n{calls}"
+    );
 }

@@ -4,6 +4,8 @@ use crate::common::config::is_hidden_session;
 use crate::common::types::{TmuxPane, TmuxSession, TmuxWindow};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Exact-match tmux target for a session name.
@@ -47,104 +49,119 @@ pub fn exact_active_pane(session: &str) -> String {
     format!("={session}:")
 }
 
-/// Get all tmux sessions with their windows and panes
+/// A `tmux` command. Every tmux call in hive goes through here, for two reasons:
+///
+/// - It is spawned by absolute path, so that it costs one process, not one per PATH entry
+///   (see [`crate::common::process::command`]).
+/// - It never reaches a server it was not pointed at. Which one it talks to is the
+///   environment's to say (`TMUX`, `TMUX_TMPDIR`), but tmux falls back to the one in `/tmp`
+///   **without a word** when `TMUX_TMPDIR` names a directory that is gone. A hive that
+///   outlived a private server would then act on the user's own; with the socket named
+///   here ([`private_socket`]) it fails instead, whenever the directory went.
+///
+/// In unit tests it reaches no server at all.
+pub fn command() -> Command {
+    let mut c = Command::new(resolve_tmux_path());
+    if cfg!(test) {
+        c.args(["-S", "/nonexistent/hive-unit-tests"]);
+    } else if let Some(socket) = private_socket(
+        std::env::var_os("TMUX").as_deref(),
+        std::env::var_os("TMUX_TMPDIR").as_deref(),
+    ) {
+        c.arg("-S").arg(socket);
+    }
+    c
+}
+
+/// The socket tmux means by `TMUX_TMPDIR`, for `-S`, which has no fallback. `None` = none
+/// is given, or `$TMUX` names one by path (one that is empty or starts with a comma names
+/// none, to tmux too).
+///
+/// With `-S` tmux neither makes the socket's directory nor checks that it is private, so
+/// both are done here. One that is not private is left to tmux, which refuses it and says so.
+fn private_socket(tmux: Option<&OsStr>, tmpdir: Option<&OsStr>) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    if tmux.is_some_and(|t| !matches!(t.as_encoded_bytes().first(), None | Some(b','))) {
+        return None;
+    }
+    let dir = Path::new(tmpdir.filter(|d| !d.is_empty())?);
+    // SAFETY: no arguments, cannot fail.
+    let uid = unsafe { libc::getuid() };
+    // Resolved, as tmux does: the panes get this path in `$TMUX`.
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let dir = dir.join(format!("tmux-{uid}"));
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    let private = std::fs::symlink_metadata(&dir).map_or(true, |m| {
+        m.is_dir() && m.uid() == uid && m.mode() & 0o007 == 0
+    });
+    private.then(|| dir.join("default"))
+}
+
+/// Get all tmux sessions with their windows and panes, in one `list-panes -a`.
+///
+/// One call whatever the number of windows: this runs on every refresh, and a call per
+/// session and per window made `hive web` spawn hundreds of processes a second.
 pub fn get_tmux_sessions() -> Result<Vec<TmuxSession>> {
-    let output = Command::new("tmux")
-        .args(["list-sessions", "-F", "#{session_name}"])
-        .output()
-        .context("Failed to list tmux sessions")?;
-
-    let session_names = String::from_utf8_lossy(&output.stdout);
-    let mut sessions = Vec::new();
-
-    for session_name in session_names.lines() {
-        // hive's own sessions (`config::is_hidden_session`: the autostarted web server,
-        // the attach windows, a view session another machine made) are infrastructure,
-        // never a work target, so they are hidden from every session listing.
-        if session_name.is_empty() || is_hidden_session(session_name) {
-            continue;
-        }
-
-        let windows = get_tmux_windows(session_name)?;
-        sessions.push(TmuxSession {
-            name: session_name.to_string(),
-            windows,
-        });
-    }
-
-    Ok(sessions)
-}
-
-/// Get all windows in a tmux session
-pub fn get_tmux_windows(session: &str) -> Result<Vec<TmuxWindow>> {
-    let output = Command::new("tmux")
-        .args([
-            "list-windows",
-            "-t",
-            &exact(session),
-            "-F",
-            "#{window_index}:#{window_name}",
-        ])
-        .output()
-        .context("Failed to list tmux windows")?;
-
-    let window_list = String::from_utf8_lossy(&output.stdout);
-    let mut windows = Vec::new();
-
-    for line in window_list.lines() {
-        if line.is_empty() {
-            continue;
-        }
-
-        let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() >= 2 {
-            let index = parts[0].to_string();
-            let name = parts[1..].join(":");
-            let panes = get_tmux_panes(session, &index)?;
-
-            windows.push(TmuxWindow { index, name, panes });
-        }
-    }
-
-    Ok(windows)
-}
-
-/// Get all panes in a tmux window
-pub fn get_tmux_panes(session: &str, window_index: &str) -> Result<Vec<TmuxPane>> {
-    let target = exact_window(session, window_index);
-    let output = Command::new("tmux")
+    let output = command()
         .args([
             "list-panes",
-            "-t",
-            &target,
+            "-a",
             "-F",
-            "#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{pane_current_path}",
+            "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{pane_current_path}",
         ])
         .output()
         .context("Failed to list tmux panes")?;
+    Ok(parse_sessions(&String::from_utf8_lossy(&output.stdout)))
+}
 
-    let pane_list = String::from_utf8_lossy(&output.stdout);
-    let mut panes = Vec::new();
-
-    for line in pane_list.lines() {
-        if line.is_empty() {
+/// Group a `list-panes -a` listing, which tmux prints session by session and window by
+/// window, keeping its order. The directory is the last field because it is the one that
+/// can hold a tab: tmux takes none in a session or window name.
+///
+/// A session with `:` in its name is listed without its windows. No target names them:
+/// `=a:1` is window 1 of session `a`, and an action on it would hit that one.
+fn parse_sessions(listing: &str) -> Vec<TmuxSession> {
+    let mut sessions: Vec<TmuxSession> = Vec::new();
+    for line in listing.lines() {
+        let parts: Vec<&str> = line.splitn(7, '\t').collect();
+        let [session, window, window_name, index, id, pid, cwd] = parts[..] else {
+            continue;
+        };
+        // hive's own sessions (`config::is_hidden_session`: the autostarted web server,
+        // the attach windows, a view session another machine made) are infrastructure,
+        // never a work target, so they are hidden from every session listing.
+        if session.is_empty() || is_hidden_session(session) {
             continue;
         }
-
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() >= 4 {
-            if let Ok(pid) = parts[2].parse::<u32>() {
-                panes.push(TmuxPane {
-                    index: parts[0].to_string(),
-                    id: parts[1].to_string(),
-                    pid,
-                    cwd: parts[3].to_string(),
-                });
-            }
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        if sessions.last().is_none_or(|s| s.name != session) {
+            sessions.push(TmuxSession {
+                name: session.to_string(),
+                windows: Vec::new(),
+            });
+        }
+        let Some(current) = sessions.last_mut().filter(|_| !session.contains(':')) else {
+            continue;
+        };
+        if current.windows.last().is_none_or(|w| w.index != window) {
+            current.windows.push(TmuxWindow {
+                index: window.to_string(),
+                name: window_name.to_string(),
+                panes: Vec::new(),
+            });
+        }
+        if let Some(w) = current.windows.last_mut() {
+            w.panes.push(TmuxPane {
+                index: index.to_string(),
+                id: id.to_string(),
+                pid,
+                cwd: cwd.to_string(),
+            });
         }
     }
-
-    Ok(panes)
+    sessions
 }
 
 /// Switch to a tmux session
@@ -152,7 +169,7 @@ pub fn switch_to_session(session_name: &str) {
     // Focus is logged by the tmux `client-session-changed` hook, which fires for this
     // `switch-client` and for native switches (`prefix s`, click, `switch-client` elsewhere)
     // alike — so no explicit focus log here.
-    let _ = Command::new("tmux")
+    let _ = command()
         .args(["switch-client", "-t", &exact(session_name)])
         .output();
 }
@@ -160,14 +177,12 @@ pub fn switch_to_session(session_name: &str) {
 /// Select a window within a session (does not switch the attached client).
 pub fn select_window(session: &str, window_index: &str) {
     let target = exact_window(session, window_index);
-    let _ = Command::new("tmux")
-        .args(["select-window", "-t", &target])
-        .output();
+    let _ = command().args(["select-window", "-t", &target]).output();
 }
 
 /// Get list of currently running tmux session names
 pub fn get_current_tmux_session_names() -> Vec<String> {
-    Command::new("tmux")
+    command()
         .args(["list-sessions", "-F", "#{session_name}"])
         .output()
         .map(|o| {
@@ -186,7 +201,7 @@ pub fn get_current_tmux_session_names() -> Vec<String> {
 pub fn get_all_windows() -> std::collections::HashMap<String, Vec<(String, String)>> {
     let mut map: std::collections::HashMap<String, Vec<(String, String)>> =
         std::collections::HashMap::new();
-    let output = Command::new("tmux")
+    let output = command()
         .args([
             "list-windows",
             "-a",
@@ -214,7 +229,7 @@ pub fn get_all_windows() -> std::collections::HashMap<String, Vec<(String, Strin
 
 /// Get the current active tmux session name
 pub fn get_current_tmux_session() -> Option<String> {
-    Command::new("tmux")
+    command()
         .args(["display-message", "-p", "#{session_name}"])
         .output()
         .ok()
@@ -232,7 +247,7 @@ pub fn get_current_tmux_session() -> Option<String> {
 /// than `current_dir()` because the caller may be a popup, whose own cwd says
 /// nothing about the window the user pressed the key from.
 pub fn get_current_tmux_pane_path() -> Option<String> {
-    Command::new("tmux")
+    command()
         .args(["display-message", "-p", "#{pane_current_path}"])
         .output()
         .ok()
@@ -248,7 +263,7 @@ pub fn get_current_tmux_pane_path() -> Option<String> {
 
 /// Get the current active tmux window index (matches `WindowView.window_index`).
 pub fn get_current_tmux_window() -> Option<String> {
-    Command::new("tmux")
+    command()
         .args(["display-message", "-p", "#{window_index}"])
         .output()
         .ok()
@@ -268,7 +283,7 @@ pub fn get_current_tmux_window() -> Option<String> {
 /// `TMUX_PANE`, so tmux falls back to a server-global "current" that may not be
 /// the pane the user is actually on. Pass the pane explicitly to avoid that.
 pub fn display_message_for_pane(pane_id: &str, format: &str) -> Option<String> {
-    Command::new("tmux")
+    command()
         .args(["display-message", "-t", pane_id, "-p", format])
         .output()
         .ok()
@@ -450,7 +465,7 @@ pub fn sh_quote(s: &str) -> String {
 /// CALLER's `$TMUX` (or the server's guess) and silently reports the wrong
 /// window. `list-clients` evaluates each format in its own client's context.
 pub fn list_clients() -> Vec<ClientInfo> {
-    let out = Command::new("tmux")
+    let out = command()
         .args([
             "list-clients",
             "-F",
@@ -486,7 +501,7 @@ pub fn switch_client_to(client_tty: &str, session: &str, window_index: Option<&s
         Some(w) => exact_window(session, w),
         None => exact(session),
     };
-    Command::new("tmux")
+    command()
         .args(["switch-client", "-c", client_tty, "-t", &target])
         .output()
         .map(|o| o.status.success())
@@ -495,14 +510,14 @@ pub fn switch_client_to(client_tty: &str, session: &str, window_index: Option<&s
 
 /// Get session names attached to tmux clients other than the caller's.
 pub fn get_other_client_sessions() -> HashSet<String> {
-    let my_tty = Command::new("tmux")
+    let my_tty = command()
         .args(["display-message", "-p", "#{client_tty}"])
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
 
-    let clients_output = Command::new("tmux")
+    let clients_output = command()
         .args(["list-clients", "-F", "#{client_tty} #{client_session}"])
         .output()
         .ok()
@@ -525,10 +540,8 @@ pub fn get_other_client_sessions() -> HashSet<String> {
 ///
 /// A terminal launching hive directly — Ghostty's `initial-command`, a new
 /// split's command — hands it the bare launchd PATH (`/usr/bin:/bin:…`, no
-/// Homebrew). Only the final `attach` resolved tmux by absolute path; the other
-/// call sites spawn a bare `tmux`, which then fails silently: measured, `hive
-/// start` saw 0 live sessions and fell through to the picker, and the sidebar's
-/// clicks switched nothing. Fixing PATH once at startup covers all of them.
+/// Homebrew). [`command`] looks in the usual places too, but what hive starts by name
+/// (`git`, `claude`) and a tmux server started from here only have this PATH.
 ///
 /// The locale matters just as much: with no UTF-8 in `LC_ALL` / `LC_CTYPE` /
 /// `LANG`, tmux prints every non-ASCII character as `_` — `⛅ AWS Hub` comes
@@ -571,16 +584,12 @@ pub fn ensure_tmux_env() {
     std::env::set_var("PATH", dirs.join(":"));
 }
 
-/// Resolve the absolute path to tmux by searching PATH.
-/// Needed for exec() and terminal split panes which may have minimal PATH.
+/// Resolve the absolute path to tmux by searching PATH, then the usual places.
+/// Needed for exec() and terminal split panes which may have minimal PATH, and by
+/// [`command`].
 pub fn resolve_tmux_path() -> String {
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in path.split(':') {
-            let candidate = std::path::PathBuf::from(dir).join("tmux");
-            if candidate.exists() {
-                return candidate.to_string_lossy().to_string();
-            }
-        }
+    if let Some(path) = crate::common::process::find_on_path("tmux") {
+        return path.to_string_lossy().into_owned();
     }
     for p in [
         "/opt/homebrew/bin/tmux",
@@ -606,7 +615,7 @@ pub fn set_all_sessions_layout(mode: &str) {
     let sessions = get_current_tmux_session_names();
 
     for session in &sessions {
-        if let Ok(output) = Command::new("tmux")
+        if let Ok(output) = command()
             .args([
                 "list-windows",
                 "-t",
@@ -640,11 +649,11 @@ fn layout_2_panes(target: &str, mode: &str) {
     } else {
         ("even-horizontal", "-x")
     };
-    let _ = Command::new("tmux")
+    let _ = command()
         .args(["select-layout", "-t", target, layout])
         .output();
     let pane0 = format!("{}.0", target);
-    let _ = Command::new("tmux")
+    let _ = command()
         .args(["resize-pane", "-t", &pane0, flag, "70%"])
         .output();
 }
@@ -658,14 +667,14 @@ fn layout_3_panes(target: &str, mode: &str) {
     } else {
         "main-vertical"
     };
-    let _ = Command::new("tmux")
+    let _ = command()
         .args(["select-layout", "-t", target, layout])
         .output();
     // main-horizontal/main-vertical use pane 0 as the main pane by default.
     // Resize it to 70%.
     let pane0 = format!("{}.0", target);
     let flag = if mode == "spread" { "-y" } else { "-x" };
-    let _ = Command::new("tmux")
+    let _ = command()
         .args(["resize-pane", "-t", &pane0, flag, "70%"])
         .output();
 }
@@ -680,11 +689,11 @@ pub fn send_text_to_pane(session: &str, window: &str, pane: &str, text: &str) {
         exact_pane(session, window, pane)
     };
     // Send the text literally (-l flag prevents interpretation of special keys)
-    let _ = Command::new("tmux")
+    let _ = command()
         .args(["send-keys", "-t", &target, "-l", text])
         .output();
     // Then send Enter
-    let _ = Command::new("tmux")
+    let _ = command()
         .args(["send-keys", "-t", &target, "Enter"])
         .output();
 }
@@ -692,7 +701,7 @@ pub fn send_text_to_pane(session: &str, window: &str, pane: &str, text: &str) {
 /// Capture the visible text of a pane (`tmux capture-pane -p`). None on failure.
 pub fn capture_pane(session: &str, window: &str, pane: &str) -> Option<String> {
     let target = exact_pane(session, window, pane);
-    let out = Command::new("tmux")
+    let out = command()
         .args(["capture-pane", "-p", "-t", &target])
         .output()
         .ok()?;
@@ -703,7 +712,7 @@ pub fn capture_pane(session: &str, window: &str, pane: &str) -> Option<String> {
 
 /// Kill a tmux session
 pub fn kill_tmux_session(name: &str) -> bool {
-    let killed = Command::new("tmux")
+    let killed = command()
         .args(["kill-session", "-t", &exact(name)])
         .output()
         .map(|o| o.status.success())
@@ -731,7 +740,7 @@ pub fn kill_tmux_session(name: &str) -> bool {
 /// cleaned title already equals the current window name.
 pub fn sync_window_name_for_pane(pane: &str) {
     // One query: the pane's title plus the window it lives in and that window's current name.
-    let output = match Command::new("tmux")
+    let output = match command()
         .args([
             "display-message",
             "-p",
@@ -766,7 +775,7 @@ pub fn sync_window_name_for_pane(pane: &str) {
     };
 
     // Take ownership of the window name so tmux's automatic-rename doesn't revert it.
-    let _ = Command::new("tmux")
+    let _ = command()
         .args([
             "set-window-option",
             "-t",
@@ -775,7 +784,7 @@ pub fn sync_window_name_for_pane(pane: &str) {
             "off",
         ])
         .output();
-    let _ = Command::new("tmux")
+    let _ = command()
         .args(["rename-window", "-t", window_id, "--", &name])
         .output();
 }
@@ -854,9 +863,137 @@ pub fn clean_claude_title(title: &str) -> String {
 mod tests {
     use super::{
         cat_arg, clean_claude_title, exact, exact_active_pane, exact_pane, exact_window,
-        is_automatic_window_name, parse_clients, pick_client, prompt_arg_in, sh_quote,
-        window_name_arg, write_prompt_file, INLINE_PROMPT_MAX,
+        is_automatic_window_name, parse_clients, parse_sessions, pick_client, private_socket,
+        prompt_arg_in, sh_quote, window_name_arg, write_prompt_file, INLINE_PROMPT_MAX,
     };
+
+    #[test]
+    fn a_private_server_is_named_by_its_socket_also_once_it_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        let root = std::env::temp_dir().join(format!("hive-socket-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let of = |tmux| private_socket(tmux, Some(root.as_os_str()));
+
+        // The directory of a first start is made, for its owner only.
+        let socket = of(None).unwrap();
+        let dir = socket.parent().unwrap();
+        assert!(socket.starts_with(root.canonicalize().unwrap()) && socket.ends_with("default"));
+        let mode = |m| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        for names_none in ["", ",1,0"] {
+            let got = of(os(names_none));
+            assert_eq!(got.as_ref(), Some(&socket), "TMUX={names_none:?}");
+        }
+        // One that others can enter is tmux's to refuse.
+        mode(0o707);
+        assert_eq!(of(None), None);
+        mode(0o700);
+        // tmux's own choice stands: `$TMUX` names a socket, or no directory is given.
+        assert_eq!(of(os("/s,1,0")), None);
+        assert_eq!(private_socket(None, None), None);
+        assert_eq!(private_socket(None, os("")), None);
+
+        std::fs::remove_dir_all(&root).unwrap();
+        let gone = of(None).unwrap();
+        assert!(gone.starts_with(&root) && gone.ends_with("default"));
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn unit_tests_reach_no_server() {
+        let c = super::command();
+        let args: Vec<_> = c.get_args().collect();
+        assert_eq!(args, ["-S", "/nonexistent/hive-unit-tests"]);
+    }
+
+    /// A tmux started any other way than through [`super::command`] can fall back to the
+    /// user's server.
+    #[test]
+    fn nothing_in_src_starts_tmux_by_its_name() {
+        fn scan(dir: &std::path::Path, found: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    scan(&p, found);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let bare = |l: &str| {
+                        l.contains(concat!("Command::new(\"", "tmux\")"))
+                            || l.contains(concat!("process::command(\"", "tmux\")"))
+                    };
+                    let lines = text.lines().enumerate().filter(|(_, l)| bare(l));
+                    found.extend(lines.map(|(i, _)| format!("{}:{}", p.display(), i + 1)));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        scan(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(found.is_empty(), "use tmux::command(): {found:?}");
+    }
+
+    #[test]
+    fn one_listing_gives_every_session_window_and_pane_in_order() {
+        let got = parse_sessions(
+            "📊 Avateen\t1\tmain: a\t0\t%1\t10\t/a b\n\
+             📊 Avateen\t1\tmain: a\t1\t%2\t11\t/a\n\
+             📊 Avateen\t3\tlogs\t0\t%3\t12\t/c\n\
+             __hive_web\t0\thive\t0\t%4\t13\t/\n\
+             📊 Avateen Hub\t1\tmain\t0\t%5\t14\t/d\n",
+        );
+        let shape: Vec<(&str, Vec<(&str, usize)>)> = got
+            .iter()
+            .map(|s| {
+                let w = s.windows.iter().map(|w| (w.index.as_str(), w.panes.len()));
+                (s.name.as_str(), w.collect())
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("📊 Avateen", vec![("1", 2), ("3", 1)]),
+                ("📊 Avateen Hub", vec![("1", 1)])
+            ]
+        );
+        assert_eq!(got[0].windows[0].name, "main: a");
+        assert_eq!(got[0].windows[0].panes[0].cwd, "/a b");
+        assert!(parse_sessions("").is_empty());
+    }
+
+    #[test]
+    fn a_listing_keeps_odd_names_and_directories_and_drops_a_broken_line() {
+        // A linked window is listed under both sessions; a directory may hold a tab.
+        let got = parse_sessions(
+            "🌿 [hive] fix/a b\t0\t\t0\t%1\t10\t/a\tb\n\
+             not a pane line\n\
+             🌿 [hive] fix/a b\t1\tw\t0\t%2\tnot-a-pid\t/c\n\
+             grouped\t0\t\t0\t%1\t10\t/a\tb\n",
+        );
+        let names: Vec<&str> = got.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["🌿 [hive] fix/a b", "grouped"]);
+        for s in &got {
+            assert_eq!(s.windows.len(), 1);
+            assert_eq!(s.windows[0].name, "");
+            let p = &s.windows[0].panes[0];
+            assert_eq!(
+                (p.index.as_str(), p.id.as_str(), p.pid, p.cwd.as_str()),
+                ("0", "%1", 10, "/a\tb")
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_no_target_can_name_is_listed_without_windows() {
+        let got = parse_sessions("a:1\t0\tw\t0\t%1\t10\t/a\nb\t0\tw\t0\t%2\t11\t/b\n");
+        let shape: Vec<(&str, usize)> = got
+            .iter()
+            .map(|s| (s.name.as_str(), s.windows.len()))
+            .collect();
+        assert_eq!(shape, [("a:1", 0), ("b", 1)]);
+    }
 
     #[test]
     fn parse_clients_reads_tab_separated_fields() {

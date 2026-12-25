@@ -474,7 +474,7 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
     }
     if args.switch && std::env::var_os("TMUX").is_some() {
         if let Some(pane) = &pane {
-            let _ = std::process::Command::new("tmux")
+            let _ = crate::common::tmux::command()
                 .args(["select-window", "-t", pane])
                 .output();
         }
@@ -1304,7 +1304,7 @@ fn announce(manager: &str, target: &str, text: &str, already_typed: bool) -> Res
         .ok_or_else(|| anyhow!("no transcript for {manager}: can't confirm a delivery"))?;
     let before = std::fs::metadata(&transcript).map(|m| m.len()).unwrap_or(0);
     let key = |args: &[&str]| {
-        std::process::Command::new("tmux")
+        crate::common::tmux::command()
             .arg("send-keys")
             .args(["-t", target])
             .args(args)

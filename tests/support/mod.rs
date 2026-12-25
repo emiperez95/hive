@@ -4,16 +4,37 @@
 //! not there. A test that removed its directory and then ran `kill-server` under that
 //! environment ended the developer's own server, and every conversation in it. So:
 //! a command is checked before it is handed out ([`isolated`]), and a server is ended by
-//! the path of its socket ([`kill_server`]), which has no fallback.
+//! the path of its socket ([`kill_server`]), which has no fallback, after the same check of
+//! its directory ([`own_dir`]).
 
 #![allow(dead_code)] // each test binary uses its own part
 
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// `dir` resolved, or `None` when it is not there. Panics on a directory that other tmux
+/// servers use, also through a link: the system's temporary ones, and `inherited`, the one
+/// in the environment the tests were started with.
+pub fn own_dir_in(dir: &Path, inherited: Option<PathBuf>) -> Option<PathBuf> {
+    let real = dir.canonicalize().ok().filter(|d| d.is_dir())?;
+    let shared = ["/tmp".into(), "/private/tmp".into(), std::env::temp_dir()];
+    for d in shared.into_iter().chain(inherited) {
+        assert!(
+            d.canonicalize().ok().as_ref() != Some(&real),
+            "{dir:?} is a shared tmux directory ({d:?}), not one of the test's own"
+        );
+    }
+    Some(real)
+}
+
+fn own_dir(dir: &Path) -> Option<PathBuf> {
+    own_dir_in(dir, std::env::var_os("TMUX_TMPDIR").map(PathBuf::from))
+}
+
 /// `c`, after a check that it cannot reach a shared tmux server: `$TMUX` is removed and
-/// `TMUX_TMPDIR` is a directory of the test's own that exists. Panics otherwise.
+/// `TMUX_TMPDIR` is a directory of the test's own that exists. Panics otherwise. Comes last:
+/// a variable set after it is not checked.
 pub fn isolated(c: Command) -> Command {
     let env = |name: &str| c.get_envs().find(|(k, _)| *k == OsStr::new(name));
     assert!(
@@ -21,11 +42,8 @@ pub fn isolated(c: Command) -> Command {
         "a test command must remove $TMUX: it names the server of whoever runs the tests"
     );
     let dir = env("TMUX_TMPDIR").and_then(|(_, v)| v).map(Path::new);
-    let real = dir.and_then(|d| d.canonicalize().ok());
     assert!(
-        real.as_deref().is_some_and(|d| d.is_dir()
-            && d != Path::new("/tmp")
-            && d != Path::new("/private/tmp")),
+        dir.and_then(own_dir).is_some(),
         "TMUX_TMPDIR must be an existing directory of the test's own, not {dir:?}: tmux \
          would use the shared one in /tmp"
     );
@@ -45,23 +63,38 @@ pub fn hive_cmd() -> Command {
     isolated(c)
 }
 
-/// End the private server whose `TMUX_TMPDIR` was `dir`, and only that one. No server, or no
-/// directory any more: nothing happens.
+/// The socket of the private server whose `TMUX_TMPDIR` was `dir`: none when no server ran,
+/// or the directory is gone. Panics on a shared directory, and on a link to a socket
+/// elsewhere. Starts nothing, so a test of the refusal can call it without a server at risk.
+pub fn server_socket(dir: &Path) -> Option<PathBuf> {
+    // SAFETY: no arguments, cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let socket = own_dir(dir)?.join(format!("tmux-{uid}")).join("default");
+    let real = socket.canonicalize().ok()?;
+    assert!(
+        real == socket,
+        "{socket:?} is a link to another server's socket, {real:?}"
+    );
+    Some(socket)
+}
+
+/// End the private server whose `TMUX_TMPDIR` was `dir`, and only that one
+/// ([`server_socket`]). A server that stays is reported: its directory goes next.
 pub fn kill_server(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Some(socket) = server_socket(dir) else {
         return;
     };
-    for e in entries.flatten() {
-        let socket = e.path().join("default");
-        if e.file_name().to_string_lossy().starts_with("tmux-") && socket.exists() {
-            let _ = Command::new("tmux")
-                .arg("-S")
-                .arg(&socket)
-                .arg("kill-server")
-                .env_remove("TMUX")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+    let out = Command::new("tmux")
+        .arg("-S")
+        .arg(&socket)
+        .arg("kill-server")
+        .env_remove("TMUX")
+        .stdin(Stdio::null())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {}
+        // It ended by itself, with its last window.
+        Ok(o) if String::from_utf8_lossy(&o.stderr).contains("no server running") => {}
+        other => eprintln!("the tmux server at {socket:?} was not ended: {other:?}"),
     }
 }

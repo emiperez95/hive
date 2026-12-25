@@ -12,7 +12,6 @@ use clap::Parser;
 use crate::cli::conversations::ConvOptions;
 use crate::cli::{Args, Command, ProjectCommand};
 use crate::common::debug::init_debug;
-use crate::common::tmux::resolve_tmux_path;
 
 /// Build conversation-TUI options from the shared global CLI flags.
 fn conv_opts(args: &Args, list: bool) -> ConvOptions {
@@ -240,8 +239,7 @@ fn main() -> Result<()> {
             }
             if let Some(target) = cli::session::run_start()? {
                 use std::os::unix::process::CommandExt;
-                let tmux = resolve_tmux_path();
-                let err = std::process::Command::new(&tmux)
+                let err = common::tmux::command()
                     .args(["attach-session", "-t", &common::tmux::exact(&target)])
                     .exec();
                 bail!("exec failed: {}", err);

@@ -70,8 +70,12 @@ every profile, never edit one (`hive fork` copies one into another profile).
 
 - **Never touch the user's tmux server in a test or an experiment**: their conversations run in it.
   Isolate with `tmux -L <name>`, or set `TMUX_TMPDIR` **and unset `TMUX`**. With `TMUX` still set,
-  `TMUX_TMPDIR` is ignored and `kill-server` hits the real one. hive spawns a bare `tmux`, so only
+  `TMUX_TMPDIR` is ignored and `kill-server` hits the real one. hive passes no `-L`, so only
   the second form isolates a `hive` process.
+- **tmux falls back to the user's server without a word when `TMUX_TMPDIR` names a missing directory.** A test
+  that removed its directory before its `kill-server` ended every conversation once. End a server by its
+  socket (`-S`), before its directory goes. Tests take their commands and that kill from
+  `tests/support/`, which refuses a shared server. In `src/`, tmux is only started by `tmux::command()`.
 - **Every target that names a session goes through `common/tmux.rs`.** tmux matches a bare name by
   prefix, so `-t "📊 Avateen"` can kill `📊 Avateen Hub`, and `[key]` reads as a pattern.
   - session: `exact` · window: `exact_window` · pane: `exact_pane`
@@ -166,6 +170,9 @@ every profile, never edit one (`hive fork` copies one into another profile).
   CPU reads as zero.
 - The gather does no network and no git. The only git in the 1 s loop is the cached probe of idle
   windows (`annotate_attention`). A slow web request answers from its own thread: the loop is serial.
+- What runs on a refresh loop or a polled request is spawned with `tmux::command()` or
+  `process::command(name)`, never by bare name: on macOS that costs one process per PATH entry
+  tried. One call for a whole listing, never one per session or window.
 - The hook runs on every prompt and tool call: keep it fast and never let it fail.
 - macOS-only code is behind `#[cfg(target_os = "macos")]` with a stub, since CI also builds on Linux.
 - `-f` belongs to the global `hive --filter`: clap panics when a subcommand that claims it runs.
@@ -174,13 +181,13 @@ every profile, never edit one (`hive fork` copies one into another profile).
 
 ## Tests
 
-Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. `tests/ask.rs` and
-`tests/remote_view.rs` need tmux (skipped without it, a failure in CI).
+Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. `tests/ask.rs`, `remote_ask.rs`,
+`remote_view.rs` and `reopen.rs` need tmux (skipped without it, a failure in CI).
 
 - A test that runs `hive` sets its own `$HOME` and unsets `CLAUDE_CONFIG_DIR`, `CLAUDE_PID`,
   `CLAUDE_CODE_SESSION_ID`, `TMUX` and `TMUX_PANE`: run from a conversation, it would otherwise act on that
-  conversation and write into a real profile. Copy `World::cmd` in `tests/ask.rs`, also for `kill-server`;
-  the older smoke tests don't do all of this.
+  conversation and write into a real profile. Copy `World::cmd` in `tests/ask.rs`, and end its
+  server with `support::kill_server`; the older smoke tests don't do all of this.
 - The temp root of the tmux tests is `/tmp` **canonicalized** (`/private/tmp` on macOS): transcripts are filed under
   the resolved path, so with `/tmp` a window reads as not running Claude. Keep it short too: a tmux
   socket path is limited to about 104 bytes.

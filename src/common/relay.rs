@@ -90,7 +90,7 @@ pub fn hello(project: Option<&str>) -> Hello {
         protocol: PROTOCOL,
         version: env!("CARGO_PKG_VERSION").to_string(),
         projects,
-        tmux_server: Command::new("tmux")
+        tmux_server: crate::common::tmux::command()
             .args(["list-sessions"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

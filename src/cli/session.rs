@@ -46,7 +46,7 @@ fn go_to(session: &str, window: Option<&str>, host: Option<&str>) {
             Err(e) => {
                 // Run from a key binding: the status line is the only place to say why
                 // nothing moved.
-                let _ = std::process::Command::new("tmux")
+                let _ = crate::common::tmux::command()
                     .args(["display-message", &format!("hive: {e}")])
                     .status();
                 return;
@@ -331,15 +331,13 @@ fn cycle_among(
 /// triggering pane (`#{pane_id}`); its session is targeted explicitly so the
 /// right session advances even with multiple attached clients.
 pub fn run_window_cycle(forward: bool, pane: Option<&str>) -> Result<()> {
-    use crate::common::tmux::resolve_tmux_path;
-    let tmux = resolve_tmux_path();
     let cmd = if forward {
         "next-window"
     } else {
         "previous-window"
     };
     let session = current_session(pane);
-    let mut command = std::process::Command::new(tmux);
+    let mut command = crate::common::tmux::command();
     command.arg(cmd);
     if let Some(ref session) = session {
         command.args(["-t", &crate::common::tmux::exact(session)]);
