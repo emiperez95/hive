@@ -242,7 +242,8 @@ fn gather_conversations_inner(
     // the main thread is idle but a background task is in flight. Without this a
     // long-idle-but-running conversation reads as blank/unknown. Runs for LIVE
     // conversations only (a Closed one is not executing). The conversation id is
-    // the transcript basename, so we pass it as the exact `session_id`.
+    // the transcript basename, so we pass it as the exact `session_id`. Claude's record,
+    // further down, settles most of them, and then the transcript is not read.
     for c in reg.conversations.values_mut() {
         if !c.lifecycle.is_actionable_here() {
             continue;
@@ -256,18 +257,9 @@ fn gather_conversations_inner(
         {
             c.status = None;
         }
-        if c.status.is_none() && transcript_has_a_say(fp, c.last_activity.is_some()) {
-            if let Some(js) = jsonl::get_claude_status_from_jsonl_for(&c.cwd, Some(&sid)) {
-                let status = convert_claude_to_session_status(&js.status);
-                c.status = Some(ConversationStatus {
-                    needs_attention: status_needs_attention(&status),
-                    status,
-                });
-                if c.last_activity.is_none() {
-                    c.last_activity = js.timestamp.map(|t| t.to_rfc3339());
-                }
-            }
-        }
+        status_from_transcript(c, fp, |cwd| {
+            jsonl::get_claude_status_from_jsonl_for(cwd, Some(&sid))
+        });
 
         // Claude's word beats ours wherever it has one: the hook and the transcript
         // are both outside views, and both are stale in exactly the situations that
@@ -511,6 +503,30 @@ fn transcript_has_a_say(
     match claude.and_then(|c| c.status) {
         Some(Cs::Busy | Cs::Idle | Cs::Shell) => !has_last_activity,
         Some(Cs::Waiting) | None => true,
+    }
+}
+
+/// Give a conversation with no hook status the one its transcript shows, and its last entry
+/// as the time of last use when there is none. `read` gets the directory; it is a closure so
+/// that a test can see when the transcript is left alone ([`transcript_has_a_say`]).
+fn status_from_transcript(
+    c: &mut Conversation,
+    claude: Option<&claude_sessions::ClaudeSession>,
+    read: impl FnOnce(&str) -> Option<jsonl::JsonlStatus>,
+) {
+    if c.status.is_some() || !transcript_has_a_say(claude, c.last_activity.is_some()) {
+        return;
+    }
+    let Some(js) = read(&c.cwd) else {
+        return;
+    };
+    let status = convert_claude_to_session_status(&js.status);
+    c.status = Some(ConversationStatus {
+        needs_attention: status_needs_attention(&status),
+        status,
+    });
+    if c.last_activity.is_none() {
+        c.last_activity = js.timestamp.map(|t| t.to_rfc3339());
     }
 }
 
@@ -1139,6 +1155,46 @@ mod tests {
             true
         ));
         assert!(transcript_has_a_say(None, true));
+    }
+
+    #[test]
+    fn a_window_whose_record_settles_it_costs_no_transcript_read() {
+        let entry = "2026-12-04T16:39:47+00:00";
+        // Whether the transcript was read, then the status and the time of last use.
+        let row = |record: Option<ClaudeSessionStatus>, hook: bool, used: Option<&str>| {
+            let mut c = remote_reg().conversations.into_values().next().unwrap();
+            c.status = hook.then_some(ConversationStatus {
+                status: SessionStatus::Working,
+                needs_attention: false,
+            });
+            c.last_activity = used.map(str::to_string);
+            let record = record.map(claude);
+            let mut read = false;
+            status_from_transcript(&mut c, record.as_ref(), |_| {
+                read = true;
+                Some(jsonl::JsonlStatus {
+                    status: ClaudeStatus::PlanReview,
+                    timestamp: Some(entry.parse().unwrap()),
+                })
+            });
+            (read, c.status.map(|s| s.status), c.last_activity)
+        };
+        let used = Some("2026-12-01T10:00:00+00:00");
+        let kept = used.map(str::to_string);
+        let plan = Some(SessionStatus::PlanReview);
+        use ClaudeSessionStatus::{Busy, Idle, Shell, Waiting};
+        for settled in [Busy, Idle, Shell] {
+            assert_eq!(row(Some(settled), false, used), (false, None, kept.clone()));
+            // Nothing else gave a time of last use: the last entry does.
+            let (read, _, last) = row(Some(settled), false, None);
+            assert!(read, "{settled:?}");
+            assert_eq!(last.as_deref(), Some(entry));
+        }
+        for open in [Some(Waiting), None] {
+            assert_eq!(row(open, false, used), (true, plan.clone(), kept.clone()));
+            // A hook status is never read over.
+            assert!(!row(open, true, used).0);
+        }
     }
 
     // ── The remote view: local actions never take a remote row ──

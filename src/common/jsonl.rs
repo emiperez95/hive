@@ -3199,31 +3199,38 @@ mod tests {
 
     #[test]
     fn an_open_plan_behind_a_line_larger_than_the_first_step_is_found() {
-        let dir = std::env::temp_dir().join(format!("hive-last-lines-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("plan.jsonl");
         let result = "é".repeat(LAST_LINES_STEP as usize);
-        fs::write(
-            &path,
-            format!(
-                "{}\n{}\n{}\n",
-                r#"{"type":"assistant","timestamp":"2026-12-04T16:39:47Z","message":{"content":[{"type":"tool_use","name":"ExitPlanMode"}]}}"#,
-                format_args!(r#"{{"type":"attachment","text":"{result}"}}"#),
-                r#"{"type":"mode"}"#,
-            ),
-        )
-        .unwrap();
-        let mut entries: Vec<JsonlEntry> = read_last_lines(&path, 40)
-            .iter()
-            .map(|l| parse_entry(l))
-            .collect();
+        let text = format!(
+            "{}\n{}\n{}\n",
+            r#"{"type":"assistant","timestamp":"2026-12-04T16:39:47Z","message":{"content":[{"type":"tool_use","name":"ExitPlanMode"}]}}"#,
+            format_args!(r#"{{"type":"attachment","text":"{result}"}}"#),
+            r#"{"type":"mode"}"#,
+        );
+        let mut file = std::io::Cursor::new(text);
+        let mut entries: Vec<JsonlEntry> =
+            last_lines(&mut file, 40, LAST_LINES_STEP, LAST_LINES_CAP)
+                .unwrap()
+                .iter()
+                .map(|l| parse_entry(l))
+                .collect();
         entries.reverse();
         assert_eq!(entries.len(), 3);
         assert!(matches!(
             parse_status_from_entries(&entries).0,
             ClaudeStatus::PlanReview
         ));
-        assert!(read_last_lines(&dir.join("missing.jsonl"), 40).is_empty());
-        fs::remove_dir_all(&dir).unwrap();
+        assert!(read_last_lines(Path::new("/nonexistent/hive.jsonl"), 40).is_empty());
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_cost_only_themselves() {
+        // They used to end the read, which hid every line after them.
+        for step in 1..20 {
+            let mut file = std::io::Cursor::new(b"one\nb\xffd\nthree\n");
+            assert_eq!(
+                last_lines(&mut file, 3, step, u64::MAX).unwrap(),
+                ["three", "b\u{FFFD}d", "one"]
+            );
+        }
     }
 }
