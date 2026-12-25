@@ -3,7 +3,6 @@
 //! PATH the script gives the server. Nothing here reaches a real server, this machine's
 //! launchd or its tmux server (`TMUX_TMPDIR` is private, `$TMUX` removed).
 
-#[path = "support/mod.rs"]
 mod support;
 
 use std::path::{Path, PathBuf};

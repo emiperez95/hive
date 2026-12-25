@@ -5,7 +5,6 @@
 //! These tests run the actual compiled binary, so they don't need tmux.
 //! They only test commands that are safe to run without side effects.
 
-#[path = "support/mod.rs"]
 mod support;
 
 use std::process::Command;

@@ -336,8 +336,42 @@ fn a_tmux_directory_that_is_gone_is_refused() {
     isolated_with("/tmp/hive-no-such-directory");
 }
 
+/// `kill_server` ends what `server_sockets` gives it and looks nowhere else. Only the
+/// second is called here: if the refusal broke, a kill would reach the real server.
 #[test]
-#[should_panic(expected = "TMUX_TMPDIR must be")]
-fn the_shared_tmux_directory_is_refused() {
-    isolated_with("/tmp");
+fn a_shared_tmux_directory_is_refused_also_through_a_link() {
+    let own =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("own-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&own);
+    std::fs::create_dir_all(own.join("tmux-1")).unwrap();
+    let link = own.join("link");
+    std::os::unix::fs::symlink("/tmp", &link).unwrap();
+
+    for shared in [
+        "/tmp".into(),
+        "/tmp/../tmp/".into(),
+        std::env::temp_dir(),
+        link,
+    ] {
+        let why = |r: std::thread::Result<()>| {
+            let panic = r.expect_err(&format!("{shared:?} was accepted"));
+            panic.downcast_ref::<String>().unwrap().clone()
+        };
+        let sockets = why(std::panic::catch_unwind(|| {
+            support::server_sockets(&shared);
+        }));
+        assert!(sockets.contains("is a shared tmux directory"), "{sockets}");
+        let command = why(std::panic::catch_unwind(|| {
+            isolated_with(shared.to_str().unwrap())
+        }));
+        assert!(command.contains("is a shared tmux directory"), "{command}");
+    }
+
+    // Its own directory: the socket when there is one, and nothing once it is gone.
+    assert!(support::server_sockets(&own).is_empty());
+    std::fs::write(own.join("tmux-1/default"), "").unwrap();
+    let found = support::server_sockets(&own);
+    assert_eq!(found, [own.canonicalize().unwrap().join("tmux-1/default")]);
+    std::fs::remove_dir_all(&own).unwrap();
+    assert!(support::server_sockets(&own).is_empty());
 }

@@ -181,13 +181,13 @@ every profile, never edit one (`hive fork` copies one into another profile).
 
 ## Tests
 
-Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. `tests/ask.rs` and
-`tests/remote_view.rs` need tmux (skipped without it, a failure in CI).
+Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. `tests/ask.rs`, `remote_ask.rs`,
+`remote_view.rs` and `reopen.rs` need tmux (skipped without it, a failure in CI).
 
 - A test that runs `hive` sets its own `$HOME` and unsets `CLAUDE_CONFIG_DIR`, `CLAUDE_PID`,
   `CLAUDE_CODE_SESSION_ID`, `TMUX` and `TMUX_PANE`: run from a conversation, it would otherwise act on that
-  conversation and write into a real profile. Copy `World::cmd` in `tests/ask.rs`, also for `kill-server`;
-  the older smoke tests don't do all of this.
+  conversation and write into a real profile. Copy `World::cmd` in `tests/ask.rs`, and end its
+  server with `support::kill_server`; the older smoke tests don't do all of this.
 - The temp root of the tmux tests is `/tmp` **canonicalized** (`/private/tmp` on macOS): transcripts are filed under
   the resolved path, so with `/tmp` a window reads as not running Claude. Keep it short too: a tmux
   socket path is limited to about 104 bytes.

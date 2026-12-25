@@ -9,7 +9,6 @@
 //! Needs `tmux` on PATH. Without it the test is skipped with a message, except in CI,
 //! where a missing tmux is a failure (the workflow installs it).
 
-#[path = "support/mod.rs"]
 mod support;
 
 use std::io::{Read, Write};

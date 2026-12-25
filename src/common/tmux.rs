@@ -74,9 +74,9 @@ pub fn command() -> Command {
 
 /// The socket to insist on when `TMUX_TMPDIR` names a directory that is not there: tmux
 /// would use `/tmp`. `None` = tmux's own choice is right (`$TMUX` names a socket by path,
-/// which has no fallback).
+/// which has no fallback; like tmux, one that is empty or starts with a comma names none).
 fn lost_socket(tmux: Option<&OsStr>, tmpdir: Option<&OsStr>) -> Option<PathBuf> {
-    if tmux.is_some_and(|t| !t.is_empty()) {
+    if tmux.is_some_and(|t| !matches!(t.as_encoded_bytes().first(), None | Some(b','))) {
         return None;
     }
     let dir = Path::new(tmpdir.filter(|d| !d.is_empty())?);
@@ -860,7 +860,10 @@ mod tests {
         let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
         let lost = lost_socket(None, os("/nonexistent/x")).unwrap();
         assert!(lost.starts_with("/nonexistent/x") && lost.ends_with("default"));
-        assert_eq!(lost_socket(os(""), os("/nonexistent/x")), Some(lost));
+        for names_none in ["", ",1,0"] {
+            let got = lost_socket(os(names_none), os("/nonexistent/x"));
+            assert_eq!(got.as_ref(), Some(&lost), "TMUX={names_none:?}");
+        }
         // tmux's own choice stands: a directory that is there, none given, or `$TMUX` set.
         assert_eq!(lost_socket(None, os("/")), None);
         assert_eq!(lost_socket(None, None), None);
