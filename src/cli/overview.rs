@@ -27,7 +27,7 @@ use crate::common::projects::{abbrev_home, ProjectRegistry, TasksConfig};
 use crate::common::registry::{
     bare_session_name, Conversation, ConversationRegistry, ConversationSidecar, Stage,
 };
-use crate::common::reports::short;
+use crate::common::reports::{all_open_asks, short, OpenAsk};
 use crate::common::tasks::{self, project_of};
 use crate::common::todos::{load_grouped_todos, project_display_name, TodoGroup};
 use crate::common::worktree_health::{health_for_cwd, WorktreeHealth};
@@ -126,7 +126,7 @@ struct Row {
     id: String,
     title: String,
     state: State,
-    /// What it needs, or what runs in the background.
+    /// What it needs, what it waits for, or what runs in the background.
     detail: Option<String>,
     /// When it entered that state, for a running one Claude keeps a record of.
     state_since: Option<String>,
@@ -582,6 +582,20 @@ fn add_git(o: &mut Overview, dirs: usize, answers: Vec<(String, Option<WorktreeH
     }
 }
 
+/// Say which resting conversations wait for an answer, and whether it is to a plan. A row
+/// that already says what it needs keeps that.
+fn add_asks(o: &mut Overview, asks: &HashMap<String, OpenAsk>) {
+    let rows = o
+        .projects
+        .iter_mut()
+        .flat_map(|p| &mut p.places)
+        .flat_map(|p| &mut p.conversations)
+        .filter(|r| matches!(r.state, State::Idle | State::Frozen) && r.detail.is_none());
+    for r in rows {
+        r.detail = asks.get(&r.id).map(OpenAsk::describe);
+    }
+}
+
 // ── The text ────────────────────────────────────────────────────────────────
 
 fn git_line(h: &WorktreeHealth, branch: Option<&str>, name_tree: bool) -> String {
@@ -638,7 +652,11 @@ fn row_line(r: &Row) -> String {
         r.state.label()
     );
     if let Some(d) = &r.detail {
-        let sep = if r.state == State::NeedsYou { ":" } else { "" };
+        let sep = match r.state {
+            State::NeedsYou => ":",
+            State::Idle | State::Frozen => ",",
+            _ => "",
+        };
         let _ = write!(line, "{sep} {}", one_line(d, 100));
     }
     if r.stale && r.state.is_live() {
@@ -785,15 +803,17 @@ pub fn run_overview(args: OverviewArgs) -> Result<()> {
     check_projects(&filter, &projects, &reg)?;
     check_profile(&filter, &projects, &reg)?;
 
+    let sidecar = ConversationSidecar::load();
     let mut o = build(
         &reg,
-        &ConversationSidecar::load(),
+        &sidecar,
         &projects,
         load_grouped_todos(&projects),
         &filter,
         crate::cli::fork::running_conversation_id().as_deref(),
         now,
     );
+    add_asks(&mut o, &all_open_asks(&sidecar));
     let hosts: HashSet<String> = o
         .projects
         .iter()
@@ -984,6 +1004,31 @@ mod tests {
 
     fn keys(o: &Overview) -> Vec<&str> {
         o.projects.iter().map(|p| p.key.as_str()).collect()
+    }
+
+    #[test]
+    fn a_resting_child_says_that_its_plan_waits_for_an_answer() {
+        let rows = ["Waiting", "Working", "PlanReview"];
+        let mut o = built(
+            rows.iter()
+                .map(|s| conv(s, Some("net"), 1, Some(s)))
+                .collect(),
+            vec![],
+            &filter(),
+        );
+        let ask = OpenAsk {
+            id: "m_1".into(),
+            plan: true,
+        };
+        add_asks(
+            &mut o,
+            &rows.iter().map(|s| (s.to_string(), ask.clone())).collect(),
+        );
+        let text = render(&o);
+        let says = "idle, waiting for the human's answer to its plan (m_1)";
+        assert_eq!(text.matches("(m_1)").count(), 1, "{text}");
+        assert!(text.contains(says), "{text}");
+        assert!(text.contains("needs you: approve its plan, in its window"));
     }
 
     #[test]

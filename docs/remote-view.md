@@ -124,6 +124,12 @@ a fake ssh). Over the ssh the remote already has: no web endpoint, no API auth.
 - A report is settled here (`reported_at`) for every line a pass reads, not only a new one, and a
   failure stops the pass before the cursor moves. A relay that starts finds lines left unannounced
   and starts their delivery; `hive web` also starts one for a manager frozen by its own wait.
+- **`--plan` and an older hive there**: before `--plan-mode` existed, `--plan` was Claude's plan mode and
+  told the manager nothing. So on the wire a bare `--plan` (with `--child-id`) is still that, whichever side
+  is older, and the new meaning is the hidden `--plan-to-manager` (`plan_via`). `relay hello` says whether it
+  is known there; if not, no flag is sent and the rules travel in the brief (`plan_words`). Two gaps then, which
+  `hive ask` prints: a project there that starts Claude in plan mode is not overridden, and a question the human
+  answered in the child's window stays owed here until the manager replies to it.
 - **The depth limit holds across machines**: the ask carries the manager's depth here
   (`--manager-depth`), recorded on the child there as `depth_above` and added by `reports::depth`.
 - **Errors say which**: no such remote, no ssh target, unreachable (ssh's 255), hive not installed

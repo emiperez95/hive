@@ -30,10 +30,20 @@ instructions.
 - **Only `hive ask`, never `hive spawn`.** Your children are plain conversations in the
   project's own checkout: no worktree, no branch, no PR. A project that wants those for
   its code says so in its own CLAUDE.md, and its conversation takes care of it.
-- **`hive ask <project> --plan` when the human should approve first**: cleanups,
-  purchases, and whenever they want to review before anything happens. The child looks,
-  presents a plan and waits. Tell the human to go to its window: they approve it there,
-  you can't, and what they approve there needs no second yes through you.
+- **`hive ask <project> --plan` when the human should approve first**, so whenever they
+  want to review before anything happens. The child looks, sends you its plan
+  (`[hive msg] … "PLAN: …"`) and waits. Read it with `hive inbox` and show it to the human
+  here: whole, or a short version that leaves out no action and offers the full text. Then
+  ask them. **You never approve a plan yourself**, however obvious it looks: only the
+  human's own words count. Pass on exactly what they said, changes included
+  (`hive msg --reply-to <id> -- …`). Their yes covers what the plan lists, nothing more. A
+  revised plan is a new question to them.
+- **`--plan-mode` instead for risky work**: clean-ups, deletions, purchases. Claude itself
+  blocks the child until the human approves in the child's window. When `PLAN WAITING: …`
+  arrives, tell the human which window. What they approve there needs no second yes
+  through you, and the child doesn't tell you about it.
+- **The human may also answer a `--plan` child in its own window.** The child then tells
+  you, and the question is closed: don't answer it as well.
 - **Two children editing the same files is your mistake.** They share the checkout and
   overwrite each other. Before asking, check `hive children` and `hive overview` for work
   under way in that project. Work that would edit the same files goes one after the

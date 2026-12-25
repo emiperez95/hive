@@ -18,7 +18,7 @@ build on: [messages.md](messages.md).
   written, a command over `TYPED_COMMAND_MAX` fails instead.
 - A project's startup command is reused only if it is a fresh interactive `claude`. A `--model` or
   `--effort` it sets wins over the request, and `hive spawn` says so; its permission mode also wins
-  (except over `--plan`). One with a bare `--` is replaced by plain
+  (except over `--plan-mode`, and `--plan` replaces plan mode with auto). One with a bare `--` is replaced by plain
   `claude`: flags added after it would be read as a prompt.
 - The default profile in a session that carries another `CLAUDE_CONFIG_DIR` needs `env -u`
   (`default_profile_prefix`): `-e` can only set a variable.
@@ -80,8 +80,34 @@ detached `hive deliver` types one pointer line. Losing the pointer loses nothing
   `hive ask` starts the child under an id minted (and recorded) here, and a relay brings its reports
   and questions into this inbox. How, and what is not verified: [remote-view.md](remote-view.md#asking-a-project-there).
 
-**`--plan`**: the child starts in plan mode, and the human approves its plan in its own window. The
-approval covers exactly what the plan lists. Measured with a real Claude (2.1.348/349):
+**Two ways to approve first.** In both, the approval covers exactly what the plan lists.
+
+| | `--plan` | `--plan-mode` |
+|---|---|---|
+| For | the human wants to review first | risky work: clean-ups, deletions, purchases |
+| Permission mode | `auto` | `plan` |
+| What holds the child back | its instructions only | Claude blocks it |
+| The plan goes to | the manager, as a message | the child's window |
+| The human answers | to the manager, or in the child's window | in the child's window |
+
+**`--plan`**: the plan is an ordinary question (`hive msg parent --wait`), so the window freezes and wakes
+with the answer, and the text goes over stdin: only its first words are typed into the manager's window.
+
+- Its first line starts with `PLAN:` (`Report::is_plan`). That is a word in the text and not a field, so
+  an older hive on either side carries it. `hive inbox` then adds that only the human can approve it, and
+  `hive children` and `hive overview` say that it waits for the human's answer to its plan. Without the word
+  it reads as any other question.
+- **The manager never approves.** That is in its protocol, in `hive ask`'s output and in `hive inbox`;
+  nothing checks it.
+- **Answered in the child's window**: opening it ends its wait, but the manager still owes a reply. The child
+  closes its own question, `hive msg --reply-to <its own message id>`, which `reports::owed` counts as settled.
+- A project whose startup command starts Claude in plan mode is overridden with `auto`: a yes that comes
+  through the manager can't end Claude's plan mode. Any other mode the project picks is kept.
+- `hive ask --plan` meant Claude's plan mode up to 0.1.162. A child started then keeps its mode through a freeze
+  (it is on its overlay), and `task.md` still says what to do in it.
+
+**`--plan-mode`**: just before it presents the plan, the child tells the manager that one waits and in which
+tmux session (`PLAN WAITING: …`, no reply needed). Measured with a real Claude (2.1.348/349):
 
 - `hive msg --wait`, `inbox`, `report` and `close` run in plan mode without a prompt.
 - "Yes, and use auto mode" continues in `auto`, "manually approve edits" in `default`. The hook payload is
@@ -89,7 +115,7 @@ approval covers exactly what the plan lists. Measured with a real Claude (2.1.34
   the **current** mode. Without that a child wakes in the default mode and stops at the first prompt. It
   never records `bypassPermissions`: such a child wakes in `auto`.
 - Of two `--permission-mode` flags the last wins, so here ours goes after the project's. A startup command
-  with `--dangerously-skip-permissions` refuses `--plan`.
+  with `--dangerously-skip-permissions` refuses `--plan-mode`.
 - A plan waits longer than hook state lives (10 minutes), so `hive children` and `hive overview` also read
   an open plan or question off the transcript.
 - Known gap, not measured: clearing the context on approval probably gives a new conversation id, which
@@ -115,6 +141,9 @@ approval covers exactly what the plan lists. Measured with a real Claude (2.1.34
 
 - An ending without a report is filed once as an inbox entry (`note_ended`). A kill, a crash and a
   reboot leave no trace, so such a child is noticed only at the next sibling event or `hive children`.
+- `--all` also wakes on a question from a child that is out and waits for the answer (`Assessment::asks`): it
+  can't report before it has one, so both would sleep for ever. `hive wait` refuses to start while such a
+  question is open.
 - `--any` counts inbox lines after the wait began, not the `read` counter, which the manager moves.
 
 ## Acting on yourself

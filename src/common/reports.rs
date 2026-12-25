@@ -26,6 +26,7 @@
 //!
 //! [`blocks_human`]: crate::ipc::messages::SessionStatus::blocks_human
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
@@ -125,7 +126,32 @@ impl Report {
             format!("{}…", first.chars().take(n).collect::<String>())
         }
     }
+
+    /// A plan sent for the human's approval (`hive ask --plan`): a question whose first line
+    /// starts with [`PLAN_MARK`]. A word in the text and not a field, like `BLOCKED:`, so an
+    /// older hive on either side carries it.
+    pub fn is_plan(&self) -> bool {
+        self.is_msg() && self.reply_needed && self.opens_with(PLAN_MARK)
+    }
+
+    /// Word from a child in Claude's plan mode (`hive ask --plan-mode`) that its plan is up
+    /// in its own window.
+    pub fn says_plan_waits(&self) -> bool {
+        self.is_msg() && self.opens_with(PLAN_WAITING_MARK)
+    }
+
+    /// Does the first line start with `mark`, whatever its case or Markdown (`**Plan:**`)?
+    fn opens_with(&self, mark: &str) -> bool {
+        let first = self.summary.trim().lines().next().unwrap_or("");
+        let plain: String = first.chars().filter(|c| !"*#_`".contains(*c)).collect();
+        plain.trim().to_uppercase().starts_with(mark)
+    }
 }
+
+/// How a plan sent to the manager starts.
+pub const PLAN_MARK: &str = "PLAN:";
+/// How the notice of a plan that waits in the child's own window starts.
+pub const PLAN_WAITING_MARK: &str = "PLAN WAITING";
 
 /// A fresh message id: `m_` + 8 hex chars, from the same source as conversation ids.
 pub fn new_msg_id() -> String {
@@ -425,7 +451,8 @@ fn read_lines(file: &Path) -> Vec<Option<Report>> {
 }
 
 /// Messages in `inbox` that need a reply and have none among `sent` — what this
-/// conversation OWES. Derived every time, never stored.
+/// conversation OWES. Derived every time, never stored. One its own sender answered
+/// (`hive msg --reply-to <its own id>`) is closed: the human settled it in that window.
 pub fn owed<'a>(inbox: &'a [Option<Report>], sent: &[Report]) -> Vec<&'a Report> {
     // A reply that bounced (refused on another machine, `relay::file_refusal`) answered
     // nothing.
@@ -435,16 +462,86 @@ pub fn owed<'a>(inbox: &'a [Option<Report>], sent: &[Report]) -> Vec<&'a Report>
             .flatten()
             .any(|b| b.child == HIVE_SENDER && b.reply_to.is_some() && b.reply_to == s.id)
     };
+    let closed_by_sender = |r: &Report| {
+        inbox
+            .iter()
+            .flatten()
+            .any(|s| s.child == r.child && s.reply_to.is_some() && s.reply_to == r.id)
+    };
     inbox
         .iter()
         .flatten()
-        .filter(|r| r.is_msg() && r.reply_needed)
+        .filter(|r| r.is_msg() && r.reply_needed && !closed_by_sender(r))
         .filter(|r| {
             r.id.as_deref().is_some_and(|id| {
                 !sent
                     .iter()
                     .any(|s| s.reply_to.as_deref() == Some(id) && !bounced(s))
             })
+        })
+        .collect()
+}
+
+/// What a child waits for its manager to answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAsk {
+    pub id: String,
+    /// It is a plan: the answer is the human's.
+    pub plan: bool,
+}
+
+impl OpenAsk {
+    pub fn describe(&self) -> String {
+        let what = if self.plan {
+            "waiting for the human's answer to its plan"
+        } else {
+            "waiting for a reply"
+        };
+        format!("{what} ({})", self.id)
+    }
+}
+
+/// The newest unanswered question of each sender in `inbox`. One from before its sender's
+/// last report is left out: it went on without the answer.
+pub fn open_asks(inbox: &[Option<Report>], sent: &[Report]) -> HashMap<String, OpenAsk> {
+    let reported_since = |m: &Report| {
+        let mut later = inbox.iter().flatten().skip_while(|r| r.id != m.id);
+        later.any(|r| r.child == m.child && !r.is_msg())
+    };
+    owed(inbox, sent)
+        .into_iter()
+        .filter(|m| !reported_since(m))
+        .filter_map(|m| {
+            let ask = OpenAsk {
+                id: m.id.clone()?,
+                plan: m.is_plan(),
+            };
+            Some((m.child.clone(), ask))
+        })
+        .collect()
+}
+
+/// What each child that has not ended asked its own manager and still waits for
+/// ([`open_asks`]), wherever it runs.
+pub fn all_open_asks(
+    sidecar: &crate::common::registry::ConversationSidecar,
+) -> HashMap<String, OpenAsk> {
+    let managers: HashSet<&str> = sidecar
+        .conversations
+        .values()
+        .filter(|o| o.ended_at.is_none())
+        .filter_map(|o| o.reports_to.as_deref())
+        .collect();
+    managers
+        .into_iter()
+        .filter_map(|m| Some((m, Inbox::of(m).ok()?)))
+        .flat_map(|(m, i)| {
+            let mut asks = open_asks(&i.load(), &i.load_sent());
+            asks.retain(|child, _| {
+                let o = sidecar.conversations.get(child);
+                o.is_some_and(|o| o.reports_to.as_deref() == Some(m))
+            });
+            asks
         })
         .collect()
 }
@@ -607,23 +704,78 @@ pub fn brief(
     format!("{head}{tail}")
 }
 
+/// Who approves an asked child's plan, and where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanVia {
+    /// `--plan`: it goes to the manager as a message, and the human answers there. Only the
+    /// child's instructions hold it back.
+    Manager,
+    /// `--plan-mode`: Claude's plan mode holds it until the human approves in its window.
+    Window,
+}
+
+/// How a child in Claude's plan mode tells its manager that the plan is there.
+pub fn plan_waiting_rule(session: &str) -> String {
+    format!(
+        "just before you present the plan, tell the manager that it is there, and don't wait for \
+         an answer: `hive msg parent -- '{PLAN_WAITING_MARK}: <what it is about>. Approve it in \
+         its window, in tmux session {}'`.",
+        // Inside single quotes in the command.
+        session.replace('\'', "")
+    )
+}
+
+/// What a child that must plan first is told. `session`: the tmux session its window is in.
+/// Also sent inside the brief to a machine whose hive has no such text (`run_ask_remote`).
+pub fn plan_rules(via: PlanVia, session: &str) -> String {
+    match via {
+        PlanVia::Manager => format!(
+            "PLAN FIRST: the human wants to approve this work before any of it happens. Look, \
+             changing nothing. Then write a plan that lists every action exactly (which files, \
+             what is sent and to whom, what is bought and for how much, what is deleted) and \
+             send ALL of it to the manager, its first line starting with `{PLAN_MARK}`:\n\n\
+             hive msg parent --wait - <<'END_OF_PLAN'\n\
+             {PLAN_MARK} <what it is about, in a few words>\n\
+             <every action>\n\
+             END_OF_PLAN\n\n\
+             Then end your turn. The manager asks the human and sends you their words (`hive \
+             inbox`). Do nothing before a clear yes. A yes covers what the plan lists and \
+             nothing more: do that without asking again, and ask again for anything else that \
+             needs one. If they want changes, revise the plan and send it whole, the same way, `{PLAN_MARK}` first. \
+             On a no, or when there is nothing to do, report that. Stay out of Claude's own plan \
+             mode (EnterPlanMode): a yes that comes through the manager can't end it. The human \
+             may also open this window and answer HERE, which counts as much. Then first close \
+             the question your manager still has open, with the id `hive msg` printed: `hive msg \
+             --reply-to <m_…> -- 'Answered in my window: <what they said>'` (if hive refuses \
+             that id, send it with `hive msg parent -- …`), and carry on with them here."
+        ),
+        PlanVia::Window => format!(
+            "You start in PLAN MODE, and the human wants to approve the work first. Look, \
+             changing nothing, then present a plan with ExitPlanMode that lists every action \
+             exactly (which files, what is sent, what is bought, what is deleted). The human \
+             answers in THIS window, not the manager. So {} Approved: do exactly what the plan lists, deletions and the like included, \
+             without asking again through the manager; anything else that needs a yes still \
+             does. Plan mode does not stop you from running `hive msg`, `hive inbox`, `hive \
+             report` and `hive close`: use them when you have a question, or when there is \
+             nothing to approve or the human says to drop it.",
+            plan_waiting_rule(session)
+        ),
+    }
+}
+
 /// The first message of a conversation started by `hive ask`: no worktree, no branch,
 /// and an answer to bring back rather than commits.
-/// `plan`: it starts in Claude's plan mode, and the human approves the plan in its window.
-pub fn ask_brief(manager: &str, cwd: &str, key: &str, task: &str, plan: bool) -> String {
-    let plan = if plan {
-        "\n\nYou start in PLAN MODE, and the human wants to approve the work first. Look, \
-         changing nothing, then present a plan with ExitPlanMode that lists every action \
-         exactly (which files, what is sent, what is bought). The human answers in THIS \
-         window, not the manager, so don't send the plan to it. Approved: do exactly what \
-         the plan lists, deletions and the like included, without asking again through the \
-         manager; anything else that needs a yes still does. Plan mode does not stop you \
-         from running `hive msg`, `hive inbox`, `hive report` and `hive close`: use them \
-         when you have a question, or when there is nothing to approve or the human says \
-         to drop it."
-    } else {
-        ""
-    };
+pub fn ask_brief(
+    manager: &str,
+    cwd: &str,
+    key: &str,
+    task: &str,
+    plan: Option<PlanVia>,
+    session: &str,
+) -> String {
+    let plan = plan.map_or(String::new(), |via| {
+        format!("\n\n{}", plan_rules(via, session))
+    });
     format!(
         "[hive ask] You were started by manager conversation {m} to do one piece of work in \
          the project '{key}', in its own checkout: {cwd}. No branch or worktree was made for \
@@ -916,6 +1068,8 @@ fn children_where(
 pub struct Assessment {
     pub met: bool,
     pub children: Vec<Child>,
+    /// The children that are out and wait for an answer from this manager.
+    pub asks: HashMap<String, OpenAsk>,
 }
 
 impl Assessment {
@@ -934,21 +1088,38 @@ pub fn assess(
     reg: &crate::common::registry::ConversationRegistry,
 ) -> Assessment {
     if wait.mode == WaitMode::Reply {
+        // Its own reply counts: the human answered in this window, and it closed the question.
+        let closed = |i: &Inbox, id: &str| {
+            let own = i.load_sent();
+            reply_arrived(&i.load(), id) || own.iter().any(|s| s.reply_to.as_deref() == Some(id))
+        };
         let met = wait
             .msg
             .as_deref()
-            .is_some_and(|id| Inbox::of(manager).is_ok_and(|i| reply_arrived(&i.load(), id)));
+            .is_some_and(|id| Inbox::of(manager).is_ok_and(|i| closed(&i, id)));
         return Assessment {
             met,
             children: Vec::new(),
+            asks: HashMap::new(),
         };
     }
     let children = children_of(manager, sidecar, reg);
-    let new = Inbox::of(manager).map_or(0, |i| i.load().len().saturating_sub(wait.baseline));
+    let (entries, sent) =
+        Inbox::of(manager).map_or_else(|_| Default::default(), |i| (i.load(), i.load_sent()));
+    let new = entries.len().saturating_sub(wait.baseline);
     let standings: Vec<Standing> = children.iter().map(|c| c.standing).collect();
+    let mut asks = open_asks(&entries, &sent);
+    asks.retain(|id, _| {
+        let out = |c: &Child| c.id == *id && c.standing == Standing::Out;
+        children.iter().any(out)
+    });
     Assessment {
-        met: should_wake(wait.mode, new, &standings),
+        // A child that waits for an answer can't report before it has one: with `--all` both
+        // would sleep for ever.
+        met: should_wake(wait.mode, new, &standings)
+            || (wait.mode == WaitMode::All && !asks.is_empty()),
         children,
+        asks,
     }
 }
 
@@ -1759,7 +1930,8 @@ mod tests {
             "/p/net",
             "network",
             " Is the NAS up?\n- why\n",
-            false,
+            None,
+            "N network",
         );
         assert!(b.contains("manager conversation 01234567 "));
         assert!(b.contains("the project 'network', in its own checkout: /p/net"));
@@ -1773,7 +1945,7 @@ mod tests {
             assert!(b.contains(s), "missing {s}");
         }
         assert!(!b.contains("--delete-worktree"));
-        assert!(!b.contains("PLAN MODE"));
+        assert!(!b.contains("PLAN"));
     }
 
     #[test]
@@ -1908,7 +2080,8 @@ mod tests {
             "/p/home",
             "home",
             "Free some disk",
-            true,
+            Some(PlanVia::Window),
+            "🏠 Emi's [home]",
         );
         for s in [
             "PLAN MODE",
@@ -1916,9 +2089,73 @@ mod tests {
             "exactly what the plan lists",
             "without asking again through the manager",
             "Plan mode does not stop you from running `hive msg`",
+            // One shell word, whatever the session is called.
+            "`hive msg parent -- 'PLAN WAITING: <what it is about>. Approve it in its window, \
+             in tmux session 🏠 Emis [home]'`",
         ] {
             assert!(b.contains(s), "missing {s} in {b}");
         }
+
+        let b = ask_brief(
+            "0123456789abcdef",
+            "/p/home",
+            "home",
+            "Free some disk",
+            Some(PlanVia::Manager),
+            "H",
+        );
+        for s in [
+            "PLAN FIRST",
+            "\nhive msg parent --wait - <<'END_OF_PLAN'\nPLAN: ",
+            "\nEND_OF_PLAN\n",
+            "Do nothing before a clear yes",
+            "covers what the plan lists and nothing more",
+            "revise the plan and send it whole",
+            "answer HERE, which counts as much",
+            "hive msg --reply-to <m_…> -- 'Answered in my window:",
+        ] {
+            assert!(b.contains(s), "missing {s} in {b}");
+        }
+        assert!(!b.contains("You start in PLAN MODE"));
+    }
+
+    #[test]
+    fn a_plan_is_told_from_a_question_by_its_first_line() {
+        let q = |body: &str, reply_needed| Report {
+            summary: body.into(),
+            ..msg("m_1", "a", reply_needed, None)
+        };
+        for body in [
+            "PLAN: free disk\n1. rm",
+            "\n**Plan:** free disk",
+            "# PLAN: x",
+        ] {
+            assert!(q(body, true).is_plan(), "{body}");
+        }
+        assert!(!q("PLAN: free disk", false).is_plan(), "asks for nothing");
+        assert!(!q("Which plan: A or B?", true).is_plan());
+        assert!(!q("Plan mode or not?", true).is_plan());
+        assert!(q("PLAN WAITING: free disk", false).says_plan_waits());
+        assert!(!q("PLAN: free disk", true).says_plan_waits());
+    }
+
+    #[test]
+    fn a_question_its_sender_answered_is_no_longer_owed() {
+        let plan = Report {
+            summary: "PLAN: x".into(),
+            ..msg("m_1", "a", true, None)
+        };
+        let mut inbox = vec![Some(plan), Some(msg("m_2", "b", true, None))];
+        let asks = open_asks(&inbox, &[]);
+        assert!(asks["a"].plan && !asks["b"].plan);
+        // Only the one who asked closes it.
+        inbox.push(Some(msg("m_3", "b", false, Some("m_1"))));
+        assert_eq!(owed(&inbox, &[]).len(), 2);
+        inbox.push(Some(msg("m_4", "a", false, Some("m_1"))));
+        assert_eq!(owed(&inbox, &[]).len(), 1);
+        // A revised plan is the one that counts.
+        inbox.push(Some(msg("m_5", "b", true, None)));
+        assert_eq!(open_asks(&inbox, &[])["b"].id, "m_5");
     }
 
     #[test]

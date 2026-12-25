@@ -37,6 +37,12 @@ protocol and wait for instructions.
   you can't, ask the human here, then answer. If you were spawned yourself and the
   human isn't here, forward up: `hive msg parent --wait --thread <thread> -- …`, and
   reply down when the answer comes.
+- **A plan needs the human's yes** (`"PLAN: …"`, from a child started with
+  `hive ask <project> --plan`). Show it to them here, whole or as a short version that
+  leaves out no action and offers the full text, and ask. **You never approve it yourself**:
+  pass on exactly what they said, changes included, with `hive msg --reply-to`. Their yes
+  covers what the plan lists, nothing more. `PLAN WAITING: …` (`--plan-mode`) means they
+  approve in the child's own window: tell them which.
 - **Wait only when nothing is left to discuss.** `hive wait --any` freezes this window
   until a child reports or asks. Run it ONLY when every topic the human raised in this
   conversation is settled or handed to a child, and no question to the human is open.

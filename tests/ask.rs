@@ -165,6 +165,24 @@ sleep 600
         });
     }
 
+    /// `hive <args>` with `input` on its stdin.
+    fn piped(&self, args: &[&str], input: &str) -> String {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut c = self
+            .cmd(env!("CARGO_BIN_EXE_hive"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = c.wait_with_output().unwrap();
+        assert!(out.status.success(), "hive {args:?} failed: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
     fn ok(&self, args: &[&str]) -> String {
         let (ok, out) = self.hive(args);
         assert!(ok, "hive {args:?} failed: {out}");
@@ -262,6 +280,24 @@ fn asked_id(out: &str) -> String {
         .find_map(|l| l.trim().strip_prefix("id "))
         .unwrap_or_else(|| panic!("no id in {out}"))
         .to_string()
+}
+
+/// The id `hive msg` printed.
+fn sent_id(out: &str) -> String {
+    let words = out.split_whitespace();
+    words
+        .skip_while(|w| *w != "Sent")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no message id in {out}"))
+        .to_string()
+}
+
+/// A long plan that would do damage if any of it reached a shell.
+fn nasty_plan(pwned: &Path) -> String {
+    let step = "- rm \"it's here\" `touch P` $(touch P) 🧹 \\ %s ; touch P\n";
+    let first = "PLAN: free \"some\" disk, it's `touch P` $(touch P) 🧹\n\n";
+    format!("{first}{}LAST LINE", step.repeat(200))
+        .replace("touch P", &format!("touch {}", pwned.display()))
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -487,7 +523,135 @@ fn an_asked_project_answers_into_the_managers_inbox_and_closes() {
         .contains("grandchild"));
 }
 
-/// `--plan`, a folder Claude doesn't trust yet, and two children in one checkout.
+/// `--plan`: the plan reaches the manager whole, the child sleeps until the answer, and a
+/// human who answers in the child's window leaves no question open.
+#[test]
+fn a_plan_goes_to_the_manager_and_its_answer_comes_back() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("m");
+    trust(&w.root, &["wild", "front"]);
+    // The manager has a window, for the pointer to be typed into.
+    let manager = asked_id(&w.ok(&["ask", "front", "--from", MANAGER, "--", "manage"]));
+    w.started(&manager, 1);
+    let both = w.fails(&["ask", "wild", "--plan", "--plan-mode", "--", "x"]);
+    assert!(both.contains("cannot be used with"), "{both}");
+    let out = w.ok(&[
+        "ask",
+        "wild",
+        "--plan",
+        "--from",
+        &manager,
+        "--",
+        "Free disk",
+    ]);
+    assert!(out.contains("you can't approve it"), "{out}");
+    let id = asked_id(&out);
+    assert!(w.started(&id, 1)[0].contains("--permission-mode auto"));
+    assert_eq!(w.overlay(&id)["permission_mode"], "auto");
+    assert!(w
+        .read(&format!("home/.hive/cache/prompts/{id}.txt"))
+        .contains("PLAN FIRST"));
+    let children = || w.ok(&["children", "--id", &manager]);
+    let seen = || {
+        wait_for("the child to be seen", || {
+            children().contains("working").then_some(())
+        })
+    };
+    seen();
+
+    // ── Sent: whole in the inbox, only a pointer in the window ──
+    let pwned = w.root.join("pwned");
+    let plan = nasty_plan(&pwned);
+    let send = ["msg", "parent", "--id", &id, "--wait", "-"];
+    let first = sent_id(&w.piped(&send, &plan));
+    let inbox = w.read(&format!("home/.hive/cache/inbox/{manager}.jsonl"));
+    let line: serde_json::Value = serde_json::from_str(inbox.lines().last().unwrap()).unwrap();
+    assert_eq!(line["body"], plan.as_str());
+    let shown = w.ok(&["inbox", "--id", &manager, "--peek"]);
+    assert!(
+        shown.contains("LAST LINE") && shown.contains("only the human can approve it"),
+        "{shown}"
+    );
+    let typed = wait_for("the pointer in the manager's window", || {
+        let out = w
+            .cmd("tmux")
+            .args(["capture-pane", "-p", "-J", "-t", "=F front:"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.contains("run `hive inbox`").then_some(text)
+    });
+    assert!(
+        typed.contains("(reply needed): \"PLAN: free") && !typed.contains("LAST LINE"),
+        "{typed}"
+    );
+
+    // ── It waits, frozen, and both listings say for what ──
+    let waits = format!("frozen, waiting for the human's answer to its plan ({first})");
+    assert!(children().contains(&waits), "{}", children());
+    let overview = w.ok(&["overview", "--project", "wild"]);
+    assert!(overview.contains(&waits), "{overview}");
+
+    // ── The answer wakes it, still in auto ──
+    w.piped(
+        &["msg", "--id", &manager, "--reply-to", &first, "-"],
+        "The human said: \"yes, but keep `~/x`\"",
+    );
+    let line = w.started(&id, 2)[1].clone();
+    assert!(
+        line.contains("--resume") && line.contains("--permission-mode auto"),
+        "{line}"
+    );
+    seen();
+    assert!(!children().contains("waiting"), "{}", children());
+
+    // ── Answered in the child's own window: it closes the question itself ──
+    let second = sent_id(&w.piped(&send, "**Plan:** the revised one"));
+    w.ok(&["stage", "now", "--id", &id]);
+    w.started(&id, 3);
+    let peek = || w.ok(&["inbox", "--id", &manager, "--peek"]);
+    assert!(peek().contains("Owed replies (1)"), "{}", peek());
+    assert!(w
+        .fails(&["msg", "--id", &id, "--reply-to", "m_00000000", "--", "x"])
+        .contains("neither received nor sent"));
+    let out = w.ok(&[
+        "msg",
+        "--id",
+        &id,
+        "--reply-to",
+        &second,
+        "--",
+        "Answered in my window: yes",
+    ]);
+    assert!(out.contains(&format!("to {}", &manager[..8])), "{out}");
+    assert!(!peek().contains("Owed"), "{}", peek());
+    assert!(!children().contains("answer to its plan"), "{}", children());
+    // Read together, the settled plan asks for nothing.
+    let all = w.ok(&["inbox", "--id", &manager, "--all"]);
+    assert!(
+        all.contains("the revised one") && all.contains("· answered"),
+        "{all}"
+    );
+    assert!(!all.contains("only the human can approve it"), "{all}");
+    assert!(!pwned.exists(), "something in the plan was run");
+
+    // ── Closed in the turn that asked: it is not frozen for an answer that won't come ──
+    let out = w.ok(&["wait", "--reply", &second, "--id", &id, "--now"]);
+    assert!(out.contains("Not waiting"), "{out}");
+
+    // ── A manager asleep until every child is done wakes for a plan ──
+    let wait = ["wait", "--all", "--id", &manager, "--now"];
+    w.ok(&wait);
+    let third = sent_id(&w.piped(&send, "PLAN: one more"));
+    assert!(w.started(&manager, 2)[1].contains("--resume"));
+    w.ok(&["inbox", "--id", &manager]);
+    let no = w.fails(&wait);
+    assert!(no.contains("answer first") && no.contains(&third), "{no}");
+}
+
+/// `--plan-mode`, a folder Claude doesn't trust yet, and two children in one checkout.
 #[test]
 fn a_plan_child_waits_for_the_human_and_comes_back_as_it_was() {
     if no_tmux() {
@@ -534,7 +698,7 @@ fn a_plan_child_waits_for_the_human_and_comes_back_as_it_was() {
 
     // ── In plan mode, over the project's own flag ──
     trust(&w.root, &["wild", "front"]);
-    let out = ask(&["--plan"]);
+    let out = ask(&["--plan-mode"]);
     assert!(out.contains("plan mode") && !out.contains("note:"), "{out}");
     let id = asked_id(&out);
     let line = w.started(&id, 1)[0].clone();
@@ -579,7 +743,7 @@ fn a_plan_child_waits_for_the_human_and_comes_back_as_it_was() {
     w.set_status(&id, "waiting");
     let kids = w.ok(&["children", "--id", MANAGER]);
     assert!(
-        kids.contains("waiting for the human to approve its plan"),
+        kids.contains("waiting for the human to approve its plan, in its window ('W wild' window"),
         "{kids}"
     );
 
@@ -645,7 +809,7 @@ fn a_plan_child_waits_for_the_human_and_comes_back_as_it_was() {
     );
     std::fs::write(w.root.join("home/.hive/projects.toml"), toml).unwrap();
     assert!(w
-        .fails(&["ask", "wild", "--plan", "--from", MANAGER, "--", "x"])
+        .fails(&["ask", "wild", "--plan-mode", "--from", MANAGER, "--", "x"])
         .contains("skips all permission checks"));
 }
 

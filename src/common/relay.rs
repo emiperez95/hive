@@ -73,6 +73,10 @@ pub struct Hello {
     /// usually can't open; the file is what it falls back to.
     #[serde(default)]
     pub credentials_file: bool,
+    /// Its `hive ask --plan` sends the plan to the manager, and `--plan-mode` exists. Before
+    /// that `--plan` was Claude's plan mode: an older hive leaves this out.
+    #[serde(default)]
+    pub plan_to_manager: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +100,7 @@ pub fn hello(project: Option<&str>) -> Hello {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success()),
+        plan_to_manager: true,
         ..Default::default()
     };
     let profile = |env: &[(String, String)]| {

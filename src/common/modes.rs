@@ -369,6 +369,7 @@ mod tests {
     /// child must know to ask, and the manager must know not to say yes itself.
     #[test]
     fn both_sides_of_an_ask_carry_the_same_limits() {
+        use crate::common::reports;
         // The files are hard-wrapped.
         let flat = |md: &str| {
             let md = md.replace("**", "");
@@ -391,9 +392,24 @@ mod tests {
         assert!(coordinator.contains("never `hive spawn`"));
         assert!(!coordinator.contains("hive spawn <"));
         assert!(coordinator.contains("hive ask <your own project>"));
-        assert!(coordinator.contains("hive ask <project> --plan"));
+        assert!(coordinator.contains("`hive ask <project> --plan` when the human"));
+        assert!(coordinator.contains("`--plan-mode` instead for risky work"));
+        assert!(task.contains("PLAN FIRST") && task.contains("PLAN MODE"));
         assert!(coordinator.contains("Never answer a prompt in another window"));
-        assert!(task.contains("Their approval is the yes for what the plan lists"));
+        assert!(task.contains("their approval is the yes for what the plan lists"));
+        let orchestrator = flat(ORCHESTRATOR_MD);
+        for md in [&coordinator, &orchestrator] {
+            assert!(md.contains("You never approve"));
+            assert!(md.contains("exactly what they said, changes included"));
+            assert!(md.contains("covers what the plan lists, nothing more"));
+        }
+        // The words hive looks for, and the way to close a question answered elsewhere.
+        for mark in [reports::PLAN_MARK, reports::PLAN_WAITING_MARK] {
+            for md in [&task, &coordinator, &orchestrator] {
+                assert!(md.contains(mark), "missing '{mark}'");
+            }
+        }
+        assert!(task.contains("hive msg --reply-to <your plan's"));
         assert!(task.contains("only when this project's CLAUDE.md asks for that flow"));
         // Any project of this shape can be the front door.
         for md in [TASK_MD, COORDINATOR_MD] {

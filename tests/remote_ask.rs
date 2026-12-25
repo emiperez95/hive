@@ -25,11 +25,11 @@ struct World {
 }
 
 impl World {
-    fn new() -> World {
+    fn new(tag: &str) -> World {
         // Canonical: a pane's cwd is the resolved path. Short: a socket path is limited.
         let root = std::fs::canonicalize("/tmp")
             .unwrap()
-            .join(format!("hive-ra-{}", std::process::id()));
+            .join(format!("hive-ra{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for d in [
             "bin",
@@ -178,6 +178,24 @@ esac
         )
     }
 
+    /// `hive <args>` with `input` on its stdin.
+    fn piped(&self, m: &str, args: &[&str], input: &str) -> String {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut c = self
+            .cmd(m, env!("CARGO_BIN_EXE_hive"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = c.wait_with_output().unwrap();
+        assert!(out.status.success(), "hive {args:?} failed: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
     fn ok(&self, m: &str, args: &[&str]) -> String {
         let (ok, out) = self.hive(m, args);
         assert!(ok, "hive {args:?} on {m} failed: {out}");
@@ -276,12 +294,130 @@ fn asked_id(out: &str) -> String {
         .to_string()
 }
 
+/// A child that plans first, on another machine: the plan and the word that one is waiting
+/// come back here, also from a hive older than `--plan-mode`.
+#[test]
+fn a_plan_comes_back_from_another_machine() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("p");
+    let ask = |flag: &str| {
+        let out = w.ok(
+            "a",
+            &["ask", "argus@mini", flag, "--from", TOP, "--", "Tidy"],
+        );
+        let id = asked_id(&out);
+        w.started(&id, 1);
+        id
+    };
+    // What the ask of `id` put on ssh's command line, and the brief its Claude got.
+    let sent = |id: &str| {
+        let all = w.read("ssh-args");
+        let line = all.lines().find(|l| l.contains("'ask'") && l.contains(id));
+        line.unwrap().to_string()
+    };
+    let brief = |id: &str| w.read(&format!("b/.hive/cache/prompts/{id}.txt"));
+    let children = |id: &str| {
+        let all = w.ok("a", &["children", "--id", TOP]);
+        let line = all.lines().find(|l| l.starts_with(&id[..8]));
+        line.unwrap().to_string()
+    };
+
+    // ── `--plan`: a question here, until the human answers it there ──
+    let id = ask("--plan");
+    assert_eq!(w.overlay("b", &id)["permission_mode"], "auto");
+    assert_eq!(brief(&id).matches("PLAN FIRST").count(), 1);
+    let pwned = w.root.join("pwned");
+    let plan = format!(
+        "PLAN: \"tidy\" it's `touch {0}` 🧹\n{1}END",
+        pwned.display(),
+        "- $(touch x) 'a' \\\n".repeat(300)
+    );
+    let out = w.piped(
+        "b",
+        &["msg", "parent", "--id", &id, "--reply-needed", "-"],
+        &plan,
+    );
+    let mid = out.split_whitespace().nth(1).unwrap();
+    w.ok("a", &["inbox", "--id", TOP]);
+    let got = w.inbox("a", TOP);
+    assert_eq!(got.last().unwrap()["body"], plan.as_str());
+    let waits = format!("out — waiting for the human's answer to its plan ({mid})");
+    assert!(children(&id).contains(&waits), "{}", children(&id));
+    w.ok(
+        "b",
+        &[
+            "msg",
+            "--id",
+            &id,
+            "--reply-to",
+            mid,
+            "--",
+            "Answered in my window: yes",
+        ],
+    );
+    let inbox = w.ok("a", &["inbox", "--id", TOP]);
+    assert!(
+        inbox.contains("Answered in my window") && !inbox.contains("Owed"),
+        "{inbox}"
+    );
+    assert!(
+        children(&id).contains("out — no report yet"),
+        "{}",
+        children(&id)
+    );
+    assert!(!pwned.exists());
+
+    // ── `--plan-mode`: the word that a plan waits there ──
+    let id = ask("--plan-mode");
+    assert_eq!(w.overlay("b", &id)["permission_mode"], "plan");
+    assert!(
+        brief(&id).contains("in tmux session A Argus'"),
+        "{}",
+        brief(&id)
+    );
+    w.ok(
+        "b",
+        &["msg", "parent", "--id", &id, "--", "PLAN WAITING: tidy"],
+    );
+    w.ok("a", &["inbox", "--id", TOP]);
+    assert!(
+        children(&id).contains("its plan waits for the human"),
+        "{}",
+        children(&id)
+    );
+
+    // ── An older hive there: `--plan` is its plan mode, and `--plan-mode` is unknown ──
+    let hive = w.root.join("b/.local/bin/hive");
+    std::fs::remove_file(&hive).unwrap();
+    std::fs::write(
+        &hive,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n\
+             *--plan-to-manager*) echo 'error: unexpected argument' >&2; exit 2;;\n\
+             'relay hello'*) '{0}' \"$@\" | sed 's/plan_to_manager/unknown/';;\n\
+             *) exec '{0}' \"$@\";;\nesac\n",
+            env!("CARGO_BIN_EXE_hive")
+        ),
+    )
+    .unwrap();
+    Command::new("chmod").arg("+x").arg(&hive).status().unwrap();
+    let id = ask("--plan");
+    assert!(!sent(&id).contains("--plan"), "{}", sent(&id));
+    assert_eq!(w.overlay("b", &id)["permission_mode"], "auto");
+    assert!(brief(&id).contains("Tidy\n\nPLAN FIRST"), "{}", brief(&id));
+    let id = ask("--plan-mode");
+    assert!(sent(&id).contains("'--plan'"), "{}", sent(&id));
+    assert!(brief(&id).contains("PLAN WAITING"), "{}", brief(&id));
+}
+
 #[test]
 fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
     if no_tmux() {
         return;
     }
-    let w = World::new();
+    let w = World::new("");
 
     // ── Refused, with the reason, before anything is recorded or started ──
     let ask = |target: &str| w.fails("a", &["ask", target, "--from", TOP, "--", "x"]);
@@ -411,7 +547,8 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
     });
     assert!(w.overlay("a", &manager)["wait"]["armed"] == true);
 
-    // ── A question from the child, answered from A ──
+    // ── A question from the child, answered from A: it wakes the manager, or the two would
+    //    wait for each other ──
     w.ok(
         "b",
         &[
@@ -458,7 +595,9 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
         .ok("a", &["inbox", "--id", &manager, "--peek"])
         .contains("Owed"));
 
-    // ── The report wakes the manager on A ──
+    assert!(w.started(&manager, 2)[1].contains("--resume"));
+
+    // ── The report ──
     w.ok(
         "b",
         &["report", "--id", &child, "--", "Done: SQLite, 3 tables."],
@@ -471,9 +610,6 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
     wait_for("the child to count as reported", || {
         w.overlay("a", &child)["reported_at"].as_str().map(|_| ())
     });
-    // Woken: thawed, its Claude started again.
-    let lines = w.started(&manager, 2);
-    assert!(lines[1].contains("--resume"), "{lines:?}");
     let children = w.ok("a", &["children", "--id", &manager]);
     assert!(children.contains("reported"), "{children}");
 

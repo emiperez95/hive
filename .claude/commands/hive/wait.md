@@ -26,6 +26,8 @@ No argument, or anything that doesn't say "any" → `--all`.
 
 - A child that ends without reporting (closed, exited, discarded, killed) counts as
   done; the inbox says it ended WITHOUT a report. A FROZEN child counts as still out.
+- `--all` also wakes when a child asks something and waits for the answer: answer it, then
+  wait again. It refuses while such a question is open.
 - It refuses when there are unread reports (run `hive inbox` first), and does nothing
   when nothing is left to wait for. Show what it says.
 
