@@ -139,6 +139,38 @@ fn exe(p: &Path, text: &str) {
 const NEW: &str = env!("CARGO_PKG_VERSION");
 
 #[test]
+fn a_build_made_with_the_local_profile_is_refused() {
+    let s = Server::new("local");
+    s.installed("0.1.100");
+    let dir = s.root.join("here/.local");
+    std::fs::create_dir_all(&dir).unwrap();
+    // As cargo writes it; another crate's profile says nothing about hive's.
+    let record = |hive: &str, other: &str| {
+        let entry = |name: &str, profile: &str| {
+            format!(
+                r#""{name} 0.1.0 (path+file:///x/{name})":{{"version_req":null,"bins":["{name}"],"features":[],"profile":"{profile}","rustc":"rustc 1.98.1\nhost: x\n"}}"#
+            )
+        };
+        let text = format!(
+            r#"{{"installs":{{{},{}}}}}"#,
+            entry("hive", hive),
+            entry("other", other)
+        );
+        std::fs::write(dir.join(".crates2.json"), text).unwrap();
+    };
+
+    record("local", "release");
+    let (code, out) = s.deploy(&[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("--profile local build"), "{out}");
+    assert_eq!(s.version_there(), "hive 0.1.100");
+
+    record("release", "local");
+    let (code, out) = s.deploy(&["--dry-run"]);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
 fn the_deploy_swaps_backs_up_restarts_and_says_how_to_roll_back() {
     let s = Server::new("ok");
     s.installed("0.1.100");

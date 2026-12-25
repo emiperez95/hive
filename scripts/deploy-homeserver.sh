@@ -87,6 +87,11 @@ ver_gt() {
 
 step "What goes where"
 [ -x "$SRC" ] || die "no hive at $SRC — run: cargo install --path . --root ~/.local"
+# `--profile local` is for trying a change here (Cargo.toml), and --version doesn't tell it apart.
+# cargo records the profile of what it installed; no record (a hive put there by hand) passes.
+if grep -Eq '"hive [^"]*":\{[^}]*"profile":"local"' "$HOME/.local/.crates2.json" 2>/dev/null; then
+    die "the hive installed here is a --profile local build — run: cargo install --path . --root ~/.local"
+fi
 NEW=$("$SRC" --version | awk '{print $2}')
 [[ $NEW =~ ^[0-9]+(\.[0-9]+)+$ ]] || die "$SRC --version said '$NEW'"
 HERE_ARCH="$(uname -s) $(uname -m)"
@@ -102,7 +107,7 @@ say "$HOST: hive $OLD (~/.local/bin/hive), $THERE_ARCH"
     || die "$HOST is $THERE_ARCH and this binary is built for $HERE_ARCH: build it there instead"
 [[ $RUID =~ ^[0-9]+$ ]] || die "couldn't read the user id on $HOST"
 if [ "$OLD" = "$NEW" ] && [ $FORCE = 0 ]; then
-    say "already at $NEW — nothing to do (--force runs setup, the restart and the check again)"
+    say "already at $NEW — nothing to do (--force copies it again and repeats setup, the restart and the check)"
     exit 0
 fi
 if [ "$OLD" != none ] && ver_gt "$OLD" "$NEW" && [ $ALLOW_DOWNGRADE = 0 ]; then

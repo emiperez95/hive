@@ -21,7 +21,7 @@ hive --help                                 # every command; `hive <cmd> --help`
 
 - `--profile local` is `release` with a faster build (`Cargo.toml` says why it is not `incremental`).
   A plain `cargo install` is the published build: use that before `scripts/deploy-homeserver.sh`, which
-  copies whatever is installed.
+  refuses a `local` one.
 - A pre-commit hook (`.githooks/`) bumps the patch version. Never bump it by hand.
 - Stage files by name, never `git add -A`.
 - After an install, a running `hive web` is still the old build. When it was autostarted (hidden tmux

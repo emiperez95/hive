@@ -1,6 +1,6 @@
 [package]
 name = "hive"
-version = "0.1.162"
+version = "0.1.163"
 edition = "2021"
 rust-version = "1.82"
 description = "Interactive Claude Code session dashboard for tmux"
@@ -52,14 +52,14 @@ unicode-width = "0.2"
 libproc = "0.14"
 
 # For trying a change by hand: `cargo install --profile local …` (CLAUDE.md, "Commands"). It takes
-# about 30% less time than `release` (measured 27 s -> 19 s), and hive feels the same: a warm
+# about 30% less time than `release` (measured 27 s -> 20 s), and hive feels the same: a warm
 # `hive conversations --list` is equal, a cold one 0.03 s slower. Releases use `release`, unchanged.
 # Not `incremental`: cargo keys that cache on the package version, which every commit bumps, so
 # the first build after a commit gains almost nothing and leaves another ~450 MB in target/.
 [profile.local]
 inherits = "release"
 lto = "off"
-opt-level = 1
 
-[profile.local.package."*"]
-opt-level = 3
+# hive only: `package."*"` would also optimize the build scripts and macros, and slow a first build.
+[profile.local.package.hive]
+opt-level = 1
