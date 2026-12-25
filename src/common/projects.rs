@@ -435,6 +435,19 @@ pub fn ensure_tmux_session(
     startup_cmd: Option<&str>,
     env: &[(String, String)],
 ) -> bool {
+    ensure_tmux_session_named(session_name, cwd, startup_cmd, env, None)
+}
+
+/// [`ensure_tmux_session`], with a name for the first window of a session it creates: the
+/// title of the conversation resumed there (`tmux::window_name_arg`). Unnamed, it is called
+/// after its program, `claude`, until the first hook that finds a title in the pane.
+pub fn ensure_tmux_session_named(
+    session_name: &str,
+    cwd: &str,
+    startup_cmd: Option<&str>,
+    env: &[(String, String)],
+    window_name: Option<&str>,
+) -> bool {
     // Exact match: a bare `-t` falls back to prefix matching, so "📊 Avateen" would
     // report "already exists" on the strength of "📊 Avateen Hub" and never create
     // the session (see `tmux::exact`).
@@ -456,6 +469,9 @@ pub fn ensure_tmux_session(
             cmd.arg("-e").arg(es);
         }
         cmd.args(["-s", session_name, "-c", cwd]);
+        if let Some(name) = window_name {
+            cmd.args(["-n", name]);
+        }
         let success = cmd.output().map(|o| o.status.success()).unwrap_or(false);
 
         if !success {

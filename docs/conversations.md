@@ -48,6 +48,8 @@ opposite is not "idle": idle is `Waiting` only, never `Working`, `RunningWorkflo
 
 - **Home directory** = the transcript's first `cwd`, not the hook's (`home_cwd`): a background Workflow
   moves the process into an agent worktree under the main checkout.
+  The scan reads on until it finds one: a fork can open with hundreds of KB of `file-history-snapshot`, and
+  without a cwd there is no parent, so nowhere to reopen it ("no target session").
 - **The parent** (`project` or `project/branch`) is cached in the overlay and may only refine into its own
   worktree (`settle_parent`). Only the launch directory may set it. The gather only records it;
   `persist_parents` writes it, from the two long-running loops.
@@ -77,6 +79,10 @@ session and kills nothing.
   name is where the window happened to run, and goes stale.
 - It replays `--model`, `--effort` and `--permission-mode` (`tier_flags`). Without the permission mode a
   thawed child stops at its first prompt with nobody looking.
+- **A window hive opens for a known conversation is named after its title** (`tmux::window_name_arg`), also
+  the first window of a session it creates. The hook's mirror comes too late for it: a resumed Claude fires
+  no hook that sees its title before the next prompt, and until then the window reads `claude`. A frozen
+  entry's `window_name` may be such a made-up name, so the transcript's title goes first.
 - `frozen.json` has no lock, and a thaw saves the copy it read before its tmux calls: thaw several one
   after another, in the background (`thaw_window_in`), or their commands can land in each other's pane.
 - Thawing moves the board card back to Now, ends any `hive wait`, and announces held messages.
