@@ -873,15 +873,19 @@ pub fn run_web_server(
                 // Prometheus scrape target — hive's own view of the work (concurrency, active
                 // time, worktree debt, conversation registry), collected alongside Claude
                 // Code's native OTLP metrics. Registry aggregates come from the data thread's
-                // snapshot, so a scrape never triggers a gather of its own.
-                let snapshot = shared_metrics.lock().ok();
-                let body =
-                    crate::serve::metrics::render(snapshot.as_ref().and_then(|s| s.as_ref()));
-                let header =
-                    Header::from_bytes("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-                        .unwrap();
-                let response = Response::from_string(body).with_header(header);
-                let _ = request.respond(response);
+                // snapshot, so a scrape never triggers a gather of its own. The snapshot is
+                // copied out, so the data thread can publish the next one meanwhile, and the
+                // rest runs on its own thread, because this loop serves one request at a time.
+                let snapshot = shared_metrics.lock().ok().and_then(|s| s.clone());
+                std::thread::spawn(move || {
+                    let body = crate::serve::metrics::render(snapshot.as_ref());
+                    let header = Header::from_bytes(
+                        "Content-Type",
+                        "text/plain; version=0.0.4; charset=utf-8",
+                    )
+                    .unwrap();
+                    let _ = request.respond(Response::from_string(body).with_header(header));
+                });
             }
 
             (Method::Get, "/api/active") => {
@@ -979,14 +983,16 @@ pub fn run_web_server(
             }
 
             (Method::Get, url) if url == "/api/stats" || url.starts_with("/api/stats?") => {
-                // Usage summary from the activity log (same aggregation as `hive stats`).
+                // Usage summary from the activity log (same aggregation as `hive stats`). On
+                // its own thread: the first one after a start reads the whole log.
                 let days = query_param(url, "days")
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(7);
-                let summary = crate::common::activity::compute_stats(days);
-                let json = serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string());
-                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                let _ = request.respond(Response::from_string(json).with_header(header));
+                std::thread::spawn(move || {
+                    let summary = crate::common::activity::compute_stats_nowait(days);
+                    let json = serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string());
+                    respond_json(request, json);
+                });
             }
 
             (Method::Post, "/api/web-event") => {
