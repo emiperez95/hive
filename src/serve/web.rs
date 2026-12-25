@@ -13,9 +13,8 @@ use crate::common::projects::{connect_project, ProjectRegistry};
 use crate::common::tmux::sh_quote;
 use crate::common::tmux::{get_current_tmux_session_names, kill_tmux_session, send_text_to_pane};
 use crate::serve::server::{build_conversation_views, gather_active_views};
-use crate::serve::web_types::{
-    ConversationMessage, ConversationView, RunningTaskView, SessionView,
-};
+use crate::serve::web_types::{ConversationView, RunningTaskView, SessionView};
+use crate::serve::wire;
 
 use anyhow::Result;
 use serde::Deserialize;
@@ -202,6 +201,8 @@ const BOARD_HTML: &str = include_str!("board.html");
 const TASKS_HTML: &str = include_str!("tasks.html");
 const BOARD_COMMON_CSS: &str = include_str!("board-common.css");
 const BOARD_COMMON_JS: &str = include_str!("board-common.js");
+
+const HTML: &str = "text/html; charset=utf-8";
 
 /// In dev mode, re-read web.html from disk on every request.
 /// Falls back to the embedded version if the file isn't found.
@@ -533,7 +534,10 @@ pub fn run_web_server(
                                     serde_json::json!({ "error": e.to_string() }).to_string()
                                 }
                             });
-                        respond_json(request, json);
+                        match messages.then(|| wire::Parts::from_list(&json)).flatten() {
+                            Some(parts) => wire::chat(request, &parts, &[]),
+                            None => wire::json(request, json),
+                        }
                     });
                     continue;
                 } else if path == "/api/messages" {
@@ -555,23 +559,17 @@ pub fn run_web_server(
                     })
                     .to_string()
                 };
-                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                let _ = request.respond(Response::from_string(json).with_header(header));
+                wire::json(request, json);
                 continue;
             }
         }
 
         match (method, url.as_str()) {
             (Method::Get, _) if path == "/" => {
-                let html = get_html(&dev_path);
-                let header =
-                    Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap();
-                let response = Response::from_string(html).with_header(header);
-                let _ = request.respond(response);
+                wire::page(request, HTML, get_html(&dev_path));
             }
 
-            // The styles and script /board and /tasks/* share. `no-cache` so a new build's
-            // version is never masked by a stale copy in the browser.
+            // The styles and script /board and /tasks/* share.
             (Method::Get, _) if path == "/board-common.css" || path == "/board-common.js" => {
                 let (file, embedded, mime) = if path.ends_with(".css") {
                     (
@@ -587,20 +585,12 @@ pub fn run_web_server(
                     )
                 };
                 let dev = dev_path.as_ref().map(|p| p.with_file_name(file));
-                let body = get_page(&dev, embedded);
-                let _ = request.respond(
-                    Response::from_string(body)
-                        .with_header(Header::from_bytes("Content-Type", mime).unwrap())
-                        .with_header(Header::from_bytes("Cache-Control", "no-cache").unwrap()),
-                );
+                wire::page(request, mime, get_page(&dev, embedded));
             }
 
             (Method::Get, _) if path == "/board" => {
                 let dev_board = dev_path.as_ref().map(|p| p.with_file_name("board.html"));
-                let html = get_page(&dev_board, BOARD_HTML);
-                let header =
-                    Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap();
-                let _ = request.respond(Response::from_string(html).with_header(header));
+                wire::page(request, HTML, get_page(&dev_board, BOARD_HTML));
             }
 
             // The board's cards: the data thread's two projections joined with the
@@ -613,18 +603,15 @@ pub fn run_web_server(
                     .unwrap_or_default();
                 let sidecar = crate::common::registry::ConversationSidecar::load();
                 let cards = crate::serve::server::build_board(&convs, &active, &sidecar);
-                let json = serde_json::to_string(&cards).unwrap_or_else(|_| "[]".to_string());
-                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                let _ = request.respond(Response::from_string(json).with_header(header));
+                wire::json_as(request, wire::board_tag(&cards), || {
+                    serde_json::to_string(&cards).unwrap_or_else(|_| "[]".to_string())
+                });
             }
 
             // ---- per-project task boards (Apple Reminders) — see `common::tasks` ----
             (Method::Get, _) if path == "/tasks" || path.starts_with("/tasks/") => {
                 let dev_tasks = dev_path.as_ref().map(|p| p.with_file_name("tasks.html"));
-                let html = get_page(&dev_tasks, TASKS_HTML);
-                let header =
-                    Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap();
-                let _ = request.respond(Response::from_string(html).with_header(header));
+                wire::page(request, HTML, get_page(&dev_tasks, TASKS_HTML));
             }
 
             // Which projects have a task board (no Reminders call — config only).
@@ -892,29 +879,22 @@ pub fn run_web_server(
                 // Active view projected from the conversation model (live convs grouped
                 // by tmux session + bare/startable sessions). SessionView shape — each
                 // window carries a stable conversation id and registry-resolved status.
-                let json = if let Ok(data) = shared_active.lock() {
-                    serde_json::to_string(&*data).unwrap_or_else(|_| "[]".to_string())
-                } else {
-                    "[]".to_string()
-                };
-
-                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                let response = Response::from_string(json).with_header(header);
-                let _ = request.respond(response);
+                let sessions = shared_active.lock().map(|d| d.clone()).unwrap_or_default();
+                wire::json_as(request, wire::sessions_tag(&sessions), || {
+                    serde_json::to_string(&sessions).unwrap_or_else(|_| "[]".to_string())
+                });
             }
 
             (Method::Get, "/api/conversations") => {
                 // Conversation-first model (live + closed + frozen, UUID-keyed) —
                 // drives the Resume view.
-                let json = if let Ok(data) = shared_conversations.lock() {
-                    serde_json::to_string(&*data).unwrap_or_else(|_| "[]".to_string())
-                } else {
-                    "[]".to_string()
-                };
-
-                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                let response = Response::from_string(json).with_header(header);
-                let _ = request.respond(response);
+                let convs = shared_conversations
+                    .lock()
+                    .map(|d| d.clone())
+                    .unwrap_or_default();
+                wire::json_as(request, wire::conversations_tag(&convs), || {
+                    serde_json::to_string(&convs).unwrap_or_else(|_| "[]".to_string())
+                });
             }
 
             (Method::Get, url) if url.starts_with("/api/messages?") => {
@@ -922,57 +902,29 @@ pub fn run_web_server(
                 let session_name = query_param(url, "session");
                 let window = query_param(url, "window");
 
-                let json = if let Some(name) = session_name {
-                    // Resolve the conversation source from cached data. When a window
-                    // (pane id) is given, use that instance's cwd + session_id so each
-                    // Claude in a multi-window session maps to its own transcript.
-                    let source: Option<(String, Option<String>)> =
-                        shared_active.lock().ok().and_then(|data| {
-                            let s = data.iter().find(|s| s.name == name)?;
-                            let win = match &window {
-                                Some(pid) => s.windows.iter().find(|w| &w.pane_id == pid),
-                                None => s.windows.first(),
-                            };
-                            if let Some(w) = win {
-                                Some((w.cwd.clone()?, w.session_id.clone()))
-                            } else {
-                                Some((s.cwd.clone()?, None))
-                            }
-                        });
-
-                    if let Some((cwd, session_id)) = source {
-                        let mut messages: Vec<ConversationMessage> =
-                            crate::common::jsonl::get_conversation_messages_for(
-                                &cwd,
-                                session_id.as_deref(),
-                            )
-                            .into_iter()
-                            .map(ConversationMessage::from)
-                            .collect();
-                        // In-flight launches have no transcript entry, so they ride along
-                        // as synthetic trailing entries — the live cards at the end of the
-                        // chat. Only for a session we just resolved as live: an unmatched
-                        // launch is otherwise permanent (a killed Claude never sends its
-                        // notification) and would claim "running" forever.
-                        messages.extend(
-                            crate::common::jsonl::get_running_tasks_for(
-                                &cwd,
-                                session_id.as_deref(),
-                            )
-                            .into_iter()
-                            .map(ConversationMessage::running_card),
-                        );
-                        serde_json::to_string(&messages).unwrap_or_else(|_| "[]".to_string())
-                    } else {
-                        "[]".to_string()
+                // Resolve the conversation source from cached data. When a window
+                // (pane id) is given, use that instance's cwd + session_id so each
+                // Claude in a multi-window session maps to its own transcript.
+                let source: Option<(String, Option<String>)> = session_name.and_then(|name| {
+                    let data = shared_active.lock().ok()?;
+                    let s = data.iter().find(|s| s.name == name)?;
+                    let win = match &window {
+                        Some(pid) => s.windows.iter().find(|w| &w.pane_id == pid),
+                        None => s.windows.first(),
+                    };
+                    match win {
+                        Some(w) => Some((w.cwd.clone()?, w.session_id.clone())),
+                        None => Some((s.cwd.clone()?, None)),
                     }
-                } else {
-                    "[]".to_string()
-                };
-
-                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                let response = Response::from_string(json).with_header(header);
-                let _ = request.respond(response);
+                });
+                match source {
+                    Some((cwd, session_id)) => {
+                        std::thread::spawn(move || {
+                            wire::local_chat(request, &cwd, session_id.as_deref())
+                        });
+                    }
+                    None => wire::json(request, "[]".to_string()),
+                }
             }
 
             (Method::Get, "/api/config") => {
@@ -1243,8 +1195,7 @@ pub fn run_web_server(
                         .then_with(|| a["key"].as_str().cmp(&b["key"].as_str()))
                 });
                 let json = serde_json::to_string(&projects).unwrap_or_else(|_| "[]".to_string());
-                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                let _ = request.respond(Response::from_string(json).with_header(header));
+                wire::json(request, json);
             }
 
             // Ambient state a remote surface polls: which window the attached client is
@@ -1964,8 +1915,7 @@ pub fn run_web_server(
                     .collect();
                 list.extend(elsewhere);
                 let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
-                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                let _ = request.respond(Response::from_string(json).with_header(header));
+                wire::json(request, json);
             }
 
             (Method::Post, "/api/freeze") => {
@@ -2211,8 +2161,7 @@ fn project_artifacts_json(project: &str, convs: &[ConversationView]) -> String {
 
 /// Answer with a JSON body (the forwarded requests answer from their own threads).
 fn respond_json(request: tiny_http::Request, json: String) {
-    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-    let _ = request.respond(Response::from_string(json).with_header(header));
+    wire::json(request, json);
 }
 
 /// Read the request body once. The remote gate has usually read it already (to look for a

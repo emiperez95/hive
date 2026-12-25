@@ -12,12 +12,24 @@ function section(from, to) {
   assert.ok(start >= 0 && end > start, `web.html has no section from ${from} to ${to}`);
   return page.slice(start, end);
 }
-const code = section("let lastMessagesJson = '';", 'function startMessagePolling()')
+const code = section('// --- The open chat ---', 'function startMessagePolling()')
   + section('// --- The message box ---', '// --- Polling ---');
 
 const user = text => ({ role: 'user', text });
 const claude = text => ({ role: 'assistant', text });
 const tick = () => new Promise(r => setImmediate(r));
+
+// The server's side of a chat (serve/wire.rs): what a request that holds `asked` gets for `list`.
+const nameOf = value => JSON.stringify(value);
+const checkpoint = (list, n) => `${n}:${nameOf(list.slice(0, n))}`;
+function chatAnswer(list, asked) {
+  const etag = nameOf(list), n = Math.max(0, list.length - 1);
+  const headers = { ETag: etag, 'X-Hive-Have': n ? checkpoint(list, n) : '' };
+  if (asked['If-None-Match'] === etag) return { status: 304, headers };
+  const have = parseInt(asked['X-Hive-Have'], 10) || 0;
+  if (!have || asked['X-Hive-Have'] !== checkpoint(list, have)) return { status: 200, headers, body: list };
+  return { status: 200, headers: { ...headers, 'X-Hive-From': String(have) }, body: list.slice(have) };
+}
 
 // A page on the conversation `hive`, pane %1, whose transcript holds `messages`.
 function open(messages = [], { loaded = true } = {}) {
@@ -31,25 +43,31 @@ function open(messages = [], { loaded = true } = {}) {
     calls: [], alerts: [], timers: new Map(), box: elements.msgInput,
   };
   let timerId = 0;
-  const answer = body => ({
-    ok: true, status: 200,
-    json: async () => body,
-    text: async () => JSON.stringify(body),
+  const answer = ({ status, headers, body }) => ({
+    ok: status === 200, status,
+    headers: { get: name => (name in headers ? headers[name] : null) },
+    json: async () => { if (status === 304) throw new SyntaxError('no body'); return body; },
+    text: async () => (status === 304 ? '' : JSON.stringify(body)),
   });
   const context = vm.createContext({
     document: { getElementById: id => elements[id] },
     window: { addEventListener() {} },
-    console, JSON, Math, Map, String, Array, encodeURIComponent, Promise,
+    console, JSON, Math, Map, Date, Number, String, Array, encodeURIComponent, Promise,
     alert: m => world.alerts.push(m),
     setTimeout: f => { world.timers.set(++timerId, f); return timerId; },
     clearTimeout: id => world.timers.delete(id),
     micCancel() {},
     renderMessages() {},
     fetch(url, options) {
-      const call = { url, body: options && options.body ? JSON.parse(options.body) : null };
+      const asked = (options && options.headers) || {};
+      const call = { url, asked, body: options && options.body ? JSON.parse(options.body) : null };
       world.calls.push(call);
       return new Promise((resolve, reject) => {
-        call.answer = body => resolve(answer(body));
+        call.answer = body => {
+          call.got = Array.isArray(body) && url.startsWith('/api/messages')
+            ? chatAnswer(body, asked) : { status: 200, headers: {}, body };
+          resolve(answer(call.got));
+        };
         call.drop = () => reject(new Error('no network'));
         if (world.server.hold) return;
         if (!url.startsWith('/api/send')) return call.answer(world.server.messages.slice());
@@ -77,8 +95,29 @@ function open(messages = [], { loaded = true } = {}) {
   world.type = async text => { world.box.value = text; await world.run('sendMessage()'); await tick(); };
   world.sends = () => world.calls.filter(c => c.url === '/api/send');
   if (loaded) {
-    world.run(`currentMessages = ${JSON.stringify(messages)}; lastMessagesJson = JSON.stringify(currentMessages)`);
+    const { headers } = chatAnswer(messages, {});
+    const chat = { messages, etag: headers.ETag, have: headers['X-Hive-Have'] };
+    world.run(`shownChat = ${JSON.stringify(chat)}; currentMessages = shownChat.messages; holdChat(convKey(), shownChat)`);
   }
+  return world;
+}
+
+const pollCode = section('// --- Polled lists ---', '// --- Connection state ---');
+
+// The page's `pollText`, over a clock and an answer that the test sets.
+function openPolls() {
+  const world = { clock: 1000, asked: [], reply: null };
+  const context = vm.createContext({
+    Map, Error, Date: { now: () => world.clock },
+    fetch: async (url, options) => {
+      assert.equal(options.cache, 'no-store');
+      world.asked.push(options.headers['If-None-Match']);
+      const { status, etag, text } = world.reply;
+      return { status, ok: status === 200, headers: { get: () => etag }, text: async () => text };
+    },
+  });
+  vm.runInContext(pollCode, context);
+  world.poll = last => vm.runInContext(`pollText('/api/active', ${last}, SESSIONS_FULL_EVERY_MS)`, context);
   return world;
 }
 
@@ -436,6 +475,113 @@ const tests = {
     w.calls[3].answer({ error: 'nope' });
     await fourth;
     assert.equal(w.get('currentMessages')[0].text, 'newer');
+  },
+
+  async 'a poll that finds nothing new gets no messages and draws nothing'() {
+    const w = open([user('go'), claude('done')]);
+    w.run('var draws = 0; renderMessages = () => { draws++; }');
+    await w.load();
+    assert.equal(w.calls[0].got.status, 304);
+    assert.equal(w.get('draws'), 0);
+    assert.equal(w.get('currentMessages').length, 2);
+  },
+
+  async 'a chat that grew gets only what comes after what it holds'() {
+    const w = open([user('one'), claude('two'), claude('three')]);
+    const grown = [user('one'), claude('two'), claude('three, with its link'), claude('four')];
+    await w.load(grown);
+    assert.equal(w.calls[0].got.body.length, 2);
+    assert.deepEqual(w.get('currentMessages'), grown);
+    await w.load(grown.concat({ role: 'workflow' }));
+    assert.deepEqual(w.get('currentMessages').map(m => m.text || m.role),
+      ['one', 'two', 'three, with its link', 'four', 'workflow']);
+    await w.load(grown);
+    assert.deepEqual(w.get('currentMessages'), grown);
+  },
+
+  async 'a transcript that changed further back, or shrank, is read whole'() {
+    const w = open([user('one'), claude('two'), claude('three')]);
+    for (const other of [
+      [user('one, edited'), claude('two'), claude('three'), claude('four')],
+      [user('one, edited')],
+      [],
+      [user('new start'), claude('hi')],
+    ]) {
+      await w.load(other);
+      assert.deepEqual(w.get('currentMessages'), other);
+      assert.equal('X-Hive-From' in w.calls.at(-1).got.headers, false);
+    }
+  },
+
+  async 'answers that cross are put on the messages they were asked with'() {
+    const w = open([user('one'), claude('two')]);
+    w.server.hold = true;
+    const slow = w.run('fetchMessages()');
+    const fast = w.run('fetchMessages()');
+    w.calls[0].answer([user('one'), claude('two'), claude('three')]);
+    await slow;
+    // The page now holds three; this answer goes on after the first one.
+    w.calls[1].answer([user('one'), claude('two'), claude('three'), claude('four')]);
+    await fast;
+    assert.deepEqual(w.get('currentMessages').map(m => m.text), ['one', 'two', 'three', 'four']);
+  },
+
+  async 'a chat opened again is drawn from what the page kept'() {
+    const w = open([user('one'), claude('two')]);
+    w.run("selectedSession = 'other'; selectedWindow = '%2'; currentMessages = []; shownChat = null");
+    await w.load([user('elsewhere')]);
+    assert.equal(w.calls[0].asked['If-None-Match'], undefined);
+    w.run("selectedSession = 'hive'; selectedWindow = '%1'; currentMessages = []; shownChat = null");
+    await w.load([user('one'), claude('two')]);
+    assert.equal(w.calls[1].got.status, 304);
+    assert.deepEqual(w.get('currentMessages').map(m => m.text), ['one', 'two']);
+  },
+
+  async 'only a few chats are kept, the ones used last'() {
+    const w = open([user('one')]);
+    for (const k of ['a', 'b', 'c', 'd']) w.run(`holdChat('${k}', {})`);
+    w.run("holdChat('a', {}); holdChat('e', {})");
+    assert.deepEqual(w.get('[...heldChats.keys()]'), ['c', 'd', 'a', 'e']);
+  },
+
+  async 'a request without an answer holds the polls back, but not for ever'() {
+    const w = open([]);
+    w.server.hold = true;
+    const first = w.run('fetchMessages()');
+    assert.equal(w.run('stillWaiting(msgAskedAt)'), true);
+    assert.equal(w.run('stillWaiting(msgAskedAt - WAIT_LIMIT_MS)'), false);
+    w.calls[0].drop();
+    await first;
+    assert.equal(w.run('stillWaiting(msgAskedAt)'), false);
+  },
+
+  // --- Polled lists ---
+  async 'a list is asked for whole at first, when it is forced, and after a while'() {
+    const w = openPolls();
+    w.reply = { status: 200, etag: 'A', text: '[1]' };
+    assert.equal(await w.poll("''"), '[1]');
+    assert.equal(w.asked.at(-1), undefined);
+    w.reply = { status: 304, etag: 'A', text: '' };
+    assert.equal(await w.poll("'[1]'"), '[1]');
+    assert.equal(w.asked.at(-1), 'A');
+    // '' is how the page asks for a redraw, and a text it never got from here is no match.
+    w.reply = { status: 200, etag: 'B', text: '[2]' };
+    assert.equal(await w.poll("''"), '[2]');
+    assert.equal(w.asked.at(-1), undefined);
+    await w.poll("'[1]'");
+    assert.equal(w.asked.at(-1), undefined);
+    w.clock += 14999;
+    await w.poll("'[2]'");
+    assert.equal(w.asked.at(-1), 'B');
+    w.clock += 15000;
+    await w.poll("'[2]'");
+    assert.equal(w.asked.at(-1), undefined);
+  },
+
+  async 'a failed poll of a list is an error, not an empty list'() {
+    const w = openPolls();
+    w.reply = { status: 500, etag: null, text: 'no' };
+    await assert.rejects(w.poll("''"), /HTTP 500/);
   },
 
   async 'line breaks become spaces'() {
