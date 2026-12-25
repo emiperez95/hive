@@ -12,12 +12,24 @@ function section(from, to) {
   assert.ok(start >= 0 && end > start, `web.html has no section from ${from} to ${to}`);
   return page.slice(start, end);
 }
-const code = section("let lastMessagesJson = '';", 'function startMessagePolling()')
+const code = section('// --- The open chat ---', '// Back gesture / back button')
   + section('// --- The message box ---', '// --- Polling ---');
 
 const user = text => ({ role: 'user', text });
 const claude = text => ({ role: 'assistant', text });
 const tick = () => new Promise(r => setImmediate(r));
+
+// The server's side of a chat (serve/wire.rs): what a request that holds `asked` gets for `list`.
+const nameOf = value => JSON.stringify(value);
+const checkpoint = (list, n) => `${n}:${nameOf(list.slice(0, n))}`;
+function chatAnswer(list, asked) {
+  const etag = nameOf(list), n = Math.max(0, list.length - 1);
+  const headers = { ETag: etag, 'X-Hive-Have': n ? checkpoint(list, n) : '' };
+  if (asked['If-None-Match'] === etag) return { status: 304, headers };
+  const have = parseInt(asked['X-Hive-Have'], 10) || 0;
+  if (!have || asked['X-Hive-Have'] !== checkpoint(list, have)) return { status: 200, headers, body: list };
+  return { status: 200, headers: { ...headers, 'X-Hive-From': String(have) }, body: list.slice(have) };
+}
 
 // A page on the conversation `hive`, pane %1, whose transcript holds `messages`.
 function open(messages = [], { loaded = true } = {}) {
@@ -27,29 +39,36 @@ function open(messages = [], { loaded = true } = {}) {
   });
   const elements = { msgInput: element(), chatArea: element() };
   const world = {
-    server: { messages, send: 'ok', hold: false },
+    server: { messages, send: 'ok', hold: false }, clock: 1000, ticks: [],
     calls: [], alerts: [], timers: new Map(), box: elements.msgInput,
   };
   let timerId = 0;
-  const answer = body => ({
-    ok: true, status: 200,
-    json: async () => body,
-    text: async () => JSON.stringify(body),
+  const answer = ({ status, headers, body }) => ({
+    ok: status === 200, status,
+    headers: { get: name => (name in headers ? headers[name] : null) },
+    json: async () => { if (status === 304) throw new SyntaxError('no body'); return body; },
+    text: async () => (status === 304 ? '' : JSON.stringify(body)),
   });
   const context = vm.createContext({
     document: { getElementById: id => elements[id] },
     window: { addEventListener() {} },
-    console, JSON, Math, Map, String, Array, encodeURIComponent, Promise,
+    console, JSON, Math, Map, Number, Date: { now: () => world.clock },
+    setInterval: f => world.ticks.push(f), clearInterval() {}, String, Array, encodeURIComponent, Promise,
     alert: m => world.alerts.push(m),
     setTimeout: f => { world.timers.set(++timerId, f); return timerId; },
     clearTimeout: id => world.timers.delete(id),
     micCancel() {},
     renderMessages() {},
     fetch(url, options) {
-      const call = { url, body: options && options.body ? JSON.parse(options.body) : null };
+      const asked = (options && options.headers) || {};
+      const call = { url, asked, body: options && options.body ? JSON.parse(options.body) : null };
       world.calls.push(call);
       return new Promise((resolve, reject) => {
-        call.answer = body => resolve(answer(body));
+        call.answer = body => {
+          call.got = Array.isArray(body) && url.startsWith('/api/messages')
+            ? chatAnswer(body, asked) : { status: 200, headers: {}, body };
+          resolve(answer(call.got));
+        };
         call.drop = () => reject(new Error('no network'));
         if (world.server.hold) return;
         if (!url.startsWith('/api/send')) return call.answer(world.server.messages.slice());
@@ -60,7 +79,7 @@ function open(messages = [], { loaded = true } = {}) {
     },
   });
   vm.runInContext(`
-    var selectedSession = 'hive', selectedWindow = '%1', currentMessages = [], wasAtBottom = true;
+    var msgPollTimer = null, selectedSession = 'hive', selectedWindow = '%1', currentMessages = [], wasAtBottom = true;
     var sessions = [{ name: 'hive', pane: ['hive', '0', '%1'] }, { name: 'other', pane: ['other', '0', '%2'] }];
   ` + code, context);
   world.run = js => vm.runInContext(js, context);
@@ -77,8 +96,96 @@ function open(messages = [], { loaded = true } = {}) {
   world.type = async text => { world.box.value = text; await world.run('sendMessage()'); await tick(); };
   world.sends = () => world.calls.filter(c => c.url === '/api/send');
   if (loaded) {
-    world.run(`currentMessages = ${JSON.stringify(messages)}; lastMessagesJson = JSON.stringify(currentMessages)`);
+    const { headers } = chatAnswer(messages, {});
+    const chat = { messages, etag: headers.ETag, have: headers['X-Hive-Have'] };
+    world.run(`shownChat = ${JSON.stringify(chat)}; currentMessages = shownChat.messages; holdChat(convKey(), shownChat)`);
   }
+  return world;
+}
+
+const waitCode = section('const WAIT_LIMIT_MS', "// Where the open conversation's messages are read.");
+const pollCode = waitCode + section('// --- Polled lists ---', '// --- Connection state ---');
+const sessionsCode = pollCode
+  + section("// Numbered like the chat's fetches", '// Fetch closed/resumable conversations for the Resume tab');
+const agesCode = section('function fmtSecs(n)', 'function tickCache()')
+  + section('function relativeTime(ts)', '\n}\n') + '\n}\n'
+  + section('// Blocked and working rows show how long', "// The info sheet's Cache line");
+
+// The page's `fetchSessions`, each request answered by the test, in the order they were made.
+function openSessions() {
+  const calls = [];
+  const context = vm.createContext({
+    Map, Error, JSON, Date,
+    fetch: url => new Promise((resolve, reject) => {
+      const call = { url, open: true };
+      call.reply = (status, text) => {
+        call.open = false;
+        resolve({ status, ok: status === 200, headers: { get: () => null }, text: async () => text });
+      };
+      call.fail = () => { call.open = false; reject(new Error('no network')); };
+      calls.push(call);
+    }),
+  });
+  vm.runInContext(`
+    var lastSessionsJson = '', lastFrozenJson = '', sessions = [], frozenList = [], listTab = 'attention';
+    var auxTick = 1, selectedSession = null, lastSyncAt = 0, online = 0, offline = 0, draws = 0;
+    const markOnline = () => { online++; lastSyncAt = 1; }, markOffline = () => { offline++; };
+    const renderList = () => { draws++; }, tickAges = () => {}, refreshInfoMode = () => {};
+    const checkPendingOpen = () => {}, fetchAux = () => {}, fetchConversations = () => {};
+  ` + sessionsCode, context);
+  return {
+    fetch: () => vm.runInContext('fetchSessions()', context),
+    get: js => JSON.parse(vm.runInContext(`JSON.stringify(${js})`, context)),
+    waiting: url => calls.filter(c => c.open && c.url === url),
+    // Requests go out as frozen, active, frozen, active: number them as active first.
+    answer: (i, text) => {
+      const [f1, a1, , a2] = calls;
+      [a1, f1, a2][i].reply(200, text);
+    },
+  };
+}
+
+// The page's row ages: a row is drawn, then `tickAges` runs over what was drawn.
+function openAges() {
+  const now = { clock: 0 };
+  class Clock extends Date { static now() { return now.clock; } }
+  const found = { ago: [], since: [] };
+  const context = vm.createContext({
+    Date: Clock, Math, Number, isNaN,
+    document: { querySelectorAll: q => found[q.slice('[data-'.length, -1)] },
+  });
+  vm.runInContext('var sessionsAt = 0; const esc = t => String(t);' + agesCode, context);
+  return {
+    set({ clock, readAt }) {
+      now.clock = clock;
+      if (readAt) vm.runInContext(`sessionsAt = ${readAt}`, context);
+    },
+    row(w) {
+      const html = vm.runInContext(`rowAge(${JSON.stringify(w)})`, context);
+      const dataset = Object.fromEntries([...html.matchAll(/data-(\w+)="([^"]*)"/g)].map(m => [m[1], m[2]]));
+      return { dataset, textContent: html.replace(/<[^>]*>/g, '') };
+    },
+    tick(elements) {
+      for (const k of ['ago', 'since']) found[k] = elements.filter(e => k in e.dataset);
+      vm.runInContext('tickAges()', context);
+    },
+  };
+}
+
+// The page's `pollText`, over a clock and an answer that the test sets.
+function openPolls() {
+  const world = { clock: 1000, asked: [], reply: null };
+  const context = vm.createContext({
+    Map, Error, Date: { now: () => world.clock },
+    fetch: async (url, options) => {
+      assert.equal(options.cache, 'no-store');
+      world.asked.push(options.headers['If-None-Match']);
+      const { status, etag, text } = world.reply;
+      return { status, ok: status === 200, headers: { get: () => etag }, text: async () => text };
+    },
+  });
+  vm.runInContext(pollCode, context);
+  world.poll = last => vm.runInContext(`pollText('/api/active', ${last}, SESSIONS_FULL_EVERY_MS)`, context);
   return world;
 }
 
@@ -436,6 +543,184 @@ const tests = {
     w.calls[3].answer({ error: 'nope' });
     await fourth;
     assert.equal(w.get('currentMessages')[0].text, 'newer');
+  },
+
+  async 'a poll that finds nothing new gets no messages and draws nothing'() {
+    const w = open([user('go'), claude('done')]);
+    w.run('var draws = 0; renderMessages = () => { draws++; }');
+    await w.load();
+    assert.equal(w.calls[0].got.status, 304);
+    assert.equal(w.get('draws'), 0);
+    assert.equal(w.get('currentMessages').length, 2);
+  },
+
+  async 'a chat that grew gets only what comes after what it holds'() {
+    const w = open([user('one'), claude('two'), claude('three')]);
+    const grown = [user('one'), claude('two'), claude('three, with its link'), claude('four')];
+    await w.load(grown);
+    assert.equal(w.calls[0].got.body.length, 2);
+    assert.deepEqual(w.get('currentMessages'), grown);
+    await w.load(grown.concat({ role: 'workflow' }));
+    assert.deepEqual(w.get('currentMessages').map(m => m.text || m.role),
+      ['one', 'two', 'three, with its link', 'four', 'workflow']);
+    await w.load(grown);
+    assert.deepEqual(w.get('currentMessages'), grown);
+  },
+
+  async 'a transcript that changed further back, or shrank, is read whole'() {
+    const w = open([user('one'), claude('two'), claude('three')]);
+    for (const other of [
+      [user('one, edited'), claude('two'), claude('three'), claude('four')],
+      [user('one, edited')],
+      [],
+      [user('new start'), claude('hi')],
+    ]) {
+      await w.load(other);
+      assert.deepEqual(w.get('currentMessages'), other);
+      assert.equal('X-Hive-From' in w.calls.at(-1).got.headers, false);
+    }
+  },
+
+  async 'answers that cross are put on the messages they were asked with'() {
+    const w = open([user('one'), claude('two')]);
+    w.server.hold = true;
+    const slow = w.run('fetchMessages()');
+    const fast = w.run('fetchMessages()');
+    w.calls[0].answer([user('one'), claude('two'), claude('three')]);
+    await slow;
+    // The page now holds three; this answer goes on after the first one.
+    w.calls[1].answer([user('one'), claude('two'), claude('three'), claude('four')]);
+    await fast;
+    assert.deepEqual(w.get('currentMessages').map(m => m.text), ['one', 'two', 'three', 'four']);
+  },
+
+  async 'a chat opened again is drawn from what the page kept'() {
+    const w = open([user('one'), claude('two')]);
+    w.run("selectedSession = 'other'; selectedWindow = '%2'; currentMessages = []; shownChat = null");
+    await w.load([user('elsewhere')]);
+    assert.equal(w.calls[0].asked['If-None-Match'], undefined);
+    w.run("selectedSession = 'hive'; selectedWindow = '%1'; currentMessages = []; shownChat = null");
+    await w.load([user('one'), claude('two')]);
+    assert.equal(w.calls[1].got.status, 304);
+    assert.deepEqual(w.get('currentMessages').map(m => m.text), ['one', 'two']);
+  },
+
+  async 'only a few chats are kept, the ones used last'() {
+    const w = open([user('one')]);
+    for (const k of ['a', 'b', 'c', 'd']) w.run(`holdChat('${k}', {})`);
+    w.run("holdChat('a', {}); holdChat('e', {})");
+    assert.deepEqual(w.get('[...heldChats.keys()]'), ['c', 'd', 'a', 'e']);
+  },
+
+  async 'a timer does not ask again while an answer is awaited, but not for ever'() {
+    for (const [loaded, limit] of [[true, 5000], [false, 15000]]) {
+      const w = open([user('one')], { loaded });
+      w.server.hold = true;
+      w.run('startMessagePolling()');
+      const tickAt = clock => { w.clock = clock; w.ticks[0](); return w.calls.length; };
+      assert.equal(tickAt(1000), 1);
+      assert.equal(tickAt(1000 + limit - 1), 1);
+      assert.equal(tickAt(1000 + limit), 2);
+      // The first one ends: the second is still awaited.
+      w.calls[0].drop();
+      await tick();
+      assert.equal(tickAt(1000 + limit + 1), 2);
+      w.run('forgetWaits()');
+      assert.equal(tickAt(1000 + limit + 2), 3);
+    }
+  },
+
+  async 'a late "nothing changed" does not bring back the chat it was asked with'() {
+    const w = open([user('one')]);
+    w.server.hold = true;
+    const newer = w.run('fetchMessages()');
+    const late = w.run('fetchMessages()');
+    w.calls[0].answer([user('one'), claude('two')]);
+    await newer;
+    w.calls[1].answer([user('one')]);
+    assert.equal(w.calls[1].got.status, 304);
+    await late;
+    assert.equal(w.get('currentMessages').length, 2);
+  },
+
+  // --- Polled lists ---
+  async 'a list is asked for whole at first, when it is forced, and after a while'() {
+    const w = openPolls();
+    w.reply = { status: 200, etag: 'A', text: '[1]' };
+    assert.equal(await w.poll("''"), '[1]');
+    assert.equal(w.asked.at(-1), undefined);
+    w.reply = { status: 304, etag: 'A', text: '' };
+    assert.equal(await w.poll("'[1]'"), '[1]');
+    assert.equal(w.asked.at(-1), 'A');
+    // '' is how the page asks for a redraw, and a text it never got from here is no match.
+    w.reply = { status: 200, etag: 'B', text: '[2]' };
+    assert.equal(await w.poll("''"), '[2]');
+    assert.equal(w.asked.at(-1), undefined);
+    await w.poll("'[1]'");
+    assert.equal(w.asked.at(-1), undefined);
+    w.clock += 14999;
+    await w.poll("'[2]'");
+    assert.equal(w.asked.at(-1), 'B');
+    w.clock += 15000;
+    await w.poll("'[2]'");
+    assert.equal(w.asked.at(-1), undefined);
+  },
+
+  async 'the session list: a late answer, a failed one and a frozen list that fails change nothing'() {
+    const w = openSessions();
+    const first = w.fetch(), second = w.fetch();
+    w.answer(2, '[{"name":"new"}]');
+    await second;
+    w.answer(0, '[{"name":"old"}]');
+    await first;
+    assert.equal(w.get('sessions')[0].name, 'new');
+    w.answer(1, '[{"key":"f"}]');
+    await tick();
+    assert.equal(w.get('frozenList')[0].key, 'f');
+    // A request asked earlier that fails says nothing about the connection now.
+    const early = w.fetch(), later = w.fetch();
+    const [a, b] = w.waiting('/api/active');
+    b.reply(200, '[{"name":"newer"}]');
+    await later;
+    a.fail();
+    await early;
+    assert.deepEqual(w.get('[online, offline]'), [2, 0]);
+    // The frozen poll fails while the sessions answer.
+    for (const c of w.waiting('/api/frozen')) c.reply(500, 'broken');
+    await tick();
+    assert.equal(w.get('frozenList')[0].key, 'f');
+    assert.equal(w.get('sessions')[0].name, 'newer');
+  },
+
+  async 'a frozen list that does not answer holds nothing back'() {
+    const w = openSessions();
+    const done = w.fetch();
+    w.waiting('/api/active')[0].reply(200, '[{"name":"a"}]');
+    await done;
+    assert.equal(w.get('sessions')[0].name, 'a');
+    assert.equal(w.get('draws'), 1);
+  },
+
+  async 'the ages in the list count on between two answers'() {
+    const w = openAges();
+    const age = (attention, more) => w.row({ attention, last_activity: '2026-12-01T00:00:00Z', ...more });
+    w.set({ clock: Date.parse('2026-12-01T00:10:00Z'), readAt: Date.parse('2026-12-01T00:10:00Z') });
+    const blocked = age(0, { status: 'NeedsPermission', state_secs: 0 });
+    const working = age(3, { status: 'Working', state_secs: 50 });
+    const idle = age(2, { status: 'Waiting', state_secs: 5 });
+    const unknown = age(3, { status: 'Working' });
+    assert.deepEqual([blocked, working, idle, unknown].map(e => e.textContent),
+      ['waiting 0s', 'for 50s', '10m ago', '10m ago']);
+    w.set({ clock: Date.parse('2026-12-01T00:11:05Z') });
+    w.tick([blocked, working, idle, unknown]);
+    assert.deepEqual([blocked, working, idle, unknown].map(e => e.textContent),
+      ['waiting 1m', 'for 1m', '11m ago', '11m ago']);
+  },
+
+  async 'a failed poll of a list is an error, not an empty list'() {
+    const w = openPolls();
+    w.reply = { status: 500, etag: null, text: 'no' };
+    await assert.rejects(w.poll("''"), /HTTP 500/);
   },
 
   async 'line breaks become spaces'() {

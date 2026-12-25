@@ -11,6 +11,7 @@
 
 mod support;
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -50,6 +51,28 @@ fn get_json(port: u16, path: &str) -> serde_json::Value {
 fn post(port: u16, path: &str, body: serde_json::Value) -> serde_json::Value {
     let out = http(port, "POST", path, &body.to_string());
     serde_json::from_str(&out).unwrap_or_else(|_| panic!("{path} answered {out:?}"))
+}
+
+/// A GET as the phone page sends it: (status, headers, body).
+fn ask(port: u16, path: &str, headers: &[(&str, &str)]) -> (u16, HashMap<String, String>, Vec<u8>) {
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    let extra: String = headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
+    write!(s, "GET {path} HTTP/1.0\r\nHost: x\r\n{extra}\r\n").unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&out[..end]).into_owned();
+    let mut lines = head.lines();
+    let status = lines.next().unwrap().split(' ').nth(1).unwrap();
+    let headers = lines
+        .filter_map(|l| l.split_once(": "))
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
+        .collect();
+    (status.parse().unwrap(), headers, out[end + 4..].to_vec())
 }
 
 /// Poll `f` until it returns `Some`, for up to 30 s.
@@ -557,6 +580,67 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
     // What B itself answers is passed on: its conversation's messages, as B reads them.
     let chat = get_json(pa, "/api/messages?session=%F0%9F%90%9D%20work%20%40b");
     assert_eq!(chat[0]["text"], "hi", "{chat}");
+
+    // The phone page gets a chat once and then what is new, from B itself and through A.
+    // Both read B's transcript, so both see the lines added here.
+    let slug = work.to_str().unwrap().replace('/', "-");
+    let b_transcript = b
+        .home
+        .join(format!(".claude/projects/{slug}/{B_LIVE}.jsonl"));
+    let add = |text: &str| {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&b_transcript)
+            .unwrap();
+        let line =
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": text}});
+        f.write_all(format!("{line}\n").as_bytes()).unwrap();
+    };
+    let count = chat.as_array().unwrap().len();
+    add("second");
+    for (i, (port, path)) in [
+        (pb, "/api/messages?session=%F0%9F%90%9D%20work"),
+        (pa, "/api/messages?session=%F0%9F%90%9D%20work%20%40b"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, h, body) = ask(port, path, &[]);
+        let list: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!((status, list.len()), (200, count + 1 + i));
+        assert!(!h.contains_key("x-hive-from"), "{h:?}");
+        assert_eq!(h["cache-control"], "no-store");
+        let held = [
+            ("If-None-Match", h["etag"].as_str()),
+            ("X-Hive-Have", h["x-hive-have"].as_str()),
+        ];
+        let (status, _, body) = ask(port, path, &held);
+        assert_eq!((status, body.len()), (304, 0));
+        add("one more");
+        let (status, h, body) = ask(port, path, &held);
+        let tail: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!((status, tail.len()), (200, 2), "{tail:?}");
+        assert_eq!(h["x-hive-from"], (list.len() - 1).to_string());
+        assert_eq!(tail[0], list[list.len() - 1]);
+        assert_eq!(tail[1]["text"], "one more");
+    }
+    // The list leaves the processes out; the info window still gets them.
+    let active = get_json(pb, "/api/active");
+    let row = session(&active, SESSION).unwrap();
+    assert_eq!(row["processes"], serde_json::json!([]));
+    let info = get_json(pb, "/api/session-info?session=%F0%9F%90%9D%20work");
+    assert!(!info["processes"].as_array().unwrap().is_empty(), "{info}");
+    // The pages and the lists: the same tag again is a 304, and gzip only for who takes it.
+    let (_, h, plain) = ask(pa, "/", &[]);
+    assert!(!h.contains_key("content-encoding"));
+    let (_, z, small) = ask(pa, "/", &[("Accept-Encoding", "gzip, deflate")]);
+    assert_eq!(z["content-encoding"], "gzip");
+    assert!(small.len() < plain.len() / 2);
+    assert_eq!(ask(pa, "/", &[("If-None-Match", &h["etag"])]).0, 304);
+    wait_for("the list stands still between two polls", || {
+        let (_, h, _) = ask(pa, "/api/active", &[]);
+        (ask(pa, "/api/active", &[("If-None-Match", &h["etag"])]).0 == 304).then_some(())
+    });
 
     // The command line on A: a one-shot never sees a remote row, and says where it is.
     for args in [

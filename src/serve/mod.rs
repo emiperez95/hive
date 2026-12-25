@@ -5,3 +5,4 @@ pub mod metrics;
 pub mod server;
 pub mod web;
 pub mod web_types;
+pub mod wire;
