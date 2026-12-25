@@ -224,7 +224,7 @@ Built and installed:
 
 - `common/activity.rs` — the append-only `activity.jsonl` sink (`ActivityEntry`, `append_event`,
   `log_window_close/freeze/thaw`, `log_session_kill`, `ActivityLog`) plus
-  `compute_stats(days) → StatsSummary` shared by CLI and web.
+  `compute_stats(days) → StatsSummary` for the CLI and `compute_stats_nowait` for the web.
 - Lifecycle wiring: `window_open` (on first-seen sid inside `record_window_seen`),
   `window_close` (new `SessionEnd` branch in `cli/hook.rs`), `window_freeze`/`window_thaw`
   (`frozen.rs`), `session_kill` (`kill_tmux_session`). `window_seen` heartbeats are NOT
@@ -308,7 +308,7 @@ session activity). `wt new` still captured indirectly via `window_open`.
 with the next event (closed by `blur`/`web_blur`), summing per session. Two layers of gap
 handling:
 
-- **Machine sleep is subtracted precisely** from each interval, read from the OS at report time
+- **Machine sleep is subtracted precisely** from each interval, read from the OS power log
   — `common/machine.rs::read_sleep_log` parses `pmset -g log` (macOS; no-op stub elsewhere).
   A `Sleep` domain line opens an asleep span, the next `Wake`/`DarkWake` closes it (exact domain
   match on the tab-delimited field, so `Wake Requests`/`WakeTime` lookalikes are ignored). This
@@ -328,15 +328,15 @@ carries the window's total sleep. Unit-tested (aggregation caps, sleep subtracti
 | Close the terminal / `prefix+d` | ✅ | `client-detached` → `blur` |
 | Alt-tab away from terminal | ✅ | `client-focus-out` → `blur` |
 | Native tmux switch (`prefix s`/`n`, click) | ✅ | `client-session-changed` / `after-select-window` |
-| Lid close / sleep | ✅ subtracted | read from `pmset -g log` at report time; exact sleep removed from intervals |
+| Lid close / sleep | ✅ subtracted | read from `pmset -g log`; exact sleep removed from intervals |
 | PC restart / hard shutdown | ⚠️ handled at read | no event; recovery snapshot preserves the open set; 2h cap bounds the last interval |
 | Hard-kill Claude (SIGKILL, no `SessionEnd`) | ⚠️ | window lingers in snapshot until prune/reconcile; harmless |
 | Web network drop (no `pagehide`) | ⚠️ | `web_view` left open; 2h cap bounds it at read |
 
 Sleep is now handled **precisely** by reading the OS power log (no daemon). The remaining ⚠️ are
 true **absence-of-event** cases (hard shutdown/crash/network-drop log nothing) — bounded by the
-2h cap. A launchd sleep/wake agent is therefore unnecessary. Cost: `pmset -g log` takes ~1.2s,
-run once per report (on-demand `hive stats` / `/api/stats`), never on the refresh path.
+2h cap. A launchd sleep/wake agent is therefore unnecessary. Cost: `pmset -g log` takes about
+3 s. Only `hive stats` waits for it; `hive web` reads it in the background (see `docs/web.md`).
 
 ## Status — Phase 2 (recovery screen) shipped
 

@@ -12,15 +12,17 @@
 //! hold a sleep nobody has subtracted yet, so a caller counts up to there and no further.
 
 use chrono::{DateTime, Utc};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
 /// One reading of the OS power log.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SleepLog {
     /// Asleep spans, oldest first and not overlapping.
     pub spans: Vec<(DateTime<Utc>, DateTime<Utc>)>,
-    /// Every sleep before this moment is in `spans`; a later one may be missing.
+    /// Every sleep before this moment that the OS log still holds (it keeps about a week) is
+    /// in `spans`; a later one may be missing. After a failed [`read_sleep_log`] `spans` is
+    /// empty and this is when it was asked: only the interval cap applies then.
     pub known_until: DateTime<Utc>,
 }
 
@@ -43,28 +45,33 @@ pub fn read_sleep_log() -> SleepLog {
 /// The last reading of the power log, without ever waiting for one. `None` until the first
 /// has finished: the answer is then "not known yet", not "never slept".
 ///
-/// A reading older than [`REFRESH_AFTER`] is still returned, and starts the next one.
+/// An old reading is still returned, and starts the next one: see [`REFRESH_AFTER`].
 pub fn known_sleep_log() -> Option<Arc<SleepLog>> {
     static KNOWN: Background<SleepLog> = Background::new();
     KNOWN.get(REFRESH_AFTER, query_os)
 }
 
-/// How old a reading gets before a request starts the next one. Each costs about three
-/// seconds of CPU, so this is also what keeps a frequent scrape from running it nonstop.
+/// How long after one reading started a request may start the next. Each costs about three
+/// seconds of CPU, so this is what keeps a frequent scrape from running it nonstop, also
+/// while `pmset` fails.
 const REFRESH_AFTER: Duration = Duration::from_secs(300);
 
 #[cfg(target_os = "macos")]
 fn query_os() -> Option<SleepLog> {
     let asked_at = Utc::now();
-    let out = std::process::Command::new("pmset")
+    let failed = match std::process::Command::new("pmset")
         .args(["-g", "log"])
         .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    Some(parse_sleep_log(
-        &String::from_utf8_lossy(&out.stdout),
-        asked_at,
-    ))
+    {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return Some(parse_sleep_log(&text, asked_at));
+        }
+        Ok(out) => out.status.to_string(),
+        Err(e) => e.to_string(),
+    };
+    eprintln!("warn: could not read machine sleep from `pmset -g log`: {failed}");
+    None
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -73,12 +80,14 @@ fn query_os() -> Option<SleepLog> {
 }
 
 /// A value that is slow to read: [`get`](Self::get) returns the last one at once and has a
-/// thread read the next. One read at a time. A failed read keeps the last value, and the
-/// next `get` tries again.
+/// thread read the next. One read at a time, and a failed one keeps the last value.
 struct Background<T>(Mutex<BackgroundState<T>>);
 
 struct BackgroundState<T> {
-    last: Option<(Instant, Arc<T>)>,
+    last: Option<Arc<T>>,
+    /// When the last read started, whatever became of it. Wall time: `Instant` stands still
+    /// while a Mac sleeps, and a reading from before the sleep would pass for a new one.
+    started: Option<SystemTime>,
     reading: bool,
 }
 
@@ -86,6 +95,7 @@ impl<T: Send + Sync + 'static> Background<T> {
     const fn new() -> Self {
         Self(Mutex::new(BackgroundState {
             last: None,
+            started: None,
             reading: false,
         }))
     }
@@ -95,26 +105,43 @@ impl<T: Send + Sync + 'static> Background<T> {
         refresh_after: Duration,
         read: impl FnOnce() -> Option<T> + Send + 'static,
     ) -> Option<Arc<T>> {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let fresh = matches!(&state.last, Some((at, _)) if at.elapsed() < refresh_after);
-        if !fresh && !state.reading {
-            state.reading = true;
-            std::thread::spawn(move || {
-                let value = read();
-                let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-                state.reading = false;
-                if let Some(value) = value {
-                    state.last = Some((Instant::now(), Arc::new(value)));
+        let mut state = self.lock();
+        // A start in the future (the clock was set back) has no age, and counts as old.
+        let recent = state
+            .started
+            .is_some_and(|at| at.elapsed().is_ok_and(|age| age < refresh_after));
+        if !recent && !state.reading {
+            state.started = Some(SystemTime::now());
+            let spawned = std::thread::Builder::new().spawn(move || {
+                // Cleared on a panic too, or there would never be another read.
+                let _reading = Reading(self);
+                if let Some(value) = read() {
+                    self.lock().last = Some(Arc::new(value));
                 }
             });
+            state.reading = spawned.is_ok();
         }
-        state.last.as_ref().map(|(_, value)| Arc::clone(value))
+        state.last.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BackgroundState<T>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Held by the thread that reads.
+struct Reading<T: Send + Sync + 'static>(&'static Background<T>);
+
+impl<T: Send + Sync + 'static> Drop for Reading<T> {
+    fn drop(&mut self) {
+        self.0.lock().reading = false;
     }
 }
 
 /// Parse `pmset -g log` text, asked for at `asked_at`, into asleep spans. State machine: a
 /// `Sleep` domain line begins an asleep span; the next `Wake`/`DarkWake` ends it (background
-/// maintenance darkwakes are only seconds long, so their tiny awake gaps are negligible).
+/// maintenance darkwakes are only seconds long, so their tiny awake gaps are negligible). So
+/// does `Start`, which powerd logs at boot: a machine that lost power asleep logs no wake.
 /// Exact domain match (splitting on the tab after the fixed-width timestamp) so lookalikes
 /// like `Wake Requests` / `WakeTime` are ignored.
 ///
@@ -134,7 +161,7 @@ fn parse_sleep_log(text: &str, asked_at: DateTime<Utc>) -> SleepLog {
                     asleep_since = Some(ts);
                 }
             }
-            "Wake" | "DarkWake" => {
+            "Wake" | "DarkWake" | "Start" => {
                 if let Some(start) = asleep_since.take() {
                     if ts > start {
                         spans.push((start, ts));
@@ -144,8 +171,15 @@ fn parse_sleep_log(text: &str, asked_at: DateTime<Utc>) -> SleepLog {
             _ => {}
         }
     }
-    // The log is in order already, unless the clock was set back in the middle of it.
+    // Already in order and apart, unless the clock was set back in the middle of the log.
     spans.sort_unstable();
+    spans.dedup_by(|next, kept| {
+        let overlap = next.0 <= kept.1;
+        if overlap {
+            kept.1 = kept.1.max(next.1);
+        }
+        overlap
+    });
     SleepLog {
         spans,
         known_until: asleep_since.map_or(asked_at, |start| start.min(asked_at)),
@@ -220,11 +254,41 @@ not a log line
         assert_eq!(parse_sleep_log(&log, at), SleepLog::without_sleep(at));
     }
 
-    /// Poll until the background read has been taken in.
-    fn eventually(what: &str, done: impl Fn() -> bool) {
-        let start = Instant::now();
-        while !done() {
-            assert!(start.elapsed() < Duration::from_secs(10), "never: {what}");
+    #[test]
+    fn a_boot_ends_a_sleep_that_lost_power() {
+        let log = "\
+2026-07-01 23:00:00 -0300 Sleep               \tsleep
+2026-07-02 07:00:00 -0300 Start               \tpowerd process is started
+";
+        let at = ts("2026-07-02T08:00:00-03:00");
+        let read = parse_sleep_log(log, at);
+        let boot = ts("2026-07-02T07:00:00-03:00");
+        assert_eq!(read.spans, [(ts("2026-07-01T23:00:00-03:00"), boot)]);
+        assert_eq!(read.known_until, at);
+    }
+
+    #[test]
+    fn spans_stay_sorted_and_apart_when_the_clock_is_set_back() {
+        let log = "\
+2026-07-02 10:00:00 -0300 Sleep               \tsleep
+2026-07-02 11:00:00 -0300 Wake                \twake
+2026-07-02 09:00:00 -0300 Sleep               \tsleep
+2026-07-02 09:10:00 -0300 Wake                \twake
+2026-07-02 09:50:00 -0300 Sleep               \tsleep
+2026-07-02 10:20:00 -0300 Wake                \twake
+";
+        let at = |time: &str| ts(&format!("2026-07-02T{time}:00-03:00"));
+        assert_eq!(
+            parse_sleep_log(log, at("12:00")).spans,
+            [(at("09:00"), at("09:10")), (at("09:50"), at("11:00"))]
+        );
+    }
+
+    /// Wait until the background read has ended.
+    fn settle<T: Send + Sync>(cell: &'static Background<T>) {
+        let start = std::time::Instant::now();
+        while cell.lock().reading {
+            assert!(start.elapsed() < Duration::from_secs(10), "still reading");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -234,7 +298,6 @@ not a log line
         use std::sync::mpsc::channel;
         static CELL: Background<u32> = Background::new();
         const FRESH: Duration = Duration::from_secs(3600);
-        let idle = || !CELL.0.lock().unwrap().reading;
         let no_read = || -> Option<u32> { panic!("a second read started") };
 
         // The read is held open, so a `get` that waited for it would hang here.
@@ -242,7 +305,7 @@ not a log line
         assert_eq!(CELL.get(FRESH, move || held.recv().unwrap()), None);
         assert_eq!(CELL.get(FRESH, no_read), None);
         finish.send(Some(1)).unwrap();
-        eventually("first value", idle);
+        settle(&CELL);
         assert_eq!(CELL.get(FRESH, no_read).as_deref(), Some(&1));
 
         // Stale: the old value is served while the next read is still running.
@@ -251,15 +314,25 @@ not a log line
         assert_eq!(stale.as_deref(), Some(&1));
         assert_eq!(CELL.get(Duration::ZERO, no_read).as_deref(), Some(&1));
         finish.send(Some(2)).unwrap();
-        eventually("second value", idle);
+        settle(&CELL);
         assert_eq!(CELL.get(FRESH, no_read).as_deref(), Some(&2));
 
-        // A failed read keeps the last value and is tried again.
+        // A failed read keeps the last value, and is not tried again at once.
         CELL.get(Duration::ZERO, || None);
-        eventually("failed read", idle);
+        settle(&CELL);
         assert_eq!(CELL.get(FRESH, no_read).as_deref(), Some(&2));
+
+        // So does one that panics, and it does not stop the next.
+        CELL.get(Duration::ZERO, || panic!("a read that panics, on purpose"));
+        settle(&CELL);
         CELL.get(Duration::ZERO, || Some(3));
-        eventually("retry", idle);
+        settle(&CELL);
         assert_eq!(CELL.get(FRESH, no_read).as_deref(), Some(&3));
+
+        // The clock was set back: the last start is in the future, and says nothing.
+        CELL.lock().started = Some(SystemTime::now() + FRESH);
+        CELL.get(FRESH, || Some(4));
+        settle(&CELL);
+        assert_eq!(CELL.get(FRESH, no_read).as_deref(), Some(&4));
     }
 }

@@ -992,8 +992,7 @@ pub fn run_web_server(
                 std::thread::spawn(move || {
                     let summary = crate::common::activity::compute_stats_nowait(days);
                     let json = serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string());
-                    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                    let _ = request.respond(Response::from_string(json).with_header(header));
+                    respond_json(request, json);
                 });
             }
 

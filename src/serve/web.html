@@ -4306,7 +4306,9 @@ function relativeTime(ts) {
   return Math.floor(secs / 86400) + 'd ago';
 }
 
+let statsTimer = null;
 async function openStats() {
+  clearTimeout(statsTimer);
   openOverlay('statsModal');
   document.getElementById('statsContent').innerHTML = '<div class="loading"><span class="dot-pulse">Loading...</span></div>';
   try {
@@ -4314,9 +4316,9 @@ async function openStats() {
     const stats = await load();
     renderStats(stats);
     // The server never waits for the OS power log, which takes seconds to read: it answers
-    // with what it knew, and has the next reading by the time this asks once more.
+    // with what it knew, and usually has the next reading by the time this asks once more.
     if (!stats.time_until || Date.now() - Date.parse(stats.time_until) > 6 * 60000) {
-      setTimeout(async () => {
+      statsTimer = setTimeout(async () => {
         if (!document.getElementById('statsModal').classList.contains('active')) return;
         try {
           const next = await load();
@@ -4396,7 +4398,9 @@ function renderStats(d) {
         + '<span class="bar-num">' + x.count + '</span></div>';
     }
   }
-  if (!d.time_until) sessions += '<div class="stats-note">Active time follows in a few seconds, once the OS power log has been read.</div>';
+  const timeNote = !d.time_until ? 'No active time yet: the OS power log, which tells when the machine slept, has not been read.'
+    : Date.now() - Date.parse(d.time_until) > 15 * 60000 ? 'Active time counted up to ' + relativeTime(d.time_until) + '.' : '';
+  if (timeNote) sessions += '<div class="stats-note">' + timeNote + '</div>';
   sessions += timeRows(d.active_by_session, d.active_total_secs);
   if (d.slept_secs) sessions += '<div class="stats-note">' + fmtDur(d.slept_secs) + ' of machine sleep subtracted (from the OS power log).</div>';
   sessions += '<div class="stats-section-title" style="margin-top:20px">Recent</div>' + recentRows(d.recent_sessions);

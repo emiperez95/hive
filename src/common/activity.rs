@@ -637,7 +637,7 @@ pub struct DayCount {
 /// Aggregated usage over a window of days — shared by `hive stats` and the web `/api/stats`
 /// endpoint so both surfaces compute identically. Phase 3a fields (lifecycle counts); focus
 /// time is added in Phase 3b.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct StatsSummary {
     pub days: i64,
     pub opened: usize,
@@ -661,7 +661,8 @@ pub struct StatsSummary {
     /// Most recent web-viewing events (web_view/web_blur), newest first.
     pub recent_web: Vec<ActivityEntry>,
     /// Up to when the time fields below are counted (RFC 3339): as far as machine sleep is
-    /// known. `None` until the first reading of the power log, and those fields are empty.
+    /// known ([`SleepLog::known_until`]). `None` until the first reading of the power log, and
+    /// those fields are empty.
     pub time_until: Option<String>,
     /// Active time per session from the tmux focus stream (seconds, desc). Crash/sleep-robust
     /// via per-interval caps — see [`accumulate_time`].
@@ -1147,7 +1148,7 @@ mod tests {
             ev(EVENT_FOCUS, Some("A"), "2026-07-02T10:00:00Z"), // A opens
             ev(EVENT_FOCUS, Some("B"), "2026-07-02T10:05:00Z"), // switch → A gets 5m
             ev(EVENT_BLUR, None, "2026-07-02T10:07:00Z"),       // blur → B gets 2m, stop
-            ev(EVENT_FOCUS, Some("A"), "2026-07-02T11:00:00Z"), // A again, no close → 60m capped to 30m
+            ev(EVENT_FOCUS, Some("A"), "2026-07-02T11:00:00Z"), // A again, still open → 60m
         ];
         let (per, total) = accumulate_time(
             &events.iter().collect::<Vec<_>>(),
@@ -1176,6 +1177,105 @@ mod tests {
         );
         assert_eq!(per[0].secs, 60 * 60); // 120m − 60m slept = 60m
         assert_eq!(total, 60 * 60);
+    }
+
+    #[test]
+    fn accumulate_time_subtracts_every_sleep_in_an_interval() {
+        // 10:00 → 12:00 on A, then away.
+        let events = [
+            ev(EVENT_FOCUS, Some("A"), "2026-07-02T10:00:00Z"),
+            ev(EVENT_BLUR, None, "2026-07-02T12:00:00Z"),
+        ];
+        let sleep = sleep_log(
+            &[
+                ("2026-07-02T08:00:00Z", "2026-07-02T09:00:00Z"), // before
+                ("2026-07-02T09:50:00Z", "2026-07-02T10:07:00Z"), // 7m, over the start
+                ("2026-07-02T10:20:00Z", "2026-07-02T10:25:00Z"), // 5m
+                ("2026-07-02T10:40:00Z", "2026-07-02T10:43:00Z"), // 3m
+                ("2026-07-02T11:59:00Z", "2026-07-02T12:30:00Z"), // 1m, over the end
+                ("2026-07-02T13:00:00Z", "2026-07-02T14:00:00Z"), // after
+            ],
+            ts("2026-07-02T15:00:00Z"),
+        );
+        let events: Vec<_> = events.iter().collect();
+        let (_, total) = accumulate_time(&events, EVENT_FOCUS, EVENT_BLUR, &sleep);
+        assert_eq!(total, (120 - 7 - 5 - 3 - 1) * 60);
+    }
+
+    #[test]
+    fn summarize_fills_every_field() {
+        let now = ts("2026-07-03T12:00:00Z");
+        let mut events = vec![
+            ev(EVENT_WINDOW_OPEN, Some("old"), "2026-07-02T11:59:59Z"), // before the window
+            ev(EVENT_WINDOW_OPEN, Some("A"), "2026-07-02T12:00:00Z"),   // exactly at its start
+            ev(EVENT_WINDOW_OPEN, Some("B"), "2026-07-03T08:00:00Z"),
+            ev(EVENT_WINDOW_OPEN, Some("B"), "2026-07-03T08:01:00Z"),
+            ev(EVENT_WINDOW_CLOSE, Some("B"), "2026-07-03T08:02:00Z"),
+            ev(EVENT_WINDOW_FREEZE, Some("B"), "2026-07-03T08:03:00Z"),
+            ev(EVENT_WINDOW_THAW, Some("B"), "2026-07-03T08:04:00Z"),
+            ev(EVENT_SESSION_KILL, Some("B"), "2026-07-03T08:05:00Z"),
+            ev(EVENT_WEB_VIEW, Some("W"), "2026-07-03T09:00:00Z"),
+            ev(EVENT_WEB_VIEW, None, "2026-07-03T09:04:00Z"), // the list: no session
+            ev(EVENT_WEB_VIEW, Some("W"), "2026-07-03T09:05:00Z"),
+            ev(EVENT_WEB_BLUR, None, "2026-07-03T09:06:00Z"),
+        ];
+        for min in 0..25 {
+            let at = format!("2026-07-03T10:{min:02}:00Z");
+            events.push(ev(EVENT_FOCUS, Some(["A", "B"][min % 2]), &at));
+        }
+        events.push(ev(EVENT_BLUR, None, "2026-07-03T10:25:00Z"));
+        let sleep = sleep_log(
+            &[
+                ("2026-07-02T11:00:00Z", "2026-07-02T12:10:00Z"), // 10m of it in the window
+                ("2026-07-03T10:00:10Z", "2026-07-03T10:00:40Z"), // 30s of A
+            ],
+            ts("2026-07-03T11:58:00Z"),
+        );
+
+        let s = summarize(&events, 1, now, Some(&sleep), 4);
+        assert_eq!((s.days, s.open_now), (1, 4));
+        assert_eq!((s.opened, s.closed, s.killed), (3, 1, 1));
+        assert_eq!((s.frozen, s.thawed), (1, 1));
+        assert_eq!((s.switches, s.web_views, s.web_sessions), (25, 3, 1));
+        let days: Vec<_> = s.opens_by_day.iter().map(|d| (&*d.day, d.count)).collect();
+        assert_eq!(days, [("2026-07-02", 1), ("2026-07-03", 2)]);
+        assert_eq!(s.time_until.as_deref(), Some("2026-07-03T11:58:00+00:00"));
+        assert_eq!(s.slept_secs, 10 * 60 + 30);
+        let time = |session: &str, secs| SessionTime {
+            session: session.to_string(),
+            secs,
+        };
+        assert_eq!(
+            s.active_by_session,
+            [time("A", 13 * 60 - 30), time("B", 12 * 60)]
+        );
+        assert_eq!(s.active_total_secs, 25 * 60 - 30);
+        assert_eq!(s.web_by_session, [time("W", 5 * 60)]);
+        assert_eq!(s.web_total_secs, 5 * 60);
+
+        // Newest first, 20 at most, and the two streams apart.
+        assert_eq!(s.recent_sessions.len(), 20);
+        assert_eq!(s.recent_sessions[0].event, EVENT_BLUR);
+        assert_eq!(s.recent_sessions[1].ts, "2026-07-03T10:24:00Z");
+        let web: Vec<_> = s.recent_web.iter().map(|e| &*e.event).collect();
+        assert_eq!(
+            web,
+            [
+                EVENT_WEB_BLUR,
+                EVENT_WEB_VIEW,
+                EVENT_WEB_VIEW,
+                EVENT_WEB_VIEW
+            ]
+        );
+    }
+
+    /// `days` comes from a query string, and chrono panics on a duration that is too long.
+    #[test]
+    fn any_number_of_days_is_accepted() {
+        let now = ts("2026-07-03T12:00:00Z");
+        for (asked, used) in [(i64::MAX, ALL_TIME_DAYS), (0, 1), (i64::MIN, 1)] {
+            assert_eq!(summarize(&[], asked, now, None, 0).days, used);
+        }
     }
 
     /// Prometheus reads any decrease of a counter as a reset. The machine sleeps with a window
