@@ -270,6 +270,10 @@ pub enum Command {
         /// The id to start it under — set by the machine that asks over ssh
         #[arg(long, value_name = "UUID", hide = true)]
         child_id: Option<String>,
+        /// --plan, as the machine that asks over ssh says it: there a bare --plan is
+        /// --plan-mode, which is all it meant to older builds
+        #[arg(long, hide = true, requires = "child_id", conflicts_with_all = ["plan", "plan_mode"])]
+        plan_to_manager: bool,
         /// How deep the manager is on the machine that asks over ssh
         #[arg(long, value_name = "N", hide = true)]
         manager_depth: Option<usize>,

@@ -141,6 +141,9 @@ tmux session (`PLAN WAITING: …`, no reply needed). Measured with a real Claude
 
 - An ending without a report is filed once as an inbox entry (`note_ended`). A kill, a crash and a
   reboot leave no trace, so such a child is noticed only at the next sibling event or `hive children`.
+- `--all` also wakes on a question from a child that is out and waits for the answer (`Assessment::asks`): it
+  can't report before it has one, so both would sleep for ever. `hive wait` refuses to start while such a
+  question is open.
 - `--any` counts inbox lines after the wait began, not the `read` counter, which the manager moves.
 
 ## Acting on yourself

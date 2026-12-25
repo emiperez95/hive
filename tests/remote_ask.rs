@@ -395,7 +395,7 @@ fn a_plan_comes_back_from_another_machine() {
         &hive,
         format!(
             "#!/bin/sh\ncase \"$*\" in\n\
-             *--plan-mode*) echo \"error: unexpected argument '--plan-mode'\" >&2; exit 2;;\n\
+             *--plan-to-manager*) echo 'error: unexpected argument' >&2; exit 2;;\n\
              'relay hello'*) '{0}' \"$@\" | sed 's/plan_to_manager/unknown/';;\n\
              *) exec '{0}' \"$@\";;\nesac\n",
             env!("CARGO_BIN_EXE_hive")
@@ -405,6 +405,7 @@ fn a_plan_comes_back_from_another_machine() {
     Command::new("chmod").arg("+x").arg(&hive).status().unwrap();
     let id = ask("--plan");
     assert!(!sent(&id).contains("--plan"), "{}", sent(&id));
+    assert_eq!(w.overlay("b", &id)["permission_mode"], "auto");
     assert!(brief(&id).contains("Tidy\n\nPLAN FIRST"), "{}", brief(&id));
     let id = ask("--plan-mode");
     assert!(sent(&id).contains("'--plan'"), "{}", sent(&id));
@@ -546,7 +547,8 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
     });
     assert!(w.overlay("a", &manager)["wait"]["armed"] == true);
 
-    // ── A question from the child, answered from A ──
+    // ── A question from the child, answered from A: it wakes the manager, or the two would
+    //    wait for each other ──
     w.ok(
         "b",
         &[
@@ -593,7 +595,9 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
         .ok("a", &["inbox", "--id", &manager, "--peek"])
         .contains("Owed"));
 
-    // ── The report wakes the manager on A ──
+    assert!(w.started(&manager, 2)[1].contains("--resume"));
+
+    // ── The report ──
     w.ok(
         "b",
         &["report", "--id", &child, "--", "Done: SQLite, 3 tables."],
@@ -606,9 +610,6 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
     wait_for("the child to count as reported", || {
         w.overlay("a", &child)["reported_at"].as_str().map(|_| ())
     });
-    // Woken: thawed, its Claude started again.
-    let lines = w.started(&manager, 2);
-    assert!(lines[1].contains("--resume"), "{lines:?}");
     let children = w.ok("a", &["children", "--id", &manager]);
     assert!(children.contains("reported"), "{children}");
 

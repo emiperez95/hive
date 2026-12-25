@@ -37,7 +37,14 @@ pub fn run_msg(args: MsgArgs) -> Result<()> {
             let received = inbox.load().into_iter().flatten().find(is_it);
             // Its own question: this closes it for whoever was asked (`reports::owed`).
             let own = || inbox.load_sent().into_iter().find(is_it);
-            let orig = received.or_else(own).ok_or_else(|| {
+            let received = received.or_else(own);
+            if received
+                .as_ref()
+                .is_some_and(|r| r.child == me && !r.reply_needed)
+            {
+                bail!("{rid} is your own message and asked for no reply: nothing to settle");
+            }
+            let orig = received.ok_or_else(|| {
                 anyhow!("{} neither received nor sent a message {rid}", short(&me))
             })?;
             let thread = orig.thread.clone().or(orig.id.clone());

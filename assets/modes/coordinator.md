@@ -41,9 +41,9 @@ instructions.
 - **`--plan-mode` instead for risky work**: clean-ups, deletions, purchases. Claude itself
   blocks the child until the human approves in the child's window. When `PLAN WAITING: …`
   arrives, tell the human which window. What they approve there needs no second yes
-  through you.
-- **The human may answer any plan in the child's window.** The child then tells you, and
-  the question is closed: don't answer it as well.
+  through you, and the child doesn't tell you about it.
+- **The human may also answer a `--plan` child in its own window.** The child then tells
+  you, and the question is closed: don't answer it as well.
 - **Two children editing the same files is your mistake.** They share the checkout and
   overwrite each other. Before asking, check `hive children` and `hive overview` for work
   under way in that project. Work that would edit the same files goes one after the

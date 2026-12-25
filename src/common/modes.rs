@@ -392,7 +392,9 @@ mod tests {
         assert!(coordinator.contains("never `hive spawn`"));
         assert!(!coordinator.contains("hive spawn <"));
         assert!(coordinator.contains("hive ask <your own project>"));
-        assert!(coordinator.contains("hive ask <project> --plan"));
+        assert!(coordinator.contains("`hive ask <project> --plan` when the human"));
+        assert!(coordinator.contains("`--plan-mode` instead for risky work"));
+        assert!(task.contains("PLAN FIRST") && task.contains("PLAN MODE"));
         assert!(coordinator.contains("Never answer a prompt in another window"));
         assert!(task.contains("their approval is the yes for what the plan lists"));
         let orchestrator = flat(ORCHESTRATOR_MD);

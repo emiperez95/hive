@@ -32,7 +32,8 @@ commands. A message can need a reply or not; a reply names the message it answer
 - `thread` = the id of the first message of the exchange. A reply inherits it; a forward
   up the chain (escalation) passes `--thread` explicitly.
 - **"Owed" is derived, never stored**: a message with `reply_needed` and no message in
-  the recipient's sent replies with `reply_to` = its id. (Where replies are looked up is
+  the recipient's sent replies with `reply_to` = its id, unless its own sender closed it with
+  such a reply. (Where replies are looked up is
   an implementation choice: the sender's inbox holds the reply, so the recipient's
   outbox, or a scan of the sender's inbox, both work. Keep it derived.)
 
@@ -40,7 +41,7 @@ commands. A message can need a reply or not; a reply names the message it answer
 
 ```
 hive msg <to> [--reply-needed] [--wait] [--thread <id>] -- <text>   # `-` = text on stdin; prints the id
-hive msg --reply-to <id> [--wait] -- <text>                          # to = the original sender
+hive msg --reply-to <id> [--wait] -- <text>                          # to = the original sender (your own question: whoever was asked)
 hive inbox [--all] [--peek]                                          # adds "owed replies" section
 hive wait --reply <id>                                               # new wait mode, beside --all / --any
 hive mode <orchestrator|coordinator|discuss|ship|off> [--id <conv>]
@@ -335,7 +336,7 @@ returned the **same session_id**, answered "kiwi", and appended to the **same .j
   that child, and the pointer and `hive inbox` name it.
 - **"Owed" is read from an outbox**: every message sent is also appended to
   `inbox/<sender>.sent.jsonl`. Owed = a `reply_needed` message in my inbox with no line
-  in my outbox whose `reply_to` is its id. `hive wait --reply <id>` checks the id is in
+  in my outbox whose `reply_to` is its id, and none from its own sender in my inbox. `hive wait --reply <id>` checks the id is in
   the outbox, and is met when my inbox holds a line with `reply_to` = id.
 - Message ids are `m_` + 8 hex characters.
 - **The ship child's brief** says it runs in ship mode and names `ship.md`; the

@@ -501,10 +501,16 @@ impl OpenAsk {
     }
 }
 
-/// The newest unanswered question of each sender in `inbox`.
+/// The newest unanswered question of each sender in `inbox`. One from before its sender's
+/// last report is left out: it went on without the answer.
 pub fn open_asks(inbox: &[Option<Report>], sent: &[Report]) -> HashMap<String, OpenAsk> {
+    let reported_since = |m: &Report| {
+        let mut later = inbox.iter().flatten().skip_while(|r| r.id != m.id);
+        later.any(|r| r.child == m.child && !r.is_msg())
+    };
     owed(inbox, sent)
         .into_iter()
+        .filter(|m| !reported_since(m))
         .filter_map(|m| {
             let ask = OpenAsk {
                 id: m.id.clone()?,
@@ -515,7 +521,8 @@ pub fn open_asks(inbox: &[Option<Report>], sent: &[Report]) -> HashMap<String, O
         .collect()
 }
 
-/// [`open_asks`] over every manager's inbox: what each child, wherever it runs, waits for.
+/// What each child that has not ended asked its own manager and still waits for
+/// ([`open_asks`]), wherever it runs.
 pub fn all_open_asks(
     sidecar: &crate::common::registry::ConversationSidecar,
 ) -> HashMap<String, OpenAsk> {
@@ -527,8 +534,15 @@ pub fn all_open_asks(
         .collect();
     managers
         .into_iter()
-        .filter_map(|m| Inbox::of(m).ok())
-        .flat_map(|i| open_asks(&i.load(), &i.load_sent()))
+        .filter_map(|m| Some((m, Inbox::of(m).ok()?)))
+        .flat_map(|(m, i)| {
+            let mut asks = open_asks(&i.load(), &i.load_sent());
+            asks.retain(|child, _| {
+                let o = sidecar.conversations.get(child);
+                o.is_some_and(|o| o.reports_to.as_deref() == Some(m))
+            });
+            asks
+        })
         .collect()
 }
 
@@ -700,6 +714,17 @@ pub enum PlanVia {
     Window,
 }
 
+/// How a child in Claude's plan mode tells its manager that the plan is there.
+pub fn plan_waiting_rule(session: &str) -> String {
+    format!(
+        "just before you present the plan, tell the manager that it is there, and don't wait for \
+         an answer: `hive msg parent -- '{PLAN_WAITING_MARK}: <what it is about>. Approve it in \
+         its window, in tmux session {}'`.",
+        // Inside single quotes in the command.
+        session.replace('\'', "")
+    )
+}
+
 /// What a child that must plan first is told. `session`: the tmux session its window is in.
 /// Also sent inside the brief to a machine whose hive has no such text (`run_ask_remote`).
 pub fn plan_rules(via: PlanVia, session: &str) -> String {
@@ -716,7 +741,7 @@ pub fn plan_rules(via: PlanVia, session: &str) -> String {
              Then end your turn. The manager asks the human and sends you their words (`hive \
              inbox`). Do nothing before a clear yes. A yes covers what the plan lists and \
              nothing more: do that without asking again, and ask again for anything else that \
-             needs one. If they want changes, revise the plan and send it whole, the same way. \
+             needs one. If they want changes, revise the plan and send it whole, the same way, `{PLAN_MARK}` first. \
              On a no, or when there is nothing to do, report that. Stay out of Claude's own plan \
              mode (EnterPlanMode): a yes that comes through the manager can't end it. The human \
              may also open this window and answer HERE, which counts as much. Then first close \
@@ -728,16 +753,12 @@ pub fn plan_rules(via: PlanVia, session: &str) -> String {
             "You start in PLAN MODE, and the human wants to approve the work first. Look, \
              changing nothing, then present a plan with ExitPlanMode that lists every action \
              exactly (which files, what is sent, what is bought, what is deleted). The human \
-             answers in THIS window, not the manager. So just before you present it, tell the \
-             manager that it is there, and don't wait for an answer: `hive msg parent -- \
-             '{PLAN_WAITING_MARK}: <what it is about>. Approve it in its window, in tmux session \
-             {}'`. Approved: do exactly what the plan lists, deletions and the like included, \
+             answers in THIS window, not the manager. So {} Approved: do exactly what the plan lists, deletions and the like included, \
              without asking again through the manager; anything else that needs a yes still \
              does. Plan mode does not stop you from running `hive msg`, `hive inbox`, `hive \
              report` and `hive close`: use them when you have a question, or when there is \
              nothing to approve or the human says to drop it.",
-            // Inside single quotes in the command above.
-            session.replace('\'', "")
+            plan_waiting_rule(session)
         ),
     }
 }
@@ -1047,6 +1068,8 @@ fn children_where(
 pub struct Assessment {
     pub met: bool,
     pub children: Vec<Child>,
+    /// The children that are out and wait for an answer from this manager.
+    pub asks: HashMap<String, OpenAsk>,
 }
 
 impl Assessment {
@@ -1065,21 +1088,38 @@ pub fn assess(
     reg: &crate::common::registry::ConversationRegistry,
 ) -> Assessment {
     if wait.mode == WaitMode::Reply {
+        // Its own reply counts: the human answered in this window, and it closed the question.
+        let closed = |i: &Inbox, id: &str| {
+            let own = i.load_sent();
+            reply_arrived(&i.load(), id) || own.iter().any(|s| s.reply_to.as_deref() == Some(id))
+        };
         let met = wait
             .msg
             .as_deref()
-            .is_some_and(|id| Inbox::of(manager).is_ok_and(|i| reply_arrived(&i.load(), id)));
+            .is_some_and(|id| Inbox::of(manager).is_ok_and(|i| closed(&i, id)));
         return Assessment {
             met,
             children: Vec::new(),
+            asks: HashMap::new(),
         };
     }
     let children = children_of(manager, sidecar, reg);
-    let new = Inbox::of(manager).map_or(0, |i| i.load().len().saturating_sub(wait.baseline));
+    let (entries, sent) =
+        Inbox::of(manager).map_or_else(|_| Default::default(), |i| (i.load(), i.load_sent()));
+    let new = entries.len().saturating_sub(wait.baseline);
     let standings: Vec<Standing> = children.iter().map(|c| c.standing).collect();
+    let mut asks = open_asks(&entries, &sent);
+    asks.retain(|id, _| {
+        let out = |c: &Child| c.id == *id && c.standing == Standing::Out;
+        children.iter().any(out)
+    });
     Assessment {
-        met: should_wake(wait.mode, new, &standings),
+        // A child that waits for an answer can't report before it has one: with `--all` both
+        // would sleep for ever.
+        met: should_wake(wait.mode, new, &standings)
+            || (wait.mode == WaitMode::All && !asks.is_empty()),
         children,
+        asks,
     }
 }
 

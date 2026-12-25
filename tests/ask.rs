@@ -628,7 +628,27 @@ fn a_plan_goes_to_the_manager_and_its_answer_comes_back() {
     assert!(out.contains(&format!("to {}", &manager[..8])), "{out}");
     assert!(!peek().contains("Owed"), "{}", peek());
     assert!(!children().contains("answer to its plan"), "{}", children());
+    // Read together, the settled plan asks for nothing.
+    let all = w.ok(&["inbox", "--id", &manager, "--all"]);
+    assert!(
+        all.contains("the revised one") && all.contains("· answered"),
+        "{all}"
+    );
+    assert!(!all.contains("only the human can approve it"), "{all}");
     assert!(!pwned.exists(), "something in the plan was run");
+
+    // ── Closed in the turn that asked: it is not frozen for an answer that won't come ──
+    let out = w.ok(&["wait", "--reply", &second, "--id", &id, "--now"]);
+    assert!(out.contains("Not waiting"), "{out}");
+
+    // ── A manager asleep until every child is done wakes for a plan ──
+    let wait = ["wait", "--all", "--id", &manager, "--now"];
+    w.ok(&wait);
+    let third = sent_id(&w.piped(&send, "PLAN: one more"));
+    assert!(w.started(&manager, 2)[1].contains("--resume"));
+    w.ok(&["inbox", "--id", &manager]);
+    let no = w.fails(&wait);
+    assert!(no.contains("answer first") && no.contains(&third), "{no}");
 }
 
 /// `--plan-mode`, a folder Claude doesn't trust yet, and two children in one checkout.

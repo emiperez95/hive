@@ -391,6 +391,22 @@ pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bo
                 "{unread} unread report(s) — run `hive inbox` first, then decide whether to wait"
             );
         }
+        // Nothing comes from a child that waits for this conversation.
+        let stuck = match mode {
+            WaitMode::All => !a.asks.is_empty(),
+            _ => !a.asks.is_empty() && a.asks.len() == a.out().len(),
+        };
+        if stuck {
+            let asks: Vec<String> = a
+                .out()
+                .iter()
+                .filter_map(|c| Some(format!("{} is {}", c.place, a.asks.get(&c.id)?.describe())))
+                .collect();
+            bail!(
+                "answer first (`hive msg --reply-to <id> -- …`), or this wait can't end: {}",
+                asks.join("; ")
+            );
+        }
     }
     if a.met {
         ConversationSidecar::edit(&id, |o| {
@@ -446,7 +462,7 @@ pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bo
             p.session_name,
             p.window_index,
             match mode {
-                WaitMode::All => "every child has reported or ended",
+                WaitMode::All => "every child has reported or ended, or one asks something",
                 WaitMode::Any => "one child reports or ends",
                 WaitMode::Reply => "the reply arrives",
             }
