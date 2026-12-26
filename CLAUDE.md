@@ -102,8 +102,8 @@ every profile, never edit one (`hive fork` copies one into another profile).
 - **A file that does not parse loads as empty, and must never be saved over as that.** `load` is for
   showing. What changes a file, or acts on something *not* being in it (a wait cleared, a child filed as
   ended, a checkout deleted), reads with `load_strict`, as `edit` does: an error that names the file
-  and leaves it alone. Pass that error on to the person, never `let _ =`. `state.json` and the caches
-  are written anew instead. Which file is which: `docs/conversations.md`.
+  and leaves it alone. Pass that error on to the person; a `let _ =` needs a comment that says why not.
+  `state.json` and the caches are written anew instead. Which file is which: `docs/conversations.md`.
 - A new field is `#[serde(default)]`, or the files written without it don't parse. A new value of an
   existing enum makes an older running build fail, and one from before `load_strict` then saves empty:
   write it under a new field, as modes do.
@@ -111,8 +111,8 @@ every profile, never edit one (`hive fork` copies one into another profile).
   survives only at the **top level** of `ConversationOverlay` (`extra`): not inside a nested struct, and
   not in any other file. A new **mode** is written as `mode_ext`; leave it out of
   `Mode::read_by_older_builds` and that happens by itself.
-- **Write `conversations.json`, `frozen.json`, `worktrees.json` and `projects.toml` through their `edit`** (a
-  lock around load-modify-save). Nothing slow inside it, and never one `edit` of a file in another of the same.
+- **Write `conversations.json`, `frozen.json`, `worktrees.json` and `projects.toml` through their `edit`**, the
+  todos through `edit_active_todos` / `edit_todos` (a lock around load-modify-save). Nothing slow inside it, and never one `edit` of a file in another of the same.
 - JSON and TOML state and the todo lists are written to `.tmp` and renamed (the other `.txt` lists are
   not). Append-only files get one `write_all` per line on an `O_APPEND` handle, newline included.
 - `ProjectRegistry::add_project` replaces the whole entry: a caller refuses a key that is registered.

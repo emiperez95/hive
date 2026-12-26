@@ -4678,7 +4678,8 @@ async function thawFrozen(key) {
       body: JSON.stringify({ key: decodeURIComponent(key) })
     });
     const r = await res.json();
-    if (r.error) { alert('Thaw failed: ' + r.error); return; }
+    // It may be running again all the same: the error says so.
+    if (r.error) alert('Thaw: ' + r.error);
     lastSessionsJson = ''; lastFrozenJson = '';
     fetchSessions();
   } catch (e) { /* ignore */ }

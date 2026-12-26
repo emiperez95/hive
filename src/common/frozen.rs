@@ -402,7 +402,8 @@ fn title_on_disk(entry: &FrozenEntry) -> Option<String> {
 
 /// Thaw a frozen window: re-add it to its session (or recreate the session) and resume.
 ///
-/// Returns the session name to switch to. The entry is removed only on success.
+/// Returns the session name to switch to. An error means that no window was opened and the
+/// entry stays, or that the conversation runs again but a file could not be changed; it says so.
 pub fn thaw_window(key: &str) -> Result<String> {
     thaw_window_in(key, false)
 }

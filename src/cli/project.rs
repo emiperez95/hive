@@ -106,7 +106,7 @@ pub fn run_project_remove(key: &str) -> Result<()> {
         .into_iter()
         .collect();
     sessions.extend(
-        crate::common::worktree::WorktreeState::load()
+        crate::common::worktree::WorktreeState::load_strict()?
             .worktrees
             .values()
             .filter(|e| e.project_key == key)

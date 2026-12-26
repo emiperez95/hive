@@ -566,7 +566,10 @@ impl ConversationSidecar {
         let Ok(content) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        let mut sc: Self = serde_json::from_str(&content).unwrap_or_default();
+        let mut sc: Self = serde_json::from_str(&content).unwrap_or_else(|e| {
+            crate::common::persistence::warn_unparsed(path, &e);
+            Self::default()
+        });
         sc.settle_modes();
         sc
     }

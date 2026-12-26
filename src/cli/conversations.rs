@@ -34,10 +34,10 @@ use crate::common::frozen::{discard_frozen, freeze_window, relative_time, Freeze
 use crate::common::instances;
 use crate::common::jsonl;
 use crate::common::persistence::{
-    is_globally_muted, load_auto_approve_sessions, load_completed_todos, load_favorite_sessions,
-    load_muted_projects, load_muted_sessions, load_session_todos, load_skipped_sessions,
-    save_auto_approve_sessions, save_favorite_sessions, save_muted_projects, save_muted_sessions,
-    save_skipped_sessions, save_todos, set_global_mute,
+    edit_active_todos, edit_todos, is_globally_muted, load_auto_approve_sessions,
+    load_favorite_sessions, load_muted_projects, load_muted_sessions, load_session_todos,
+    load_skipped_sessions, save_auto_approve_sessions, save_favorite_sessions, save_muted_projects,
+    save_muted_sessions, save_skipped_sessions, set_global_mute, unreadable_todos, Todos,
 };
 use crate::common::ports::{get_listening_ports_for_pids, ListeningPort};
 use crate::common::process::get_process_info;
@@ -467,11 +467,20 @@ fn unreadable_file() -> Option<String> {
         crate::common::frozen::FrozenState::load_strict().err(),
         WorktreeState::load_strict().err(),
         OpenWindowsState::load_strict().err(),
+        unreadable_todos(),
     ]
     .into_iter()
     .flatten()
     .next()
     .map(|e| e.to_string())
+}
+
+/// What stands after a box one types in: the notice (what was typed was not saved), else `keys`.
+fn box_hint(notice: &Option<(String, Instant)>, keys: &str) -> Span<'static> {
+    match fresh(notice) {
+        Some(msg) => Span::styled(format!("   {msg}"), Style::default().fg(Color::Yellow)),
+        None => Span::styled(format!("   {keys}"), Style::default().fg(Color::DarkGray)),
+    }
 }
 
 /// A footer's notice, while it is recent. A long one, about a file that can't be read, stays
@@ -554,49 +563,40 @@ fn session_todos(session: &str) -> Vec<String> {
 
 /// Append a todo to a session's list.
 fn add_session_todo(session: &str, text: &str) -> Result<()> {
-    let mut todos = load_session_todos();
-    todos
-        .entry(session.to_string())
-        .or_default()
-        .push(text.to_string());
-    save_todos(Some(&todos), None)
+    edit_active_todos(|todos| {
+        let items = todos.entry(session.to_string()).or_default();
+        items.push(text.to_string());
+        Ok(())
+    })
 }
 
-/// Mark the `idx`-th (0-based) todo done: move it from active to completed.
-fn done_session_todo(session: &str, idx: usize) -> Result<()> {
-    let mut todos = load_session_todos();
-    let Some(items) = todos.get_mut(session) else {
-        return Ok(());
-    };
-    if idx >= items.len() {
-        return Ok(());
-    }
+/// Take the `idx`-th (0-based) todo of a session out, if it has that many.
+fn take_todo(todos: &mut Todos, session: &str, idx: usize) -> Option<String> {
+    let items = todos.get_mut(session).filter(|i| idx < i.len())?;
     let removed = items.remove(idx);
     if items.is_empty() {
         todos.remove(session);
     }
-    let mut completed = load_completed_todos();
-    completed
-        .entry(session.to_string())
-        .or_default()
-        .push(removed);
-    save_todos(Some(&todos), Some(&completed))
+    Some(removed)
+}
+
+/// Mark the `idx`-th (0-based) todo done: move it from active to completed.
+fn done_session_todo(session: &str, idx: usize) -> Result<()> {
+    edit_todos(|todos, completed| {
+        if let Some(todo) = take_todo(todos, session, idx) {
+            let done = completed.entry(session.to_string()).or_default();
+            done.push(todo);
+        }
+        Ok(())
+    })
 }
 
 /// Delete the `idx`-th (0-based) todo outright — dropped, NOT moved to completed.
 fn delete_session_todo(session: &str, idx: usize) -> Result<()> {
-    let mut todos = load_session_todos();
-    let Some(items) = todos.get_mut(session) else {
-        return Ok(());
-    };
-    if idx >= items.len() {
-        return Ok(());
-    }
-    items.remove(idx);
-    if items.is_empty() {
-        todos.remove(session);
-    }
-    save_todos(Some(&todos), None)
+    edit_active_todos(|todos| {
+        take_todo(todos, session, idx);
+        Ok(())
+    })
 }
 
 /// The todos screen (`t`): every session's todos, grouped by the project that owns
@@ -2136,11 +2136,14 @@ fn say_in_tmux(msg: &str) {
     if std::env::var_os("TMUX").is_none() {
         return;
     }
-    // tmux expands `#(…)`, which runs a command, and `%` as a time: both doubled are text.
-    let text = msg.replace('#', "##").replace('%', "%%").replace('\n', " ");
     let _ = crate::common::tmux::command()
-        .args(["display-message", "-d", "15000", &text])
+        .args(["display-message", "-d", "15000", &as_tmux_text(msg)])
         .output();
+}
+
+/// tmux expands `#(…)`, which runs a command, and `%` as a time: both doubled are text.
+fn as_tmux_text(msg: &str) -> String {
+    msg.replace('#', "##").replace('%', "%%").replace('\n', " ")
 }
 
 /// Do what was chosen, once the terminal is the caller's again.
@@ -2562,13 +2565,16 @@ fn conversations_loop(
                     KeyCode::Enter => {
                         let text = cd.input.trim().to_string();
                         let session = cd.session().map(|s| s.to_string());
-                        cd.adding = false;
-                        cd.input.clear();
                         if let (false, Some(s)) = (text.is_empty(), session) {
-                            saved(add_session_todo(&s, &text), &mut cd.notice);
+                            // Not saved: what was typed stays in the box.
+                            if !saved(add_session_todo(&s, &text), &mut cd.notice) {
+                                continue;
+                            }
                             cd.reload_todos();
                             flags = Flags::load();
                         }
+                        cd.adding = false;
+                        cd.input.clear();
                     }
                     KeyCode::Backspace => {
                         cd.input.pop();
@@ -3306,12 +3312,16 @@ fn conversations_loop(
                 match key.code {
                     KeyCode::Esc => t.input = None,
                     KeyCode::Enter => {
-                        let text = t.input.take().unwrap_or_default().trim().to_string();
+                        let text = input.trim().to_string();
                         if let (false, Some(r)) = (text.is_empty(), t.selected().cloned()) {
-                            saved(add_session_todo(&r.session, &text), &mut t.notice);
+                            // Not saved: what was typed stays in the box.
+                            if !saved(add_session_todo(&r.session, &text), &mut t.notice) {
+                                continue;
+                            }
                             t.reload(&projects);
                             flags = Flags::load();
                         }
+                        t.input = None;
                     }
                     KeyCode::Backspace => {
                         input.pop();
@@ -4536,6 +4546,7 @@ fn draw_todos(frame: &mut ratatui::Frame, state: &TodosState, projects: &Project
                 Style::default().fg(Color::Cyan),
             ),
             Span::raw(format!("{input}▏")),
+            box_hint(&state.notice, ""),
         ])
     } else if state.confirm_delete {
         Line::from(Span::styled(
@@ -5076,12 +5087,7 @@ fn draw_project_detail(
     let lines: Vec<Line> = display.into_iter().skip(offset).take(h).collect();
     frame.render_widget(Paragraph::new(lines), chunks[1]);
 
-    let footer_line = if let Some(msg) = fresh(&state.notice) {
-        Line::from(Span::styled(
-            format!(" {msg}"),
-            Style::default().fg(Color::Yellow),
-        ))
-    } else if let Some(branch) = &state.wt_input {
+    let footer_line = if let Some(branch) = &state.wt_input {
         Line::from(vec![
             Span::styled(" new worktree branch: ", Style::default().fg(Color::Green)),
             Span::styled(branch.clone(), Style::default().fg(Color::Green)),
@@ -5096,11 +5102,13 @@ fn draw_project_detail(
             Span::styled(" archive reason: ", Style::default().fg(Color::Yellow)),
             Span::styled(reason.clone(), Style::default().fg(Color::Yellow)),
             Span::styled("█", Style::default().add_modifier(Modifier::SLOW_BLINK)),
-            Span::styled(
-                "   Enter archive · Esc cancel",
-                Style::default().fg(Color::DarkGray),
-            ),
+            box_hint(&state.notice, "Enter archive · Esc cancel"),
         ])
+    } else if let Some(msg) = fresh(&state.notice) {
+        Line::from(Span::styled(
+            format!(" {msg}"),
+            Style::default().fg(Color::Yellow),
+        ))
     } else if state.bucket {
         // A bucket owns nothing: no project to mute/archive, no worktrees to make,
         // no "new conversation" target. Only the per-row actions apply. The 💤
@@ -5485,12 +5493,7 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &mut ConvDetailState, flags:
     let view: Vec<Line> = lines.into_iter().skip(off).take(h).collect();
     frame.render_widget(Paragraph::new(view), chunks[1]);
 
-    let footer_line = if let Some(msg) = fresh(&cd.notice) {
-        Line::from(Span::styled(
-            format!(" {msg}"),
-            Style::default().fg(Color::Yellow),
-        ))
-    } else if cd.adding || cd.editing_note {
+    let footer_line = if cd.adding || cd.editing_note {
         let (label, verb) = if cd.adding {
             (" + todo: ", "add")
         } else {
@@ -5500,11 +5503,13 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &mut ConvDetailState, flags:
             Span::styled(label, Style::default().fg(Color::Yellow)),
             Span::styled(cd.input.clone(), Style::default().fg(Color::Yellow)),
             Span::styled("█", Style::default().add_modifier(Modifier::SLOW_BLINK)),
-            Span::styled(
-                format!("   Enter {verb} · Esc cancel"),
-                Style::default().fg(Color::DarkGray),
-            ),
+            box_hint(&cd.notice, &format!("Enter {verb} · Esc cancel")),
         ])
+    } else if let Some(msg) = fresh(&cd.notice) {
+        Line::from(Span::styled(
+            format!(" {msg}"),
+            Style::default().fg(Color::Yellow),
+        ))
     } else if cd.del_armed {
         Line::from(Span::styled(
             " delete which todo? press 1-9 · any other key cancels",
@@ -6863,6 +6868,14 @@ pub fn render_conversations(reg: &ConversationRegistry) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_error_on_the_status_line_is_only_text() {
+        assert_eq!(
+            as_tmux_text("a #(touch x) #{pid} 5%H\nb"),
+            "a ##(touch x) ##{pid} 5%%H b"
+        );
+    }
 
     #[test]
     fn archived_projects_todos_hide_until_revealed() {

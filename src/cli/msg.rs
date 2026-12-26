@@ -77,8 +77,9 @@ pub fn run_msg(args: MsgArgs) -> Result<()> {
         bail!("that address is this conversation itself");
     }
     // A child started on another machine (`hive ask <project>@<remote>`): its record here
-    // says where.
-    let remote = ConversationSidecar::load()
+    // says where. Strict: taken for one of this machine, the message would lie in an inbox here
+    // that nobody reads.
+    let remote = ConversationSidecar::load_strict()?
         .conversations
         .get(&to)
         .and_then(|o| o.remote.clone())
@@ -192,7 +193,7 @@ fn place_of(id: &str) -> Option<String> {
 /// prefix, `parent` (who spawned `me`), `child:<branch>` (what `me` spawned there) or
 /// `child:<project>` (what `me` asked there).
 pub fn resolve_address(addr: &str, me: &str) -> Result<String> {
-    let sidecar = ConversationSidecar::load();
+    let sidecar = ConversationSidecar::load_strict()?;
     match addr.trim() {
         "parent" => sidecar
             .conversations

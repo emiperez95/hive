@@ -159,7 +159,6 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
     // "This machine has no children for you" is what the asking side files as "never started",
     // and one that is not in `frozen.json` as ended: both must come from files that were read.
     let sidecar = ConversationSidecar::load_strict()?;
-    let frozen = crate::common::frozen::FrozenState::load_strict()?;
     let children: Vec<String> = sidecar
         .conversations
         .iter()
@@ -169,9 +168,10 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
     let mut alive = Vec::new();
     if !children.is_empty() {
         let reg = crate::common::conversations::gather_conversations();
+        let frozen = crate::common::frozen::FrozenState::load_strict()?;
         // A child here that died without a word (a kill, a crash, a reboot) is filed as
         // ended by whoever looks: here nobody else does.
-        for c in reports::children_of(manager, &sidecar, &reg) {
+        for c in reports::children_of(manager, &sidecar, &reg, &frozen) {
             if c.standing == reports::Standing::Lost {
                 reports::file_ended(&c.id, "no window");
             }

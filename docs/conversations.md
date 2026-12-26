@@ -126,12 +126,20 @@ fixes the file, or moves it away to start empty.
 | File | Not readable |
 |---|---|
 | `projects.toml`, `conversations.json`, `frozen.json`, `worktrees.json` | nothing is saved: `edit` fails |
-| `todos.txt`, `todos-done.txt` | the same, also for a line without a tab: `save_todos` |
+| `todos.txt`, `todos-done.txt` | the same, also for a line without a tab: `edit_todos` |
 | `open-windows.json` | nothing is recorded, silently: its writers are hooks and refreshes |
 | `state.json` | written anew: every hook writes it and its entries live ten minutes, so refusing would stop every status until someone noticed |
 | `favorites.txt`, `muted*.txt`, `skipped.txt`, `auto-approve.txt` | any text is a list of names; a line that is not text ends it, and the next change drops the rest |
 | scan and usage caches, `inbox/*.json` (counters and relay cursors; messages are told apart by id), `sidebar.json` (pane sizes) | start again from nothing |
 | `config.toml` | `hive remote add` and `remove` change its text, not what was parsed, so the rest stays |
+
+What follows from a broken file, until it is fixed:
+
+- `frozen.json`: a frozen conversation shows as closed. It can be resumed, and its entry then stays in the
+  file. A manager in `hive wait` is not woken, and nothing starts its waiter again by itself: `hive children`
+  does, or thaw it by hand.
+- `open-windows.json`: what is open is not recorded, so after a reboot `R` has nothing to offer.
+- An older hive that still runs (`hive web`, a sidebar) saves over a broken file as before.
 
 The TUI names the first broken file in its footer when it opens, and one that breaks a change where it was
 made. While it runs, `load` prints no warning: it would land on the screen (`SCREEN_TAKEN`).

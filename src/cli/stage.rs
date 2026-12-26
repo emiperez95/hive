@@ -13,7 +13,7 @@ use anyhow::{anyhow, bail, Result};
 use std::time::{Duration, Instant};
 
 use crate::common::claude_sessions::{self, ClaudeSessionStatus};
-use crate::common::frozen::{discard_frozen, freeze_window, FreezeTarget};
+use crate::common::frozen::{discard_frozen, freeze_window, FreezeTarget, FrozenState};
 use crate::common::registry::{Conversation, ConversationSidecar, Stage};
 use crate::common::reports::{self, Inbox, Wait, WaitMode};
 use crate::common::tmux::sh_quote;
@@ -164,12 +164,13 @@ pub fn run_close(id: Option<String>, now: bool, delete_worktree: bool) -> Result
     // Never remove yourself while your children are out: their reports and questions
     // come to this conversation.
     let reg = crate::common::conversations::gather_conversations();
-    let out: Vec<String> =
-        reports::children_of(s.conv.id.as_str(), &ConversationSidecar::load(), &reg)
-            .into_iter()
-            .filter(|c| c.standing == reports::Standing::Out)
-            .map(|c| c.place)
-            .collect();
+    let sidecar = ConversationSidecar::load_strict()?;
+    let frozen = FrozenState::load_strict()?;
+    let out: Vec<String> = reports::children_of(s.conv.id.as_str(), &sidecar, &reg, &frozen)
+        .into_iter()
+        .filter(|c| c.standing == reports::Standing::Out)
+        .map(|c| c.place)
+        .collect();
     if !out.is_empty() {
         bail!(
             "{} still has children out ({}) — wait for them (`hive wait --all`) before \
@@ -388,7 +389,9 @@ pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bo
     // From here to the freeze nothing else may type into, freeze or wake this manager.
     let _lock = (!deferred).then(|| inbox.wake_lock()).flatten();
     let reg = crate::common::conversations::gather_conversations();
-    let a = reports::assess(&id, &wait, &ConversationSidecar::load(), &reg);
+    // Strict: "nothing to wait for" and "all have ended" must come from files that were read.
+    let sidecar = ConversationSidecar::load_strict()?;
+    let a = reports::assess(&id, &wait, &sidecar, &reg, &FrozenState::load_strict()?);
     let mut out: Vec<String> = a.out().iter().map(|c| c.place.clone()).collect();
 
     if fresh && mode != WaitMode::Reply {

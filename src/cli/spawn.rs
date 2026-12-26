@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 
 use crate::common::fork::{launch, new_uuid, ForkSource, ForkTarget};
+use crate::common::frozen::FrozenState;
 use crate::common::modes::Mode;
 use crate::common::projects::ProjectRegistry;
 use crate::common::registry::{resolve_parent, Conversation, ConversationSidecar, SpawnInfo};
@@ -1343,7 +1344,7 @@ fn held_for_wait(manager: &str, reg: &crate::common::registry::ConversationRegis
     let age = chrono::DateTime::parse_from_rfc3339(&wait.at)
         .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds())
         .unwrap_or(i64::MAX);
-    let met = reports::assess(manager, &wait, &sidecar, reg).met;
+    let met = reports::assess(manager, &wait, &sidecar, reg, &FrozenState::load()).met;
     reports::hold_for_unarmed(Some(&wait), met, age)
 }
 
@@ -1698,7 +1699,8 @@ fn wait_line(wait: &reports::Wait, a: &reports::Assessment) -> String {
 
 pub fn run_children(id: Option<String>) -> Result<()> {
     let manager = resolve_id(id, "--id")?;
-    let sidecar = ConversationSidecar::load();
+    // Strict: an agent acts on "has spawned nothing".
+    let sidecar = ConversationSidecar::load_strict()?;
     let mut kids: Vec<_> = sidecar
         .conversations
         .iter()
@@ -1762,7 +1764,7 @@ pub fn run_children(id: Option<String>) -> Result<()> {
         .get(&manager)
         .and_then(|o| o.wait.clone())
     {
-        let a = reports::assess(&manager, &wait, &sidecar, &reg);
+        let a = reports::assess(&manager, &wait, &sidecar, &reg, &FrozenState::load());
         println!("\n{}", wait_line(&wait, &a));
         // Asking is also the way to have the wait checked by hand: a child lost to a
         // kill or a reboot is only noticed when something looks.

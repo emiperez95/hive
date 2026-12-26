@@ -367,6 +367,7 @@ async function setStage(id, stage, note) {
   if (!res.ok) toast(res.error || 'Could not move card');
   lastJson = '';
   load();
+  return !!res.ok;
 }
 
 // Moving a card is what acts on its window: Waiting and Later freeze it, Done closes it.
@@ -395,7 +396,8 @@ async function moveCard(c, stage) {
     if (ok == null) return;
   }
   const wasClosed = c.kind === 'closed';
-  await setStage(c.id, stage);
+  // Not moved: its window is left alone too.
+  if (!await setStage(c.id, stage)) return;
   if (wasClosed) await resumeCard(c);
   else if (c.kind === 'frozen' && stage === 'now') await thawCard(c);
   else if (stage === 'later' && hasWindow) await freezeCard(c, '');
@@ -447,7 +449,7 @@ document.getElementById('dialog').addEventListener('submit', async e => {
   const c = cards.find(c => c.id === id);
   // Stage first: the overlay is keyed by conversation id, so the card stays in
   // Waiting when it comes back as a frozen card.
-  await setStage(id, 'waiting', note);
+  if (!await setStage(id, 'waiting', note)) return;
   if (c && c.placement && c.kind !== 'frozen') await freezeCard(c, note ? 'Waiting: ' + note : 'Waiting');
 });
 

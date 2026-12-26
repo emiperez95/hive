@@ -108,6 +108,11 @@ impl OpenWindowsState {
         crate::common::persistence::read_json_to_change(Self::file_path())
     }
 
+    /// Held across a load-modify-save of the file: every hook and every refresh does one.
+    fn write_lock() -> Option<std::fs::File> {
+        crate::common::persistence::write_lock("open-windows.lock")
+    }
+
     /// Save the snapshot atomically (write .tmp, rename).
     pub fn save(&self) -> Result<()> {
         let path = Self::file_path().ok_or_else(|| anyhow!("Cannot determine cache directory"))?;
@@ -115,7 +120,9 @@ impl OpenWindowsState {
             std::fs::create_dir_all(parent)?;
         }
         let content = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
+        // Our own: two writers of one temporary file can leave the tail of the longer text
+        // behind the shorter, and nothing writes over a file that doesn't parse.
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, &content)?;
         std::fs::rename(&tmp, &path)?;
         Ok(())
@@ -187,6 +194,7 @@ pub fn record_window_seen(seen: &WindowSeen) {
     if seen.claude_session_id.is_empty() || seen.claude_session_id == "unknown" {
         return;
     }
+    let _lock = OpenWindowsState::write_lock();
     let Ok(mut state) = OpenWindowsState::load_strict() else {
         return;
     };
@@ -210,6 +218,7 @@ pub fn record_window_seen(seen: &WindowSeen) {
 
 /// Remove a window from the snapshot by Claude session id (clean close / freeze).
 pub fn remove_window(claude_session_id: &str) {
+    let _lock = OpenWindowsState::write_lock();
     let Ok(mut state) = OpenWindowsState::load_strict() else {
         return;
     };
@@ -220,6 +229,7 @@ pub fn remove_window(claude_session_id: &str) {
 
 /// Remove every window of a session from the snapshot (kill-session).
 pub fn remove_windows_for_session(session_name: &str) {
+    let _lock = OpenWindowsState::write_lock();
     let Ok(mut state) = OpenWindowsState::load_strict() else {
         return;
     };
@@ -310,6 +320,7 @@ pub fn reconcile_open_windows(
 /// Best-effort and cheap on the common path: an unchanged set never touches the disk, which
 /// matters because this runs on a 1s refresh loop.
 pub fn sync_open_windows(live: &[WindowSeen]) -> bool {
+    let _lock = OpenWindowsState::write_lock();
     let Ok(mut state) = OpenWindowsState::load_strict() else {
         return false;
     };

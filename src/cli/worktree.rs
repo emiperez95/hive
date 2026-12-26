@@ -85,10 +85,10 @@ pub fn run_wt_new(
     )?;
     println!("  Created worktree at {}", worktree_path.display());
 
-    // Steps 4-12: any failure triggers cleanup of everything created so far.
+    // Steps 4-12: a failure cleans up everything created so far, except one to register it (9).
     // Track what was created so cleanup knows what to tear down.
     let mut tmux_session_created = false;
-    // Everything but its record was made: that is kept, not cleaned up.
+    // It is all there but its record, the `post-setup` hook and the startup command: kept.
     let mut unregistered = false;
 
     let result = (|| -> Result<()> {
@@ -220,8 +220,9 @@ pub fn run_wt_new(
             // What its hooks recorded (a database name, ports) is nowhere else.
             return Err(e.context(format!(
                 "the worktree {} and its session '{session_name}' were created and stay, but \
-                 could not be registered, and the setup stopped there. Metadata from its hooks: \
-                 {metadata}. `hive wt import {project}` registers it once this is solved",
+                 could not be registered. The post-setup hook and the startup command did not \
+                 run. Once this is solved, `hive wt import {project}` registers it, without what \
+                 its hooks recorded: {metadata}",
                 worktree_path.display()
             )));
         }
@@ -343,11 +344,10 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
             }
         };
 
+    let mut still_listed = None;
     // 6. Remove from worktrees.json only if git worktree was actually removed
     if git_removed {
-        WorktreeState::edit(|s| Ok(s.remove(project, branch))).map_err(|e| {
-            e.context("the worktree was removed, but its record could not be: it is still listed")
-        })?;
+        still_listed = WorktreeState::edit(|s| Ok(s.remove(project, branch))).err();
         // Its session is gone for good; its todos would otherwise linger unclaimed.
         crate::cli::project::drop_todos(std::slice::from_ref(&entry.session_name));
     } else {
@@ -363,6 +363,9 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
             "Partial delete: hooks ran and tmux killed, but worktree remains at {}",
             entry.path
         );
+    }
+    if let Some(e) = still_listed {
+        return Err(e.context("the worktree is gone, but its record stays in the list"));
     }
     Ok(())
 }

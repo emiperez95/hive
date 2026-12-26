@@ -173,72 +173,105 @@ pub fn get_todos_file_path() -> Option<PathBuf> {
     cache_dir().map(|p| p.join("todos.txt"))
 }
 
-/// Load session todos from disk (name -> list of todos)
-pub fn load_session_todos() -> HashMap<String, Vec<String>> {
-    let Some(path) = get_todos_file_path() else {
-        return HashMap::new();
-    };
-    let Ok(file) = fs::File::open(&path) else {
-        return HashMap::new();
-    };
-    let mut todos: HashMap<String, Vec<String>> = HashMap::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+/// The session todos, to show: what can't be read is left out. To change them: [`edit_todos`].
+pub fn load_session_todos() -> Todos {
+    get_todos_file_path().map_or_else(Todos::new, |p| load_todos_from(&p))
+}
+
+fn load_todos_from(path: &Path) -> Todos {
+    let text = fs::read(path).unwrap_or_default();
+    parse_todos(&String::from_utf8_lossy(&text)).0
+}
+
+/// `session\ttodo` lines, and the number of the first that is none.
+fn parse_todos(text: &str) -> (Todos, Option<usize>) {
+    let (mut todos, mut bad) = (Todos::new(), None);
+    for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        // Format: "session-name\ttodo text"
-        if let Some((name, todo)) = line.split_once('\t') {
-            todos
+        match line.split_once('\t') {
+            Some((name, todo)) => todos
                 .entry(name.to_string())
                 .or_default()
-                .push(unescape_newlines(todo));
+                .push(unescape_newlines(todo)),
+            None => bad = bad.or(Some(i + 1)),
         }
     }
-    todos
+    (todos, bad)
 }
 
-/// Save the todo lists that changed (`None`: that file is left alone), tab-separated:
-/// name\ttodo, one per line. An error, with neither written, when one of them can't be read
-/// whole now: `load_*_todos` skipped what it couldn't read, and this would drop it. Written to
-/// a temporary file and renamed, so that an interrupted save doesn't leave such a file.
-pub fn save_todos(active: Option<&Todos>, done: Option<&Todos>) -> anyhow::Result<()> {
-    let mut files = Vec::new();
-    // Done first: stopped in between, a todo just completed is in both lists, not in none.
-    for (path, todos) in [
-        (get_completed_todos_file_path(), done),
-        (get_todos_file_path(), active),
-    ] {
-        let Some(todos) = todos else { continue };
-        let path = path.ok_or_else(|| anyhow::anyhow!("Cannot determine cache directory"))?;
-        read_to_change(&path, check_todo_lines)?;
-        files.push((path, todos));
-    }
-    for (path, todos) in files {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let lines: String = todos
-            .iter()
-            .flat_map(|(name, items)| items.iter().map(move |i| (name, i)))
-            .map(|(name, item)| format!("{name}\t{}\n", escape_newlines(item)))
-            .collect();
-        let tmp = path.with_extension(format!("txt.{}.tmp", std::process::id()));
-        fs::write(&tmp, lines)?;
-        fs::rename(&tmp, &path)?;
-    }
-    Ok(())
-}
-
-/// Every line of a todo file is `session\ttodo`; others would be dropped by the next save.
-fn check_todo_lines(text: &str) -> Result<(), String> {
-    let bad = |l: &str| !l.trim().is_empty() && !l.contains('\t');
-    match text.lines().position(bad) {
-        Some(i) => Err(format!(
-            "line {} has no tab between the session and the todo",
-            i + 1
+/// A todo file to change and save, or its error ([`read_to_change`]): also for a line that is
+/// no todo, which the save would drop.
+fn todos_to_change(path: Option<PathBuf>) -> anyhow::Result<(PathBuf, Todos)> {
+    let path = path.ok_or_else(|| anyhow::anyhow!("Cannot determine cache directory"))?;
+    let todos = read_to_change(&path, |text| match parse_todos(text) {
+        (todos, None) => Ok(todos),
+        (_, Some(line)) => Err(format!(
+            "line {line} has no tab between the session and the todo"
         )),
-        None => Ok(()),
+    })?;
+    Ok((path, todos))
+}
+
+/// Why one of the todo files can't be read, if one can't.
+pub fn unreadable_todos() -> Option<anyhow::Error> {
+    [get_todos_file_path(), get_completed_todos_file_path()]
+        .into_iter()
+        .find_map(|p| todos_to_change(p).err())
+}
+
+/// Load the active todos, apply `f` and save, under a lock. An error from `f`, or a file that
+/// can't be read, saves nothing.
+pub fn edit_active_todos<R>(f: impl FnOnce(&mut Todos) -> anyhow::Result<R>) -> anyhow::Result<R> {
+    let _lock = write_lock("todos.lock");
+    let (path, mut active) = todos_to_change(get_todos_file_path())?;
+    let out = f(&mut active)?;
+    save_todos_to(&path, &active)?;
+    Ok(out)
+}
+
+/// [`edit_active_todos`], for a change of both lists: `f` gets the active and the done ones.
+/// Neither is saved when one of them can't be read.
+pub fn edit_todos<R>(
+    f: impl FnOnce(&mut Todos, &mut Todos) -> anyhow::Result<R>,
+) -> anyhow::Result<R> {
+    let _lock = write_lock("todos.lock");
+    let (active_path, mut active) = todos_to_change(get_todos_file_path())?;
+    let (done_path, mut done) = todos_to_change(get_completed_todos_file_path())?;
+    let count = |t: &Todos| t.values().map(Vec::len).sum::<usize>();
+    let before = count(&done);
+    let out = f(&mut active, &mut done)?;
+    // The list that a todo moves to first: stopped in between, it is in both, not in none.
+    if count(&done) > before {
+        save_todos_to(&done_path, &done)?;
+        save_todos_to(&active_path, &active)?;
+    } else {
+        save_todos_to(&active_path, &active)?;
+        save_todos_to(&done_path, &done)?;
     }
+    Ok(out)
+}
+
+/// `name\ttodo`, one per line. Written to a temporary file and renamed: one cut short would be
+/// a file that can't be read.
+fn save_todos_to(path: &Path, todos: &Todos) -> anyhow::Result<()> {
+    let mut lines = String::new();
+    for (name, items) in todos {
+        if name.contains(['\t', '\n', '\r']) {
+            anyhow::bail!("a session name can't have a tab or a line break: {name:?}");
+        }
+        for item in items {
+            lines += &format!("{name}\t{}\n", escape_newlines(item));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("txt.{}.tmp", std::process::id()));
+    fs::write(&tmp, lines)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// Get the path to the restore file for session persistence across restarts
@@ -416,27 +449,9 @@ pub fn get_completed_todos_file_path() -> Option<PathBuf> {
     cache_dir().map(|p| p.join("todos-done.txt"))
 }
 
-/// Load completed todos from disk (name -> list of completed todos)
-pub fn load_completed_todos() -> HashMap<String, Vec<String>> {
-    let Some(path) = get_completed_todos_file_path() else {
-        return HashMap::new();
-    };
-    let Ok(file) = fs::File::open(&path) else {
-        return HashMap::new();
-    };
-    let mut todos: HashMap<String, Vec<String>> = HashMap::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some((name, todo)) = line.split_once('\t') {
-            todos
-                .entry(name.to_string())
-                .or_default()
-                .push(unescape_newlines(todo));
-        }
-    }
-    todos
+/// The completed todos, to show, as [`load_session_todos`].
+pub fn load_completed_todos() -> Todos {
+    get_completed_todos_file_path().map_or_else(Todos::new, |p| load_todos_from(&p))
 }
 
 /// Rename session names across all persistence files (favorites, skipped, muted, auto-approve,
@@ -480,22 +495,19 @@ pub fn migrate_session_names(renames: &HashMap<String, String>) {
     }
 
     // Todos (tab-separated: name\ttodo)
-    let renamed = |old: Todos| -> Todos {
-        old.into_iter()
-            .map(|(name, items)| {
-                let new_name = renames.get(&name).cloned().unwrap_or(name);
-                (new_name, items)
-            })
-            .collect()
-    };
-    // One file that can't be changed doesn't keep the other under the old names.
-    for saved in [
-        save_todos(Some(&renamed(load_session_todos())), None),
-        save_todos(None, Some(&renamed(load_completed_todos()))),
-    ] {
-        if let Err(e) = saved {
-            crate::common::debug::debug_log(&format!("todos keep their old session names: {e}"));
+    let rename = |todos: &mut Todos| {
+        for (old, new) in renames {
+            if let Some(items) = todos.remove(old) {
+                todos.entry(new.clone()).or_default().extend(items);
+            }
         }
+    };
+    if let Err(e) = edit_todos(|active, done| {
+        rename(active);
+        rename(done);
+        Ok(())
+    }) {
+        crate::common::debug::debug_log(&format!("todos keep their old session names: {e}"));
     }
 }
 
@@ -538,42 +550,6 @@ pub(crate) fn save_set_to(path: &std::path::Path, sessions: &HashSet<String>) {
     if let Ok(mut file) = fs::File::create(path) {
         for name in sessions {
             let _ = writeln!(file, "{}", name);
-        }
-    }
-}
-
-#[cfg(test)]
-/// Load tab-separated todos from a file (session\ttodo per line)
-pub(crate) fn load_todos_from(path: &std::path::Path) -> HashMap<String, Vec<String>> {
-    let Ok(file) = fs::File::open(path) else {
-        return HashMap::new();
-    };
-    let mut todos: HashMap<String, Vec<String>> = HashMap::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some((name, todo)) = line.split_once('\t') {
-            todos
-                .entry(name.to_string())
-                .or_default()
-                .push(unescape_newlines(todo));
-        }
-    }
-    todos
-}
-
-#[cfg(test)]
-/// Save tab-separated todos to a file (session\ttodo per line)
-pub(crate) fn save_todos_to(path: &std::path::Path, todos: &HashMap<String, Vec<String>>) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = fs::File::create(path) {
-        for (name, items) in todos {
-            for item in items {
-                let _ = writeln!(file, "{}\t{}", name, escape_newlines(item));
-            }
         }
     }
 }
@@ -738,7 +714,7 @@ mod tests {
         );
         todos.insert("s2".to_string(), vec!["deploy".to_string()]);
 
-        save_todos_to(&path, &todos);
+        save_todos_to(&path, &todos).unwrap();
         let loaded = load_todos_from(&path);
 
         assert_eq!(loaded["s1"].len(), 2);
@@ -766,7 +742,7 @@ mod tests {
             vec!["line1\nline2".to_string(), "simple".to_string()],
         );
 
-        save_todos_to(&path, &todos);
+        save_todos_to(&path, &todos).unwrap();
         let loaded = load_todos_from(&path);
 
         assert_eq!(loaded["s1"].len(), 2);
@@ -783,7 +759,7 @@ mod tests {
         let mut todos = HashMap::new();
         todos.insert("s1".to_string(), vec!["path\\to\\file".to_string()]);
 
-        save_todos_to(&path, &todos);
+        save_todos_to(&path, &todos).unwrap();
         let loaded = load_todos_from(&path);
 
         assert_eq!(loaded["s1"], vec!["path\\to\\file"]);
@@ -832,6 +808,27 @@ mod tests {
     }
 
     #[test]
+    fn a_todo_file_is_read_whole_or_not_to_change() {
+        let dir = temp_dir();
+        let path = dir.join("todos.txt");
+        let read = |text: &[u8]| {
+            fs::write(&path, text).unwrap();
+            todos_to_change(Some(path.clone())).map(|(_, t)| t)
+        };
+        assert!(read(b"").unwrap().is_empty());
+        assert_eq!(read(b"s\ta\n\n  \ns\tb").unwrap()["s"], ["a", "b"]);
+        assert_eq!(read(b"s\ta\r\n").unwrap()["s"], ["a"]);
+        let e = read(b"s\ta\n\nno tab\ns\tb\n").unwrap_err().to_string();
+        assert!(e.contains("line 3 has no tab"), "{e}");
+        assert!(read(b"s\t\xff\n").is_err());
+        // To show, the rest is there.
+        assert_eq!(load_todos_from(&path)["s"].len(), 1);
+        let bad: Todos = [("a\nb".to_string(), vec!["x".to_string()])].into();
+        assert!(save_todos_to(&path, &bad).is_err());
+        cleanup(&dir);
+    }
+
+    #[test]
     fn test_todos_with_emoji_session_names() {
         let dir = temp_dir();
         let path = dir.join("emoji-todos.txt");
@@ -839,7 +836,7 @@ mod tests {
         let mut todos = HashMap::new();
         todos.insert("🐝 hive".to_string(), vec!["add tests".to_string()]);
 
-        save_todos_to(&path, &todos);
+        save_todos_to(&path, &todos).unwrap();
         let loaded = load_todos_from(&path);
 
         assert_eq!(loaded["🐝 hive"], vec!["add tests"]);

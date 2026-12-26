@@ -160,16 +160,10 @@ pub fn load_grouped_todos(projects: &ProjectRegistry) -> Vec<TodoGroup> {
 /// screen as `(no project)` forever. Returns the ACTIVE todos dropped, so the caller
 /// can print them (a todo you wrote down shouldn't disappear without a trace).
 pub fn drop_session_todos(sessions: &[String]) -> anyhow::Result<Vec<(String, String)>> {
-    use super::persistence::{load_completed_todos, load_session_todos, save_todos};
-    let mut active = load_session_todos();
-    let dropped = remove_sessions(&mut active, sessions);
-    let mut done = load_completed_todos();
-    let dropped_done = remove_sessions(&mut done, sessions);
-    save_todos(
-        (!dropped.is_empty()).then_some(&active),
-        (!dropped_done.is_empty()).then_some(&done),
-    )?;
-    Ok(dropped)
+    super::persistence::edit_todos(|active, done| {
+        remove_sessions(done, sessions);
+        Ok(remove_sessions(active, sessions))
+    })
 }
 
 /// Pure core of [`drop_session_todos`]: remove `sessions` from `todos`, returning
