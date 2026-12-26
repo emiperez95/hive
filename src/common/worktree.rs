@@ -458,7 +458,7 @@ pub fn delete_git_worktree(
     force: bool,
 ) -> Result<()> {
     // Remove the worktree
-    let mut args = vec!["worktree", "remove"];
+    let mut args = crate::common::prune::REMOVE_WORKTREE.to_vec();
     if force {
         args.push("--force");
     }

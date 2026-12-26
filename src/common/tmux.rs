@@ -126,9 +126,16 @@ pub fn get_tmux_sessions_checked() -> Result<Vec<TmuxSession>> {
     Ok(parse_sessions(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// What tmux prints when nothing listens on its socket, and when there is no socket.
+/// What tmux prints when nothing listens on its socket, when there is no socket, and when its
+/// server has no session (`exit-empty off`).
 fn says_no_server(stderr: &str) -> bool {
-    stderr.contains("no server running") || stderr.contains("(No such file or directory)")
+    [
+        "no server running",
+        "(No such file or directory)",
+        "no current target",
+    ]
+    .iter()
+    .any(|s| stderr.contains(s))
 }
 
 /// Group a `list-panes -a` listing, which tmux prints session by session and window by

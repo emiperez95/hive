@@ -20,6 +20,7 @@ const A: &str = "aaaaaaaa-1111-4111-8111-111111111111";
 const B: &str = "bbbbbbbb-1111-4111-8111-111111111111";
 const C: &str = "cccccccc-1111-4111-8111-111111111111";
 const D: &str = "dddddddd-1111-4111-8111-111111111111";
+const E: &str = "eeeeeeee-1111-4111-8111-111111111111";
 /// The session of worktree `front/feat`.
 const FEAT: &str = "F [front] feat";
 
@@ -107,7 +108,7 @@ exec '{}' "$@"
         for p in ["front", "net"] {
             let (dir, remote) = (w.root.join(p), w.root.join(format!("{p}.git")));
             let remote = remote.to_str().unwrap();
-            git(&w.root, &["init", "-q", "--bare", remote]);
+            git(&w.root, &["init", "-q", "--bare", "-b", "main", remote]);
             git(&dir, &["init", "-q", "-b", "main"]);
             git(&dir, &["commit", "-q", "--allow-empty", "-m", "x"]);
             git(&dir, &["remote", "add", "origin", remote]);
@@ -595,7 +596,8 @@ fn many_projects(w: &World, n: usize) {
     let mut text = std::fs::read_to_string(&file).unwrap();
     for i in 0..n {
         text.push_str(&format!(
-            "\n[projects.p{i}]\nemoji = \"P\"\nproject_root = \"/nowhere/{i}\"\n"
+            "\n[projects.p{i}]\nemoji = \"P\"\nproject_root = \"{}/p{i}\"\n",
+            w.root.display()
         ));
     }
     std::fs::write(&file, text).unwrap();
@@ -619,19 +621,27 @@ fn projects_changed_at_the_same_moment_all_keep_their_change() {
     assert_eq!(archived(&w), 24);
 }
 
-/// `n` worktrees of `front` and as many frozen conversations, all registered.
+/// `n` worktrees and as many frozen conversations, all registered. Each worktree is of a
+/// project of its own: git can fail when two are removed from one repo at the same moment.
 fn many_entries(w: &World, n: usize) {
+    many_projects(w, n);
     let front = w.root.join("front");
     let (mut worktrees, mut frozen) = (serde_json::Map::new(), serde_json::Map::new());
     for i in 0..n {
-        let (branch, path) = (format!("b{i}"), w.root.join(format!("wt/b{i}")));
+        let (repo, path) = (
+            w.root.join(format!("p{i}")),
+            w.root.join(format!("wt/p{i}")),
+        );
         let at = path.to_str().unwrap();
-        git(&front, &["worktree", "add", "-q", "-b", &branch, at]);
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&repo, &["worktree", "add", "-q", "-b", "b", at]);
         worktrees.insert(
-            format!("front/{branch}"),
+            format!("p{i}/b"),
             serde_json::json!({
-                "project_key": "front", "branch": branch, "worktree_type": "worktree",
-                "path": path, "session_name": format!("F [front] {branch}"), "created_at": "",
+                "project_key": format!("p{i}"), "branch": "b", "worktree_type": "worktree",
+                "path": path, "session_name": format!("P [p{i}] b"), "created_at": "",
             }),
         );
         frozen.insert(
@@ -656,7 +666,8 @@ fn frozen_id(i: usize) -> String {
 /// Take out entry `i` of both files.
 fn drop_entry(w: &World, i: usize) {
     w.ok(&["stage", "done", "--id", &frozen_id(i)]);
-    w.ok(&["wt", "delete", "front", &format!("b{i}"), "--force"]);
+    let out = w.ok(&["wt", "delete", &format!("p{i}"), "b", "--force"]);
+    assert!(out.contains("Deleted worktree"), "{out}");
 }
 
 #[test]
@@ -690,7 +701,7 @@ fn a_stuck_lock_neither_hangs_hive_nor_drops_the_change() {
     w.ok(&["project", "archive", "net"]);
     drop_entry(&w, 0);
     assert!(w.frozen(&frozen_id(0)).is_null());
-    assert!(w.cache("worktrees.json")["worktrees"]["front/b0"].is_null());
+    assert!(w.cache("worktrees.json")["worktrees"]["p0/b"].is_null());
     assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
     assert_eq!(archived(&w), 1);
     drop(locks);
@@ -745,8 +756,12 @@ fn close_keeps_a_worktree_with_anything_else_to_lose() {
         assert!(wt.is_dir());
     };
     std::fs::write(wt.join("untracked"), "x").unwrap();
+    // A repo can be told not to mention new files.
+    git(&wt, &["config", "status.showUntrackedFiles", "no"]);
     kept(A, "uncommitted changes");
     assert!(wt.join("untracked").exists());
+    let (_, out) = w.hive(&["wt", "delete", "front", "feat"], "y\n");
+    assert!(wt.join("untracked").exists(), "{out}");
     std::fs::remove_file(wt.join("untracked")).unwrap();
 
     // tmux stops answering right after the close: who else runs there is not known.
@@ -755,6 +770,17 @@ fn close_keeps_a_worktree_with_anything_else_to_lose() {
     std::fs::write(w.root.join("before-kill"), line).unwrap();
     kept(B, "couldn't tell whether a Claude runs there");
     std::fs::remove_file(broken).unwrap();
+
+    // A submodule's commits are in the worktree's own git directory.
+    let sub = w.root.join("net.git");
+    let add = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+    git(&wt, &[&add[..], &[sub.to_str().unwrap(), "sub"]].concat());
+    git(&wt, &["commit", "-q", "-m", "sub"]);
+    git(&wt, &["push", "-q", "origin", "feat"]);
+    kept(E, "submodules");
+    git(&wt, &["rm", "-q", "-f", "sub"]);
+    git(&wt, &["commit", "-q", "-m", "no sub"]);
+    git(&wt, &["push", "-q", "origin", "feat"]);
 
     // What is checked out is pushed, the registered branch is not.
     git(&wt, &["commit", "-q", "--allow-empty", "-m", "mine"]);

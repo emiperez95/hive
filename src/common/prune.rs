@@ -217,9 +217,32 @@ fn last_git_activity(path: &str) -> Option<SystemTime> {
         .max()
 }
 
+/// No tracked change and no untracked file; `false` too when git couldn't say. Untracked files
+/// are asked for by name: `status.showUntrackedFiles=no` hides them, and they would be lost.
+pub fn is_clean(dir: &str) -> bool {
+    let status = git(dir, &["status", "--porcelain", "--untracked-files=normal"]);
+    status.is_some_and(|s| s.trim().is_empty())
+}
+
+/// Whether the worktree at `dir` has submodules checked out. Their repositories are inside
+/// its own git directory and go with it, and none of the counts here looks into them.
+pub fn has_submodules(dir: &str) -> bool {
+    git(dir, &["rev-parse", "--absolute-git-dir"])
+        .is_some_and(|d| Path::new(&d).join("modules").exists())
+}
+
+/// `git worktree remove` without `--force`, made to refuse untracked files whatever the
+/// repo's `status.showUntrackedFiles` says.
+pub const REMOVE_WORKTREE: [&str; 4] = [
+    "-c",
+    "status.showUntrackedFiles=normal",
+    "worktree",
+    "remove",
+];
+
 /// `in_use`: whether a Claude runs in it, which git can't say.
 pub fn worktree_facts(w: &GitWorktree, in_use: Option<bool>, now: SystemTime) -> WorktreeFacts {
-    let dirty = git(&w.path, &["status", "--porcelain"]).is_none_or(|s| !s.trim().is_empty());
+    let dirty = !is_clean(&w.path);
     WorktreeFacts {
         locked: w.locked,
         in_use,

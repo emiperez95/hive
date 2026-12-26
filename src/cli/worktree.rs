@@ -726,7 +726,7 @@ pub fn run_wt_prune(
                     fail(&w.path, anyhow::anyhow!(why));
                     continue;
                 }
-                if let Err(e) = git_run(&p.repo, &["worktree", "remove", &w.path]) {
+                if let Err(e) = git_run(&p.repo, &[&REMOVE_WORKTREE[..], &[&w.path]].concat()) {
                     fail(&w.path, e);
                 }
             }

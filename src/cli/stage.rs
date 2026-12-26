@@ -261,10 +261,11 @@ fn why_kept(wt: &crate::common::worktree::WorktreeEntry) -> Option<String> {
             None => return Some("couldn't tell whether its commits are pushed".to_string()),
         }
     }
-    let clean = crate::common::gitcmd::read_only(&wt.path, &["status", "--porcelain"])
-        .output()
-        .is_ok_and(|o| o.status.success() && o.stdout.is_empty());
-    (!clean).then(|| "it has uncommitted changes (or its state can't be read)".to_string())
+    if prune::has_submodules(&wt.path) {
+        return Some("it has submodules, whose commits hive can't check".to_string());
+    }
+    (!prune::is_clean(&wt.path))
+        .then(|| "it has uncommitted changes (or its state can't be read)".to_string())
 }
 
 fn close_subject(

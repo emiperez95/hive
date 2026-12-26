@@ -33,8 +33,8 @@ todos, `post-delete` hook.
   that no branch, tag or remote names (made on a detached `HEAD`): they would go with the worktree. Also when
   its folder is gone: git's record still names them.
 - `--force` skips the question and drops uncommitted changes and unpushed commits. Automatic callers check
-  first (`hive close --delete-worktree`, `why_kept`): the registered branch, `HEAD`, uncommitted changes, and
-  other Claudes in that session or directory.
+  first (`hive close --delete-worktree`, `why_kept`): the registered branch, `HEAD`, uncommitted changes,
+  submodules (their commits are not checked, so they keep it), and other Claudes in that session or directory.
 
 ## Prune (`hive wt prune`)
 
@@ -60,6 +60,8 @@ hive runs git in directories it did not make, named by a transcript.
 
 - **`gitcmd::read_only`** switches off `core.fsmonitor` and hooks: both run programs from the tree's own
   config. Use it for every probe.
+- Whether a tree may go is asked with `prune::is_clean`: `status.showUntrackedFiles=no` in a repo's config
+  hides new files from a plain `git status`, and from the check of `git worktree remove`.
 - **`gitcmd::run_capped`** for anything that talks to a remote: it has a timeout and never prompts.
 - `worktree_health` finds the base branch from `origin/HEAD`; it is not always `main`.
 - Its cache is keyed on the git dir's `index` and `HEAD`, with a time limit, because a fetch changes
