@@ -52,8 +52,18 @@ impl WorktreeState {
         })
     }
 
+    /// Load, apply `f` and save, under a lock: two writers at once keep both changes. An
+    /// error from `f` saves nothing. The only way to write the file.
+    pub fn edit<R>(f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let _lock = crate::common::persistence::write_lock("worktrees.lock");
+        let mut state = Self::load();
+        let out = f(&mut state)?;
+        state.save()?;
+        Ok(out)
+    }
+
     /// Save worktree state to disk atomically (write .tmp, rename).
-    pub fn save(&self) -> Result<()> {
+    fn save(&self) -> Result<()> {
         let path =
             Self::file_path().ok_or_else(|| anyhow::anyhow!("Cannot determine cache directory"))?;
         if let Some(parent) = path.parent() {
@@ -142,7 +152,14 @@ impl WorktreeState {
         }
 
         if !renames.is_empty() {
-            let _ = self.save();
+            let _ = Self::edit(|disk| {
+                for e in disk.worktrees.values_mut() {
+                    if let Some(new) = renames.get(&e.session_name) {
+                        e.session_name = new.clone();
+                    }
+                }
+                Ok(())
+            });
             crate::common::persistence::migrate_session_names(&renames);
         }
 
@@ -283,7 +300,13 @@ pub fn import_worktrees(
     }
 
     if !imported.is_empty() {
-        state.save()?;
+        WorktreeState::edit(|s| {
+            for e in &imported {
+                let key = WorktreeState::make_key(&e.project_key, &e.branch);
+                s.worktrees.entry(key).or_insert_with(|| e.clone());
+            }
+            Ok(())
+        })?;
     }
 
     Ok(imported)

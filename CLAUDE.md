@@ -84,9 +84,8 @@ every profile, never edit one (`hive fork` copies one into another profile).
   - ids (`%12`, `@34`) are already exact; don't wrap them. After `new-window -d`, type into the pane id
     it prints (`-P -F '#{pane_id}'`): the new window is not the current one.
 - **A window index does not stay with its window**: it is reused once free, and closing one window can
-  renumber the others. Kill by `@id`, or first check that the index still holds the same conversation, as
-  `/api/freeze` does (`server::freeze_target_moved`). The TUI's `Del` and `z` and `/api/close-window`
-  don't yet.
+  renumber the others. Close a conversation through `conversations::close_window` or `freeze_window`: both
+  look again and kill by pane id. Any other kill goes by `@id`.
 - **hive never types on its own into a Claude that `blocks_human()`**: the Enter approves the open
   permission prompt. Type only when its status is known (`reports::gate`). `/api/send` does not check:
   it is for text a person typed.
@@ -107,9 +106,8 @@ every profile, never edit one (`hive fork` copies one into another profile).
   survives only at the **top level** of `ConversationOverlay` (`extra`): not inside a nested struct, and
   not in any other file. A new **mode** is written as `mode_ext`; leave it out of
   `Mode::read_by_older_builds` and that happens by itself.
-- **Write `conversations.json` through `ConversationSidecar::edit`** (a lock around
-  load-modify-save). **`frozen.json`, `worktrees.json` and `projects.toml` have no lock**: two writers at
-  once lose an entry, so never run two in parallel without adding one.
+- **Write `conversations.json`, `frozen.json`, `worktrees.json` and `projects.toml` through their `edit`** (a
+  lock around load-modify-save). Nothing slow inside it, and never one `edit` of a file in another of the same.
 - JSON and TOML state is written to `.tmp` and renamed (the `.txt` lists are not). Append-only files get
   one `write_all` per line on an `O_APPEND` handle, newline included.
 - `ProjectRegistry::add_project` replaces the whole entry: a caller refuses a key that is registered.
@@ -129,7 +127,7 @@ every profile, never edit one (`hive fork` copies one into another profile).
 - Never decide a deletion on `WorktreeHealth`: `merged` is true of a branch made a minute ago, and 0
   changes can mean that `git status` failed. Use `prune::worktree_facts`.
 - `hive wt delete` kills the worktree's session with everything in it, so nothing automatic may call it
-  while another conversation lives there (`hive close --delete-worktree` does not check that yet). It
+  while another conversation lives there (`instances::claudes_at`). It
   refuses a main checkout before its hooks and that kill: keep that order. A conversation started by
   `hive ask` shares its checkout and never deletes it.
 - Freezing writes the entry to `frozen.json` **before** it kills the window, and refuses a session

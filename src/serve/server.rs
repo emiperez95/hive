@@ -7,6 +7,7 @@
 //! windows; each becomes a [`WindowView`] and they aggregate into a
 //! [`SessionView`], which the dashboard renders as an accordion.
 
+use crate::common::frozen::FreezeTarget;
 use crate::common::persistence::{load_session_todos, load_skipped_sessions};
 use crate::common::process::get_process_info;
 use crate::common::projects::ProjectRegistry;
@@ -320,37 +321,57 @@ pub(crate) fn gather_active_views(reg: &ConversationRegistry, sys: &System) -> V
     results
 }
 
-/// Why a freeze must not go ahead: the window it names does not hold the conversation it
-/// names. `None` = go ahead.
+/// What a freeze that names window `window_index` of `session`, and conversation `id`, is
+/// to act on, as this machine lists it. An error says why it must not go ahead.
 ///
-/// A freeze names its window by session and index, and whoever asks may be looking at an
-/// old list (another machine is a poll behind; a phone page can be older). tmux reuses an
-/// index as soon as it is free, and freezing KILLS the window. So when the request names
-/// a conversation, the window at that index must be known to hold exactly that one:
-/// another conversation there, a window with none (Claude exited and it is back at a
-/// shell), no such window, or a list that is not there yet are all refused. Only a request
-/// with no id (a window whose conversation was never resolved) is taken as it is.
-pub(crate) fn freeze_target_moved(
+/// Whoever asks may be looking at an old list (another machine is a poll behind; a phone
+/// page can be older). tmux reuses an index as soon as it is free, and freezing KILLS the
+/// window. So the window at that index must be known to hold exactly that conversation:
+/// another one there, a window with none (Claude exited and it is back at a shell), no such
+/// window, or a list that is not there yet are all refused. A request with no id means
+/// whatever conversation the window holds.
+///
+/// The directory is the listed one, never the request's: a thaw starts a Claude there.
+pub(crate) fn freeze_target(
     active: &[SessionView],
     session: &str,
     window_index: &str,
     id: Option<&str>,
-) -> Option<String> {
-    let id = id.filter(|i| !i.is_empty())?;
-    let local = || active.iter().filter(|s| s.host.is_none());
-    let there = local()
-        .filter(|s| s.name == session)
-        .flat_map(|s| &s.windows)
-        .find(|w| w.window_index == window_index)
-        .and_then(|w| w.session_id.as_deref());
-    if there == Some(id) {
-        return None;
+) -> Result<FreezeTarget, String> {
+    let id = id.filter(|i| !i.is_empty());
+    let local = || {
+        active
+            .iter()
+            .filter(|s| s.host.is_none())
+            .flat_map(|s| s.windows.iter().map(move |w| (s, w)))
+    };
+    let at_index = || local().filter(|(s, w)| s.name == session && w.window_index == window_index);
+    let holds = |w: &WindowView| id.is_none() || w.session_id.as_deref() == id;
+    if let Some((_, w)) = at_index().find(|(_, w)| holds(w)) {
+        return Ok(FreezeTarget {
+            session_name: session.to_string(),
+            window_index: window_index.to_string(),
+            window_name: w.window_name.clone(),
+            pane_id: Some(w.pane_id.clone()).filter(|p| !p.is_empty()),
+            cwd: w.cwd.clone().ok_or_else(|| {
+                format!(
+                    "hive does not know the directory of window {window_index} of \
+                     '{session}': nothing was frozen"
+                )
+            })?,
+            claude_session_id: w.session_id.clone(),
+            host: None,
+        });
     }
+    let Some(id) = id else {
+        return Err(format!(
+            "window {window_index} of '{session}' holds no conversation that hive knows: \
+             nothing was frozen"
+        ));
+    };
     let short: String = id.chars().take(8).collect();
-    let elsewhere = local()
-        .flat_map(|s| s.windows.iter().map(move |w| (s, w)))
-        .find(|(_, w)| w.session_id.as_deref() == Some(id));
-    Some(match (there, elsewhere) {
+    let elsewhere = local().find(|(_, w)| w.session_id.as_deref() == Some(id));
+    Err(match (at_index().next(), elsewhere) {
         (_, Some((s, w))) => format!(
             "{short} is now in window {} of '{}', not window {window_index} of \
              '{session}': nothing was frozen",
@@ -1905,30 +1926,35 @@ mod tests {
     }
     #[test]
     fn a_freeze_is_refused_when_its_window_holds_another_conversation() {
-        let mut other = win("bbb", None, "");
+        let mut other = win("bbb", None, "/b");
         other.window_index = "2".into();
-        let active = vec![session("s", false, vec![win("aaa", None, ""), other])];
+        let active = vec![session("s", false, vec![win("aaa", None, "/a"), other])];
+        let refused = |index: &str, id| freeze_target(&active, "s", index, id).unwrap_err();
         // The window still holds it.
-        assert_eq!(freeze_target_moved(&active, "s", "1", Some("aaa")), None);
+        let target = freeze_target(&active, "s", "1", Some("aaa")).unwrap();
+        assert_eq!(target.claude_session_id.as_deref(), Some("aaa"));
+        assert_eq!(target.cwd, "/a");
         // tmux reused the index: the window now holds someone else.
-        let why = freeze_target_moved(&active, "s", "2", Some("aaa")).unwrap();
+        let why = refused("2", Some("aaa"));
         assert!(why.contains("is now in window 1 of 's'") && why.contains("nothing was frozen"));
         // ...and the conversation named is gone altogether.
-        let why = freeze_target_moved(&active, "s", "2", Some("gone")).unwrap();
+        let why = refused("2", Some("gone"));
         assert!(why.contains("another conversation"), "{why}");
         // The index is free, and the conversation is alive in another window.
-        let why = freeze_target_moved(&active, "s", "7", Some("bbb")).unwrap();
+        let why = refused("7", Some("bbb"));
         assert!(why.contains("window 2 of 's'"), "{why}");
         // The conversation ended and nothing known holds it: the window at that index
         // may be a shell or a dev server now. Refused, and so is a list not gathered yet.
-        let why = freeze_target_moved(&active, "s", "7", Some("zzz")).unwrap();
+        let why = refused("7", Some("zzz"));
         assert!(why.contains("no longer holds zzz"), "{why}");
-        assert!(freeze_target_moved(&[], "s", "1", Some("aaa")).is_some());
-        // A request with no id names a window whose conversation was never resolved.
-        assert_eq!(freeze_target_moved(&active, "s", "2", None), None);
+        assert!(freeze_target(&[], "s", "1", Some("aaa")).is_err());
+        // A request with no id means the conversation its window holds.
+        let target = freeze_target(&active, "s", "2", None).unwrap();
+        assert_eq!(target.claude_session_id.as_deref(), Some("bbb"));
+        assert!(refused("7", None).contains("nothing was frozen"));
         // Another machine's session of the same name is not this machine's window.
-        let mut theirs = session("s", false, vec![win("aaa", None, "")]);
+        let mut theirs = session("s", false, vec![win("aaa", None, "/a")]);
         theirs.host = Some("mini".into());
-        assert!(freeze_target_moved(&[theirs], "s", "1", Some("aaa")).is_some());
+        assert!(freeze_target(&[theirs], "s", "1", Some("aaa")).is_err());
     }
 }

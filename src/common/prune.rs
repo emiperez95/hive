@@ -30,6 +30,8 @@ pub const DEFAULT_BRANCH_PATTERNS: &[&str] = &["worktree-wf_*", "wf/*"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitWorktree {
     pub path: String,
+    /// The commit checked out.
+    pub head: String,
     /// Short branch name; `None` when detached.
     pub branch: Option<String>,
     pub locked: bool,
@@ -49,11 +51,13 @@ pub fn parse_worktree_porcelain(out: &str) -> Vec<GitWorktree> {
                 all.extend(cur.take());
                 cur = Some(GitWorktree {
                     path: val.to_string(),
+                    head: String::new(),
                     branch: None,
                     locked: false,
                     prunable: false,
                 });
             }
+            "HEAD" => cur.iter_mut().for_each(|w| w.head = val.to_string()),
             "branch" => {
                 if let Some(w) = cur.as_mut() {
                     w.branch = Some(val.strip_prefix("refs/heads/").unwrap_or(val).to_string());
@@ -84,6 +88,8 @@ pub enum Verdict {
 #[derive(Debug, Clone, Default)]
 pub struct WorktreeFacts {
     pub locked: bool,
+    /// A Claude runs in it, however long ago git last did.
+    pub in_use: bool,
     /// Tracked changes or untracked files (ignored files don't count).
     pub dirty: bool,
     /// Commits on HEAD that no remote has; `None` when git couldn't say.
@@ -96,6 +102,9 @@ pub struct WorktreeFacts {
 pub fn worktree_verdict(f: &WorktreeFacts, min_idle: Duration) -> Verdict {
     if f.locked {
         return Verdict::Keep("locked".into());
+    }
+    if f.in_use {
+        return Verdict::Keep("a Claude is running in it".into());
     }
     if f.dirty {
         return Verdict::Keep("uncommitted changes".into());
@@ -201,12 +210,14 @@ fn last_git_activity(path: &str) -> Option<SystemTime> {
         .max()
 }
 
-pub fn worktree_facts(w: &GitWorktree, now: SystemTime) -> WorktreeFacts {
+/// `in_use`: whether a Claude runs in it, which git can't say.
+pub fn worktree_facts(w: &GitWorktree, in_use: bool, now: SystemTime) -> WorktreeFacts {
     let dirty = git(&w.path, &["status", "--porcelain"]).is_none_or(|s| !s.trim().is_empty());
     WorktreeFacts {
         locked: w.locked,
+        in_use,
         dirty,
-        unpushed: unpushed(&w.path, "HEAD"),
+        unpushed: head_unpushed(&w.path),
         idle: last_git_activity(&w.path).and_then(|t| now.duration_since(t).ok()),
     }
 }
@@ -231,6 +242,22 @@ pub fn matching_branches(repo: &str, patterns: &[String]) -> Vec<String> {
 
 pub fn branch_unpushed(repo: &str, branch: &str) -> Option<usize> {
     unpushed(repo, &format!("refs/heads/{}", branch))
+}
+
+/// [`branch_unpushed`] of what the worktree at `dir` has checked out: its registered branch,
+/// another one, or none.
+pub fn head_unpushed(dir: &str) -> Option<usize> {
+    unpushed(dir, "HEAD")
+}
+
+/// Commits reachable from `rev` that no branch, tag or remote names: when `rev` is a
+/// worktree's detached `HEAD`, they are lost with the worktree. `None` when git couldn't say.
+pub fn unnamed_commits(dir: &str, rev: &str) -> Option<usize> {
+    let named = ["--not", "--branches", "--tags", "--remotes"];
+    git(dir, &[&["rev-list", "--count", rev][..], &named].concat())?
+        .trim()
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]
@@ -261,6 +288,7 @@ prunable gitdir file points to non-existent location
         let w = parse_worktree_porcelain(PORCELAIN);
         assert_eq!(w.len(), 4);
         assert_eq!(w[0].branch.as_deref(), Some("production"));
+        assert_eq!(w[2].head, "7cb2baf2");
         assert_eq!(w[1].branch.as_deref(), Some("worktree-wf_3b950d55-4e8-2"));
         assert_eq!(w[2].branch, None, "detached has no branch");
         assert!(w[2].locked, "a valued `locked <reason>` still locks");
@@ -308,6 +336,11 @@ prunable gitdir file points to non-existent location
         assert!(
             matches!(worktree_verdict(&ahead, day), Verdict::Keep(r) if r.contains("2 commit"))
         );
+        let open = WorktreeFacts {
+            in_use: true,
+            ..idle_clean(700)
+        };
+        assert!(matches!(worktree_verdict(&open, day), Verdict::Keep(r) if r.contains("Claude")));
         let unread = WorktreeFacts {
             unpushed: None,
             ..idle_clean(700)

@@ -114,8 +114,18 @@ impl FrozenState {
         }
     }
 
+    /// Load, apply `f` and save, under a lock: two writers at once keep both changes. An
+    /// error from `f` saves nothing. The only way to write the file.
+    pub fn edit<R>(f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let _lock = crate::common::persistence::write_lock("frozen.lock");
+        let mut state = Self::load();
+        let out = f(&mut state)?;
+        state.save()?;
+        Ok(out)
+    }
+
     /// Save frozen state to disk atomically (write .tmp, rename).
-    pub fn save(&self) -> Result<()> {
+    fn save(&self) -> Result<()> {
         let path = Self::file_path().ok_or_else(|| anyhow!("Cannot determine cache directory"))?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -127,7 +137,6 @@ impl FrozenState {
         Ok(())
     }
 
-    #[allow(dead_code)] // retained + tested; no live caller since classic went
     pub fn get(&self, key: &str) -> Option<&FrozenEntry> {
         self.frozen.get(key)
     }
@@ -200,6 +209,9 @@ pub struct FreezeTarget {
     pub session_name: String,
     pub window_index: String,
     pub window_name: String,
+    /// The pane its Claude was seen in (`%12`): what is killed, once it is known to hold the
+    /// conversation still.
+    pub pane_id: Option<String>,
     pub cwd: String,
     pub claude_session_id: Option<String>,
     /// Set when the window runs on another machine: the freeze is then done THERE, through
@@ -251,6 +263,15 @@ pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
             target.session_name
         ));
     }
+    // Before the entry is written too: the target may be as old as the note is long.
+    let nothing = "nothing was frozen";
+    let kill = match (&target.claude_session_id, &target.pane_id) {
+        (Some(id), seen) => {
+            crate::common::conversations::pane_to_kill(id, seen.as_deref(), nothing)?
+        }
+        (None, Some(pane)) => pane.clone(),
+        (None, None) => return Err(anyhow!("no conversation and no pane given: {nothing}")),
+    };
     // Capture the auth profile before we touch the window.
     // The transcript's own profile first: a window can run under another one than its
     // session (`hive ask` / `hive fork` set it per window), and resuming under the
@@ -274,9 +295,7 @@ pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
     };
     let key = entry.key();
 
-    let mut state = FrozenState::load();
-    state.frozen.insert(key.clone(), entry);
-    state.save()?;
+    FrozenState::edit(|s| Ok(s.frozen.insert(key.clone(), entry)))?;
 
     // `session_name` here is where the window is RUNNING (the live tmux placement) — that
     // is what `kill-window` below must target, so it is recorded as observed. When it
@@ -305,15 +324,14 @@ pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
 
     // Kill just this window — frees the Claude process. The conversation JSONL on disk is
     // untouched, so it stays resumable.
-    let win_target = crate::common::tmux::exact_window(&target.session_name, &target.window_index);
     let killed = crate::common::tmux::command()
-        .args(["kill-window", "-t", &win_target])
+        .args(["kill-window", "-t", &kill])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !killed {
         crate::common::debug::debug_log(&format!(
-            "freeze: kill-window returned non-zero for '{win_target}' (may already be gone)"
+            "freeze: kill-window returned non-zero for '{kill}' (may already be gone)"
         ));
     }
     Ok(key)
@@ -375,8 +393,7 @@ pub fn thaw_window(key: &str) -> Result<String> {
 /// session's current one, so a client sitting in that session keeps its screen. Used
 /// by the wake of a waiting manager (`reports::wake_if_due`): nobody asked to be moved.
 pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
-    let mut state = FrozenState::load();
-    let entry = state
+    let entry = FrozenState::load()
         .frozen
         .get(key)
         .cloned()
@@ -475,8 +492,14 @@ pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
         }
     }
 
-    state.frozen.remove(key);
-    state.save()?;
+    // Of the file as it is now: others may have been frozen since it was read above. This
+    // one too, again, and that entry is not the one just used.
+    FrozenState::edit(|s| {
+        if s.get(key).is_some_and(|e| e.frozen_at == entry.frozen_at) {
+            s.frozen.remove(key);
+        }
+        Ok(())
+    })?;
     if let Some(sid) = &entry.claude_session_id {
         crate::common::activity::log_window_thaw(sid, &session_name);
         // The window is already back, so a failed overlay write must not read as a failed thaw.
@@ -496,10 +519,11 @@ pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
 
 /// Discard a frozen window without restoring it (conversation history stays on disk).
 pub fn discard_frozen(key: &str) -> Result<bool> {
-    let mut state = FrozenState::load();
-    let removed = state.frozen.remove(key).is_some();
+    if FrozenState::load().get(key).is_none() {
+        return Ok(false);
+    }
+    let removed = FrozenState::edit(|s| Ok(s.frozen.remove(key).is_some()))?;
     if removed {
-        state.save()?;
         // A spawned child discarded before it reported: its manager may be waiting.
         crate::common::reports::note_ended(key, "discarded while frozen");
     }

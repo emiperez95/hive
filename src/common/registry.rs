@@ -541,17 +541,9 @@ impl ConversationSidecar {
         sc.save()
     }
 
-    /// Held across a load-modify-save of the file. `None` after 2s: going on unlocked is
-    /// what every build before this one did.
+    /// Held across a load-modify-save of the file.
     pub(crate) fn write_lock() -> Option<std::fs::File> {
-        let lock = crate::common::persistence::lock_cache_file(
-            "conversations.lock",
-            std::time::Duration::from_secs(2),
-        );
-        if lock.is_none() {
-            crate::common::debug::debug_log("conversations.lock not taken: writing without it");
-        }
-        lock
+        crate::common::persistence::write_lock("conversations.lock")
     }
 
     /// New derived file `~/.hive/cache/conversations.json`. Never repurposes existing

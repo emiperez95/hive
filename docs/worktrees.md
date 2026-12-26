@@ -29,9 +29,11 @@ todos, `post-delete` hook.
 - The branch goes with `-D` when every commit is on a remote (`branch_unpushed == Some(0)`), else with `-d`,
   and stays with `--keep-branch`. `-d` alone asks "merged into the current HEAD?", which refuses a branch
   started from a tip the local base lacks.
-- `--force` also drops uncommitted changes and unpushed commits. Automatic callers check both first
-  (`hive close --delete-worktree`, which looks at the registered branch and not yet at `HEAD`, nor at
-  other conversations in that session).
+- Without `--force` it names the Claudes running there before it asks, and refuses when `HEAD` has commits
+  that no branch, tag or remote names (made on a detached `HEAD`): they would go with the worktree.
+- `--force` skips the question and drops uncommitted changes and unpushed commits. Automatic callers check
+  first (`hive close --delete-worktree`, `why_kept`): the registered branch, `HEAD`, uncommitted changes, and
+  other Claudes in that session or directory.
 
 ## Prune (`hive wt prune`)
 
@@ -39,9 +41,13 @@ Background Workflows leave agent worktrees in `<checkout>/.claude/worktrees/` an
 `worktree-wf_*` or `wf/*`. **Nothing that exists only here is removed**:
 
 - An agent worktree goes only when it is clean, pushed, not locked, and unused for `--idle-hours` (24).
-  Idleness matters most: the tree of a *running* reviewer is clean and pushed too.
+  Idleness matters most: the tree of a *running* reviewer is clean and pushed too. A Claude running in it in
+  tmux keeps it, however idle.
 - A branch goes only when no worktree has it checked out and every commit is on a remote.
 - `git worktree remove` runs without `--force`, so a tree that changed after the plan was printed stays.
+  Commits are counted again after the question.
+- A record whose folder is gone can be all that names a commit. Then the stale records stay, all of them,
+  and the commit is printed.
 - Only paths under `.claude/worktrees/` are considered. hive's own worktrees need their hooks, so they go
   through `hive wt delete`.
 - The idle clock is the tree's git admin directory, which a plain `git status` would reset. Read it with

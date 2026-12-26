@@ -32,15 +32,6 @@ pub fn run_project_add(cmd: ProjectCommand) -> Result<()> {
         unreachable!()
     };
 
-    let mut registry = ProjectRegistry::load();
-
-    if registry.projects.contains_key(&key) {
-        anyhow::bail!(
-            "Project '{}' already exists. Remove it first to re-add.",
-            key
-        );
-    }
-
     // An auth profile is only useful if ~/.claude-{name} exists: CLAUDE_CONFIG_DIR
     // pointing at a missing directory makes Claude start as a fresh, unauthenticated
     // identity rather than erroring. Warn instead of failing — the profile may be set
@@ -91,17 +82,24 @@ pub fn run_project_add(cmd: ProjectCommand) -> Result<()> {
     };
 
     let session_name = ProjectRegistry::session_name(&key, &config);
-    registry.add_project(key, config);
-    registry.save()?;
+    ProjectRegistry::edit(|r| {
+        if r.projects.contains_key(&key) {
+            anyhow::bail!(
+                "Project '{}' already exists. Remove it first to re-add.",
+                key
+            );
+        }
+        r.add_project(key, config);
+        Ok(())
+    })?;
     println!("Added project '{}'", session_name);
     Ok(())
 }
 
 /// Remove a project from the registry
 pub fn run_project_remove(key: &str) -> Result<()> {
-    let mut registry = ProjectRegistry::load();
     // The session names must be read BEFORE the project leaves the registry.
-    let mut sessions: Vec<String> = registry
+    let mut sessions: Vec<String> = ProjectRegistry::load()
         .projects
         .get(key)
         .map(|c| ProjectRegistry::session_name(key, c))
@@ -114,10 +112,12 @@ pub fn run_project_remove(key: &str) -> Result<()> {
             .filter(|e| e.project_key == key)
             .map(|e| e.session_name.clone()),
     );
-    if !registry.remove_project(key) {
-        anyhow::bail!("Project '{}' not found in registry", key);
-    }
-    registry.save()?;
+    ProjectRegistry::edit(|r| {
+        if !r.remove_project(key) {
+            anyhow::bail!("Project '{}' not found in registry", key);
+        }
+        Ok(())
+    })?;
     println!("Removed project '{}'", key);
     print_dropped_todos(&crate::common::todos::drop_session_todos(&sessions));
     Ok(())
@@ -136,11 +136,12 @@ pub fn print_dropped_todos(dropped: &[(String, String)]) {
 
 /// Archive or unarchive a project in the registry
 pub fn run_project_set_archived(key: &str, archived: bool) -> Result<()> {
-    let mut registry = ProjectRegistry::load();
-    if !registry.set_archived(key, archived) {
-        anyhow::bail!("Project '{}' not found in registry", key);
-    }
-    registry.save()?;
+    ProjectRegistry::edit(|r| {
+        if !r.set_archived(key, archived) {
+            anyhow::bail!("Project '{}' not found in registry", key);
+        }
+        Ok(())
+    })?;
     let verb = if archived { "Archived" } else { "Unarchived" };
     println!("{} project '{}'", verb, key);
     Ok(())

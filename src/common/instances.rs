@@ -17,6 +17,7 @@
 //! the same behaviour as before, with the same same-cwd ambiguity.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use sysinfo::System;
 
@@ -202,6 +203,21 @@ pub fn detect_instances_in(sessions: &[TmuxSession]) -> Vec<ClaudeInstance> {
     detect_claude_instances(sessions, &sys, &children_map, &hook_index)
 }
 
+/// Every Claude that would be hit if the worktree at `dir`, whose tmux session is `session`,
+/// were deleted: the ones in that session, and the ones in that directory from any other. An
+/// error when tmux can't be asked.
+pub fn claudes_at(session: &str, dir: &Path) -> anyhow::Result<Vec<ClaudeInstance>> {
+    let mut all = detect_instances_in(&crate::common::tmux::get_tmux_sessions()?);
+    all.retain(|i| i.session_name == session || is_inside(&i.cwd, dir));
+    Ok(all)
+}
+
+/// Is `cwd` the directory `dir`, or below it? Both resolved: tmux reports a pane's real path.
+pub fn is_inside(cwd: &str, dir: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    real(Path::new(cwd)).starts_with(real(dir))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +283,15 @@ mod tests {
         );
         // A shared directory: no borrowing at all.
         assert!(all[3].cwd_shared && all[3].session_id.is_none() && !all[3].session_from_cwd);
+    }
+
+    #[test]
+    fn a_directory_holds_what_is_below_it_and_not_its_namesake() {
+        let dir = Path::new("/nowhere/wt/feat");
+        assert!(is_inside("/nowhere/wt/feat", dir));
+        assert!(is_inside("/nowhere/wt/feat/api", dir));
+        assert!(!is_inside("/nowhere/wt/feat-2", dir));
+        assert!(!is_inside("/nowhere/wt", dir));
     }
 
     #[test]

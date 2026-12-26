@@ -49,7 +49,7 @@ use crate::common::registry::{
     Conversation, ConversationOverlay, ConversationRegistry, ConversationSidecar, Lifecycle,
 };
 use crate::common::tmux::{
-    exact, exact_active_pane, exact_window, get_all_windows, get_current_tmux_session,
+    exact, exact_active_pane, get_all_windows, get_current_tmux_session,
     get_current_tmux_session_names, get_current_tmux_window, select_window, switch_to_session,
 };
 use crate::common::todos::{load_grouped_todos, project_display_name, TodoGroup, TodoRow};
@@ -411,20 +411,23 @@ fn wizard_path_error(path: &str) -> Option<String> {
 /// Register a new project in projects.toml (other fields default; edit the TOML or
 /// use `hive project add` for the full set).
 fn create_project(key: &str, emoji: &str, path: &str) -> Result<()> {
-    let mut reg = ProjectRegistry::load();
-    reg.add_project(
-        key.to_string(),
-        ProjectConfig {
-            emoji: if emoji.is_empty() {
-                "📁".to_string()
-            } else {
-                emoji.to_string()
-            },
-            project_root: path.to_string(),
-            ..Default::default()
+    let config = ProjectConfig {
+        emoji: if emoji.is_empty() {
+            "📁".to_string()
+        } else {
+            emoji.to_string()
         },
-    );
-    reg.save()
+        project_root: path.to_string(),
+        ..Default::default()
+    };
+    ProjectRegistry::edit(|reg| {
+        // `add_project` replaces, and the key was free when it was typed.
+        if reg.projects.contains_key(key) {
+            return Err(anyhow!("project '{key}' already exists"));
+        }
+        reg.add_project(key.to_string(), config);
+        Ok(())
+    })
 }
 
 /// Toggle a project's remembered mute preference and persist it.
@@ -438,11 +441,12 @@ fn toggle_muted_project(key: &str) {
 
 /// Toggle a project's archived flag in projects.toml.
 fn toggle_archived_project(key: &str) {
-    let mut reg = ProjectRegistry::load();
-    let now = reg.projects.get(key).map(|c| c.archived).unwrap_or(false);
-    if reg.set_archived(key, !now) {
-        let _ = reg.save();
-    }
+    let _ = ProjectRegistry::edit(|reg| {
+        let config = reg.projects.get_mut(key);
+        let config = config.ok_or_else(|| anyhow!("unknown project '{key}'"))?;
+        config.archived = !config.archived;
+        Ok(())
+    });
 }
 
 /// Mutate one conversation's overlay entry in `conversations.json`, dropping the
@@ -824,6 +828,7 @@ fn freeze_target_of(c: &Conversation) -> Option<FreezeTarget> {
         session_name,
         window_index: p.window_index.clone(),
         window_name: p.window_name.clone(),
+        pane_id: p.pane_id.clone(),
         cwd: c.cwd.clone(),
         claude_session_id: Some(c.id.as_str().to_string()),
     })
@@ -2429,7 +2434,9 @@ fn conversations_loop(
             }
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    let _ = close_conversation(confirm.as_ref().unwrap());
+                    if let Err(e) = close_conversation(confirm.as_ref().unwrap()) {
+                        notice = Some((format!("not closed: {e}"), Instant::now()));
+                    }
                     confirm = None;
                     conv_detail = None;
                     detail = None;
@@ -6605,22 +6612,9 @@ fn close_conversation(conv: &Conversation) -> Result<String> {
         .placement
         .as_ref()
         .ok_or_else(|| anyhow!("not running here"))?;
-    let target = if p.window_index.is_empty() {
-        exact(&p.session_name)
-    } else {
-        exact_window(&p.session_name, &p.window_index)
-    };
-    let ok = crate::common::tmux::command()
-        .args(["kill-window", "-t", &target])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if ok {
-        crate::common::reports::note_ended(conv.id.as_str(), "window closed");
-        Ok(format!("Closed {}", short_id(conv.id.as_str())))
-    } else {
-        Err(anyhow!("failed to close window '{target}'"))
-    }
+    crate::common::conversations::close_window(conv.id.as_str(), p.pane_id.as_deref())?;
+    crate::common::reports::note_ended(conv.id.as_str(), "window closed");
+    Ok(format!("Closed {}", short_id(conv.id.as_str())))
 }
 
 fn short_id(id: &str) -> String {

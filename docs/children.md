@@ -154,4 +154,5 @@ in `cache/after-turn.log`. A turn has ended at `idle` or `shell`, **never at `wa
 mid-turn. If the end can't be seen, nothing is killed.
 
 `hive close --delete-worktree` refuses while children are out, and deletes only when every commit is
-pushed and the tree is clean.
+pushed, on its branch and on whatever is checked out there, the tree is clean, and no other Claude runs in
+its session or directory.

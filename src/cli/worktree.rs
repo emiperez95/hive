@@ -51,9 +51,8 @@ pub fn run_wt_new(
     let hooks_dir = resolve_hooks_dir(config, project);
     let mut metadata = serde_json::json!({});
 
-    // Check if already registered (single load, reused for insertion later)
-    let mut state = WorktreeState::load();
-    if state.get(project, branch).is_some() {
+    // Check if already registered
+    if WorktreeState::load().get(project, branch).is_some() {
         bail!(
             "Worktree '{}/{}' already exists in registry. Delete it first.",
             project,
@@ -156,8 +155,8 @@ pub fn run_wt_new(
         tmux_session_created = true;
         println!("  Created tmux session '{}'", session_name);
 
-        // 9. Register in worktrees.json (reuse state loaded at step 1)
-        state.add(WorktreeEntry {
+        // 9. Register in worktrees.json, as it is now: the hooks above can take minutes.
+        let entry = WorktreeEntry {
             project_key: project.to_string(),
             branch: branch.to_string(),
             worktree_type: wt_type.to_string(),
@@ -165,8 +164,11 @@ pub fn run_wt_new(
             session_name: session_name.clone(),
             metadata: metadata.clone(),
             created_at: chrono::Utc::now().to_rfc3339(),
-        });
-        state.save()?;
+        };
+        WorktreeState::edit(|s| {
+            s.add(entry);
+            Ok(())
+        })?;
 
         // 10. Enable auto-approve if requested
         if auto_approve {
@@ -267,6 +269,13 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
             "Delete worktree '{}/{}' (session: '{}', path: {})?",
             project, branch, entry.session_name, entry.path
         );
+        let running = crate::common::instances::claudes_at(&entry.session_name, &worktree_path);
+        for i in running.unwrap_or_default() {
+            println!(
+                "  A Claude is running there, in window {} ({}) of '{}'",
+                i.window_index, i.window_name, i.session_name
+            );
+        }
         print!("[y/N] ");
         std::io::Write::flush(&mut std::io::stdout()).ok();
 
@@ -276,6 +285,20 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
         if input != "y" && input != "yes" {
             println!("Aborted.");
             return Ok(());
+        }
+        // Commits on a branch outlive the worktree; on a detached HEAD they don't. After the
+        // answer: the question can stay open for long.
+        if worktree_path.exists() {
+            let lost = match crate::common::prune::unnamed_commits(&entry.path, "HEAD") {
+                Some(0) => None,
+                Some(n) => Some(format!(
+                    "{n} commit(s) there are on no branch and no remote"
+                )),
+                None => Some("can't tell whether its commits exist anywhere else".to_string()),
+            };
+            if let Some(lost) = lost {
+                bail!("{lost}: nothing was deleted. Put them on a branch, or use --force");
+            }
         }
     }
 
@@ -313,9 +336,7 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
 
     // 6. Remove from worktrees.json only if git worktree was actually removed
     if git_removed {
-        let mut state = WorktreeState::load();
-        state.remove(project, branch);
-        state.save()?;
+        WorktreeState::edit(|s| Ok(s.remove(project, branch)))?;
         // Its session is gone for good; its todos would otherwise linger unclaimed.
         crate::cli::project::print_dropped_todos(&crate::common::todos::drop_session_todos(
             std::slice::from_ref(&entry.session_name),
@@ -491,6 +512,8 @@ struct PrunePlan {
     branches: Vec<(String, crate::common::prune::Verdict)>,
     /// Worktree records whose folder is already gone (`git worktree prune` drops them).
     stale: usize,
+    /// Why they stay, all of them: git drops them only together.
+    stale_kept: Option<String>,
 }
 
 /// Remove what Claude's background Workflows leave behind — agent worktrees under
@@ -529,6 +552,14 @@ pub fn run_wt_prune(
     let now = SystemTime::now();
     let min_idle = Duration::from_secs(idle_hours * 3600);
 
+    // A `claude --worktree` left open is as clean and idle as a finished agent's.
+    let claudes = crate::common::instances::detect_all_instances();
+    let in_use = |w: &GitWorktree| {
+        let dir = std::path::Path::new(&w.path);
+        let inside = |cwd: &str| crate::common::instances::is_inside(cwd, dir);
+        claudes.iter().any(|i| inside(&i.cwd))
+    };
+
     // Several projects can share one repo (a project registered at a subdirectory),
     // so plans are per git common dir, not per project.
     let mut seen = HashSet::new();
@@ -547,13 +578,28 @@ pub fn run_wt_prune(
 
         let all = list_worktrees(&repo);
         let stale = all.iter().filter(|w| w.prunable).count();
+        // Such a record can be the last thing that names a commit.
+        let stale_kept =
+            all.iter()
+                .filter(|w| w.prunable)
+                .find_map(|w| match unnamed_commits(&repo, &w.head) {
+                    Some(0) => None,
+                    Some(n) => Some(format!(
+                    "{n} commit(s) of {} are on no branch and no remote (`git branch <name> {}`)",
+                    w.path, w.head
+                )),
+                    None => Some(format!(
+                        "can't tell whether the commits of {} exist elsewhere",
+                        w.path
+                    )),
+                });
         let worktrees: Vec<_> = all
             .iter()
             .filter(|w| !w.prunable && is_agent_worktree(&w.path))
             .map(|w| {
                 (
                     w.clone(),
-                    worktree_verdict(&worktree_facts(w, now), min_idle),
+                    worktree_verdict(&worktree_facts(w, in_use(w), now), min_idle),
                 )
             })
             .collect();
@@ -586,6 +632,7 @@ pub fn run_wt_prune(
             worktrees,
             branches,
             stale,
+            stale_kept,
         });
     }
 
@@ -629,10 +676,13 @@ pub fn run_wt_prune(
                 p.stale
             );
         }
+        if let Some(why) = &p.stale_kept {
+            println!("  keep    the stale record(s)  — {why}");
+        }
         println!();
         n_wt += p.worktrees.iter().filter(|(_, v)| removable(v)).count();
         n_br += doomed.len();
-        n_stale += p.stale;
+        n_stale += p.stale_kept.as_ref().map_or(p.stale, |_| 0);
     }
 
     if n_wt + n_br + n_stale == 0 {
@@ -664,14 +714,20 @@ pub fn run_wt_prune(
             eprintln!("  {}: {} — {}", p.label, what, e);
             failures += 1;
         };
-        if p.stale > 0 {
+        if p.stale > 0 && p.stale_kept.is_none() {
             if let Err(e) = git_run(&p.repo, &["worktree", "prune"]) {
                 fail("worktree prune", e);
             }
         }
         for (w, v) in &p.worktrees {
             // No --force: if the tree changed since the plan, git refuses, and we keep it.
+            // It does not look at commits, and the question above can stay open for long.
             if removable(v) {
+                let facts = worktree_facts(w, in_use(w), SystemTime::now());
+                if let Verdict::Keep(why) = worktree_verdict(&facts, min_idle) {
+                    fail(&w.path, anyhow::anyhow!(why));
+                    continue;
+                }
                 if let Err(e) = git_run(&p.repo, &["worktree", "remove", &w.path]) {
                     fail(&w.path, e);
                 }
@@ -679,8 +735,12 @@ pub fn run_wt_prune(
         }
         for (b, v) in &p.branches {
             // -D, not -d: -d judges "merged" against the current HEAD, while the
-            // check that matters — every commit is on a remote — was made above.
+            // check that matters is this one: every commit is on a remote.
             if removable(v) {
+                if let Verdict::Keep(why) = branch_verdict(false, branch_unpushed(&p.repo, b)) {
+                    fail(b, anyhow::anyhow!(why));
+                    continue;
+                }
                 if let Err(e) = git_run(&p.repo, &["branch", "-D", b]) {
                     fail(b, e);
                 }
