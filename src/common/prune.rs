@@ -14,7 +14,8 @@
 //! The rule is **nothing that exists only here is removed**. A worktree goes only
 //! when it is clean, every commit it holds is on a remote, and git hasn't touched it
 //! for a while (a running workflow's tree is clean and pushed too — idleness is what
-//! tells the two apart). A branch goes only when no worktree has it checked out and
+//! tells the two apart), and no Claude in tmux runs in it. The record of a worktree whose
+//! folder is gone goes only when something else names its commits. A branch goes only when no worktree has it checked out and
 //! every commit on it is on a remote.
 
 use std::path::{Path, PathBuf};
@@ -88,8 +89,8 @@ pub enum Verdict {
 #[derive(Debug, Clone, Default)]
 pub struct WorktreeFacts {
     pub locked: bool,
-    /// A Claude runs in it, however long ago git last did.
-    pub in_use: bool,
+    /// A Claude runs in it, however long ago git last did; `None` when tmux couldn't say.
+    pub in_use: Option<bool>,
     /// Tracked changes or untracked files (ignored files don't count).
     pub dirty: bool,
     /// Commits on HEAD that no remote has; `None` when git couldn't say.
@@ -103,8 +104,10 @@ pub fn worktree_verdict(f: &WorktreeFacts, min_idle: Duration) -> Verdict {
     if f.locked {
         return Verdict::Keep("locked".into());
     }
-    if f.in_use {
-        return Verdict::Keep("a Claude is running in it".into());
+    match f.in_use {
+        Some(false) => {}
+        Some(true) => return Verdict::Keep("a Claude is running in it".into()),
+        None => return Verdict::Keep("can't tell whether a Claude runs in it".into()),
     }
     if f.dirty {
         return Verdict::Keep("uncommitted changes".into());
@@ -186,12 +189,16 @@ pub fn list_worktrees(repo: &str) -> Vec<GitWorktree> {
         .unwrap_or_default()
 }
 
+/// Commits reachable from `rev` that none of the refs in `not` (`--remotes`, …) contains.
+fn count_commits(dir: &str, rev: &str, not: &[&str]) -> Option<usize> {
+    let mut args = vec!["rev-list", "--count", rev, "--not"];
+    args.extend(not);
+    git(dir, &args)?.trim().parse().ok()
+}
+
 /// Commits reachable from `rev` that no remote-tracking ref contains.
 fn unpushed(dir: &str, rev: &str) -> Option<usize> {
-    git(dir, &["rev-list", "--count", rev, "--not", "--remotes"])?
-        .trim()
-        .parse()
-        .ok()
+    count_commits(dir, rev, &["--remotes"])
 }
 
 /// Newest mtime among the files git rewrites on every operation in this worktree.
@@ -211,7 +218,7 @@ fn last_git_activity(path: &str) -> Option<SystemTime> {
 }
 
 /// `in_use`: whether a Claude runs in it, which git can't say.
-pub fn worktree_facts(w: &GitWorktree, in_use: bool, now: SystemTime) -> WorktreeFacts {
+pub fn worktree_facts(w: &GitWorktree, in_use: Option<bool>, now: SystemTime) -> WorktreeFacts {
     let dirty = git(&w.path, &["status", "--porcelain"]).is_none_or(|s| !s.trim().is_empty());
     WorktreeFacts {
         locked: w.locked,
@@ -250,14 +257,58 @@ pub fn head_unpushed(dir: &str) -> Option<usize> {
     unpushed(dir, "HEAD")
 }
 
-/// Commits reachable from `rev` that no branch, tag or remote names: when `rev` is a
-/// worktree's detached `HEAD`, they are lost with the worktree. `None` when git couldn't say.
-pub fn unnamed_commits(dir: &str, rev: &str) -> Option<usize> {
-    let named = ["--not", "--branches", "--tags", "--remotes"];
-    git(dir, &[&["rev-list", "--count", rev][..], &named].concat())?
-        .trim()
-        .parse()
-        .ok()
+/// Why the commits checked out in `w` would be lost with its record: no branch, tag or remote
+/// names them (made on a detached `HEAD`), or git couldn't say. Works with the folder gone.
+fn sole_commits(repo: &str, w: &GitWorktree) -> Option<String> {
+    if w.head.chars().all(|c| c == '0') && !w.head.is_empty() {
+        return None; // a branch with no commit yet
+    }
+    match count_commits(repo, &w.head, &["--branches", "--tags", "--remotes"]) {
+        Some(0) => None,
+        Some(n) => Some(format!(
+            "{n} commit(s) of {} are on no branch and no remote (`git branch <name> {}` keeps them)",
+            w.path, w.head
+        )),
+        None => Some(format!(
+            "can't tell whether the commits of {} exist anywhere else",
+            w.path
+        )),
+    }
+}
+
+/// What would be lost with the worktree at `path`, whose folder may be gone already.
+pub fn lost_with(repo: &str, path: &Path) -> Option<String> {
+    let all = list_worktrees(repo);
+    let path = real_path(path);
+    match all.iter().find(|w| real_path(Path::new(&w.path)) == path) {
+        Some(w) => sole_commits(repo, w),
+        // No folder and no record: nothing is left to lose.
+        None if !all.is_empty() && !path.exists() => None,
+        None => Some("can't tell whether its commits exist anywhere else".into()),
+    }
+}
+
+/// Whether `git worktree prune` may drop the records whose folder is gone. It drops them only
+/// together, so one that is all that names a commit keeps them all.
+pub fn stale_verdict(repo: &str, all: &[GitWorktree]) -> Verdict {
+    // The main checkout is always listed.
+    if all.is_empty() {
+        return Verdict::Keep("can't list the worktrees".into());
+    }
+    let lost = |w: &GitWorktree| sole_commits(repo, w);
+    match all.iter().filter(|w| w.prunable).find_map(lost) {
+        Some(why) => Verdict::Keep(why),
+        None => Verdict::Remove,
+    }
+}
+
+/// `p` with its links resolved, also when it, or a directory above it, is gone.
+pub fn real_path(p: &Path) -> PathBuf {
+    p.canonicalize()
+        .unwrap_or_else(|_| match (p.parent(), p.file_name()) {
+            (Some(dir), Some(name)) => real_path(dir).join(name),
+            _ => p.to_path_buf(),
+        })
 }
 
 #[cfg(test)]
@@ -306,6 +357,7 @@ prunable gitdir file points to non-existent location
 
     fn idle_clean(hours: u64) -> WorktreeFacts {
         WorktreeFacts {
+            in_use: Some(false),
             unpushed: Some(0),
             idle: Some(Duration::from_secs(hours * 3600)),
             ..Default::default()
@@ -336,11 +388,14 @@ prunable gitdir file points to non-existent location
         assert!(
             matches!(worktree_verdict(&ahead, day), Verdict::Keep(r) if r.contains("2 commit"))
         );
-        let open = WorktreeFacts {
-            in_use: true,
-            ..idle_clean(700)
-        };
-        assert!(matches!(worktree_verdict(&open, day), Verdict::Keep(r) if r.contains("Claude")));
+        for in_use in [Some(true), None] {
+            let open = WorktreeFacts {
+                in_use,
+                ..idle_clean(700)
+            };
+            let verdict = worktree_verdict(&open, day);
+            assert!(matches!(verdict, Verdict::Keep(r) if r.contains("Claude")));
+        }
         let unread = WorktreeFacts {
             unpushed: None,
             ..idle_clean(700)
@@ -383,6 +438,13 @@ prunable gitdir file points to non-existent location
             matches!(branch_verdict(false, None), Verdict::Keep(_)),
             "unreadable is kept"
         );
+    }
+
+    #[test]
+    fn a_path_that_is_gone_is_resolved_as_far_as_it_exists() {
+        let tmp = std::env::temp_dir().canonicalize().unwrap();
+        let gone = std::env::temp_dir().join("hive-no-such/feat/x");
+        assert_eq!(real_path(&gone), tmp.join("hive-no-such/feat/x"));
     }
 
     #[test]

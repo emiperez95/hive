@@ -68,7 +68,8 @@ Measured for one minute of the real page (18 sessions): an idle chat of 270 mess
   its own list too: pages and other machines' hives still send a `cwd`, which is not read.
 - An overlay is written only for a conversation that exists (`/api/stage`, `/api/conv-notes`).
 - `/api/freeze` refuses when the named window no longer holds the named conversation; with no id it means
-  the one the window holds. `/api/close-window` takes the id alone. Both look again right before the kill.
+  the one the window holds. `/api/close-window` takes the id alone. Both look again right before the kill,
+  which takes a gather, so they answer from their own thread.
 - `/api/send` types whatever it gets, open prompt or not, because the phone answers prompts with it. Don't
   use it for text hive writes.
 - Todo indices are 0-based.

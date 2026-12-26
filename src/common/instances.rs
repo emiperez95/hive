@@ -203,19 +203,32 @@ pub fn detect_instances_in(sessions: &[TmuxSession]) -> Vec<ClaudeInstance> {
     detect_claude_instances(sessions, &sys, &children_map, &hook_index)
 }
 
+/// [`detect_all_instances`] for a decision to delete something: an error when tmux can't be
+/// asked. Asked again for a moment first: a server that is just ending answers with one.
+pub fn detect_all_checked() -> anyhow::Result<Vec<ClaudeInstance>> {
+    let mut tries = 3;
+    loop {
+        match crate::common::tmux::get_tmux_sessions_checked() {
+            Ok(sessions) => return Ok(detect_instances_in(&sessions)),
+            Err(e) if tries == 1 => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
+        }
+        tries -= 1;
+    }
+}
+
 /// Every Claude that would be hit if the worktree at `dir`, whose tmux session is `session`,
-/// were deleted: the ones in that session, and the ones in that directory from any other. An
-/// error when tmux can't be asked.
+/// were deleted: the ones in that session, and the ones in that directory from any other.
 pub fn claudes_at(session: &str, dir: &Path) -> anyhow::Result<Vec<ClaudeInstance>> {
-    let mut all = detect_instances_in(&crate::common::tmux::get_tmux_sessions()?);
+    let mut all = detect_all_checked()?;
     all.retain(|i| i.session_name == session || is_inside(&i.cwd, dir));
     Ok(all)
 }
 
 /// Is `cwd` the directory `dir`, or below it? Both resolved: tmux reports a pane's real path.
 pub fn is_inside(cwd: &str, dir: &Path) -> bool {
-    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    real(Path::new(cwd)).starts_with(real(dir))
+    use crate::common::prune::real_path;
+    real_path(Path::new(cwd)).starts_with(real_path(dir))
 }
 
 #[cfg(test)]

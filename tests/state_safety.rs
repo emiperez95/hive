@@ -78,6 +78,9 @@ sleep 600
                 r#"case " $* " in *" kill-window "*)
   if mv '{r}/before-kill' '{r}/before-kill.ran' 2>/dev/null; then sh '{r}/before-kill.ran'; fi;;
 esac
+if [ -e '{r}/broken' ]; then
+  case " $* " in *" list-panes "*) echo 'lost server' >&2; exit 1;; esac
+fi
 word=$(cat '{r}/hold' 2>/dev/null)
 if [ -n "$word" ]; then
   case " $* " in *" $word "*)
@@ -230,7 +233,12 @@ exec '{}' "$@"
     }
 
     /// The first two windows of `session` trade places, as when tmux renumbers them.
-    fn swap(&self, session: &str) -> Vec<String> {
+    fn swap(&self, session: &str) {
+        let swap = self.swap_args(session);
+        self.tmux(&swap.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    fn swap_args(&self, session: &str) -> Vec<String> {
         let index = "#{window_index}";
         let list = self.tmux(&["list-windows", "-t", &format!("={session}"), "-F", index]);
         let at: Vec<String> = list.lines().map(|i| format!("={session}:{i}")).collect();
@@ -241,7 +249,7 @@ exec '{}' "$@"
 
     /// Have the two windows of `session` trade places right before hive's next kill.
     fn before_kill(&self, session: &str) {
-        let swap = self.swap(session);
+        let swap = self.swap_args(session);
         let words: Vec<String> = swap.iter().map(|w| format!("'{w}'")).collect();
         let line = format!("'{}' {}", self.tmux, words.join(" "));
         std::fs::write(self.root.join("before-kill"), line).unwrap();
@@ -425,21 +433,18 @@ fn the_dashboard_closes_the_conversation_it_was_asked_to_or_nothing() {
     let b = w.claude("s", B, &front);
     let c = w.claude("s", C, &front);
     w.start_web();
-    let on_a = w.listed(A);
-    w.listed(C);
+    let (on_a, on_c) = (w.listed(A), w.listed(C));
     w.hold("list-panes");
     w.wait_held();
 
-    let swap = w.swap("s");
-    w.tmux(&swap.iter().map(String::as_str).collect::<Vec<_>>());
+    w.swap("s");
     // The index it is named by is another window's by now.
     let ok = serde_json::json!({ "ok": true });
     assert_eq!(w.post("/api/freeze", on_a), ok);
     assert_eq!(w.panes(), [b.as_str(), &c], "{a} was the one to freeze");
     assert!(w.frozen(A).is_object());
 
-    let swap = w.swap("s");
-    w.tmux(&swap.iter().map(String::as_str).collect::<Vec<_>>());
+    w.swap("s");
     let close = |id: &str| w.post("/api/close-window", serde_json::json!({ "id": id }));
     assert_eq!(close(B), ok);
     assert_eq!(w.panes(), [c.as_str()], "{b} was the one to close");
@@ -451,6 +456,10 @@ fn the_dashboard_closes_the_conversation_it_was_asked_to_or_nothing() {
     let no = close(C);
     let why = no["error"].as_str().unwrap_or_default();
     assert!(why.contains("nothing was closed"), "{no}");
+    let no = w.post("/api/freeze", on_c);
+    let why = no["error"].as_str().unwrap_or_default();
+    assert!(why.contains("nothing was frozen"), "{no}");
+    assert!(w.frozen(C).is_null());
     assert_eq!(w.panes(), [c]);
 }
 
@@ -478,10 +487,6 @@ fn the_tui_closes_and_freezes_the_row_it_asked_about() {
             assert!(t.elapsed() < Duration::from_secs(20), "no {what}: {screen}");
             std::thread::sleep(Duration::from_millis(50));
         }
-    };
-    let swap = || {
-        let swap = w.swap("s");
-        w.tmux(&swap.iter().map(String::as_str).collect::<Vec<_>>());
     };
     // The row under the cursor is the one the prompt names, by its window.
     let first = w.tmux(&["display-message", "-p", "-t", &a, "#{window_index}"]);
@@ -516,7 +521,7 @@ fn the_tui_closes_and_freezes_the_row_it_asked_about() {
     shows("note");
     keys(&["-l", "parked"]);
     shows("parked");
-    swap();
+    w.swap("s");
     keys(&["Enter"]);
     let t = Instant::now();
     let gone = loop {
@@ -614,11 +619,67 @@ fn projects_changed_at_the_same_moment_all_keep_their_change() {
     assert_eq!(archived(&w), 24);
 }
 
+/// `n` worktrees of `front` and as many frozen conversations, all registered.
+fn many_entries(w: &World, n: usize) {
+    let front = w.root.join("front");
+    let (mut worktrees, mut frozen) = (serde_json::Map::new(), serde_json::Map::new());
+    for i in 0..n {
+        let (branch, path) = (format!("b{i}"), w.root.join(format!("wt/b{i}")));
+        let at = path.to_str().unwrap();
+        git(&front, &["worktree", "add", "-q", "-b", &branch, at]);
+        worktrees.insert(
+            format!("front/{branch}"),
+            serde_json::json!({
+                "project_key": "front", "branch": branch, "worktree_type": "worktree",
+                "path": path, "session_name": format!("F [front] {branch}"), "created_at": "",
+            }),
+        );
+        frozen.insert(
+            frozen_id(i),
+            serde_json::json!({
+                "session_name": "s", "cwd": front, "claude_session_id": frozen_id(i),
+                "frozen_at": "2026-01-01T00:00:00Z",
+            }),
+        );
+    }
+    let cache = w.root.join("home/.hive/cache");
+    let worktrees = serde_json::json!({ "worktrees": worktrees }).to_string();
+    std::fs::write(cache.join("worktrees.json"), worktrees).unwrap();
+    let frozen = serde_json::json!({ "frozen": frozen }).to_string();
+    std::fs::write(cache.join("frozen.json"), frozen).unwrap();
+}
+
+fn frozen_id(i: usize) -> String {
+    format!("{i:08x}-1111-4111-8111-111111111111")
+}
+
+/// Take out entry `i` of both files.
+fn drop_entry(w: &World, i: usize) {
+    w.ok(&["stage", "done", "--id", &frozen_id(i)]);
+    w.ok(&["wt", "delete", "front", &format!("b{i}"), "--force"]);
+}
+
+#[test]
+fn entries_taken_out_at_the_same_moment_all_go() {
+    let w = World::new("many");
+    many_entries(&w, 12);
+    std::thread::scope(|s| {
+        for i in 0..12 {
+            let w = &w;
+            s.spawn(move || drop_entry(w, i));
+        }
+    });
+    let left = |file: &str, key: &str| w.cache(file)[key].as_object().unwrap().len();
+    assert_eq!(left("frozen.json", "frozen"), 0);
+    assert_eq!(left("worktrees.json", "worktrees"), 0);
+}
+
 /// A holder that never lets go: the change is made all the same, after a short wait.
 #[test]
 fn a_stuck_lock_neither_hangs_hive_nor_drops_the_change() {
     use std::os::unix::io::AsRawFd;
     let w = World::new("stuck");
+    many_entries(&w, 1);
     let locks = ["projects.lock", "frozen.lock", "worktrees.lock"].map(|l| {
         let f = std::fs::File::create(w.root.join("home/.hive/cache").join(l)).unwrap();
         // SAFETY: an open descriptor, held to the end of the test.
@@ -627,6 +688,9 @@ fn a_stuck_lock_neither_hangs_hive_nor_drops_the_change() {
     });
     let t = Instant::now();
     w.ok(&["project", "archive", "net"]);
+    drop_entry(&w, 0);
+    assert!(w.frozen(&frozen_id(0)).is_null());
+    assert!(w.cache("worktrees.json")["worktrees"]["front/b0"].is_null());
     assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
     assert_eq!(archived(&w), 1);
     drop(locks);
@@ -664,6 +728,40 @@ fn close_keeps_a_worktree_with_commits_that_exist_only_there() {
     let out = w.close_with_worktree(C);
     assert!(!out.contains("Kept"), "{out}");
     assert!(!wt.exists());
+}
+
+#[test]
+fn close_keeps_a_worktree_with_anything_else_to_lose() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("more");
+    let wt = w.feat();
+    let kept = |id: &str, why: &str| {
+        w.claude(FEAT, id, &wt);
+        let out = w.close_with_worktree(id);
+        assert!(out.contains("Kept worktree front/feat"), "{out}");
+        assert!(out.contains(why), "{out}");
+        assert!(wt.is_dir());
+    };
+    std::fs::write(wt.join("untracked"), "x").unwrap();
+    kept(A, "uncommitted changes");
+    assert!(wt.join("untracked").exists());
+    std::fs::remove_file(wt.join("untracked")).unwrap();
+
+    // tmux stops answering right after the close: who else runs there is not known.
+    let broken = w.root.join("broken");
+    let line = format!("touch '{}'", broken.display());
+    std::fs::write(w.root.join("before-kill"), line).unwrap();
+    kept(B, "couldn't tell whether a Claude runs there");
+    std::fs::remove_file(broken).unwrap();
+
+    // What is checked out is pushed, the registered branch is not.
+    git(&wt, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+    git(&wt, &["checkout", "-q", "--detach", "origin/feat"]);
+    kept(C, "1 commit(s) on feat");
+    git(&wt, &["branch", "-q", "-m", "feat", "renamed"]);
+    kept(D, "couldn't tell whether its commits are pushed");
 }
 
 #[test]
@@ -714,6 +812,26 @@ fn wt_delete_needs_force_for_commits_that_exist_only_there() {
     git(&w.root.join("front"), &["rev-parse", "--verify", "aside"]);
 }
 
+/// Its folder was removed by hand: git's record still names what was committed there.
+#[test]
+fn wt_delete_looks_for_commits_also_when_the_folder_is_gone() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("gone");
+    let wt = w.feat();
+    git(&wt, &["checkout", "-q", "--detach"]);
+    git(&wt, &["commit", "-q", "--allow-empty", "-m", "precious"]);
+    let precious = git(&wt, &["rev-parse", "HEAD"]);
+    std::fs::remove_dir_all(&wt).unwrap();
+    let (ok, out) = w.hive(&["wt", "delete", "front", "feat"], "y\n");
+    assert!(!ok && out.contains(&precious), "{out}");
+    git(&w.root.join("front"), &["branch", "kept", &precious]);
+    let (ok, out) = w.hive(&["wt", "delete", "front", "feat"], "y\n");
+    assert!(ok, "{out}");
+    assert!(w.cache("worktrees.json")["worktrees"]["front/feat"].is_null());
+}
+
 #[test]
 fn a_forced_wt_delete_still_deletes() {
     if no_tmux() {
@@ -752,14 +870,23 @@ fn prune_keeps_a_record_that_is_all_that_names_a_commit() {
     assert!(!list().contains("wf_1"), "{out}");
 }
 
-/// The plan can wait for its answer for long: what was committed meanwhile stays.
+/// The plan can wait for its answer for long: what came to be meanwhile stays.
 #[test]
 fn prune_looks_again_after_its_question() {
+    if no_tmux() {
+        return;
+    }
     let w = World::new("late");
     let front = w.root.join("front");
-    let agent = front.join(".claude/worktrees/wf_1");
-    let path = agent.to_str().unwrap();
-    git(&front, &["worktree", "add", "-q", "--detach", path]);
+    let agent = |n: usize| front.join(format!(".claude/worktrees/wf_{n}"));
+    for n in 1..=4 {
+        let path = agent(n);
+        let path = path.to_str().unwrap();
+        git(&front, &["worktree", "add", "-q", "--detach", path]);
+    }
+    git(&front, &["branch", "wf/late"]);
+    // A stale record with nothing to lose, so that the plan is to drop the stale ones.
+    std::fs::remove_dir_all(agent(3)).unwrap();
     let mut prune = w
         .cmd(HIVE)
         .args(["wt", "prune", "front", "--idle-hours", "0"])
@@ -774,11 +901,43 @@ fn prune_looks_again_after_its_question() {
         assert_eq!(out.read(&mut byte).unwrap(), 1, "it ended: {said}");
         said.push(byte[0] as char);
     }
-    git(&agent, &["commit", "-q", "--allow-empty", "-m", "late"]);
+    assert!(said.contains("delete  wf/late"), "{said}");
+    assert!(said.contains("drop 1 stale"), "{said}");
+    let commit = ["commit", "-q", "--allow-empty", "-m", "late"];
+    git(&agent(1), &commit);
+    w.claude("s", A, &agent(2));
+    git(&agent(4), &commit);
+    let late = git(&agent(4), &["rev-parse", "HEAD"]);
+    std::fs::remove_dir_all(agent(4)).unwrap();
+    git(&agent(1), &["branch", "-f", "wf/late", "HEAD"]);
     prune.stdin.take().unwrap().write_all(b"y\n").unwrap();
     out.read_to_string(&mut said).unwrap();
     prune.wait().unwrap();
-    assert!(agent.is_dir(), "{said}");
+    assert!(agent(1).is_dir(), "its commit is only there: {said}");
+    assert!(agent(2).is_dir(), "a Claude runs in it: {said}");
+    let list = git(&front, &["worktree", "list", "--porcelain"]);
+    assert!(list.contains(&late), "the record was all that named it");
+    git(&front, &["rev-parse", "--verify", "wf/late"]);
+}
+
+#[test]
+fn prune_keeps_a_worktree_with_a_claude_in_it() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("busy");
+    let front = w.root.join("front");
+    let agent = front.join(".claude/worktrees/wf_1");
+    let path = agent.to_str().unwrap();
+    git(&front, &["worktree", "add", "-q", "--detach", path]);
+    let pane = w.claude("s", A, &agent);
+    let prune = || w.ok(&["wt", "prune", "front", "--yes", "--idle-hours", "0"]);
+    let out = prune();
+    assert!(out.contains("a Claude is running in it"), "{out}");
+    assert!(agent.is_dir());
+    w.tmux(&["kill-pane", "-t", &pane]);
+    let out = prune();
+    assert!(!agent.exists(), "{out}");
 }
 
 // ── 4. Where a thaw starts ──────────────────────────────────────────────────────────

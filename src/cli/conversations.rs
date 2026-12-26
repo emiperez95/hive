@@ -6603,7 +6603,7 @@ fn new_task_in_session(session: &str, prompt: &str) -> Result<String> {
 /// The window's the unit — sibling conversations in the session are untouched;
 /// if it was the last window, tmux drops the session. History stays on disk, so
 /// the conversation becomes Closed and is resumable.
-fn close_conversation(conv: &Conversation) -> Result<String> {
+fn close_conversation(conv: &Conversation) -> Result<()> {
     // Another machine's window is not ours to kill.
     if let Some(why) = conv.remote_refusal("close") {
         return Err(anyhow!(why));
@@ -6614,7 +6614,7 @@ fn close_conversation(conv: &Conversation) -> Result<String> {
         .ok_or_else(|| anyhow!("not running here"))?;
     crate::common::conversations::close_window(conv.id.as_str(), p.pane_id.as_deref())?;
     crate::common::reports::note_ended(conv.id.as_str(), "window closed");
-    Ok(format!("Closed {}", short_id(conv.id.as_str())))
+    Ok(())
 }
 
 fn short_id(id: &str) -> String {

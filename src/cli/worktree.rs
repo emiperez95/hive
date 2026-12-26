@@ -269,12 +269,16 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
             "Delete worktree '{}/{}' (session: '{}', path: {})?",
             project, branch, entry.session_name, entry.path
         );
-        let running = crate::common::instances::claudes_at(&entry.session_name, &worktree_path);
-        for i in running.unwrap_or_default() {
-            println!(
-                "  A Claude is running there, in window {} ({}) of '{}'",
-                i.window_index, i.window_name, i.session_name
-            );
+        match crate::common::instances::claudes_at(&entry.session_name, &worktree_path) {
+            Ok(running) => {
+                for i in running {
+                    println!(
+                        "  A Claude is running there, in window {} ({}) of '{}'",
+                        i.window_index, i.window_name, i.session_name
+                    );
+                }
+            }
+            Err(e) => println!("  Can't tell whether a Claude is running there: {e}"),
         }
         print!("[y/N] ");
         std::io::Write::flush(&mut std::io::stdout()).ok();
@@ -288,17 +292,9 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
         }
         // Commits on a branch outlive the worktree; on a detached HEAD they don't. After the
         // answer: the question can stay open for long.
-        if worktree_path.exists() {
-            let lost = match crate::common::prune::unnamed_commits(&entry.path, "HEAD") {
-                Some(0) => None,
-                Some(n) => Some(format!(
-                    "{n} commit(s) there are on no branch and no remote"
-                )),
-                None => Some("can't tell whether its commits exist anywhere else".to_string()),
-            };
-            if let Some(lost) = lost {
-                bail!("{lost}: nothing was deleted. Put them on a branch, or use --force");
-            }
+        let repo = project_root.to_string_lossy();
+        if let Some(lost) = crate::common::prune::lost_with(&repo, &worktree_path) {
+            bail!("{lost}: nothing was deleted. Put them on a branch, or use --force");
         }
     }
 
@@ -512,8 +508,7 @@ struct PrunePlan {
     branches: Vec<(String, crate::common::prune::Verdict)>,
     /// Worktree records whose folder is already gone (`git worktree prune` drops them).
     stale: usize,
-    /// Why they stay, all of them: git drops them only together.
-    stale_kept: Option<String>,
+    stale_verdict: crate::common::prune::Verdict,
 }
 
 /// Remove what Claude's background Workflows leave behind — agent worktrees under
@@ -527,6 +522,7 @@ pub fn run_wt_prune(
     dry_run: bool,
     yes: bool,
 ) -> Result<()> {
+    use crate::common::instances;
     use crate::common::prune::*;
     use std::collections::HashSet;
     use std::time::{Duration, SystemTime};
@@ -553,12 +549,19 @@ pub fn run_wt_prune(
     let min_idle = Duration::from_secs(idle_hours * 3600);
 
     // A `claude --worktree` left open is as clean and idle as a finished agent's.
-    let claudes = crate::common::instances::detect_all_instances();
-    let in_use = |w: &GitWorktree| {
-        let dir = std::path::Path::new(&w.path);
-        let inside = |cwd: &str| crate::common::instances::is_inside(cwd, dir);
-        claudes.iter().any(|i| inside(&i.cwd))
+    let list_claudes = || {
+        let claudes = instances::detect_all_checked();
+        if let Err(e) = &claudes {
+            eprintln!("Can't tell where Claudes run, so no worktree is removed: {e}");
+        }
+        claudes.ok()
     };
+    let in_use = |w: &GitWorktree, claudes: &Option<Vec<instances::ClaudeInstance>>| {
+        let dir = std::path::Path::new(&w.path);
+        let claudes = claudes.as_ref()?;
+        Some(claudes.iter().any(|i| instances::is_inside(&i.cwd, dir)))
+    };
+    let claudes = list_claudes();
 
     // Several projects can share one repo (a project registered at a subdirectory),
     // so plans are per git common dir, not per project.
@@ -578,35 +581,22 @@ pub fn run_wt_prune(
 
         let all = list_worktrees(&repo);
         let stale = all.iter().filter(|w| w.prunable).count();
-        // Such a record can be the last thing that names a commit.
-        let stale_kept =
-            all.iter()
-                .filter(|w| w.prunable)
-                .find_map(|w| match unnamed_commits(&repo, &w.head) {
-                    Some(0) => None,
-                    Some(n) => Some(format!(
-                    "{n} commit(s) of {} are on no branch and no remote (`git branch <name> {}`)",
-                    w.path, w.head
-                )),
-                    None => Some(format!(
-                        "can't tell whether the commits of {} exist elsewhere",
-                        w.path
-                    )),
-                });
+        let stale_verdict = stale_verdict(&repo, &all);
         let worktrees: Vec<_> = all
             .iter()
             .filter(|w| !w.prunable && is_agent_worktree(&w.path))
             .map(|w| {
                 (
                     w.clone(),
-                    worktree_verdict(&worktree_facts(w, in_use(w), now), min_idle),
+                    worktree_verdict(&worktree_facts(w, in_use(w, &claudes), now), min_idle),
                 )
             })
             .collect();
-        // Branches still checked out once the planned removals are done.
+        // Branches still checked out once the planned removals are done: to git, also those
+        // of a stale record that stays.
         let checked_out: HashSet<&str> = all
             .iter()
-            .filter(|w| !w.prunable)
+            .filter(|w| !w.prunable || stale_verdict != Verdict::Remove)
             .filter(|w| {
                 !worktrees
                     .iter()
@@ -632,7 +622,7 @@ pub fn run_wt_prune(
             worktrees,
             branches,
             stale,
-            stale_kept,
+            stale_verdict,
         });
     }
 
@@ -676,13 +666,15 @@ pub fn run_wt_prune(
                 p.stale
             );
         }
-        if let Some(why) = &p.stale_kept {
+        if let Verdict::Keep(why) = &p.stale_verdict {
             println!("  keep    the stale record(s)  — {why}");
         }
         println!();
         n_wt += p.worktrees.iter().filter(|(_, v)| removable(v)).count();
         n_br += doomed.len();
-        n_stale += p.stale_kept.as_ref().map_or(p.stale, |_| 0);
+        if removable(&p.stale_verdict) {
+            n_stale += p.stale;
+        }
     }
 
     if n_wt + n_br + n_stale == 0 {
@@ -708,22 +700,28 @@ pub fn run_wt_prune(
         }
     }
 
+    // Everything is looked at again: the question can stay open for long.
+    let claudes = list_claudes();
     let mut failures = 0;
     for p in &plans {
         let mut fail = |what: &str, e: anyhow::Error| {
             eprintln!("  {}: {} — {}", p.label, what, e);
             failures += 1;
         };
-        if p.stale > 0 && p.stale_kept.is_none() {
-            if let Err(e) = git_run(&p.repo, &["worktree", "prune"]) {
+        if p.stale > 0 && removable(&p.stale_verdict) {
+            let pruned = match stale_verdict(&p.repo, &list_worktrees(&p.repo)) {
+                Verdict::Keep(why) => Err(anyhow::anyhow!(why)),
+                Verdict::Remove => git_run(&p.repo, &["worktree", "prune"]),
+            };
+            if let Err(e) = pruned {
                 fail("worktree prune", e);
             }
         }
         for (w, v) in &p.worktrees {
             // No --force: if the tree changed since the plan, git refuses, and we keep it.
-            // It does not look at commits, and the question above can stay open for long.
+            // It does not look at commits, nor at who runs there.
             if removable(v) {
-                let facts = worktree_facts(w, in_use(w), SystemTime::now());
+                let facts = worktree_facts(w, in_use(w, &claudes), SystemTime::now());
                 if let Verdict::Keep(why) = worktree_verdict(&facts, min_idle) {
                     fail(&w.path, anyhow::anyhow!(why));
                     continue;

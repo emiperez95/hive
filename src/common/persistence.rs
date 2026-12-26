@@ -55,6 +55,7 @@ pub(crate) fn lock_cache_file(name: &str, max: std::time::Duration) -> Option<st
 /// `frozen.lock`, `worktrees.lock`, `projects.lock`). Never across a tmux call or a hook:
 /// others wait for it. `None` after 2s, and the caller writes all the same: what it just
 /// loaded is fresh, and a change made without the lock is better than one not made.
+#[must_use]
 pub(crate) fn write_lock(name: &str) -> Option<std::fs::File> {
     let lock = lock_cache_file(name, std::time::Duration::from_secs(2));
     if lock.is_none() {

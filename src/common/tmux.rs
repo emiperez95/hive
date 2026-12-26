@@ -97,21 +97,38 @@ fn private_socket(tmux: Option<&OsStr>, tmpdir: Option<&OsStr>) -> Option<PathBu
     private.then(|| dir.join("default"))
 }
 
+/// The fields that [`parse_sessions`] reads.
+const PANES: &str = "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{pane_current_path}";
+
 /// Get all tmux sessions with their windows and panes, in one `list-panes -a`.
 ///
 /// One call whatever the number of windows: this runs on every refresh, and a call per
 /// session and per window made `hive web` spawn hundreds of processes a second.
 pub fn get_tmux_sessions() -> Result<Vec<TmuxSession>> {
     let output = command()
-        .args([
-            "list-panes",
-            "-a",
-            "-F",
-            "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{pane_current_path}",
-        ])
+        .args(["list-panes", "-a", "-F", PANES])
         .output()
         .context("Failed to list tmux panes")?;
     Ok(parse_sessions(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// [`get_tmux_sessions`] for a decision to delete something: a tmux that can't be asked is an
+/// error, not an empty list. No tmux at all, or no server, is an empty one.
+pub fn get_tmux_sessions_checked() -> Result<Vec<TmuxSession>> {
+    let output = match command().args(["list-panes", "-a", "-F", PANES]).output() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        o => o.context("Failed to list tmux panes")?,
+    };
+    let why = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && !says_no_server(&why) {
+        anyhow::bail!("tmux list-panes failed: {}", why.trim());
+    }
+    Ok(parse_sessions(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// What tmux prints when nothing listens on its socket, and when there is no socket.
+fn says_no_server(stderr: &str) -> bool {
+    stderr.contains("no server running") || stderr.contains("(No such file or directory)")
 }
 
 /// Group a `list-panes -a` listing, which tmux prints session by session and window by
@@ -1268,5 +1285,20 @@ mod tests {
         assert!(!old.exists());
         assert!(fresh.exists() && dir.join("new.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_missing_server_counts_as_no_windows() {
+        assert!(super::says_no_server(
+            "no server running on /tmp/tmux-501/default"
+        ));
+        let connect = "error connecting to /tmp/tmux-501/default";
+        assert!(super::says_no_server(&format!(
+            "{connect} (No such file or directory)"
+        )));
+        assert!(!super::says_no_server(&format!(
+            "{connect} (Operation not permitted)"
+        )));
+        assert!(!super::says_no_server("lost server"));
     }
 }

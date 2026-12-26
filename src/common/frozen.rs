@@ -141,6 +141,16 @@ impl FrozenState {
         self.frozen.get(key)
     }
 
+    /// Take out the entry at `key`, unless another freeze has replaced `thawed` since.
+    fn remove_thawed(&mut self, key: &str, thawed: &FrozenEntry) {
+        if self
+            .get(key)
+            .is_some_and(|e| e.frozen_at == thawed.frozen_at)
+        {
+            self.frozen.remove(key);
+        }
+    }
+
     /// Entries sorted newest-frozen first, for display.
     #[allow(dead_code)] // retained + tested; no live caller since classic went
     pub fn sorted(&self) -> Vec<&FrozenEntry> {
@@ -263,15 +273,6 @@ pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
             target.session_name
         ));
     }
-    // Before the entry is written too: the target may be as old as the note is long.
-    let nothing = "nothing was frozen";
-    let kill = match (&target.claude_session_id, &target.pane_id) {
-        (Some(id), seen) => {
-            crate::common::conversations::pane_to_kill(id, seen.as_deref(), nothing)?
-        }
-        (None, Some(pane)) => pane.clone(),
-        (None, None) => return Err(anyhow!("no conversation and no pane given: {nothing}")),
-    };
     // Capture the auth profile before we touch the window.
     // The transcript's own profile first: a window can run under another one than its
     // session (`hive ask` / `hive fork` set it per window), and resuming under the
@@ -283,6 +284,15 @@ pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
         .and_then(|id| transcript_profile(id, of_session.clone()))
         .unwrap_or(of_session);
 
+    // Last thing before the entry is written: the target may be as old as the note is long.
+    let nothing = "nothing was frozen";
+    let kill = match (&target.claude_session_id, &target.pane_id) {
+        (Some(id), seen) => {
+            crate::common::conversations::pane_to_kill(id, seen.as_deref(), nothing)?
+        }
+        (None, Some(pane)) => pane.clone(),
+        (None, None) => return Err(anyhow!("no conversation and no pane given: {nothing}")),
+    };
     let entry = FrozenEntry {
         session_name: target.session_name.clone(),
         window_name: target.window_name.clone(),
@@ -297,8 +307,8 @@ pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
 
     FrozenState::edit(|s| Ok(s.frozen.insert(key.clone(), entry)))?;
 
-    // `session_name` here is where the window is RUNNING (the live tmux placement) — that
-    // is what `kill-window` below must target, so it is recorded as observed. When it
+    // `session_name` here is where the window is RUNNING (the live tmux placement), recorded
+    // as observed; the kill below goes by pane id. When it
     // disagrees with the parent that owns the cwd, say so: thaw restores by the cwd's
     // owner (see `restore_session_name`), and this is the moment the divergence appears.
     let owner = crate::common::registry::resolve_parent_session_name(
@@ -495,9 +505,7 @@ pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
     // Of the file as it is now: others may have been frozen since it was read above. This
     // one too, again, and that entry is not the one just used.
     FrozenState::edit(|s| {
-        if s.get(key).is_some_and(|e| e.frozen_at == entry.frozen_at) {
-            s.frozen.remove(key);
-        }
+        s.remove_thawed(key, &entry);
         Ok(())
     })?;
     if let Some(sid) = &entry.claude_session_id {
@@ -648,6 +656,18 @@ mod tests {
         assert_eq!(with_id.key(), "abc-123");
         let no_id = entry("🌳 Clear Session", "2", None, "2026-06-12T10:00:00Z");
         assert_eq!(no_id.key(), "🌳 Clear Session#2");
+    }
+
+    #[test]
+    fn a_thaw_leaves_the_entry_of_a_later_freeze() {
+        let thawed = entry("s", "1", Some("sid"), "2026-06-12T10:00:00Z");
+        let again = entry("s", "1", Some("sid"), "2026-06-12T10:00:05Z");
+        let mut state = FrozenState::default();
+        state.frozen.insert("sid".into(), again.clone());
+        state.remove_thawed("sid", &thawed);
+        assert!(state.get("sid").is_some());
+        state.remove_thawed("sid", &again);
+        assert!(state.get("sid").is_none());
     }
 
     #[test]

@@ -346,7 +346,10 @@ pub(crate) fn freeze_target(
             .flat_map(|s| s.windows.iter().map(move |w| (s, w)))
     };
     let at_index = || local().filter(|(s, w)| s.name == session && w.window_index == window_index);
-    let holds = |w: &WindowView| id.is_none() || w.session_id.as_deref() == id;
+    let holds = |w: &WindowView| {
+        let held = w.session_id.as_deref();
+        held.is_some_and(|h| id.is_none_or(|i| i == h))
+    };
     if let Some((_, w)) = at_index().find(|(_, w)| holds(w)) {
         return Ok(FreezeTarget {
             session_name: session.to_string(),

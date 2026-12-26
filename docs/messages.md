@@ -58,8 +58,8 @@ hive close --delete-worktree                                         # deferred 
 - **Addresses** (v1): full id, short id, `parent`, `child:<branch>`, `child:<project>` (one started by `hive ask`). Resolved and
   validated like every other id (`resolve_id`); the inbox file name is only ever a full id.
 - `hive close --delete-worktree`: after the turn ends, close the window, then
-  `hive wt delete` the worktree — **only if every commit on the branch is on a remote**
-  (`prune::branch_unpushed == Some(0)`), else close only and say why in
+  `hive wt delete` the worktree — **only if nothing exists only there and no other Claude runs there**
+  (see [children.md](children.md), "Acting on yourself"), else close only and say why in
   `after-turn.log`. Refuses while the conversation has children still out.
 
 ## Delivery

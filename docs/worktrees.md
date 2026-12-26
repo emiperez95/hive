@@ -30,7 +30,8 @@ todos, `post-delete` hook.
   and stays with `--keep-branch`. `-d` alone asks "merged into the current HEAD?", which refuses a branch
   started from a tip the local base lacks.
 - Without `--force` it names the Claudes running there before it asks, and refuses when `HEAD` has commits
-  that no branch, tag or remote names (made on a detached `HEAD`): they would go with the worktree.
+  that no branch, tag or remote names (made on a detached `HEAD`): they would go with the worktree. Also when
+  its folder is gone: git's record still names them.
 - `--force` skips the question and drops uncommitted changes and unpushed commits. Automatic callers check
   first (`hive close --delete-worktree`, `why_kept`): the registered branch, `HEAD`, uncommitted changes, and
   other Claudes in that session or directory.
@@ -42,10 +43,10 @@ Background Workflows leave agent worktrees in `<checkout>/.claude/worktrees/` an
 
 - An agent worktree goes only when it is clean, pushed, not locked, and unused for `--idle-hours` (24).
   Idleness matters most: the tree of a *running* reviewer is clean and pushed too. A Claude running in it in
-  tmux keeps it, however idle.
+  tmux keeps it, however idle, and so does a tmux that can't be asked.
 - A branch goes only when no worktree has it checked out and every commit is on a remote.
 - `git worktree remove` runs without `--force`, so a tree that changed after the plan was printed stays.
-  Commits are counted again after the question.
+  Commits, stale records and running Claudes are looked at again after the question.
 - A record whose folder is gone can be all that names a commit. Then the stale records stay, all of them,
   and the commit is printed.
 - Only paths under `.claude/worktrees/` are considered. hive's own worktrees need their hooks, so they go

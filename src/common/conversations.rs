@@ -797,7 +797,8 @@ pub fn persist_parents(reg: &ConversationRegistry) {
 // ── The window of a kill ────────────────────────────────────────────────────
 
 /// The pane that holds conversation `id` right now, for a `kill-window`. An error when that
-/// is not the one it was last `seen` in; it ends with `nothing` ("nothing was closed").
+/// is not the one it was last `seen` in (`None`: the caller doesn't know, and the one that holds
+/// it now is taken); it ends with `nothing` ("nothing was closed").
 ///
 /// A window index does not stay with its window, and what a caller holds is as old as its
 /// last gather: a prompt left open, a page. A pane id does stay, through every renumbering,
