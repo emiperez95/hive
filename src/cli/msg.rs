@@ -26,6 +26,10 @@ pub fn run_msg(args: MsgArgs) -> Result<()> {
     let me = resolve_id(args.id.clone(), "--id")?;
     let body = text_arg(args.text.clone())?
         .ok_or_else(|| anyhow!("no text — say it after `--` (or `-` to read it from stdin)"))?;
+    if args.wait {
+        // The wait needs it, and the message would be sent by then.
+        crate::common::frozen::FrozenState::load_strict()?;
+    }
     let mut via: Option<String> = None;
     let (to, thread, reply_to) = match &args.reply_to {
         Some(rid) => {

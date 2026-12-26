@@ -1278,9 +1278,17 @@ fn a_message_is_not_sent_when_where_its_reader_runs_cannot_be_read() {
     let msg = |to: &str| refused(&w, &["msg", to, "--id", A, "--", "hi"]);
     left_alone(&file, &msg(B));
     left_alone(&file, &msg("parent"));
+    assert!(messages(&w).is_empty(), "{:?}", messages(&w));
+}
+
+/// The files with messages in them; an inbox has locks too.
+fn messages(w: &World) -> Vec<PathBuf> {
     let inbox = w.root.join("home/.hive/cache/inbox");
-    let none = std::fs::read_dir(inbox).map_or(0, |d| d.count());
-    assert_eq!(none, 0, "something was filed");
+    let files = std::fs::read_dir(inbox).into_iter().flatten();
+    let files = files.map(|f| f.unwrap().path());
+    files
+        .filter(|f| f.extension().is_some_and(|e| e == "jsonl"))
+        .collect()
 }
 
 #[test]
@@ -1426,9 +1434,41 @@ fn nothing_is_concluded_from_frozen_entries_that_cannot_be_read() {
     }})
     .to_string();
     std::fs::write(&overlay, &text).unwrap();
+    left_alone(&file, &w.ok(&["children", "--id", A]));
     left_alone(&file, &refused(&w, &["deliver", A]));
     left_alone(&file, &refused(&w, &["relay", "feed", "--manager", A]));
     assert_eq!(std::fs::read_to_string(&overlay).unwrap(), text);
+    // A question that can't be waited for is not sent.
+    std::fs::remove_file(&overlay).unwrap();
+    left_alone(
+        &file,
+        &refused(&w, &["msg", B, "--id", A, "--wait", "--", "hi"]),
+    );
+    assert!(messages(&w).is_empty(), "{:?}", messages(&w));
+}
+
+/// The second half of `hive wait`, at the end of the turn, finds `frozen.json` broken: the wait
+/// it recorded holds messages back for a freeze that doesn't come.
+#[test]
+fn a_wait_that_cannot_freeze_is_taken_back() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("bhalf");
+    let pane = w.claude("s", A, &w.root.join("front"));
+    let overlay = w.root.join("home/.hive/cache/conversations.json");
+    let now = "2026-01-01T00:00:00Z";
+    let text = serde_json::json!({ "conversations": {
+        A: { "wait": { "mode": "all", "at": now, "armed": false } },
+        B: { "reports_to": A, "spawned_at": now },
+    }});
+    std::fs::write(&overlay, text.to_string()).unwrap();
+    let file = break_only(&w, "frozen.json");
+    left_alone(&file, &refused(&w, &["wait", "--all", "--now", "--id", A]));
+    let all = w.cache("conversations.json")["conversations"].clone();
+    assert!(all[A]["wait"].is_null(), "{all}");
+    assert_eq!(all[B]["reports_to"], A, "{all}");
+    assert_eq!(w.panes(), [pane]);
 }
 
 /// Every refresh of the dashboard and every hook writes some of these files.
@@ -1585,8 +1625,9 @@ fn the_tui_says_why_a_change_was_not_saved() {
         shows(label);
         keys(&["-l", "milk"]);
         keys(&["Enter"]);
-        let screen = shows("not saved: ");
-        assert!(screen.contains(&format!("{label}milk")), "{screen}");
+        shows("not saved: ");
+        keys(&["-l", "!"]);
+        shows(&format!("{label}milk!"));
         keys(&["Escape"]);
         std::thread::sleep(Duration::from_millis(300));
         keys(&["Escape"]);

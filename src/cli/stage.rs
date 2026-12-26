@@ -390,8 +390,15 @@ pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bo
     let _lock = (!deferred).then(|| inbox.wake_lock()).flatten();
     let reg = crate::common::conversations::gather_conversations();
     // Strict: "nothing to wait for" and "all have ended" must come from files that were read.
-    let sidecar = ConversationSidecar::load_strict()?;
-    let a = reports::assess(&id, &wait, &sidecar, &reg, &FrozenState::load_strict()?);
+    let files =
+        ConversationSidecar::load_strict().and_then(|s| Ok((s, FrozenState::load_strict()?)));
+    let (sidecar, frozen) = files.inspect_err(|_| {
+        // The wait on record holds messages back for a freeze that is not coming now.
+        if !fresh {
+            let _ = ConversationSidecar::edit(&id, |o| o.wait = None);
+        }
+    })?;
+    let a = reports::assess(&id, &wait, &sidecar, &reg, &frozen);
     let mut out: Vec<String> = a.out().iter().map(|c| c.place.clone()).collect();
 
     if fresh && mode != WaitMode::Reply {

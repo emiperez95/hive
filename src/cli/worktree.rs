@@ -344,10 +344,13 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
             }
         };
 
-    let mut still_listed = None;
+    let mut still_listed = false;
     // 6. Remove from worktrees.json only if git worktree was actually removed
     if git_removed {
-        still_listed = WorktreeState::edit(|s| Ok(s.remove(project, branch))).err();
+        if let Err(e) = WorktreeState::edit(|s| Ok(s.remove(project, branch))) {
+            still_listed = true;
+            eprintln!("  The worktree is gone, but its record stays in the list: {e}");
+        }
         // Its session is gone for good; its todos would otherwise linger unclaimed.
         crate::cli::project::drop_todos(std::slice::from_ref(&entry.session_name));
     } else {
@@ -364,8 +367,8 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
             entry.path
         );
     }
-    if let Some(e) = still_listed {
-        return Err(e.context("the worktree is gone, but its record stays in the list"));
+    if still_listed {
+        bail!("'{project}/{branch}' was deleted, but is still listed");
     }
     Ok(())
 }

@@ -224,10 +224,17 @@ pub fn unreadable_todos() -> Option<anyhow::Error> {
 /// Load the active todos, apply `f` and save, under a lock. An error from `f`, or a file that
 /// can't be read, saves nothing.
 pub fn edit_active_todos<R>(f: impl FnOnce(&mut Todos) -> anyhow::Result<R>) -> anyhow::Result<R> {
+    edit_todo_file(get_todos_file_path(), f)
+}
+
+fn edit_todo_file<R>(
+    path: Option<PathBuf>,
+    f: impl FnOnce(&mut Todos) -> anyhow::Result<R>,
+) -> anyhow::Result<R> {
     let _lock = write_lock("todos.lock");
-    let (path, mut active) = todos_to_change(get_todos_file_path())?;
-    let out = f(&mut active)?;
-    save_todos_to(&path, &active)?;
+    let (path, mut todos) = todos_to_change(path)?;
+    let out = f(&mut todos)?;
+    save_todos_to(&path, &todos)?;
     Ok(out)
 }
 
@@ -502,12 +509,15 @@ pub fn migrate_session_names(renames: &HashMap<String, String>) {
             }
         }
     };
-    if let Err(e) = edit_todos(|active, done| {
-        rename(active);
-        rename(done);
-        Ok(())
-    }) {
-        crate::common::debug::debug_log(&format!("todos keep their old session names: {e}"));
+    // Each on its own: this runs once, so a file that can't be changed must not keep the other
+    // under the old names.
+    for path in [get_todos_file_path(), get_completed_todos_file_path()] {
+        if let Err(e) = edit_todo_file(path, |todos| {
+            rename(todos);
+            Ok(())
+        }) {
+            crate::common::debug::debug_log(&format!("todos keep their old session names: {e}"));
+        }
     }
 }
 

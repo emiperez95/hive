@@ -475,15 +475,8 @@ fn unreadable_file() -> Option<String> {
     .map(|e| e.to_string())
 }
 
-/// What stands after a box one types in: the notice (what was typed was not saved), else `keys`.
-fn box_hint(notice: &Option<(String, Instant)>, keys: &str) -> Span<'static> {
-    match fresh(notice) {
-        Some(msg) => Span::styled(format!("   {msg}"), Style::default().fg(Color::Yellow)),
-        None => Span::styled(format!("   {keys}"), Style::default().fg(Color::DarkGray)),
-    }
-}
-
-/// A footer's notice, while it is recent. A long one, about a file that can't be read, stays
+/// A footer's notice, while it is recent. It stands in place of a box one types in, whose text
+/// could push it off the line; the next key brings the box back. A long one, about a file that can't be read, stays
 /// long enough to be read.
 fn fresh(notice: &Option<(String, Instant)>) -> Option<&str> {
     let (msg, at) = notice.as_ref()?;
@@ -2557,6 +2550,7 @@ fn conversations_loop(
             // Add-todo input mode takes every key while active.
             if conv_detail.as_ref().unwrap().adding {
                 let cd = conv_detail.as_mut().unwrap();
+                cd.notice = None;
                 match key.code {
                     KeyCode::Esc => {
                         cd.adding = false;
@@ -2588,6 +2582,7 @@ fn conversations_loop(
             // Note-editing input mode: Enter saves the note (persisted overlay).
             if conv_detail.as_ref().unwrap().editing_note {
                 let cd = conv_detail.as_mut().unwrap();
+                cd.notice = None;
                 match key.code {
                     KeyCode::Esc => {
                         cd.editing_note = false;
@@ -3008,6 +3003,7 @@ fn conversations_loop(
             // empty is allowed (archived with no reason); Esc cancels outright.
             if detail.as_ref().unwrap().archive_input.is_some() {
                 let d = detail.as_mut().unwrap();
+                d.notice = None;
                 match key.code {
                     KeyCode::Esc => d.archive_input = None,
                     KeyCode::Enter => {
@@ -3309,6 +3305,7 @@ fn conversations_loop(
                 continue;
             }
             if let Some(input) = t.input.as_mut() {
+                t.notice = None;
                 match key.code {
                     KeyCode::Esc => t.input = None,
                     KeyCode::Enter => {
@@ -4538,7 +4535,12 @@ fn draw_todos(frame: &mut ratatui::Frame, state: &TodosState, projects: &Project
     let lines: Vec<Line> = display.into_iter().skip(offset).take(h).collect();
     frame.render_widget(Paragraph::new(lines), chunks[1]);
 
-    let footer = if let Some(input) = &state.input {
+    let footer = if let Some(msg) = fresh(&state.notice) {
+        Line::from(Span::styled(
+            format!(" {msg}"),
+            Style::default().fg(Color::Yellow),
+        ))
+    } else if let Some(input) = &state.input {
         let session = state.selected().map(|r| r.session.as_str()).unwrap_or("");
         Line::from(vec![
             Span::styled(
@@ -4546,17 +4548,11 @@ fn draw_todos(frame: &mut ratatui::Frame, state: &TodosState, projects: &Project
                 Style::default().fg(Color::Cyan),
             ),
             Span::raw(format!("{input}▏")),
-            box_hint(&state.notice, ""),
         ])
     } else if state.confirm_delete {
         Line::from(Span::styled(
             " delete this todo for good? y / any key to cancel  (x marks it done instead)",
             Style::default().fg(Color::Red),
-        ))
-    } else if let Some(msg) = fresh(&state.notice) {
-        Line::from(Span::styled(
-            format!(" {msg}"),
-            Style::default().fg(Color::Yellow),
         ))
     } else {
         Line::from(Span::styled(
@@ -5087,7 +5083,12 @@ fn draw_project_detail(
     let lines: Vec<Line> = display.into_iter().skip(offset).take(h).collect();
     frame.render_widget(Paragraph::new(lines), chunks[1]);
 
-    let footer_line = if let Some(branch) = &state.wt_input {
+    let footer_line = if let Some(msg) = fresh(&state.notice) {
+        Line::from(Span::styled(
+            format!(" {msg}"),
+            Style::default().fg(Color::Yellow),
+        ))
+    } else if let Some(branch) = &state.wt_input {
         Line::from(vec![
             Span::styled(" new worktree branch: ", Style::default().fg(Color::Green)),
             Span::styled(branch.clone(), Style::default().fg(Color::Green)),
@@ -5102,13 +5103,11 @@ fn draw_project_detail(
             Span::styled(" archive reason: ", Style::default().fg(Color::Yellow)),
             Span::styled(reason.clone(), Style::default().fg(Color::Yellow)),
             Span::styled("█", Style::default().add_modifier(Modifier::SLOW_BLINK)),
-            box_hint(&state.notice, "Enter archive · Esc cancel"),
+            Span::styled(
+                "   Enter archive · Esc cancel",
+                Style::default().fg(Color::DarkGray),
+            ),
         ])
-    } else if let Some(msg) = fresh(&state.notice) {
-        Line::from(Span::styled(
-            format!(" {msg}"),
-            Style::default().fg(Color::Yellow),
-        ))
     } else if state.bucket {
         // A bucket owns nothing: no project to mute/archive, no worktrees to make,
         // no "new conversation" target. Only the per-row actions apply. The 💤
@@ -5493,7 +5492,12 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &mut ConvDetailState, flags:
     let view: Vec<Line> = lines.into_iter().skip(off).take(h).collect();
     frame.render_widget(Paragraph::new(view), chunks[1]);
 
-    let footer_line = if cd.adding || cd.editing_note {
+    let footer_line = if let Some(msg) = fresh(&cd.notice) {
+        Line::from(Span::styled(
+            format!(" {msg}"),
+            Style::default().fg(Color::Yellow),
+        ))
+    } else if cd.adding || cd.editing_note {
         let (label, verb) = if cd.adding {
             (" + todo: ", "add")
         } else {
@@ -5503,13 +5507,11 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &mut ConvDetailState, flags:
             Span::styled(label, Style::default().fg(Color::Yellow)),
             Span::styled(cd.input.clone(), Style::default().fg(Color::Yellow)),
             Span::styled("█", Style::default().add_modifier(Modifier::SLOW_BLINK)),
-            box_hint(&cd.notice, &format!("Enter {verb} · Esc cancel")),
+            Span::styled(
+                format!("   Enter {verb} · Esc cancel"),
+                Style::default().fg(Color::DarkGray),
+            ),
         ])
-    } else if let Some(msg) = fresh(&cd.notice) {
-        Line::from(Span::styled(
-            format!(" {msg}"),
-            Style::default().fg(Color::Yellow),
-        ))
     } else if cd.del_armed {
         Line::from(Span::styled(
             " delete which todo? press 1-9 · any other key cancels",

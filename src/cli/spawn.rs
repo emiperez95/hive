@@ -1194,6 +1194,11 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
 /// with no window is "not up yet" (just thawed) rather than gone.
 pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -> Result<()> {
     let inbox = Inbox::of(manager)?;
+    // A manager that is not up yet, with a `frozen.json` that can't be read: it may still come.
+    let woken = |reg: &_, waited: Duration| match reports::wake_if_due(manager, reg) {
+        Err(_) if waited < Duration::from_secs(appear_secs) => Ok(false),
+        woken => woken,
+    };
     let timeout = Duration::from_secs(timeout_secs.unwrap_or(DELIVER_TIMEOUT_SECS));
     let appear = Duration::from_secs(appear_secs);
     let start = Instant::now();
@@ -1291,7 +1296,7 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
                         }
                     }
                 }
-                (Gate::Gone, _) if reports::wake_if_due(manager, &reg)? => {
+                (Gate::Gone, _) if woken(&reg, start.elapsed())? => {
                     // The thaw started its own waiter for the pointer.
                     return Ok(());
                 }
@@ -1764,8 +1769,17 @@ pub fn run_children(id: Option<String>) -> Result<()> {
         .get(&manager)
         .and_then(|o| o.wait.clone())
     {
-        let a = reports::assess(&manager, &wait, &sidecar, &reg, &FrozenState::load());
-        println!("\n{}", wait_line(&wait, &a));
+        match FrozenState::load_strict() {
+            Ok(frozen) => {
+                let a = reports::assess(&manager, &wait, &sidecar, &reg, &frozen);
+                println!("\n{}", wait_line(&wait, &a));
+            }
+            Err(e) => println!(
+                "\nwaiting ({}), and not woken before this is solved: {e}\n  A child listed as \
+                 closed may be frozen.",
+                wait.mode.flag()
+            ),
+        }
         // Asking is also the way to have the wait checked by hand: a child lost to a
         // kill or a reboot is only noticed when something looks.
         if wait.armed {
