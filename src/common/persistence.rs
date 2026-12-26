@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Escape newlines for single-line file storage
 pub(crate) fn escape_newlines(s: &str) -> String {
@@ -64,6 +65,50 @@ pub(crate) fn write_lock(name: &str) -> Option<std::fs::File> {
     lock
 }
 
+/// Set while the TUI owns the screen: a line printed there lands on what it drew, and stays.
+pub(crate) static SCREEN_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Said by a `load` that goes on with an empty state. The TUI says it in its footer.
+pub(crate) fn warn_unparsed(path: &Path, e: &dyn std::fmt::Display) {
+    if !SCREEN_TAKEN.load(Ordering::Relaxed) {
+        eprintln!("Warning: failed to parse {}: {e}", path.display());
+    }
+}
+
+/// The state file at `path`, read in order to change it and save it again. No file yet is an
+/// empty state. One that is there and can't be read or parsed is an error: the forgiving
+/// `load`s answer empty for it, and saving that would replace everything the file holds.
+pub(crate) fn read_to_change<T: Default>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> anyhow::Result<T> {
+    let why = match fs::read_to_string(path) {
+        Ok(text) => match parse(&text) {
+            Ok(state) => return Ok(state),
+            Err(why) => why,
+        },
+        // A link to a file that is not there now (another disk) is not "no file yet".
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            return Ok(T::default())
+        }
+        Err(e) => e.to_string(),
+    };
+    anyhow::bail!(
+        "{} can't be read: {why}. Left as it is: fix it, or move it away to start empty",
+        crate::common::projects::abbrev_home(&path.to_string_lossy())
+    )
+}
+
+/// [`read_to_change`] of a JSON file in the cache directory. serde's reason names the line.
+pub(crate) fn read_json_to_change<T: Default + serde::de::DeserializeOwned>(
+    path: Option<PathBuf>,
+) -> anyhow::Result<T> {
+    let path = path.ok_or_else(|| anyhow::anyhow!("Cannot determine cache directory"))?;
+    read_to_change(&path, |text| {
+        serde_json::from_str(text).map_err(|e| e.to_string())
+    })
+}
+
 pub(crate) fn lock_file(path: &std::path::Path, max: std::time::Duration) -> Option<std::fs::File> {
     use std::os::unix::io::AsRawFd;
     let file = std::fs::OpenOptions::new()
@@ -120,6 +165,9 @@ pub fn save_favorite_sessions(sessions: &HashSet<String>) {
     }
 }
 
+/// Session name -> its todos.
+pub type Todos = HashMap<String, Vec<String>>;
+
 /// Get the path to the session todos file
 pub fn get_todos_file_path() -> Option<PathBuf> {
     cache_dir().map(|p| p.join("todos.txt"))
@@ -149,20 +197,47 @@ pub fn load_session_todos() -> HashMap<String, Vec<String>> {
     todos
 }
 
-/// Save session todos to disk (tab-separated: name\ttodo, one per line)
-pub fn save_session_todos(todos: &HashMap<String, Vec<String>>) {
-    let Some(path) = get_todos_file_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+/// Save the todo lists that changed (`None`: that file is left alone), tab-separated:
+/// name\ttodo, one per line. An error, with neither written, when one of them can't be read
+/// whole now: `load_*_todos` skipped what it couldn't read, and this would drop it. Written to
+/// a temporary file and renamed, so that an interrupted save doesn't leave such a file.
+pub fn save_todos(active: Option<&Todos>, done: Option<&Todos>) -> anyhow::Result<()> {
+    let mut files = Vec::new();
+    // Done first: stopped in between, a todo just completed is in both lists, not in none.
+    for (path, todos) in [
+        (get_completed_todos_file_path(), done),
+        (get_todos_file_path(), active),
+    ] {
+        let Some(todos) = todos else { continue };
+        let path = path.ok_or_else(|| anyhow::anyhow!("Cannot determine cache directory"))?;
+        read_to_change(&path, check_todo_lines)?;
+        files.push((path, todos));
     }
-    if let Ok(mut file) = fs::File::create(&path) {
-        for (name, items) in todos {
-            for item in items {
-                let _ = writeln!(file, "{}\t{}", name, escape_newlines(item));
-            }
+    for (path, todos) in files {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
         }
+        let lines: String = todos
+            .iter()
+            .flat_map(|(name, items)| items.iter().map(move |i| (name, i)))
+            .map(|(name, item)| format!("{name}\t{}\n", escape_newlines(item)))
+            .collect();
+        let tmp = path.with_extension(format!("txt.{}.tmp", std::process::id()));
+        fs::write(&tmp, lines)?;
+        fs::rename(&tmp, &path)?;
+    }
+    Ok(())
+}
+
+/// Every line of a todo file is `session\ttodo`; others would be dropped by the next save.
+fn check_todo_lines(text: &str) -> Result<(), String> {
+    let bad = |l: &str| !l.trim().is_empty() && !l.contains('\t');
+    match text.lines().position(bad) {
+        Some(i) => Err(format!(
+            "line {} has no tab between the session and the todo",
+            i + 1
+        )),
+        None => Ok(()),
     }
 }
 
@@ -364,23 +439,6 @@ pub fn load_completed_todos() -> HashMap<String, Vec<String>> {
     todos
 }
 
-/// Save completed todos to disk (tab-separated: name\ttodo, one per line)
-pub fn save_completed_todos(todos: &HashMap<String, Vec<String>>) {
-    let Some(path) = get_completed_todos_file_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = fs::File::create(&path) {
-        for (name, items) in todos {
-            for item in items {
-                let _ = writeln!(file, "{}\t{}", name, escape_newlines(item));
-            }
-        }
-    }
-}
-
 /// Rename session names across all persistence files (favorites, skipped, muted, auto-approve,
 /// restore, todos, completed todos). Takes a map of old_name → new_name.
 pub fn migrate_session_names(renames: &HashMap<String, String>) {
@@ -422,21 +480,23 @@ pub fn migrate_session_names(renames: &HashMap<String, String>) {
     }
 
     // Todos (tab-separated: name\ttodo)
-    let migrate_todos = |load: fn() -> HashMap<String, Vec<String>>,
-                         save: fn(&HashMap<String, Vec<String>>)| {
-        let old = load();
-        let new: HashMap<String, Vec<String>> = old
-            .into_iter()
+    let renamed = |old: Todos| -> Todos {
+        old.into_iter()
             .map(|(name, items)| {
                 let new_name = renames.get(&name).cloned().unwrap_or(name);
                 (new_name, items)
             })
-            .collect();
-        save(&new);
+            .collect()
     };
-
-    migrate_todos(load_session_todos, save_session_todos);
-    migrate_todos(load_completed_todos, save_completed_todos);
+    // One file that can't be changed doesn't keep the other under the old names.
+    for saved in [
+        save_todos(Some(&renamed(load_session_todos())), None),
+        save_todos(None, Some(&renamed(load_completed_todos()))),
+    ] {
+        if let Err(e) = saved {
+            crate::common::debug::debug_log(&format!("todos keep their old session names: {e}"));
+        }
+    }
 }
 
 /// Set global mute state (creates or removes the flag file)

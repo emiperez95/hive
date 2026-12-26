@@ -36,8 +36,8 @@ use crate::common::jsonl;
 use crate::common::persistence::{
     is_globally_muted, load_auto_approve_sessions, load_completed_todos, load_favorite_sessions,
     load_muted_projects, load_muted_sessions, load_session_todos, load_skipped_sessions,
-    save_auto_approve_sessions, save_completed_todos, save_favorite_sessions, save_muted_projects,
-    save_muted_sessions, save_session_todos, save_skipped_sessions, set_global_mute,
+    save_auto_approve_sessions, save_favorite_sessions, save_muted_projects, save_muted_sessions,
+    save_skipped_sessions, save_todos, set_global_mute,
 };
 use crate::common::ports::{get_listening_ports_for_pids, ListeningPort};
 use crate::common::process::get_process_info;
@@ -440,19 +440,52 @@ fn toggle_muted_project(key: &str) {
 }
 
 /// Toggle a project's archived flag in projects.toml.
-fn toggle_archived_project(key: &str) {
-    let _ = ProjectRegistry::edit(|reg| {
+fn toggle_archived_project(key: &str) -> Result<()> {
+    ProjectRegistry::edit(|reg| {
         let config = reg.projects.get_mut(key);
         let config = config.ok_or_else(|| anyhow!("unknown project '{key}'"))?;
         config.archived = !config.archived;
         Ok(())
-    });
+    })
+}
+
+/// Whether a change was saved. When not, `notice`, the footer of the screen it was made on,
+/// says why.
+fn saved<T>(change: Result<T>, notice: &mut Option<(String, Instant)>) -> bool {
+    if let Err(e) = &change {
+        *notice = Some((format!("not saved: {e}"), Instant::now()));
+    }
+    change.is_ok()
+}
+
+/// The first state file that can't be read, and why. What it holds is missing from the lists,
+/// and a change to it is refused.
+fn unreadable_file() -> Option<String> {
+    [
+        ProjectRegistry::load_strict().err(),
+        ConversationSidecar::load_strict().err(),
+        crate::common::frozen::FrozenState::load_strict().err(),
+        WorktreeState::load_strict().err(),
+        OpenWindowsState::load_strict().err(),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .map(|e| e.to_string())
+}
+
+/// A footer's notice, while it is recent. A long one, about a file that can't be read, stays
+/// long enough to be read.
+fn fresh(notice: &Option<(String, Instant)>) -> Option<&str> {
+    let (msg, at) = notice.as_ref()?;
+    let secs = if msg.len() > 80 { 12 } else { 4 };
+    (at.elapsed() < Duration::from_secs(secs)).then_some(msg.as_str())
 }
 
 /// Mutate one conversation's overlay entry in `conversations.json`, dropping the
 /// entry again if it's been reset to empty (keeps the sidecar tidy).
-fn edit_overlay(id: &str, f: impl FnOnce(&mut ConversationOverlay)) {
-    let _ = ConversationSidecar::edit(id, f);
+fn edit_overlay(id: &str, f: impl FnOnce(&mut ConversationOverlay)) -> Result<()> {
+    ConversationSidecar::edit(id, f)
 }
 
 /// The mode on record, read afresh: the conversation may have changed its own.
@@ -480,27 +513,27 @@ fn set_mode(id: &str, mode: Option<crate::common::modes::Mode>) -> String {
 }
 
 /// Set (or clear) a conversation's pinned flag (persisted overlay).
-fn set_conversation_pin(id: &str, pinned: bool) {
-    edit_overlay(id, |o| o.pinned = pinned);
+fn set_conversation_pin(id: &str, pinned: bool) -> Result<()> {
+    edit_overlay(id, |o| o.pinned = pinned)
 }
 
 /// Set (or clear) a conversation's mute override (persisted overlay). With it on,
 /// the hook notifier rings for this conversation even under global / project /
 /// session mute — see `cli::hook::should_notify`.
-fn set_conversation_notify_override(id: &str, on: bool) {
-    edit_overlay(id, |o| o.notify_override = on);
+fn set_conversation_notify_override(id: &str, on: bool) -> Result<()> {
+    edit_overlay(id, |o| o.notify_override = on)
 }
 
 /// Set (or clear) a conversation's free-text note (persisted overlay).
-fn set_conversation_note(id: &str, note: &str) {
-    edit_overlay(id, |o| o.note = note.trim().to_string());
+fn set_conversation_note(id: &str, note: &str) -> Result<()> {
+    edit_overlay(id, |o| o.note = note.trim().to_string())
 }
 
 /// Archive (with a reason) or unarchive a conversation — persisted overlay.
 /// Archiving stamps the reason and the time so the project detail can say WHY a
 /// hidden conversation is hidden; unarchiving clears both, so an unarchived
 /// conversation carries no stale reason if it's archived again later.
-fn set_conversation_archived(id: &str, archived: bool, reason: Option<&str>) {
+fn set_conversation_archived(id: &str, archived: bool, reason: Option<&str>) -> Result<()> {
     edit_overlay(id, |o| {
         o.archived = archived;
         if archived {
@@ -511,7 +544,7 @@ fn set_conversation_archived(id: &str, archived: bool, reason: Option<&str>) {
             o.archive_reason = None;
             o.archived_at = None;
         }
-    });
+    })
 }
 
 /// The active todo list for a tmux session (todos are session-level).
@@ -520,51 +553,50 @@ fn session_todos(session: &str) -> Vec<String> {
 }
 
 /// Append a todo to a session's list.
-fn add_session_todo(session: &str, text: &str) {
+fn add_session_todo(session: &str, text: &str) -> Result<()> {
     let mut todos = load_session_todos();
     todos
         .entry(session.to_string())
         .or_default()
         .push(text.to_string());
-    save_session_todos(&todos);
+    save_todos(Some(&todos), None)
 }
 
 /// Mark the `idx`-th (0-based) todo done: move it from active to completed.
-fn done_session_todo(session: &str, idx: usize) {
+fn done_session_todo(session: &str, idx: usize) -> Result<()> {
     let mut todos = load_session_todos();
     let Some(items) = todos.get_mut(session) else {
-        return;
+        return Ok(());
     };
     if idx >= items.len() {
-        return;
+        return Ok(());
     }
     let removed = items.remove(idx);
     if items.is_empty() {
         todos.remove(session);
     }
-    save_session_todos(&todos);
     let mut completed = load_completed_todos();
     completed
         .entry(session.to_string())
         .or_default()
         .push(removed);
-    save_completed_todos(&completed);
+    save_todos(Some(&todos), Some(&completed))
 }
 
 /// Delete the `idx`-th (0-based) todo outright — dropped, NOT moved to completed.
-fn delete_session_todo(session: &str, idx: usize) {
+fn delete_session_todo(session: &str, idx: usize) -> Result<()> {
     let mut todos = load_session_todos();
     let Some(items) = todos.get_mut(session) else {
-        return;
+        return Ok(());
     };
     if idx >= items.len() {
-        return;
+        return Ok(());
     }
     items.remove(idx);
     if items.is_empty() {
         todos.remove(session);
     }
-    save_session_todos(&todos);
+    save_todos(Some(&todos), None)
 }
 
 /// The todos screen (`t`): every session's todos, grouped by the project that owns
@@ -586,6 +618,8 @@ struct TodosState {
     /// How many todos the archived filter is hiding — the title says so, otherwise
     /// a hidden todo reads as a lost one.
     hidden_archived: usize,
+    /// Transient footer message (a change that wasn't saved).
+    notice: Option<(String, Instant)>,
 }
 
 /// Drop archived projects' groups unless `show_archived`; returns what's left plus how
@@ -625,6 +659,7 @@ impl TodosState {
             loaded_at: Instant::now(),
             show_archived: false,
             hidden_archived: 0,
+            notice: None,
         };
         t.reload(projects);
         t
@@ -2083,10 +2118,34 @@ fn run_conversations_tui(opts: &ConvOptions) -> Result<()> {
     crate::serve::web::ensure_web_autostart();
     let mut terminal =
         ratatui::try_init().context("hive conversations: needs a terminal (run interactively)")?;
+    let screen_taken = &crate::common::persistence::SCREEN_TAKEN;
+    screen_taken.store(true, std::sync::atomic::Ordering::Relaxed);
     let action = conversations_loop(&mut terminal, opts);
     ratatui::restore();
+    screen_taken.store(false, std::sync::atomic::Ordering::Relaxed);
+    let done = action.and_then(perform);
+    if let Err(e) = &done {
+        say_in_tmux(&format!("hive: {e:#}"));
+    }
+    done
+}
 
-    match action? {
+/// Show `msg` on the status line: the popup the TUI runs in closes with it, and an error
+/// printed there is gone before it is read.
+fn say_in_tmux(msg: &str) {
+    if std::env::var_os("TMUX").is_none() {
+        return;
+    }
+    // tmux expands `#(…)`, which runs a command, and `%` as a time: both doubled are text.
+    let text = msg.replace('#', "##").replace('%', "%%").replace('\n', " ");
+    let _ = crate::common::tmux::command()
+        .args(["display-message", "-d", "15000", &text])
+        .output();
+}
+
+/// Do what was chosen, once the terminal is the caller's again.
+fn perform(action: Action) -> Result<()> {
+    match action {
         Action::Quit => {}
         // (A remote row never gets here — `open_conv!` sends it to `OpenRemote` — and its
         // placement names no session on this machine.)
@@ -2321,7 +2380,7 @@ fn conversations_loop(
     let mut last_refresh = Instant::now();
     // Transient footer message (e.g. `R` with nothing to recover). Expires on its own so it
     // never becomes permanent chrome.
-    let mut notice: Option<(String, Instant)> = None;
+    let mut notice: Option<(String, Instant)> = unreadable_file().map(|e| (e, Instant::now()));
     // Spread prompt (`L` with ≤1 terminal pane): typing a digit spreads N sessions.
     let mut spreading = false;
     // The mode selector (`o`), over the list.
@@ -2373,7 +2432,8 @@ fn conversations_loop(
         // archived — otherwise it would run while hidden from Browse. Mirrors
         // un-skipping a session when you switch to it.
         if c.archived {
-            set_conversation_archived(c.id.as_str(), false, None);
+            // Not saved, it stays archived; that is no reason not to open it.
+            let _ = set_conversation_archived(c.id.as_str(), false, None);
         }
         if c.lifecycle.is_actionable_here() {
             Action::Switch(Box::new(c.clone()))
@@ -2505,7 +2565,7 @@ fn conversations_loop(
                         cd.adding = false;
                         cd.input.clear();
                         if let (false, Some(s)) = (text.is_empty(), session) {
-                            add_session_todo(&s, &text);
+                            saved(add_session_todo(&s, &text), &mut cd.notice);
                             cd.reload_todos();
                             flags = Flags::load();
                         }
@@ -2530,9 +2590,12 @@ fn conversations_loop(
                     KeyCode::Enter => {
                         let note = cd.input.trim().to_string();
                         let id = cd.conv.id.as_str().to_string();
+                        // Not saved: what was typed stays in the box.
+                        if !saved(set_conversation_note(&id, &note), &mut cd.notice) {
+                            continue;
+                        }
                         cd.editing_note = false;
                         cd.input.clear();
-                        set_conversation_note(&id, &note);
                         cd.conv.note = note.clone();
                         if let Some(c) = reg.conversations.get_mut(&id) {
                             c.note = note;
@@ -2555,7 +2618,8 @@ fn conversations_loop(
                 cd.del_armed = false;
                 if let KeyCode::Char(d @ '1'..='9') = key.code {
                     if let Some(s) = cd.session().map(|s| s.to_string()) {
-                        delete_session_todo(&s, d as usize - '1' as usize);
+                        let i = d as usize - '1' as usize;
+                        saved(delete_session_todo(&s, i), &mut cd.notice);
                         cd.reload_todos();
                         flags = Flags::load();
                     }
@@ -2651,7 +2715,10 @@ fn conversations_loop(
                 KeyCode::Delete => {
                     let c = conv_detail.as_ref().unwrap().conv.clone();
                     if c.is_frozen() {
-                        let _ = discard_frozen(c.id.as_str());
+                        let cd = conv_detail.as_mut().unwrap();
+                        if !saved(discard_frozen(c.id.as_str()), &mut cd.notice) {
+                            continue;
+                        }
                         conv_detail = None;
                         reg = gather_conversations_federated(&mut sys);
                         flags = Flags::load();
@@ -2673,7 +2740,9 @@ fn conversations_loop(
                     let cd = conv_detail.as_mut().unwrap();
                     let id = cd.conv.id.as_str().to_string();
                     let pinned = !cd.conv.pinned;
-                    set_conversation_pin(&id, pinned);
+                    if !saved(set_conversation_pin(&id, pinned), &mut cd.notice) {
+                        continue;
+                    }
                     cd.conv.pinned = pinned;
                     if let Some(c) = reg.conversations.get_mut(&id) {
                         c.pinned = pinned;
@@ -2690,7 +2759,9 @@ fn conversations_loop(
                     let cd = conv_detail.as_mut().unwrap();
                     let id = cd.conv.id.as_str().to_string();
                     let on = !cd.conv.notify_override;
-                    set_conversation_notify_override(&id, on);
+                    if !saved(set_conversation_notify_override(&id, on), &mut cd.notice) {
+                        continue;
+                    }
                     cd.conv.notify_override = on;
                     if let Some(c) = reg.conversations.get_mut(&id) {
                         c.notify_override = on;
@@ -2742,7 +2813,8 @@ fn conversations_loop(
                 KeyCode::Char(d @ '1'..='9') => {
                     let cd = conv_detail.as_mut().unwrap();
                     if let Some(s) = cd.session().map(|s| s.to_string()) {
-                        done_session_todo(&s, d as usize - '1' as usize);
+                        let i = d as usize - '1' as usize;
+                        saved(done_session_todo(&s, i), &mut cd.notice);
                         cd.reload_todos();
                         flags = Flags::load();
                     }
@@ -2933,8 +3005,13 @@ fn conversations_loop(
                 match key.code {
                     KeyCode::Esc => d.archive_input = None,
                     KeyCode::Enter => {
-                        let (id, reason) = d.archive_input.take().unwrap();
-                        set_conversation_archived(&id, true, Some(&reason));
+                        let (id, reason) = d.archive_input.clone().unwrap();
+                        let done = set_conversation_archived(&id, true, Some(&reason));
+                        // Not saved: what was typed stays in the box.
+                        if !saved(done, &mut d.notice) {
+                            continue;
+                        }
+                        d.archive_input = None;
                         reg = gather_conversations_federated(&mut sys);
                         flags = Flags::load();
                         let key = detail.as_ref().unwrap().key.clone();
@@ -3046,7 +3123,10 @@ fn conversations_loop(
                         wt_confirm = Some((d.key.clone(), w.branch.clone()));
                     } else if let Some(c) = d.selected_conv().cloned() {
                         if c.is_frozen() {
-                            let _ = discard_frozen(c.id.as_str());
+                            let d = detail.as_mut().unwrap();
+                            if !saved(discard_frozen(c.id.as_str()), &mut d.notice) {
+                                continue;
+                            }
                             reg = gather_conversations_federated(&mut sys);
                             flags = Flags::load();
                             let key = detail.as_ref().unwrap().key.clone();
@@ -3101,7 +3181,8 @@ fn conversations_loop(
                 KeyCode::Char('a') => {
                     let key = detail.as_ref().unwrap().key.clone();
                     if projects.projects.contains_key(&key) {
-                        toggle_archived_project(&key);
+                        let d = detail.as_mut().unwrap();
+                        saved(toggle_archived_project(&key), &mut d.notice);
                         flags = Flags::load();
                         (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
                     }
@@ -3114,7 +3195,10 @@ fn conversations_loop(
                     let d = detail.as_mut().unwrap();
                     if let Some(c) = d.selected_conv().cloned() {
                         if c.archived {
-                            set_conversation_archived(c.id.as_str(), false, None);
+                            let done = set_conversation_archived(c.id.as_str(), false, None);
+                            if !saved(done, &mut d.notice) {
+                                continue;
+                            }
                             reg = gather_conversations_federated(&mut sys);
                             flags = Flags::load();
                             let key = detail.as_ref().unwrap().key.clone();
@@ -3134,11 +3218,13 @@ fn conversations_loop(
                 // `M` overrides mute for the selected conversation — it rings even
                 // while the session / project / everything is muted.
                 KeyCode::Char('M') => {
-                    let d = detail.as_ref().unwrap();
+                    let d = detail.as_mut().unwrap();
                     if let Some(c) = d.selected_conv() {
                         let id = c.id.as_str().to_string();
                         let on = !c.notify_override;
-                        set_conversation_notify_override(&id, on);
+                        if !saved(set_conversation_notify_override(&id, on), &mut d.notice) {
+                            continue;
+                        }
                         if let Some(cc) = reg.conversations.get_mut(&id) {
                             cc.notify_override = on;
                         }
@@ -3209,7 +3295,7 @@ fn conversations_loop(
                 t.confirm_delete = false;
                 if key.code == KeyCode::Char('y') {
                     if let Some(r) = t.selected().cloned() {
-                        delete_session_todo(&r.session, r.index);
+                        saved(delete_session_todo(&r.session, r.index), &mut t.notice);
                         t.reload(&projects);
                         flags = Flags::load();
                     }
@@ -3222,7 +3308,7 @@ fn conversations_loop(
                     KeyCode::Enter => {
                         let text = t.input.take().unwrap_or_default().trim().to_string();
                         if let (false, Some(r)) = (text.is_empty(), t.selected().cloned()) {
-                            add_session_todo(&r.session, &text);
+                            saved(add_session_todo(&r.session, &text), &mut t.notice);
                             t.reload(&projects);
                             flags = Flags::load();
                         }
@@ -3278,7 +3364,7 @@ fn conversations_loop(
                 // `x` marks it done (moved to the done list, as everywhere else).
                 KeyCode::Char('x') => {
                     if let Some(r) = t.selected().cloned() {
-                        done_session_todo(&r.session, r.index);
+                        saved(done_session_todo(&r.session, r.index), &mut t.notice);
                         t.reload(&projects);
                         flags = Flags::load();
                     }
@@ -3367,10 +3453,7 @@ fn conversations_loop(
                 wiz_error.as_deref(),
                 // Expire the notice rather than clearing it on the next keypress: a
                 // message that outlives its moment turns into permanent chrome.
-                notice
-                    .as_ref()
-                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
-                    .map(|(m, _)| m.as_str()),
+                fresh(&notice),
             );
             if let Some(p) = mode_picker.as_mut() {
                 let dim = Style::default().fg(Color::DarkGray);
@@ -3616,7 +3699,7 @@ fn conversations_loop(
                 KeyCode::Delete => match rows.get(sel) {
                     Some(Row::Header(gi)) => {
                         if let Some(pkey) = project_key_of(&groups[*gi].key, &projects) {
-                            toggle_archived_project(&pkey);
+                            saved(toggle_archived_project(&pkey), &mut notice);
                             flags = Flags::load();
                             (groups, convs, collapsed) =
                                 rebuild(&view, &reg, &flags.skipped, &query);
@@ -3628,7 +3711,7 @@ fn conversations_loop(
                     Some(Row::Conv { ci, .. }) => {
                         let c = convs[*ci].clone();
                         if c.is_frozen() {
-                            let _ = discard_frozen(c.id.as_str());
+                            saved(discard_frozen(c.id.as_str()), &mut notice);
                             reg = gather_conversations_federated(&mut sys);
                             flags = Flags::load();
                             (groups, convs, collapsed) =
@@ -3922,10 +4005,10 @@ fn conversations_loop(
                 // Silence here reads as a broken key, and this is the COMMON case: during
                 // normal use the frame equals the live set, so there is nothing to restore.
                 if recover.is_none() {
-                    notice = Some((
-                        "nothing to recover — every window hive last saw is still open".to_string(),
-                        Instant::now(),
-                    ));
+                    let nothing = "nothing to recover — every window hive last saw is still open";
+                    let unread = OpenWindowsState::load_strict().err();
+                    let why = unread.map_or_else(|| nothing.to_string(), |e| e.to_string());
+                    notice = Some((why, Instant::now()));
                 }
             }
             // Shift-M overrides mute for the selected CONVERSATION: it keeps ringing
@@ -3936,7 +4019,9 @@ fn conversations_loop(
                 if let Some(c) = selected_conv(&rows, &convs) {
                     let id = c.id.as_str().to_string();
                     let on = !c.notify_override;
-                    set_conversation_notify_override(&id, on);
+                    if !saved(set_conversation_notify_override(&id, on), &mut notice) {
+                        continue;
+                    }
                     if let Some(cc) = reg.conversations.get_mut(&id) {
                         cc.notify_override = on;
                     }
@@ -3966,7 +4051,9 @@ fn conversations_loop(
                 if let Some(c) = selected_conv(&rows, &convs) {
                     let id = c.id.as_str().to_string();
                     let pinned = !c.pinned;
-                    set_conversation_pin(&id, pinned);
+                    if !saved(set_conversation_pin(&id, pinned), &mut notice) {
+                        continue;
+                    }
                     if let Some(cc) = reg.conversations.get_mut(&id) {
                         cc.pinned = pinned;
                     }
@@ -3990,7 +4077,7 @@ fn conversations_loop(
             KeyCode::Delete => {
                 if let Some(c) = selected_conv(&rows, &convs) {
                     if c.is_frozen() {
-                        let _ = discard_frozen(c.id.as_str());
+                        saved(discard_frozen(c.id.as_str()), &mut notice);
                         reg = gather_conversations_federated(&mut sys);
                         flags = Flags::load();
                         (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
@@ -4293,10 +4380,14 @@ fn draw(
             Span::styled(" /", Style::default().fg(Color::Yellow)),
             Span::styled(q.to_string(), Style::default().fg(Color::Yellow)),
             Span::styled("█", Style::default().add_modifier(Modifier::SLOW_BLINK)),
-            Span::styled(
-                "   Enter open · Tab expand · → detail · Del close · Esc cancel",
-                Style::default().fg(Color::DarkGray),
-            ),
+            // `Del` acts from here too, and its error has no other place.
+            match notice {
+                Some(msg) => Span::styled(format!("   {msg}"), Style::default().fg(Color::Yellow)),
+                None => Span::styled(
+                    "   Enter open · Tab expand · → detail · Del close · Esc cancel",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            },
         ])
     } else if let Some(msg) = notice {
         Line::from(Span::styled(
@@ -4450,6 +4541,11 @@ fn draw_todos(frame: &mut ratatui::Frame, state: &TodosState, projects: &Project
         Line::from(Span::styled(
             " delete this todo for good? y / any key to cancel  (x marks it done instead)",
             Style::default().fg(Color::Red),
+        ))
+    } else if let Some(msg) = fresh(&state.notice) {
+        Line::from(Span::styled(
+            format!(" {msg}"),
+            Style::default().fg(Color::Yellow),
         ))
     } else {
         Line::from(Span::styled(
@@ -4980,12 +5076,7 @@ fn draw_project_detail(
     let lines: Vec<Line> = display.into_iter().skip(offset).take(h).collect();
     frame.render_widget(Paragraph::new(lines), chunks[1]);
 
-    let note = state
-        .notice
-        .as_ref()
-        .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
-        .map(|(m, _)| m.clone());
-    let footer_line = if let Some(msg) = note {
+    let footer_line = if let Some(msg) = fresh(&state.notice) {
         Line::from(Span::styled(
             format!(" {msg}"),
             Style::default().fg(Color::Yellow),
@@ -5394,11 +5485,6 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &mut ConvDetailState, flags:
     let view: Vec<Line> = lines.into_iter().skip(off).take(h).collect();
     frame.render_widget(Paragraph::new(view), chunks[1]);
 
-    let fresh = |n: &Option<(String, Instant)>| {
-        n.as_ref()
-            .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
-            .map(|(m, _)| m.clone())
-    };
     let footer_line = if let Some(msg) = fresh(&cd.notice) {
         Line::from(Span::styled(
             format!(" {msg}"),

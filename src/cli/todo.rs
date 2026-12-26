@@ -3,9 +3,7 @@
 use anyhow::{bail, Result};
 
 use super::TodoCommand;
-use crate::common::persistence::{
-    load_completed_todos, load_session_todos, save_completed_todos, save_session_todos,
-};
+use crate::common::persistence::{load_completed_todos, load_session_todos, save_todos};
 use crate::common::projects::ProjectRegistry;
 use crate::common::tmux::get_current_tmux_session;
 use crate::common::todos::{load_grouped_todos, project_display_name};
@@ -91,8 +89,7 @@ fn run_todo_add(text: String, session: Option<String>) -> Result<()> {
     let session = resolve_session(session)?;
     let mut todos = load_session_todos();
     todos.entry(session).or_default().push(text);
-    save_session_todos(&todos);
-    Ok(())
+    save_todos(Some(&todos), None)
 }
 
 /// Mark a todo as done: remove from active, append to completed
@@ -108,11 +105,9 @@ fn run_todo_done(index: Option<usize>, session: Option<String>) -> Result<()> {
     if items.is_empty() {
         todos.remove(&session);
     }
-    save_session_todos(&todos);
-
     let mut completed = load_completed_todos();
     completed.entry(session).or_default().push(removed.clone());
-    save_completed_todos(&completed);
+    save_todos(Some(&todos), Some(&completed))?;
 
     println!("{}", removed);
     Ok(())
@@ -123,6 +118,5 @@ fn run_todo_clear(session: Option<String>) -> Result<()> {
     let session = resolve_session(session)?;
     let mut completed = load_completed_todos();
     completed.remove(&session);
-    save_completed_todos(&completed);
-    Ok(())
+    save_todos(None, Some(&completed))
 }

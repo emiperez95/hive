@@ -154,27 +154,12 @@ pub struct Feed {
     pub alive: Vec<String>,
 }
 
-/// The overlay, or an error when its file is there and can't be read. `load` answers an
-/// empty overlay then, and "this machine has no children for you" is what the asking side
-/// files as "never started": it must come from a file that was read.
-fn sidecar_strict() -> Result<ConversationSidecar> {
-    let path = crate::common::persistence::cache_dir()
-        .ok_or_else(|| anyhow!("no hive cache dir"))?
-        .join("conversations.json");
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            serde_json::from_str::<serde_json::Value>(&text)
-                .map_err(|e| anyhow!("{} doesn't parse ({e})", path.display()))?;
-            Ok(ConversationSidecar::load_from(&path))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ConversationSidecar::default()),
-        Err(e) => Err(anyhow!("can't read {}: {e}", path.display())),
-    }
-}
-
 pub fn feed(manager: &str, after: usize) -> Result<Feed> {
     let inbox = Inbox::of(manager)?;
-    let sidecar = sidecar_strict()?;
+    // "This machine has no children for you" is what the asking side files as "never started",
+    // and one that is not in `frozen.json` as ended: both must come from files that were read.
+    let sidecar = ConversationSidecar::load_strict()?;
+    let frozen = crate::common::frozen::FrozenState::load_strict()?;
     let children: Vec<String> = sidecar
         .conversations
         .iter()
@@ -191,7 +176,6 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
                 reports::file_ended(&c.id, "no window");
             }
         }
-        let frozen = crate::common::frozen::FrozenState::load();
         alive = children
             .iter()
             .filter(|id| {
@@ -231,7 +215,7 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
 /// counted in `unreadable`, and the sender logs every id that came back unanswered.
 pub fn post(input: &str) -> PostAnswer {
     let mut answer = PostAnswer::default();
-    let sidecar = sidecar_strict();
+    let sidecar = ConversationSidecar::load_strict();
     for line in input.lines().filter(|l| !l.trim().is_empty()) {
         let parsed = serde_json::from_str::<Report>(line)
             .ok()
@@ -793,7 +777,7 @@ fn import(manager: &str, remote: &str, feed: &Feed) -> Result<usize> {
 /// A report or an ended entry from a child on `remote` settles its record here, which is
 /// what `hive children` and `hive wait` count.
 fn settle(manager: &str, remote: &str, r: &Report) -> Result<()> {
-    let due = ConversationSidecar::load()
+    let due = ConversationSidecar::load_strict()?
         .conversations
         .get(&r.child)
         .is_some_and(|o| {

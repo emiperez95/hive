@@ -281,7 +281,8 @@ pub fn run_spawn(mut args: SpawnArgs) -> Result<()> {
 /// the reports, so a conversation already that far down starts nothing.
 fn resolve_manager(from: Option<String>) -> Result<String> {
     let manager = resolve_id(from, "--from")?;
-    let depth = crate::cli::msg::depth(&manager, &ConversationSidecar::load());
+    // Strict: a child is recorded there before it starts, and its worktree is made before that.
+    let depth = crate::cli::msg::depth(&manager, &ConversationSidecar::load_strict()?);
     if depth + 1 > crate::cli::msg::MAX_DEPTH {
         bail!(
             "{} is already {depth} level(s) below a conversation nobody spawned — hive \
@@ -1103,7 +1104,8 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
     let summary = text_arg(summary)?.ok_or_else(|| {
         anyhow!("no summary — say what was done after `--` (or `-` to read it from stdin)")
     })?;
-    let overlay = ConversationSidecar::load()
+    // Strict: "reports to no one" must not be the answer of a file that can't be read.
+    let overlay = ConversationSidecar::load_strict()?
         .conversations
         .get(&child)
         .cloned()

@@ -1212,7 +1212,7 @@ pub fn wake_if_due(
     if live || !wait.armed {
         return Ok(false);
     }
-    if crate::common::frozen::FrozenState::load()
+    if crate::common::frozen::FrozenState::load_strict()?
         .get(manager)
         .is_none()
     {

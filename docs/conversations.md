@@ -97,6 +97,9 @@ session and kills nothing.
 - A thaw takes its entry out of `frozen.json` as the file is after its tmux calls, so a freeze in between
   keeps its own. Still thaw several one after another, in the background (`thaw_window_in`), or their
   commands can land in each other's pane.
+- A thaw that can't be written down (`frozen.json` or `conversations.json` broke meanwhile) returns an
+  error that says the conversation runs again, and where. With `frozen.json` already broken it opens
+  nothing: the entry could not be taken out, and the next thaw would open a second window.
 - Thawing moves the board card back to Now, ends any `hive wait`, and announces held messages.
 
 ## Recovery (`R`)
@@ -105,12 +108,33 @@ session and kills nothing.
 only tops it up, since it never sees an idle window or one that went away. After a reboot the mirror just
 stands still.
 
-- An empty live set never overwrites it, and an unchanged set is not rewritten.
+- An empty live set never overwrites it, and an unchanged set is not rewritten. One that can't be read
+  is not written at all until someone fixes it or moves it away.
 - A `SessionEnd` hook drops a window only for `prompt_input_exit`. A reboot fires it in every Claude
   with `other`.
 - `R` offers what is in the file, known and not live. It reopens nothing by itself.
 - Known gap: a window closed while nothing was gathering is still offered. Two hives on different tmux
   servers overwrite each other's file.
+
+## A state file that can't be read
+
+No file yet is an empty state. A file that is there and can't be read or parsed is shown as empty too
+(`load`), so that views and hooks go on, but no change is saved over it (`persistence::read_to_change`):
+the change fails, and the error names the file, the reason and the line. hive repairs nothing. The person
+fixes the file, or moves it away to start empty.
+
+| File | Not readable |
+|---|---|
+| `projects.toml`, `conversations.json`, `frozen.json`, `worktrees.json` | nothing is saved: `edit` fails |
+| `todos.txt`, `todos-done.txt` | the same, also for a line without a tab: `save_todos` |
+| `open-windows.json` | nothing is recorded, silently: its writers are hooks and refreshes |
+| `state.json` | written anew: every hook writes it and its entries live ten minutes, so refusing would stop every status until someone noticed |
+| `favorites.txt`, `muted*.txt`, `skipped.txt`, `auto-approve.txt` | any text is a list of names; a line that is not text ends it, and the next change drops the rest |
+| scan and usage caches, `inbox/*.json` (counters and relay cursors; messages are told apart by id), `sidebar.json` (pane sizes) | start again from nothing |
+| `config.toml` | `hive remote add` and `remove` change its text, not what was parsed, so the rest stays |
+
+The TUI names the first broken file in its footer when it opens, and one that breaks a change where it was
+made. While it runs, `load` prints no warning: it would land on the screen (`SCREEN_TAKEN`).
 
 ## The TUI
 

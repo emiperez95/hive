@@ -530,10 +530,11 @@ impl ConversationSidecar {
     /// Load-modify-save on every call, so a write from another surface (TUI, web,
     /// the gather's cached parents) in between is merged rather than undone. Under a
     /// lock: two `hive ask` run in parallel edit within the same millisecond, and the
-    /// later save would drop the other child's `reports_to`.
+    /// later save would drop the other child's `reports_to`. A file that can't be read is an
+    /// error, and stays as it is.
     pub fn edit(id: &str, f: impl FnOnce(&mut ConversationOverlay)) -> Result<()> {
         let _lock = Self::write_lock();
-        let mut sc = Self::load();
+        let mut sc = Self::load_strict()?;
         f(sc.conversations.entry(id.to_string()).or_default());
         if sc.conversations.get(id) == Some(&ConversationOverlay::default()) {
             sc.conversations.remove(id);
@@ -566,7 +567,21 @@ impl ConversationSidecar {
             return Self::default();
         };
         let mut sc: Self = serde_json::from_str(&content).unwrap_or_default();
-        for o in sc.conversations.values_mut() {
+        sc.settle_modes();
+        sc
+    }
+
+    /// The overlay to change and save, or to decide by that a record is not there: an error
+    /// when the file is there and can't be read (`persistence::read_to_change`).
+    pub fn load_strict() -> Result<Self> {
+        let mut sc: Self = crate::common::persistence::read_json_to_change(Self::file_path())?;
+        sc.settle_modes();
+        Ok(sc)
+    }
+
+    /// A mode that older builds can't name is written as `mode_ext`: back to `mode`.
+    fn settle_modes(&mut self) {
+        for o in self.conversations.values_mut() {
             // `mode` wins when both are set (an older build wrote it later).
             let named = o
                 .mode_ext
@@ -578,7 +593,6 @@ impl ConversationSidecar {
             }
             o.mode = o.mode.or(named);
         }
-        sc
     }
 
     /// Save atomically (write .tmp, rename), cloning the `FrozenState` idiom.
