@@ -5,9 +5,9 @@
 
 use crate::common::config::{HiveConfig, WEB_SESSION};
 use crate::common::persistence::{
-    load_auto_approve_sessions, load_completed_todos, load_favorite_sessions, load_session_todos,
-    load_skipped_sessions, save_auto_approve_sessions, save_completed_todos,
-    save_favorite_sessions, save_session_todos, save_skipped_sessions,
+    edit_active_todos, edit_todos, load_auto_approve_sessions, load_completed_todos,
+    load_favorite_sessions, load_session_todos, load_skipped_sessions, save_auto_approve_sessions,
+    save_favorite_sessions, save_skipped_sessions, Todos,
 };
 use crate::common::projects::{connect_project, ProjectRegistry};
 use crate::common::tmux::sh_quote;
@@ -768,13 +768,12 @@ pub fn run_web_server(
                         .and_then(|v| v.as_str())
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty());
-                    let ok = ConversationSidecar::edit(&id, |o| {
+                    let saved = ConversationSidecar::edit(&id, |o| {
                         o.stage = stage;
                         o.stage_at = stage.map(|_| chrono::Utc::now().to_rfc3339());
                         o.stage_note = note.filter(|_| stage == Some(Stage::Waiting));
-                    })
-                    .is_ok();
-                    Some(format!(r#"{{"ok":{ok}}}"#))
+                    });
+                    Some(saved_json(saved))
                 })()
                 .unwrap_or_else(|| r#"{"error":"invalid request"}"#.to_string());
                 let header = Header::from_bytes("Content-Type", "application/json").unwrap();
@@ -798,8 +797,7 @@ pub fn run_web_server(
                     if !known {
                         return None;
                     }
-                    let ok = crate::cli::msg::set_mode(&id, mode, false).is_ok();
-                    Some(format!(r#"{{"ok":{ok}}}"#))
+                    Some(saved_json(crate::cli::msg::set_mode(&id, mode, false)))
                 })()
                 .unwrap_or_else(|| r#"{"error":"invalid request"}"#.to_string());
                 let header = Header::from_bytes("Content-Type", "application/json").unwrap();
@@ -1271,10 +1269,9 @@ pub fn run_web_server(
                     // able to fill it with arbitrary records.
                     crate::common::jsonl::find_jsonl_by_session_id_anywhere(id)?;
                     let text = notes.trim_end().to_string();
-                    let ok =
-                        crate::common::registry::ConversationSidecar::edit(id, |o| o.notes = text)
-                            .is_ok();
-                    Some(format!(r#"{{"ok":{ok}}}"#))
+                    Some(saved_json(
+                        crate::common::registry::ConversationSidecar::edit(id, |o| o.notes = text),
+                    ))
                 })()
                 .unwrap_or_else(|| r#"{"error":"invalid request"}"#.to_string());
                 let header = Header::from_bytes("Content-Type", "application/json").unwrap();
@@ -1783,58 +1780,49 @@ pub fn run_web_server(
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                     let session = req.get("session")?.as_str()?.to_string();
                     let action = req.get("action")?.as_str()?;
-                    let mut todos = load_session_todos();
-                    let mut todos_done = load_completed_todos();
-
-                    match action {
+                    let index = || Some(req.get("index")?.as_u64()? as usize);
+                    // Take item `i` out of a list; an index past its end changes nothing.
+                    let take = |list: &mut Todos, i: usize| {
+                        let items = list.get_mut(&session).filter(|l| i < l.len())?;
+                        Some(items.remove(i))
+                    };
+                    let saved = match action {
                         "add" => {
                             let text = req.get("text")?.as_str()?.to_string();
-                            todos.entry(session.clone()).or_default().push(text);
-                            save_session_todos(&todos);
-                        }
-                        "done" => {
-                            let index = req.get("index")?.as_u64()? as usize;
-                            let list = todos.get_mut(&session)?;
-                            if index < list.len() {
-                                let item = list.remove(index);
-                                todos_done.entry(session.clone()).or_default().push(item);
-                                save_session_todos(&todos);
-                                save_completed_todos(&todos_done);
-                            }
+                            edit_active_todos(|todos| {
+                                todos.entry(session.clone()).or_default().push(text);
+                                Ok(())
+                            })
                         }
                         "delete" => {
-                            let index = req.get("index")?.as_u64()? as usize;
-                            let list = todos.get_mut(&session)?;
-                            if index < list.len() {
-                                list.remove(index);
-                                save_session_todos(&todos);
-                            }
+                            let i = index()?;
+                            edit_active_todos(|todos| {
+                                take(todos, i);
+                                Ok(())
+                            })
                         }
-                        // Move a DONE item back to the active list (index into done).
-                        "reopen" => {
-                            let index = req.get("index")?.as_u64()? as usize;
-                            let list = todos_done.get_mut(&session)?;
-                            if index < list.len() {
-                                let item = list.remove(index);
-                                todos.entry(session.clone()).or_default().push(item);
-                                save_session_todos(&todos);
-                                save_completed_todos(&todos_done);
-                            }
+                        // `reopen` moves a DONE item back to the active list (index into done).
+                        "done" | "reopen" => {
+                            let i = index()?;
+                            edit_todos(|todos, done| {
+                                let (from, to) = match action {
+                                    "done" => (todos, done),
+                                    _ => (done, todos),
+                                };
+                                if let Some(item) = take(from, i) {
+                                    to.entry(session.clone()).or_default().push(item);
+                                }
+                                Ok(())
+                            })
                         }
                         _ => return Some(r#"{"error":"unknown action"}"#.to_string()),
+                    };
+                    if saved.is_err() {
+                        return Some(saved_json(saved));
                     }
-
-                    let current: Vec<&str> = todos
-                        .get(&session)
-                        .map(|v| v.iter().map(|s| s.as_str()).collect())
-                        .unwrap_or_default();
-                    let done: Vec<&str> = todos_done
-                        .get(&session)
-                        .map(|v| v.iter().map(|s| s.as_str()).collect())
-                        .unwrap_or_default();
-                    Some(
-                        serde_json::json!({"ok": true, "todos": current, "done": done}).to_string(),
-                    )
+                    let todos = load_session_todos().remove(&session).unwrap_or_default();
+                    let done = load_completed_todos().remove(&session).unwrap_or_default();
+                    Some(serde_json::json!({"ok": true, "todos": todos, "done": done}).to_string())
                 })()
                 .unwrap_or_else(|| r#"{"error":"invalid request"}"#.to_string());
                 let header = Header::from_bytes("Content-Type", "application/json").unwrap();
@@ -1988,7 +1976,7 @@ pub fn run_web_server(
                         Ok(session_name) => {
                             Some(format!(r#"{{"ok":true,"session":"{}"}}"#, session_name))
                         }
-                        Err(e) => Some(format!(r#"{{"error":"{}"}}"#, e)),
+                        Err(e) => Some(saved_json(Err(e))),
                     }
                 })()
                 .unwrap_or_else(|| r#"{"error":"invalid request"}"#.to_string());
@@ -2001,8 +1989,10 @@ pub fn run_web_server(
                 let json = (|| -> Option<String> {
                     let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                     let key = req.get("key")?.as_str()?;
-                    let ok = crate::common::frozen::discard_frozen(key).unwrap_or(false);
-                    Some(format!(r#"{{"ok":{}}}"#, ok))
+                    match crate::common::frozen::discard_frozen(key) {
+                        Ok(removed) => Some(format!(r#"{{"ok":{removed}}}"#)),
+                        Err(e) => Some(saved_json(Err(e))),
+                    }
                 })()
                 .unwrap_or_else(|| r#"{"error":"invalid request"}"#.to_string());
                 let header = Header::from_bytes("Content-Type", "application/json").unwrap();
@@ -2328,6 +2318,15 @@ fn bind_is_exposed(host: &str) -> bool {
         Ok(ip) => !ip.is_loopback(),
         Err(_) => bare != "localhost",
     }
+}
+
+/// The answer of an endpoint that only saves something.
+fn saved_json(saved: Result<()>) -> String {
+    match saved {
+        Ok(()) => serde_json::json!({ "ok": true }),
+        Err(e) => serde_json::json!({ "error": e.to_string() }),
+    }
+    .to_string()
 }
 
 fn query_param(url: &str, key: &str) -> Option<String> {

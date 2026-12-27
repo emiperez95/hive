@@ -291,6 +291,10 @@ impl Api {
                 b.extend(e.clone());
             }
             let r = post(p, "/api/todos", &body)?;
+            // Every field of `Todos` has a default: an error would read as two empty lists.
+            if let Some(e) = json(&r)?["error"].as_str() {
+                return Some(Msg::Refresh(Some(e.to_string())));
+            }
             Some(Msg::Todos(session, serde_json::from_str(&r).ok()?))
         });
     }

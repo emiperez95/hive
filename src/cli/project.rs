@@ -106,7 +106,7 @@ pub fn run_project_remove(key: &str) -> Result<()> {
         .into_iter()
         .collect();
     sessions.extend(
-        crate::common::worktree::WorktreeState::load()
+        crate::common::worktree::WorktreeState::load_strict()?
             .worktrees
             .values()
             .filter(|e| e.project_key == key)
@@ -119,17 +119,22 @@ pub fn run_project_remove(key: &str) -> Result<()> {
         Ok(())
     })?;
     println!("Removed project '{}'", key);
-    print_dropped_todos(&crate::common::todos::drop_session_todos(&sessions));
+    drop_todos(&sessions);
     Ok(())
 }
 
-/// Echo todos a removal dropped, so they survive in the scrollback at least.
-pub fn print_dropped_todos(dropped: &[(String, String)]) {
+/// Drop the todos of `sessions`, which are gone, and echo them, so they survive in the
+/// scrollback at least.
+pub fn drop_todos(sessions: &[String]) {
+    let dropped = match crate::common::todos::drop_session_todos(sessions) {
+        Ok(dropped) => dropped,
+        Err(e) => return eprintln!("  Its todos stay: {e}"),
+    };
     if dropped.is_empty() {
         return;
     }
     println!("  Dropped {} todo(s):", dropped.len());
-    for (session, text) in dropped {
+    for (session, text) in &dropped {
         println!("    [{session}] {text}");
     }
 }

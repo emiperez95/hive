@@ -780,7 +780,10 @@ pub fn persist_parents(reg: &ConversationRegistry) {
         return;
     }
     let _lock = ConversationSidecar::write_lock();
-    let mut sidecar = ConversationSidecar::load();
+    // Every refresh comes back here while it can't be read, so nothing is said.
+    let Ok(mut sidecar) = ConversationSidecar::load_strict() else {
+        return;
+    };
     let mut changed = false;
     for (id, parent) in &reg.pending_parents {
         let overlay = sidecar.conversations.entry(id.clone()).or_default();

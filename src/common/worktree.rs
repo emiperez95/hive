@@ -47,16 +47,23 @@ impl WorktreeState {
             return Self::default();
         };
         serde_json::from_str(&content).unwrap_or_else(|e| {
-            eprintln!("Warning: failed to parse {}: {}", path.display(), e);
+            crate::common::persistence::warn_unparsed(&path, &e);
             Self::default()
         })
     }
 
+    /// The entries to change and save, or to decide by that one is not there: an error when
+    /// the file is there and can't be read (`persistence::read_to_change`).
+    pub fn load_strict() -> Result<Self> {
+        crate::common::persistence::read_json_to_change(Self::file_path())
+    }
+
     /// Load, apply `f` and save, under a lock: two writers at once keep both changes. An
-    /// error from `f` saves nothing. The only way to write the file.
+    /// error from `f`, or a file that can't be read, saves nothing. The only way to write the
+    /// file.
     pub fn edit<R>(f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
         let _lock = crate::common::persistence::write_lock("worktrees.lock");
-        let mut state = Self::load();
+        let mut state = Self::load_strict()?;
         let out = f(&mut state)?;
         state.save()?;
         Ok(out)

@@ -92,16 +92,23 @@ impl FrozenState {
             return Self::default();
         };
         let mut state: Self = serde_json::from_str(&content).unwrap_or_else(|e| {
-            eprintln!("Warning: failed to parse {}: {}", path.display(), e);
+            crate::common::persistence::warn_unparsed(&path, &e);
             Self::default()
         });
-        // Migrate: older entries were keyed by session name; re-key by entry.key() so the
-        // map key always matches what `key()` returns (lookups + display rely on this).
         state.normalize_keys();
         state
     }
 
-    /// Re-key every entry by [`FrozenEntry::key`]. Idempotent; cheap no-op when already
+    /// The entries to change and save, or to decide by that one is not there: an error when
+    /// the file is there and can't be read (`persistence::read_to_change`).
+    pub fn load_strict() -> Result<Self> {
+        let mut state: Self = crate::common::persistence::read_json_to_change(Self::file_path())?;
+        state.normalize_keys();
+        Ok(state)
+    }
+
+    /// Re-key every entry by [`FrozenEntry::key`] (older ones were keyed by session name), so
+    /// that the map key is always what `key()` returns. Idempotent; cheap no-op when already
     /// normalized. The re-keyed map is persisted on the next freeze/thaw/discard save.
     fn normalize_keys(&mut self) {
         let needs = self.frozen.iter().any(|(k, e)| k != &e.key());
@@ -115,10 +122,11 @@ impl FrozenState {
     }
 
     /// Load, apply `f` and save, under a lock: two writers at once keep both changes. An
-    /// error from `f` saves nothing. The only way to write the file.
+    /// error from `f`, or a file that can't be read, saves nothing. The only way to write the
+    /// file.
     pub fn edit<R>(f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
         let _lock = crate::common::persistence::write_lock("frozen.lock");
-        let mut state = Self::load();
+        let mut state = Self::load_strict()?;
         let out = f(&mut state)?;
         state.save()?;
         Ok(out)
@@ -394,7 +402,8 @@ fn title_on_disk(entry: &FrozenEntry) -> Option<String> {
 
 /// Thaw a frozen window: re-add it to its session (or recreate the session) and resume.
 ///
-/// Returns the session name to switch to. The entry is removed only on success.
+/// Returns the session name to switch to. An error means that no window was opened and the
+/// entry stays, or that the conversation runs again but a file could not be changed; it says so.
 pub fn thaw_window(key: &str) -> Result<String> {
     thaw_window_in(key, false)
 }
@@ -403,7 +412,9 @@ pub fn thaw_window(key: &str) -> Result<String> {
 /// session's current one, so a client sitting in that session keeps its screen. Used
 /// by the wake of a waiting manager (`reports::wake_if_due`): nobody asked to be moved.
 pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
-    let entry = FrozenState::load()
+    // Strict: "no frozen window" must not be the answer of a file that can't be read, and a
+    // thaw that can't take its entry out would open a second window the next time.
+    let entry = FrozenState::load_strict()?
         .frozen
         .get(key)
         .cloned()
@@ -504,30 +515,34 @@ pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
 
     // Of the file as it is now: others may have been frozen since it was read above. This
     // one too, again, and that entry is not the one just used.
-    FrozenState::edit(|s| {
+    let mut recorded = FrozenState::edit(|s| {
         s.remove_thawed(key, &entry);
         Ok(())
-    })?;
+    });
     if let Some(sid) = &entry.claude_session_id {
         crate::common::activity::log_window_thaw(sid, &session_name);
-        // The window is already back, so a failed overlay write must not read as a failed thaw.
         // Running again also ends a `hive wait`: thawed by its wake or by hand, it is
         // no longer waiting, and a later freeze by hand must not be woken by a report.
         if let Err(e) = crate::common::registry::ConversationSidecar::edit(sid, |o| {
             o.return_to_now();
             o.wait = None;
         }) {
-            crate::common::debug::debug_log(&format!("thaw: board stage not reset: {e}"));
+            recorded = recorded.and(Err(e));
         }
         // Reports that arrived while it was frozen are announced once Claude is up.
         crate::common::reports::deliver_after_reopen(sid);
     }
+    // The window is back whatever happened to the files, and the error must not read as if it
+    // were not.
+    recorded.map_err(|e| {
+        anyhow!("the conversation runs again in '{session_name}', but that wasn't recorded: {e}")
+    })?;
     Ok(session_name)
 }
 
 /// Discard a frozen window without restoring it (conversation history stays on disk).
 pub fn discard_frozen(key: &str) -> Result<bool> {
-    if FrozenState::load().get(key).is_none() {
+    if FrozenState::load_strict()?.get(key).is_none() {
         return Ok(false);
     }
     let removed = FrozenState::edit(|s| Ok(s.frozen.remove(key).is_some()))?;

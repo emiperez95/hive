@@ -4678,7 +4678,8 @@ async function thawFrozen(key) {
       body: JSON.stringify({ key: decodeURIComponent(key) })
     });
     const r = await res.json();
-    if (r.error) { alert('Thaw failed: ' + r.error); return; }
+    // It may be running again all the same: the error says so.
+    if (r.error) alert('Thaw: ' + r.error);
     lastSessionsJson = ''; lastFrozenJson = '';
     fetchSessions();
   } catch (e) { /* ignore */ }
@@ -4688,11 +4689,13 @@ async function thawFrozen(key) {
 async function discardFrozen(key) {
   if (!confirm('Discard this frozen window? The conversation stays on disk but is removed from the list.')) return;
   try {
-    await fetch('/api/discard-frozen', {
+    const res = await fetch('/api/discard-frozen', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key: decodeURIComponent(key) })
     });
+    const r = await res.json();
+    if (r.error) { alert('Discard failed: ' + r.error); return; }
     lastFrozenJson = '';
     fetchSessions();
   } catch (e) { /* ignore */ }
@@ -5643,6 +5646,8 @@ async function todoAct(action, index, text) {
       refreshTodoList();
       lastSessionsJson = '';
       fetchSessions();
+    } else {
+      alert('Not saved: ' + (r.error || 'hive refused it'));
     }
   } catch (e) { /* ignore */ }
 }

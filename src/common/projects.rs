@@ -310,16 +310,37 @@ impl ProjectRegistry {
             return Self::default();
         };
         toml::from_str(&content).unwrap_or_else(|e| {
-            eprintln!("Warning: failed to parse {}: {}", path.display(), e);
+            crate::common::persistence::warn_unparsed(&path, &e);
             Self::default()
         })
     }
 
+    /// The registry to change and save: an error, naming the line, when the file is there and
+    /// can't be read (`persistence::read_to_change`).
+    pub fn load_strict() -> anyhow::Result<Self> {
+        let path = get_projects_file_path()
+            .ok_or_else(|| anyhow::anyhow!("Cannot determine config directory"))?;
+        crate::common::persistence::read_to_change(&path, |text| {
+            toml::from_str(text).map_err(|e: toml::de::Error| {
+                // Its own text draws the line over several rows; this one goes in a footer.
+                let why = e.message().trim().replace('\n', ", ");
+                match e.span() {
+                    Some(at) => {
+                        let line = text[..at.start].matches('\n').count() + 1;
+                        format!("line {line}: {why}")
+                    }
+                    None => why,
+                }
+            })
+        })
+    }
+
     /// Load, apply `f` and save, under a lock: two writers at once keep both changes. An
-    /// error from `f` saves nothing. The only way to write the file.
+    /// error from `f`, or a file that can't be read, saves nothing. The only way to write the
+    /// file.
     pub fn edit<R>(f: impl FnOnce(&mut Self) -> anyhow::Result<R>) -> anyhow::Result<R> {
         let _lock = crate::common::persistence::write_lock("projects.lock");
-        let mut registry = Self::load();
+        let mut registry = Self::load_strict()?;
         let out = f(&mut registry)?;
         registry.save()?;
         Ok(out)

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 
 use crate::common::fork::{launch, new_uuid, ForkSource, ForkTarget};
+use crate::common::frozen::FrozenState;
 use crate::common::modes::Mode;
 use crate::common::projects::ProjectRegistry;
 use crate::common::registry::{resolve_parent, Conversation, ConversationSidecar, SpawnInfo};
@@ -281,7 +282,8 @@ pub fn run_spawn(mut args: SpawnArgs) -> Result<()> {
 /// the reports, so a conversation already that far down starts nothing.
 fn resolve_manager(from: Option<String>) -> Result<String> {
     let manager = resolve_id(from, "--from")?;
-    let depth = crate::cli::msg::depth(&manager, &ConversationSidecar::load());
+    // Strict: a child is recorded there before it starts, and its worktree is made before that.
+    let depth = crate::cli::msg::depth(&manager, &ConversationSidecar::load_strict()?);
     if depth + 1 > crate::cli::msg::MAX_DEPTH {
         bail!(
             "{} is already {depth} level(s) below a conversation nobody spawned — hive \
@@ -1103,7 +1105,8 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
     let summary = text_arg(summary)?.ok_or_else(|| {
         anyhow!("no summary — say what was done after `--` (or `-` to read it from stdin)")
     })?;
-    let overlay = ConversationSidecar::load()
+    // Strict: "reports to no one" must not be the answer of a file that can't be read.
+    let overlay = ConversationSidecar::load_strict()?
         .conversations
         .get(&child)
         .cloned()
@@ -1191,6 +1194,11 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
 /// with no window is "not up yet" (just thawed) rather than gone.
 pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -> Result<()> {
     let inbox = Inbox::of(manager)?;
+    // A manager that is not up yet, with a `frozen.json` that can't be read: it may still come.
+    let woken = |reg: &_, waited: Duration| match reports::wake_if_due(manager, reg) {
+        Err(_) if waited < Duration::from_secs(appear_secs) => Ok(false),
+        woken => woken,
+    };
     let timeout = Duration::from_secs(timeout_secs.unwrap_or(DELIVER_TIMEOUT_SECS));
     let appear = Duration::from_secs(appear_secs);
     let start = Instant::now();
@@ -1288,7 +1296,7 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
                         }
                     }
                 }
-                (Gate::Gone, _) if reports::wake_if_due(manager, &reg)? => {
+                (Gate::Gone, _) if woken(&reg, start.elapsed())? => {
                     // The thaw started its own waiter for the pointer.
                     return Ok(());
                 }
@@ -1341,7 +1349,7 @@ fn held_for_wait(manager: &str, reg: &crate::common::registry::ConversationRegis
     let age = chrono::DateTime::parse_from_rfc3339(&wait.at)
         .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds())
         .unwrap_or(i64::MAX);
-    let met = reports::assess(manager, &wait, &sidecar, reg).met;
+    let met = reports::assess(manager, &wait, &sidecar, reg, &FrozenState::load()).met;
     reports::hold_for_unarmed(Some(&wait), met, age)
 }
 
@@ -1696,7 +1704,8 @@ fn wait_line(wait: &reports::Wait, a: &reports::Assessment) -> String {
 
 pub fn run_children(id: Option<String>) -> Result<()> {
     let manager = resolve_id(id, "--id")?;
-    let sidecar = ConversationSidecar::load();
+    // Strict: an agent acts on "has spawned nothing".
+    let sidecar = ConversationSidecar::load_strict()?;
     let mut kids: Vec<_> = sidecar
         .conversations
         .iter()
@@ -1760,8 +1769,17 @@ pub fn run_children(id: Option<String>) -> Result<()> {
         .get(&manager)
         .and_then(|o| o.wait.clone())
     {
-        let a = reports::assess(&manager, &wait, &sidecar, &reg);
-        println!("\n{}", wait_line(&wait, &a));
+        match FrozenState::load_strict() {
+            Ok(frozen) => {
+                let a = reports::assess(&manager, &wait, &sidecar, &reg, &frozen);
+                println!("\n{}", wait_line(&wait, &a));
+            }
+            Err(e) => println!(
+                "\nwaiting ({}), and not woken before this is solved: {e}\n  A child listed as \
+                 closed may be frozen.",
+                wait.mode.flag()
+            ),
+        }
         // Asking is also the way to have the wait checked by hand: a child lost to a
         // kill or a reboot is only noticed when something looks.
         if wait.armed {

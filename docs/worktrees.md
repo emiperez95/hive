@@ -16,6 +16,10 @@ a name, not a fact: another one may be checked out there. `worktree_health` says
   under that tree desyncs its index.
 - It ends by switching the tmux client there, but only inside tmux: otherwise tmux would pick some
   attached client. `--no-switch` stays, for callers that create one on someone else's behalf.
+- **Not registered is not cleaned up.** With `worktrees.json` unreadable nothing is made. When it can't be
+  written after the `post-copy` hook, the worktree and its session stay, and the error names both and what
+  the hooks recorded. `hive wt import <project>` registers it later, with empty metadata and the default
+  type; the `post-setup` hook and the startup command have not run. Any other failure removes what was made.
 - A `post-copy` hook can rename the session, so use the name `run_wt_new` returns, not a derived one.
 
 ## Delete (`hive wt delete`)

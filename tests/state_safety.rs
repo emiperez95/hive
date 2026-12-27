@@ -1,6 +1,6 @@
 //! What must not be lost: a window that is not the one meant, an entry another hive has just
-//! written, commits that exist only in a worktree. A private `$HOME`, a private tmux server
-//! and a fake `claude`.
+//! written, commits that exist only in a worktree, what a file that can't be read still holds. A
+//! private `$HOME`, a private tmux server and a fake `claude`.
 //!
 //! The `tmux` that hive finds is a wrapper of the real one that can be told to do something
 //! right before a kill, or to hold one call back ([`World::before_kill`], [`World::hold`]):
@@ -209,8 +209,13 @@ exec '{}' "$@"
 
     fn wait_live(&self, id: &str) {
         wait_for("the conversation to be seen", || {
-            let all = self.ok(&["overview", "--json"]);
-            let all: serde_json::Value = serde_json::from_str(&all).unwrap();
+            // Not with stderr: that has a warning when a state file can't be read.
+            let all = self
+                .cmd(HIVE)
+                .args(["overview", "--json"])
+                .output()
+                .unwrap();
+            let all: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
             let live = |c: &serde_json::Value| c["id"] == id && c["state"] != "closed";
             all["projects"]
                 .as_array()?
@@ -343,6 +348,28 @@ exec '{}' "$@"
         let wt = self.root.join("wt/feat");
         git(&wt, &["push", "-q", "origin", "feat"]);
         wt
+    }
+
+    /// Claude's hook at a prompt of conversation `id`, in `pane`.
+    fn hook(&self, id: &str, pane: &str) {
+        let socket = support::server_socket(&self.root.join("tmux")).unwrap();
+        let mut hook = self
+            .cmd(HIVE)
+            .args(["hook", "UserPromptSubmit"])
+            .env("TMUX", format!("{},1,0", socket.display()))
+            .env("TMUX_PANE", pane)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let event = serde_json::json!({
+            "session_id": id, "cwd": self.root.join("front"), "prompt": "hi",
+            "permission_mode": "plan",
+        });
+        let mut stdin = hook.stdin.take().unwrap();
+        stdin.write_all(event.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        assert!(hook.wait().unwrap().success());
     }
 
     /// `hive close --delete-worktree` of a conversation of `front/feat`.
@@ -1009,4 +1036,606 @@ fn a_freeze_takes_the_directory_from_hive_and_not_from_the_request() {
     let no = w.post("/api/freeze", on_c);
     assert!(no["error"].is_string(), "{no}");
     assert_eq!(w.panes(), [sh]);
+}
+
+// ── 5. A file that can't be read is not an empty one ────────────────────────────────
+
+/// Every state file a person would miss, and a text for it with one slip.
+fn slips(w: &World) -> Vec<(PathBuf, String)> {
+    let cache = w.root.join("home/.hive/cache");
+    let toml = w.root.join("home/.hive/projects.toml");
+    let projects = std::fs::read_to_string(&toml).unwrap();
+    let entry = r#""session_name": "s", "cwd": "/x", "claude_session_id""#;
+    vec![
+        // The quote that closes the first emoji.
+        (toml, projects.replacen("\"F\"", "\"F", 1)),
+        (
+            cache.join("frozen.json"),
+            format!("{{\"frozen\": {{\n\"{D}\": {{{entry}: \"{D}\"}},,\n}}}}"),
+        ),
+        (
+            cache.join("worktrees.json"),
+            "{\"worktrees\": {\n\"front/old\": {\"project_key\": \"front\"".to_string(),
+        ),
+        (
+            cache.join("conversations.json"),
+            format!("{{\"conversations\": {{\n\"{D}\": {{\"notes\": \"mine\" }}}}"),
+        ),
+        (
+            cache.join("open-windows.json"),
+            format!("{{\"windows\": {{\n\"{D}\": {{{entry}: \"{D}\""),
+        ),
+        (
+            cache.join("todos.txt"),
+            "s\tfirst\nline without its session\ns\tlast\n".to_string(),
+        ),
+        (
+            cache.join("todos-done.txt"),
+            "s\tdone\nline without its session\n".to_string(),
+        ),
+    ]
+}
+
+fn break_all(w: &World) -> Vec<(PathBuf, String)> {
+    let files = slips(w);
+    for (file, text) in &files {
+        std::fs::write(file, text).unwrap();
+    }
+    files
+}
+
+/// Break only `name`.
+fn break_only(w: &World, name: &str) -> (PathBuf, String) {
+    let mut files = slips(w).into_iter();
+    let (file, text) = files.find(|(f, _)| f.ends_with(name)).unwrap();
+    std::fs::write(&file, &text).unwrap();
+    (file, text)
+}
+
+/// `answer` names the file and the place, and the file is what it was.
+fn left_alone((file, text): &(PathBuf, String), answer: &str) {
+    let name = file.file_name().unwrap().to_str().unwrap();
+    assert!(answer.contains(name), "{name} is not named: {answer}");
+    assert!(answer.contains("line "), "{name}, but where? {answer}");
+    assert_eq!(&std::fs::read_to_string(file).unwrap(), text, "{answer}");
+}
+
+fn refused(w: &World, args: &[&str]) -> String {
+    let (ok, out) = w.hive(args, "");
+    assert!(!ok, "hive {args:?} went on: {out}");
+    out
+}
+
+#[test]
+fn a_project_registry_with_a_typo_is_not_saved_over() {
+    let w = World::new("btoml");
+    let file = break_only(&w, "projects.toml");
+    let add = ["project", "add", "new", "--emoji", "X", "--path", "/x"];
+    for args in [&add[..], &["project", "archive", "net"]] {
+        let out = refused(&w, args);
+        left_alone(&file, &out);
+        assert!(out.contains("line 2: "), "{out}");
+    }
+    // Reading goes on.
+    w.ok(&["project", "list"]);
+    // No file at all is where everyone starts.
+    std::fs::remove_file(&file.0).unwrap();
+    w.ok(&add);
+    // One that is there and is not text.
+    std::fs::write(&file.0, b"\xff\xfe").unwrap();
+    let out = refused(&w, &["project", "archive", "new"]);
+    assert!(
+        out.contains("projects.toml") && out.contains("UTF-8"),
+        "{out}"
+    );
+    assert_eq!(std::fs::read(&file.0).unwrap(), b"\xff\xfe");
+    // A link to a disk that is not there now.
+    std::fs::remove_file(&file.0).unwrap();
+    std::os::unix::fs::symlink(w.root.join("away/projects.toml"), &file.0).unwrap();
+    let out = refused(&w, &add);
+    assert!(
+        out.contains("projects.toml") && file.0.is_symlink(),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_todo_list_with_a_line_that_is_none_is_not_saved_over() {
+    let w = World::new("btodo");
+    let active = break_only(&w, "todos.txt");
+    let done_file = active.0.with_file_name("todos-done.txt");
+    for args in [&["todo", "add", "x"][..], &["todo", "done"]] {
+        left_alone(&active, &refused(&w, &[args, &["--session", "s"]].concat()));
+        assert!(!done_file.exists(), "half of it was saved");
+    }
+    // What can be read still shows.
+    assert!(w.ok(&["todo", "list", "--session", "s"]).contains("first"));
+}
+
+#[test]
+fn a_done_list_with_a_line_that_is_none_is_not_saved_over() {
+    let w = World::new("bdone");
+    let done = break_only(&w, "todos-done.txt");
+    w.ok(&["todo", "add", "x", "--session", "s"]);
+    for args in [&["todo", "done"][..], &["todo", "clear"]] {
+        left_alone(&done, &refused(&w, &[args, &["--session", "s"]].concat()));
+    }
+    assert!(w.ok(&["todo", "list", "--session", "s"]).contains('x'));
+}
+
+#[test]
+fn a_freeze_that_cannot_be_written_down_leaves_the_window() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("bfrz");
+    let pane = w.claude("s", A, &w.root.join("front"));
+    let file = break_only(&w, "frozen.json");
+    left_alone(&file, &refused(&w, &["freeze", "--now", "--id", A]));
+    assert_eq!(w.panes(), [pane]);
+}
+
+/// The file breaks while the thaw is opening its window.
+#[test]
+fn a_thaw_that_cannot_be_written_down_says_that_the_window_is_back() {
+    if no_tmux() {
+        return;
+    }
+    for name in ["frozen.json", "conversations.json"] {
+        let w = World::new(&format!("bthaw{}", &name[..1]));
+        let front = w.root.join("front");
+        w.claude("s", A, &front);
+        w.claude("s", B, &front);
+        w.ok(&["stage", "later", "--now", "--id", A]);
+        w.hold("send-keys");
+        let thaw = w
+            .cmd(HIVE)
+            .args(["stage", "now", "--id", A])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        w.wait_held();
+        let file = break_only(&w, name);
+        w.release();
+        let out = thaw.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "{said}");
+        assert!(said.contains("runs again in 'F front'"), "{said}");
+        left_alone(&file, &said);
+        w.wait_live(A);
+        // The one that could be changed was.
+        if name == "conversations.json" {
+            assert!(w.frozen(A).is_null(), "{said}");
+        } else {
+            let all = w.cache("conversations.json");
+            assert!(all["conversations"][A]["stage"] != "later", "{all}");
+        }
+    }
+}
+
+#[test]
+fn a_worktree_that_cannot_be_registered_is_not_made_or_not_removed() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("bwt");
+    let new = ["wt", "new", "front", "feat", "--no-startup", "--no-switch"];
+    let wt = w.root.join("wt/feat");
+    let file = break_only(&w, "worktrees.json");
+    left_alone(&file, &refused(&w, &new));
+    assert!(!wt.exists(), "made, and nothing lists it");
+    std::fs::remove_file(&file.0).unwrap();
+
+    // It breaks while a hook runs, after which something is in the worktree.
+    let hooks = w.root.join("home/.hive/projects/front/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = format!(
+        "echo made > '{}/by-hook'\nprintf '{{' > '{}'\necho '{{\"db\": \"front_feat\"}}'\n",
+        wt.display(),
+        file.0.display()
+    );
+    std::fs::write(hooks.join("post-copy.sh"), hook).unwrap();
+    let out = refused(&w, &new);
+    left_alone(&(file.0.clone(), "{".to_string()), &out);
+    assert!(out.contains("hive wt import front"), "{out}");
+    assert!(wt.join("by-hook").exists(), "{out}");
+    w.tmux(&["has-session", "-t", &format!("={FEAT}")]);
+    // What it says to do works.
+    std::fs::remove_file(&file.0).unwrap();
+    w.ok(&["wt", "import", "front"]);
+    let all = w.cache("worktrees.json")["worktrees"].clone();
+    assert_eq!(all["front/feat"]["session_name"], FEAT, "{all}");
+}
+
+/// A child is recorded before it starts, and its worktree is made before that.
+#[test]
+fn nothing_is_started_that_the_overlay_cannot_record() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("bspawn");
+    let pane = w.claude("s", A, &w.root.join("front"));
+    let file = break_only(&w, "conversations.json");
+    let spawn = ["spawn", "front", "feat", "--from", A, "--", "do it"];
+    left_alone(&file, &refused(&w, &spawn));
+    assert!(!w.root.join("wt/feat").exists());
+    left_alone(
+        &file,
+        &refused(&w, &["ask", "net", "--from", A, "--", "do it"]),
+    );
+    left_alone(&file, &refused(&w, &["report", "--id", A, "--", "done"]));
+    left_alone(&file, &refused(&w, &["mode", "ship", "--id", A]));
+    left_alone(&file, &refused(&w, &["children", "--id", A]));
+    assert_eq!(w.panes(), [pane]);
+}
+
+/// Taken for one of this machine, the message would lie in an inbox here that nobody reads.
+#[test]
+fn a_message_is_not_sent_when_where_its_reader_runs_cannot_be_read() {
+    let w = World::new("bmsg");
+    let file = break_only(&w, "conversations.json");
+    let msg = |to: &str| refused(&w, &["msg", to, "--id", A, "--", "hi"]);
+    left_alone(&file, &msg(B));
+    left_alone(&file, &msg("parent"));
+    assert!(messages(&w).is_empty(), "{:?}", messages(&w));
+}
+
+/// The files with messages in them; an inbox has locks too.
+fn messages(w: &World) -> Vec<PathBuf> {
+    let inbox = w.root.join("home/.hive/cache/inbox");
+    let files = std::fs::read_dir(inbox).into_iter().flatten();
+    let files = files.map(|f| f.unwrap().path());
+    files
+        .filter(|f| f.extension().is_some_and(|e| e == "jsonl"))
+        .collect()
+}
+
+#[test]
+fn a_worktree_stays_when_the_records_about_it_cannot_be_read() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("bdel");
+    let wt = w.feat();
+    let pane = w.claude(FEAT, A, &wt);
+    let panes = w.panes();
+    let cache = w.root.join("home/.hive/cache");
+    let whole = std::fs::read(cache.join("worktrees.json")).unwrap();
+    let close = ["close", "--now", "--delete-worktree", "--id", A];
+
+    // Whose checkout it is, which children are out, which worktree it is.
+    for name in ["conversations.json", "frozen.json", "worktrees.json"] {
+        let file = break_only(&w, name);
+        left_alone(&file, &refused(&w, &close));
+        if name == "worktrees.json" {
+            let delete = ["wt", "delete", "front", "feat", "--force"];
+            left_alone(&file, &refused(&w, &delete));
+        }
+        assert!(wt.is_dir() && w.panes() == panes, "{pane} with {name}");
+        std::fs::remove_file(&file.0).unwrap();
+    }
+
+    // It breaks while the worktree is deleted: the rest is done, and it says what is left.
+    std::fs::write(cache.join("worktrees.json"), whole).unwrap();
+    w.ok(&["todo", "add", "gone with it", "--session", FEAT]);
+    let hooks = w.root.join("home/.hive/projects/front/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = format!("printf '{{' > '{}/worktrees.json'\n", cache.display());
+    std::fs::write(hooks.join("pre-delete.sh"), hook).unwrap();
+    let out = refused(&w, &["wt", "delete", "front", "feat", "--force"]);
+    left_alone(&(cache.join("worktrees.json"), "{".to_string()), &out);
+    assert!(!wt.exists() && out.contains("its record stays"), "{out}");
+    assert!(out.contains("gone with it"), "its todos were kept: {out}");
+}
+
+#[test]
+fn removing_a_project_drops_its_todos_from_both_lists_or_from_none() {
+    let w = World::new("bdrop");
+    let list = |done: bool, session: &str| {
+        let mut args = vec!["todo", "list", "--session", session];
+        args.extend(done.then_some("--done"));
+        w.ok(&args)
+    };
+    for (project, session) in [("front", "F front"), ("net", "N net")] {
+        for text in ["one", "two"] {
+            w.ok(&["todo", "add", text, "--session", session]);
+        }
+        w.ok(&["todo", "done", "--session", session]);
+        assert!(list(true, session).contains("one"), "{project}");
+    }
+    let out = w.ok(&["project", "remove", "net"]);
+    assert!(out.contains("[N net] two"), "{out}");
+    assert_eq!(list(false, "N net") + &list(true, "N net"), "");
+    assert!(list(false, "F front").contains("two") && list(true, "F front").contains("one"));
+
+    let file = break_only(&w, "todos-done.txt");
+    let out = w.ok(&["project", "remove", "front"]);
+    assert!(out.contains("todos stay"), "{out}");
+    left_alone(&file, &out);
+    assert!(list(false, "F front").contains("two"));
+}
+
+#[test]
+fn todos_changed_at_the_same_moment_all_keep_their_change() {
+    let w = World::new("todos");
+    std::thread::scope(|s| {
+        for i in 0..16 {
+            let w = &w;
+            s.spawn(move || w.ok(&["todo", "add", &format!("t{i}"), "--session", "s"]));
+        }
+    });
+    let all = w.ok(&["todo", "list", "--session", "s"]);
+    assert_eq!(all.lines().count(), 16, "{all}");
+    // It would be a line that is no todo.
+    let out = refused(&w, &["todo", "add", "x", "--session", "a\nb"]);
+    assert!(out.contains("line break"), "{out}");
+    assert_eq!(w.ok(&["todo", "list", "--session", "s"]), all);
+}
+
+/// Hooks write it from every window at once: one that lost the race would leave a file that
+/// nothing writes over any more.
+#[test]
+fn hooks_at_the_same_moment_all_get_into_the_list_of_open_windows() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("hooks");
+    let pane = w.claude("s", A, &w.root.join("front"));
+    std::thread::scope(|s| {
+        for i in 0..12 {
+            let (w, pane) = (&w, &pane);
+            s.spawn(move || w.hook(&frozen_id(i), pane));
+        }
+    });
+    let all = w.cache("open-windows.json")["windows"].clone();
+    assert_eq!(all.as_object().map_or(0, |o| o.len()), 12, "{all}");
+}
+
+#[test]
+fn the_dashboard_adds_finishes_reopens_and_deletes_todos() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("wtodo");
+    w.start_web();
+    let act = |action: &str, more: serde_json::Value| {
+        let mut body = serde_json::json!({ "session": "s", "action": action });
+        let more = more.as_object().unwrap().clone();
+        body.as_object_mut().unwrap().extend(more);
+        let got = w.post("/api/todos", body);
+        assert_eq!(got["ok"], true, "{action}: {got}");
+        (got["todos"].to_string(), got["done"].to_string())
+    };
+    let at = |i: usize| serde_json::json!({ "index": i });
+    let is = |a: &str, b: &str| (a.to_string(), b.to_string());
+    act("add", serde_json::json!({ "text": "a" }));
+    let two = act("add", serde_json::json!({ "text": "b" }));
+    assert_eq!(two, is(r#"["a","b"]"#, "[]"));
+    assert_eq!(act("done", at(0)), is(r#"["b"]"#, r#"["a"]"#));
+    // Past the end of either list: nothing changes.
+    for action in ["done", "delete", "reopen"] {
+        assert_eq!(act(action, at(7)), is(r#"["b"]"#, r#"["a"]"#));
+    }
+    assert_eq!(act("reopen", at(0)), is(r#"["b","a"]"#, "[]"));
+    assert_eq!(act("delete", at(0)), is(r#"["a"]"#, "[]"));
+    assert_eq!(w.ok(&["todo", "list", "--session", "s"]).trim(), "1\ta");
+}
+
+/// "Not in `frozen.json`" ends a wait and files a child as ended: not when nobody could look.
+#[test]
+fn nothing_is_concluded_from_frozen_entries_that_cannot_be_read() {
+    let w = World::new("bwait");
+    let file = break_only(&w, "frozen.json");
+    let overlay = w.root.join("home/.hive/cache/conversations.json");
+    let text = serde_json::json!({ "conversations": {
+        A: { "wait": { "mode": "all", "at": "2026-01-01T00:00:00Z", "armed": true } },
+        B: { "reports_to": A, "spawned_at": "2026-01-01T00:00:00Z" },
+    }})
+    .to_string();
+    std::fs::write(&overlay, &text).unwrap();
+    left_alone(&file, &w.ok(&["children", "--id", A]));
+    left_alone(&file, &refused(&w, &["deliver", A]));
+    left_alone(&file, &refused(&w, &["relay", "feed", "--manager", A]));
+    assert_eq!(std::fs::read_to_string(&overlay).unwrap(), text);
+    // A question that can't be waited for is not sent.
+    std::fs::remove_file(&overlay).unwrap();
+    left_alone(
+        &file,
+        &refused(&w, &["msg", B, "--id", A, "--wait", "--", "hi"]),
+    );
+    assert!(messages(&w).is_empty(), "{:?}", messages(&w));
+}
+
+/// The second half of `hive wait`, at the end of the turn, finds `frozen.json` broken: the wait
+/// it recorded holds messages back for a freeze that doesn't come.
+#[test]
+fn a_wait_that_cannot_freeze_is_taken_back() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("bhalf");
+    let pane = w.claude("s", A, &w.root.join("front"));
+    let overlay = w.root.join("home/.hive/cache/conversations.json");
+    let now = "2026-01-01T00:00:00Z";
+    let text = serde_json::json!({ "conversations": {
+        A: { "wait": { "mode": "all", "at": now, "armed": false } },
+        B: { "reports_to": A, "spawned_at": now },
+    }});
+    std::fs::write(&overlay, text.to_string()).unwrap();
+    let file = break_only(&w, "frozen.json");
+    left_alone(&file, &refused(&w, &["wait", "--all", "--now", "--id", A]));
+    let all = w.cache("conversations.json")["conversations"].clone();
+    assert!(all[A]["wait"].is_null(), "{all}");
+    assert_eq!(all[B]["reports_to"], A, "{all}");
+    assert_eq!(w.panes(), [pane]);
+}
+
+/// Every refresh of the dashboard and every hook writes some of these files.
+#[test]
+fn the_dashboard_and_the_hooks_go_on_and_write_over_nothing() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("bweb");
+    let front = w.root.join("front");
+    let pane = w.claude("s", A, &front);
+    let files = break_all(&w);
+    w.start_web();
+    let on_a = w.listed(A);
+
+    let state = w.root.join("home/.hive/cache/state.json");
+    std::fs::write(state, "{\"sessions\": {").unwrap();
+    w.hook(A, &pane);
+    // Rebuilt by the hooks themselves, so it is written anew.
+    assert!(w.cache("state.json")["sessions"][A].is_object());
+
+    let named = |name: &str| files.iter().find(|(f, _)| f.ends_with(name)).unwrap();
+    let id = |more: serde_json::Value| {
+        let mut body = serde_json::json!({ "id": A, "key": A, "session": "s" });
+        let more = more.as_object().unwrap().clone();
+        body.as_object_mut().unwrap().extend(more);
+        body
+    };
+    for (path, body, name) in [
+        (
+            "/api/stage",
+            id(serde_json::json!({ "stage": "later" })),
+            "conversations.json",
+        ),
+        (
+            "/api/mode",
+            id(serde_json::json!({ "mode": "ship" })),
+            "conversations.json",
+        ),
+        (
+            "/api/conv-notes",
+            id(serde_json::json!({ "notes": "x" })),
+            "conversations.json",
+        ),
+        ("/api/freeze", on_a, "frozen.json"),
+        ("/api/thaw", id(serde_json::json!({})), "frozen.json"),
+        (
+            "/api/discard-frozen",
+            id(serde_json::json!({})),
+            "frozen.json",
+        ),
+        (
+            "/api/todos",
+            id(serde_json::json!({ "action": "add", "text": "x" })),
+            "todos.txt",
+        ),
+        (
+            "/api/todos",
+            id(serde_json::json!({ "action": "done", "index": 0 })),
+            "todos.txt",
+        ),
+        (
+            "/api/todos",
+            id(serde_json::json!({ "action": "delete", "index": 0 })),
+            "todos.txt",
+        ),
+        (
+            "/api/todos",
+            id(serde_json::json!({ "action": "reopen", "index": 0 })),
+            "todos.txt",
+        ),
+    ] {
+        let no = w.post(path, body);
+        assert!(no["ok"].is_null(), "{path}: {no}");
+        left_alone(named(name), no["error"].as_str().unwrap_or_default());
+    }
+    // A few more refreshes, with a window closed: that changes the list of open ones.
+    let b = w.claude("s", B, &front);
+    w.listed(B);
+    w.tmux(&["kill-pane", "-t", &b]);
+    wait_for("the dashboard to drop it", || {
+        let active = w.http("GET", "/api/active", "");
+        (!active.to_string().contains(B)).then_some(())
+    });
+    for (file, text) in &files {
+        assert_eq!(&std::fs::read_to_string(file).unwrap(), text, "{file:?}");
+    }
+    assert_eq!(w.panes(), [pane]);
+}
+
+/// After a reboot it is the only list of what to reopen. Each hook tops it up, and each
+/// refresh of the dashboard makes it the windows that are open now.
+#[test]
+fn a_list_of_open_windows_that_cannot_be_read_is_not_started_anew() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("bopen");
+    let pane = w.claude("s", A, &w.root.join("front"));
+    let (file, text) = break_only(&w, "open-windows.json");
+    let now = || std::fs::read_to_string(&file).unwrap();
+    w.hook(A, &pane);
+    assert_eq!(now(), text, "by the hook");
+    w.start_web();
+    w.listed(A);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(now(), text, "by the dashboard");
+    // Moved away, it is written again.
+    std::fs::remove_file(&file).unwrap();
+    wait_for("the open windows to be recorded", || {
+        let all = w.cache("open-windows.json");
+        all["windows"][A].is_object().then_some(())
+    });
+}
+
+/// The TUI keeps a change that wasn't saved off the screen, and says why.
+#[test]
+fn the_tui_says_why_a_change_was_not_saved() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("btui");
+    w.claude("s", A, &w.root.join("front"));
+    let files = break_all(&w);
+    w.tmux(&["new-session", "-d", "-x", "200", "-y", "40", "-s", "tui"]);
+    let tui = w.tmux(&["list-panes", "-t", "=tui:", "-F", "#{pane_id}"]);
+    let keys = |k: &[&str]| w.tmux(&[&["send-keys", "-t", &tui], k].concat());
+    let shows = |what: &str| {
+        wait_for(what, || {
+            let screen = w.tmux(&["capture-pane", "-p", "-t", &tui]);
+            screen.contains(what).then_some(screen)
+        })
+    };
+    keys(&[HIVE, "Enter"]);
+    // Its projects are missing from the lists: it says why, and nothing prints over the screen.
+    let screen = shows("~/.hive/projects.toml can't be read: line 2: ");
+    assert!(!screen.contains("Warning"), "{screen}");
+    shows(&A[..8]);
+    // After a reboot this is all there would be to reopen from.
+    keys(&["R"]);
+    shows("open-windows.json can't be read: ");
+    keys(&["Down", "P"]);
+    shows("not saved: ~/.hive/cache/conversations.json can't be read: ");
+    keys(&["z"]);
+    shows("freeze note");
+    keys(&["Enter"]);
+    shows("not frozen: ~/.hive/cache/frozen.json can't be read: ");
+    // What was typed stays in its box.
+    keys(&["Down"]);
+    for (key, label) in [("a", "+ todo: "), ("e", "note: ")] {
+        keys(&["Right"]);
+        shows("Esc back");
+        keys(&[key]);
+        shows(label);
+        keys(&["-l", "milk"]);
+        keys(&["Enter"]);
+        shows("not saved: ");
+        keys(&["-l", "!"]);
+        shows(&format!("{label}milk!"));
+        keys(&["Escape"]);
+        std::thread::sleep(Duration::from_millis(300));
+        keys(&["Escape"]);
+        shows("/ search");
+    }
+    let screen = shows("");
+    assert!(!screen.contains("Warning"), "{screen}");
+    for (file, text) in &files {
+        assert_eq!(&std::fs::read_to_string(file).unwrap(), text, "{file:?}");
+    }
 }

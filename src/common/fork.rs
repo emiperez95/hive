@@ -332,7 +332,9 @@ pub fn fork(
         crate::common::projects::activate_project(parent);
     }
     // Recorded before launch: the id is ours, so there is nothing to wait for.
-    let _ = ConversationSidecar::edit(&new_id, |o| o.forked_from = Some(src.id.clone()));
+    if let Err(e) = ConversationSidecar::edit(&new_id, |o| o.forked_from = Some(src.id.clone())) {
+        eprintln!("hive fork: which conversation it comes from wasn't recorded: {e}");
+    }
 
     let pane = launch(dst, &p.command)?;
     Ok(Forked {

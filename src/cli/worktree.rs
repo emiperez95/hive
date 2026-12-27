@@ -52,7 +52,8 @@ pub fn run_wt_new(
     let mut metadata = serde_json::json!({});
 
     // Check if already registered
-    if WorktreeState::load().get(project, branch).is_some() {
+    // Strict: before anything is made that could then not be registered.
+    if WorktreeState::load_strict()?.get(project, branch).is_some() {
         bail!(
             "Worktree '{}/{}' already exists in registry. Delete it first.",
             project,
@@ -84,9 +85,11 @@ pub fn run_wt_new(
     )?;
     println!("  Created worktree at {}", worktree_path.display());
 
-    // Steps 4-12: any failure triggers cleanup of everything created so far.
+    // Steps 4-12: a failure cleans up everything created so far, except one to register it (9).
     // Track what was created so cleanup knows what to tear down.
     let mut tmux_session_created = false;
+    // It is all there but its record, the `post-setup` hook and the startup command: kept.
+    let mut unregistered = false;
 
     let result = (|| -> Result<()> {
         // Build hook env once (reused for post-worktree, post-copy, post-setup)
@@ -168,7 +171,8 @@ pub fn run_wt_new(
         WorktreeState::edit(|s| {
             s.add(entry);
             Ok(())
-        })?;
+        })
+        .inspect_err(|_| unregistered = true)?;
 
         // 10. Enable auto-approve if requested
         if auto_approve {
@@ -212,6 +216,16 @@ pub fn run_wt_new(
     })();
 
     if let Err(e) = result {
+        if unregistered {
+            // What its hooks recorded (a database name, ports) is nowhere else.
+            return Err(e.context(format!(
+                "the worktree {} and its session '{session_name}' were created and stay, but \
+                 could not be registered. The post-setup hook and the startup command did not \
+                 run. Once this is solved, `hive wt import {project}` registers it, without what \
+                 its hooks recorded: {metadata}",
+                worktree_path.display()
+            )));
+        }
         eprintln!("  Error during worktree setup, cleaning up...");
         if tmux_session_created {
             kill_tmux_session(&session_name);
@@ -232,7 +246,7 @@ pub fn run_wt_new(
 /// Delete a worktree: full 7-step workflow with hooks
 pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool) -> Result<()> {
     // 1. Look up entry in worktrees.json
-    let state = WorktreeState::load();
+    let state = WorktreeState::load_strict()?;
     let entry = state
         .get(project, branch)
         .ok_or_else(|| {
@@ -330,13 +344,15 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
             }
         };
 
+    let mut still_listed = false;
     // 6. Remove from worktrees.json only if git worktree was actually removed
     if git_removed {
-        WorktreeState::edit(|s| Ok(s.remove(project, branch)))?;
+        if let Err(e) = WorktreeState::edit(|s| Ok(s.remove(project, branch))) {
+            still_listed = true;
+            eprintln!("  The worktree is gone, but its record stays in the list: {e}");
+        }
         // Its session is gone for good; its todos would otherwise linger unclaimed.
-        crate::cli::project::print_dropped_todos(&crate::common::todos::drop_session_todos(
-            std::slice::from_ref(&entry.session_name),
-        ));
+        crate::cli::project::drop_todos(std::slice::from_ref(&entry.session_name));
     } else {
         eprintln!("  Keeping registry entry (git worktree still exists on disk)");
     }
@@ -350,6 +366,9 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
             "Partial delete: hooks ran and tmux killed, but worktree remains at {}",
             entry.path
         );
+    }
+    if still_listed {
+        bail!("'{project}/{branch}' was deleted, but is still listed");
     }
     Ok(())
 }

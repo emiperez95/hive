@@ -95,9 +95,22 @@ impl OpenWindowsState {
             return Self::default();
         };
         serde_json::from_str(&content).unwrap_or_else(|e| {
-            eprintln!("Warning: failed to parse {}: {}", path.display(), e);
+            crate::common::persistence::warn_unparsed(&path, &e);
             Self::default()
         })
+    }
+
+    /// The snapshot to change and save: an error when the file is there and can't be read
+    /// (`persistence::read_to_change`). After a reboot it is the only list of what to reopen, so
+    /// nothing is recorded over it until someone looks at it; the TUI says so when it opens and
+    /// on `R`.
+    pub fn load_strict() -> Result<Self> {
+        crate::common::persistence::read_json_to_change(Self::file_path())
+    }
+
+    /// Held across a load-modify-save of the file: every hook and every refresh does one.
+    fn write_lock() -> Option<std::fs::File> {
+        crate::common::persistence::write_lock("open-windows.lock")
     }
 
     /// Save the snapshot atomically (write .tmp, rename).
@@ -107,7 +120,9 @@ impl OpenWindowsState {
             std::fs::create_dir_all(parent)?;
         }
         let content = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
+        // Our own: two writers of one temporary file can leave the tail of the longer text
+        // behind the shorter, and nothing writes over a file that doesn't parse.
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, &content)?;
         std::fs::rename(&tmp, &path)?;
         Ok(())
@@ -179,7 +194,10 @@ pub fn record_window_seen(seen: &WindowSeen) {
     if seen.claude_session_id.is_empty() || seen.claude_session_id == "unknown" {
         return;
     }
-    let mut state = OpenWindowsState::load();
+    let _lock = OpenWindowsState::write_lock();
+    let Ok(mut state) = OpenWindowsState::load_strict() else {
+        return;
+    };
     // A sid absent from the snapshot is a window we haven't seen before → append an
     // `window_open` lifecycle event. (After a fresh install the snapshot is empty, so the
     // first hook of an already-running session logs a one-off open — harmless.)
@@ -200,7 +218,10 @@ pub fn record_window_seen(seen: &WindowSeen) {
 
 /// Remove a window from the snapshot by Claude session id (clean close / freeze).
 pub fn remove_window(claude_session_id: &str) {
-    let mut state = OpenWindowsState::load();
+    let _lock = OpenWindowsState::write_lock();
+    let Ok(mut state) = OpenWindowsState::load_strict() else {
+        return;
+    };
     if state.remove(claude_session_id) {
         let _ = state.save();
     }
@@ -208,7 +229,10 @@ pub fn remove_window(claude_session_id: &str) {
 
 /// Remove every window of a session from the snapshot (kill-session).
 pub fn remove_windows_for_session(session_name: &str) {
-    let mut state = OpenWindowsState::load();
+    let _lock = OpenWindowsState::write_lock();
+    let Ok(mut state) = OpenWindowsState::load_strict() else {
+        return;
+    };
     if state.remove_for_session(session_name) {
         let _ = state.save();
     }
@@ -296,7 +320,10 @@ pub fn reconcile_open_windows(
 /// Best-effort and cheap on the common path: an unchanged set never touches the disk, which
 /// matters because this runs on a 1s refresh loop.
 pub fn sync_open_windows(live: &[WindowSeen]) -> bool {
-    let mut state = OpenWindowsState::load();
+    let _lock = OpenWindowsState::write_lock();
+    let Ok(mut state) = OpenWindowsState::load_strict() else {
+        return false;
+    };
     let now = Utc::now();
     let Some(next) = reconcile_open_windows(&state.windows, live, now) else {
         return false;

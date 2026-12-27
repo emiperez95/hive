@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::common::frozen::FrozenState;
 use crate::common::registry::{ConversationStatus, SpawnInfo};
 use crate::common::tmux::sh_quote;
 
@@ -980,13 +981,18 @@ impl Child {
     }
 }
 
-/// Every conversation `manager` spawned, with where each stands.
+/// Every conversation `manager` spawned, with where each stands. One that is neither in a
+/// window nor in `frozen` counts as lost, so whoever acts on that passes entries read with
+/// `load_strict`, after the gather: a freeze writes its entry before the window goes.
 pub fn children_of(
     manager: &str,
     sidecar: &crate::common::registry::ConversationSidecar,
     reg: &crate::common::registry::ConversationRegistry,
+    frozen: &FrozenState,
 ) -> Vec<Child> {
-    children_where(sidecar, reg, |o| o.reports_to.as_deref() == Some(manager))
+    children_where(sidecar, reg, frozen, |o| {
+        o.reports_to.as_deref() == Some(manager)
+    })
 }
 
 /// The children, whoever started them, that may be working in the checkout `cwd`. Two of
@@ -1008,7 +1014,7 @@ pub fn out_in_checkout(
     if !sidecar.conversations.values().any(here) {
         return Vec::new();
     }
-    let mut kids = children_where(sidecar, &reg(), here);
+    let mut kids = children_where(sidecar, &reg(), &FrozenState::load(), here);
     kids.retain(Child::may_edit);
     kids
 }
@@ -1016,9 +1022,9 @@ pub fn out_in_checkout(
 fn children_where(
     sidecar: &crate::common::registry::ConversationSidecar,
     reg: &crate::common::registry::ConversationRegistry,
+    frozen: &FrozenState,
     wanted: impl Fn(&crate::common::registry::ConversationOverlay) -> bool,
 ) -> Vec<Child> {
-    let frozen = crate::common::frozen::FrozenState::load();
     let mut kids: Vec<Child> = sidecar
         .conversations
         .iter()
@@ -1086,6 +1092,7 @@ pub fn assess(
     wait: &Wait,
     sidecar: &crate::common::registry::ConversationSidecar,
     reg: &crate::common::registry::ConversationRegistry,
+    frozen: &FrozenState,
 ) -> Assessment {
     if wait.mode == WaitMode::Reply {
         // Its own reply counts: the human answered in this window, and it closed the question.
@@ -1103,7 +1110,7 @@ pub fn assess(
             asks: HashMap::new(),
         };
     }
-    let children = children_of(manager, sidecar, reg);
+    let children = children_of(manager, sidecar, reg, frozen);
     let (entries, sent) =
         Inbox::of(manager).map_or_else(|_| Default::default(), |i| (i.load(), i.load_sent()));
     let new = entries.len().saturating_sub(wait.baseline);
@@ -1212,15 +1219,13 @@ pub fn wake_if_due(
     if live || !wait.armed {
         return Ok(false);
     }
-    if crate::common::frozen::FrozenState::load()
-        .get(manager)
-        .is_none()
-    {
+    let frozen = FrozenState::load_strict()?;
+    if frozen.get(manager).is_none() {
         // Its frozen entry was discarded by hand: it was set aside for good.
         ConversationSidecar::edit(manager, |o| o.wait = None)?;
         return Ok(false);
     }
-    let a = assess(manager, &wait, &sidecar, reg);
+    let a = assess(manager, &wait, &sidecar, reg, &frozen);
     if !a.met {
         let out: Vec<&str> = a.out().iter().map(|c| c.place.as_str()).collect();
         println!(
@@ -2041,6 +2046,7 @@ mod tests {
             "m",
             &sc,
             &crate::common::registry::ConversationRegistry::default(),
+            &FrozenState::default(),
         );
         assert_eq!(kids.len(), 1);
         assert_eq!(kids[0].place, "argus@mini");
