@@ -171,7 +171,7 @@ every profile, never edit one (`hive fork` copies one into another profile).
   `gitcmd::run_capped`.
 - The dashboard has no login and listens on the LAN. A new endpoint takes ids and registered keys that
   hive looks up itself, never a path or a command, and creates no record for an unknown id. What another
-  website sends is refused before every handler (`serve/guard.rs`); an endpoint that changes something is a `POST`.
+  website sends is refused before every handler (`serve/guard.rs`); an endpoint that does something is a `POST`.
 
 ### Code
 

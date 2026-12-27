@@ -178,7 +178,20 @@ pub fn page(request: Request, mime: &str, body: String) {
 
 /// The answer to a request [`crate::serve::guard`] refuses. The reason is under `error`,
 /// where another machine's hive looks for it.
-pub fn refused(request: Request, why: &str) {
+///
+/// On its own thread, and only once the body has been read: tiny_http reads what is left of one
+/// when the request is dropped, with no time limit. A page that sent 100 MB and was left hung
+/// the request loop for good.
+pub fn refused(mut request: Request, why: &'static str) {
+    std::thread::spawn(move || {
+        if request.body_length().is_some() {
+            let _ = std::io::copy(request.as_reader(), &mut std::io::sink());
+        }
+        write_refusal(request, why);
+    });
+}
+
+fn write_refusal(request: Request, why: &str) {
     let r = Reply {
         status: 403,
         headers: vec![("Content-Type", JSON.to_string())],

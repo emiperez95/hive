@@ -5307,7 +5307,7 @@ async function openTodoWorktree() {
   ts.wtOpen = true;
   renderTodoStart();
   try {
-    const r = await (await fetch('/api/todo-branch?session=' + encodeURIComponent(ts.session) + '&text=' + encodeURIComponent(ts.text))).json();
+    const r = await postJson('/api/todo-branch', { session: ts.session, text: ts.text });
     // Don't overwrite what was typed while the suggestion was on its way.
     if (!ts.branch) ts.branch = r.branch || '';
     ts.source = r.source || 'slug';

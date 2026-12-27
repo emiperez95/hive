@@ -264,6 +264,12 @@ pub fn run_web_server(
     let bind_addr = format!("{host}:{port}");
     let server = Server::http(&bind_addr)
         .map_err(|e| anyhow::anyhow!("Failed to bind {}: {}", bind_addr, e))?;
+    // Not an address to open, and refused as one (`serve/guard.rs`).
+    let shown = if host == "0.0.0.0" {
+        "localhost"
+    } else {
+        &host
+    };
 
     let dev_path = if dev {
         let path = std::env::current_dir()
@@ -272,12 +278,12 @@ pub fn run_web_server(
         if path.exists() {
             eprintln!(
                 "Hive web dashboard running at http://{}:{} (dev mode)",
-                host, port
+                shown, port
             );
             eprintln!("  Serving HTML from: {}", path.display());
             Some(path)
         } else {
-            eprintln!("Hive web dashboard running at http://{}:{}", host, port);
+            eprintln!("Hive web dashboard running at http://{}:{}", shown, port);
             eprintln!(
                 "  warn: --dev but {} not found, using embedded HTML",
                 path.display()
@@ -285,7 +291,7 @@ pub fn run_web_server(
             None
         }
     } else {
-        eprintln!("Hive web dashboard running at http://{}:{}", host, port);
+        eprintln!("Hive web dashboard running at http://{}:{}", shown, port);
         None
     };
 
@@ -1657,10 +1663,13 @@ pub fn run_web_server(
 
             // A branch name for a todo. May call a model (~6s), so it answers from
             // its own thread — this loop serves every other request one at a time,
-            // and the sidebar polls on a 1.5s cadence.
-            (Method::Get, url) if path == "/api/todo-branch" => {
-                let session = query_param(url, "session");
-                let text = query_param(url, "text");
+            // and the sidebar polls on a 1.5s cadence. A `POST`, because a `GET` from another
+            // website can't always be told apart (`serve/guard.rs`).
+            (Method::Post, "/api/todo-branch") => {
+                let body = read_body(&mut request, &mut prebody);
+                let req: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                let field = |k: &str| req.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                let (session, text) = (field("session"), field("text"));
                 std::thread::spawn(move || {
                     let json = match (session, text) {
                         (Some(session), Some(text)) => {
@@ -2037,7 +2046,8 @@ pub fn run_web_server(
                     };
 
                     match crate::common::process::command("curl")
-                        .args(["-s", "--max-time", "10", &tts_url])
+                        // `-g`: `[1-9999]` in the address is not a range to fetch.
+                        .args(["-g", "-s", "--max-time", "10", &tts_url])
                         .output()
                     {
                         Ok(out) if out.status.success() => {

@@ -134,6 +134,23 @@ fn another_website_is_refused_and_every_client_still_works() {
         assert_eq!(w.ask("GET", path, &evil, ""), 403, "{path}");
     }
 
+    // A refused upload that stops half-way holds up nobody.
+    let mut stuck = std::net::TcpStream::connect(("127.0.0.1", p)).unwrap();
+    write!(
+        stuck,
+        "POST /api/send HTTP/1.1\r\n{evil}Content-Length: 100000000\r\n\r\nhalf"
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(w.ask("GET", "/api/config", &w.own(), ""), 200);
+    drop(stuck);
+
+    // It runs a model, and a `GET` from another site can look like one of ours.
+    let branch = "/api/todo-branch?session=x&text=y";
+    assert_eq!(w.ask("GET", branch, &w.own(), ""), 404);
+    let todo = r#"{"session":"x","text":"y"}"#;
+    assert_eq!(w.ask("POST", "/api/todo-branch", &w.own(), todo), 200);
+
     // The addresses a person opens. The LAN gate passes the bytes on as they are, so the
     // name in the address bar arrives here, from a browser with its Origin, from the iPhone
     // app's own calls, `curl` and other hives without one.

@@ -361,12 +361,8 @@ impl Api {
 
     pub fn suggest_branch(&self, session: String, text: String) {
         self.spawn(move |p| {
-            let path = format!(
-                "/api/todo-branch?session={}&text={}",
-                enc(&session),
-                enc(&text)
-            );
-            let r = match get(p, &path, 30).and_then(|b| json(&b)) {
+            let body = serde_json::json!({ "session": session, "text": text });
+            let r = match post_for(p, "/api/todo-branch", &body, 30).and_then(|b| json(&b)) {
                 None => Err("couldn't reach hive".to_string()),
                 Some(v) => match v["error"].as_str() {
                     Some(e) => Err(e.to_string()),
@@ -451,6 +447,10 @@ fn get(port: u16, path: &str, timeout_secs: u64) -> Option<String> {
 }
 
 fn post(port: u16, path: &str, body: &serde_json::Value) -> Option<String> {
+    post_for(port, path, body, 10)
+}
+
+fn post_for(port: u16, path: &str, body: &serde_json::Value, timeout_secs: u64) -> Option<String> {
     let body = body.to_string();
     request(
         port,
@@ -459,7 +459,7 @@ fn post(port: u16, path: &str, body: &serde_json::Value) -> Option<String> {
              Content-Length: {}\r\n\r\n{body}",
             body.len()
         ),
-        10,
+        timeout_secs,
     )
 }
 

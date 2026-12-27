@@ -13,7 +13,8 @@
 //!    machine's hive.
 //! 3. **`Sec-Fetch-Site` doesn't say another site.** It covers the `GET`s that carry no
 //!    `Origin`, such as an image's. Browsers send it only to `localhost`, a loopback address
-//!    and https, so over a `.local` name or a LAN address such a `GET` is not recognised.
+//!    and https, so over a `.local` name or a LAN address such a `GET` is not recognised, nor
+//!    is one that a typed address was redirected to. So what does something is a `POST`.
 //!    A link followed to a page is let through; into a frame, or to `/api/`, it is not.
 //!
 //! The port is not compared with the one listened on: an ssh forward has another.
@@ -123,12 +124,18 @@ fn host_name(host: &str) -> Option<String> {
     Some(name.to_ascii_lowercase())
 }
 
+/// `0.0.0.0` and `[::ffff:127.0.0.1]` lead here too, but nobody uses them, and browsers send
+/// no `Sec-Fetch-Site` to them.
 fn is_address(name: &str) -> bool {
-    name.parse::<Ipv4Addr>().is_ok()
-        || name
-            .strip_prefix('[')
-            .and_then(|n| n.strip_suffix(']'))
-            .is_some_and(|n| n.parse::<Ipv6Addr>().is_ok())
+    let v6 = |n: &str| n.strip_prefix('[')?.strip_suffix(']')?.parse().ok();
+    match (name.parse::<Ipv4Addr>(), v6(name)) {
+        (Ok(a), _) => !a.is_unspecified(),
+        (_, Some(a)) => {
+            let a: Ipv6Addr = a;
+            !a.is_unspecified() && a.to_ipv4_mapped().is_none()
+        }
+        _ => false,
+    }
 }
 
 /// This machine's name on the local network, `wyemac.local`. On macOS that is the Bonjour
@@ -195,6 +202,9 @@ mod tests {
             "[evil.example]",
             "::1",
             "mac",
+            "0.0.0.0:8375",
+            "[::]:8375",
+            "[::ffff:127.0.0.1]:8375",
             "host.docker.internal:8375",
         ] {
             assert!(!host(no), "{no}");
@@ -268,7 +278,7 @@ mod tests {
                 assert!(!from(Method::Get, page, site, "no-cors", "image"));
                 assert!(!from(Method::Post, page, site, "navigate", "document"));
             }
-            for api in ["/api/todo-branch", "/hls/x"] {
+            for api in ["/api/active", "/hls/x"] {
                 assert!(!from(Method::Get, api, site, "navigate", "document"));
                 assert!(!from(Method::Get, api, site, "no-cors", "image"));
             }
