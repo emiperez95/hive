@@ -82,6 +82,9 @@ Freezing acts on one **window**: it records the entry, then kills the window. Sk
 session and kills nothing.
 
 - The entry is written before the kill, so a session that is not on this tmux server is refused first.
+- **What is killed is looked up again right before** (`pane_to_kill`, for closing too): the row may be as old as
+  the note took to type. A pane id stays with its window when tmux renumbers; when that pane no longer holds
+  the conversation, nothing is killed and the reason is shown.
 - The auth profile comes from where the transcript is: a window's can differ from its session's.
 - **Thaw restores into the session that owns the cwd** (`restore_session_name`). The recorded session
   name is where the window happened to run, and goes stale.
@@ -91,8 +94,9 @@ session and kills nothing.
   the first window of a session it creates. The hook's mirror comes too late for it: a resumed Claude fires
   no hook that sees its title before the next prompt, and until then the window reads `claude`. A frozen
   entry's `window_name` may be such a made-up name, so the transcript's title goes first.
-- `frozen.json` has no lock, and a thaw saves the copy it read before its tmux calls: thaw several one
-  after another, in the background (`thaw_window_in`), or their commands can land in each other's pane.
+- A thaw takes its entry out of `frozen.json` as the file is after its tmux calls, so a freeze in between
+  keeps its own. Still thaw several one after another, in the background (`thaw_window_in`), or their
+  commands can land in each other's pane.
 - Thawing moves the board card back to Now, ends any `hive wait`, and announces held messages.
 
 ## Recovery (`R`)

@@ -51,9 +51,8 @@ pub fn run_wt_new(
     let hooks_dir = resolve_hooks_dir(config, project);
     let mut metadata = serde_json::json!({});
 
-    // Check if already registered (single load, reused for insertion later)
-    let mut state = WorktreeState::load();
-    if state.get(project, branch).is_some() {
+    // Check if already registered
+    if WorktreeState::load().get(project, branch).is_some() {
         bail!(
             "Worktree '{}/{}' already exists in registry. Delete it first.",
             project,
@@ -156,8 +155,8 @@ pub fn run_wt_new(
         tmux_session_created = true;
         println!("  Created tmux session '{}'", session_name);
 
-        // 9. Register in worktrees.json (reuse state loaded at step 1)
-        state.add(WorktreeEntry {
+        // 9. Register in worktrees.json, as it is now: the hooks above can take minutes.
+        let entry = WorktreeEntry {
             project_key: project.to_string(),
             branch: branch.to_string(),
             worktree_type: wt_type.to_string(),
@@ -165,8 +164,11 @@ pub fn run_wt_new(
             session_name: session_name.clone(),
             metadata: metadata.clone(),
             created_at: chrono::Utc::now().to_rfc3339(),
-        });
-        state.save()?;
+        };
+        WorktreeState::edit(|s| {
+            s.add(entry);
+            Ok(())
+        })?;
 
         // 10. Enable auto-approve if requested
         if auto_approve {
@@ -267,6 +269,17 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
             "Delete worktree '{}/{}' (session: '{}', path: {})?",
             project, branch, entry.session_name, entry.path
         );
+        match crate::common::instances::claudes_at(&entry.session_name, &worktree_path) {
+            Ok(running) => {
+                for i in running {
+                    println!(
+                        "  A Claude is running there, in window {} ({}) of '{}'",
+                        i.window_index, i.window_name, i.session_name
+                    );
+                }
+            }
+            Err(e) => println!("  Can't tell whether a Claude is running there: {e}"),
+        }
         print!("[y/N] ");
         std::io::Write::flush(&mut std::io::stdout()).ok();
 
@@ -276,6 +289,12 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
         if input != "y" && input != "yes" {
             println!("Aborted.");
             return Ok(());
+        }
+        // Commits on a branch outlive the worktree; on a detached HEAD they don't. After the
+        // answer: the question can stay open for long.
+        let repo = project_root.to_string_lossy();
+        if let Some(lost) = crate::common::prune::lost_with(&repo, &worktree_path) {
+            bail!("{lost}: nothing was deleted. Put them on a branch, or use --force");
         }
     }
 
@@ -313,9 +332,7 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
 
     // 6. Remove from worktrees.json only if git worktree was actually removed
     if git_removed {
-        let mut state = WorktreeState::load();
-        state.remove(project, branch);
-        state.save()?;
+        WorktreeState::edit(|s| Ok(s.remove(project, branch)))?;
         // Its session is gone for good; its todos would otherwise linger unclaimed.
         crate::cli::project::print_dropped_todos(&crate::common::todos::drop_session_todos(
             std::slice::from_ref(&entry.session_name),
@@ -491,6 +508,7 @@ struct PrunePlan {
     branches: Vec<(String, crate::common::prune::Verdict)>,
     /// Worktree records whose folder is already gone (`git worktree prune` drops them).
     stale: usize,
+    stale_verdict: crate::common::prune::Verdict,
 }
 
 /// Remove what Claude's background Workflows leave behind — agent worktrees under
@@ -504,6 +522,7 @@ pub fn run_wt_prune(
     dry_run: bool,
     yes: bool,
 ) -> Result<()> {
+    use crate::common::instances;
     use crate::common::prune::*;
     use std::collections::HashSet;
     use std::time::{Duration, SystemTime};
@@ -529,6 +548,21 @@ pub fn run_wt_prune(
     let now = SystemTime::now();
     let min_idle = Duration::from_secs(idle_hours * 3600);
 
+    // A `claude --worktree` left open is as clean and idle as a finished agent's.
+    let list_claudes = || {
+        let claudes = instances::detect_all_checked();
+        if let Err(e) = &claudes {
+            eprintln!("Can't tell where Claudes run, so no worktree is removed: {e}");
+        }
+        claudes.ok()
+    };
+    let in_use = |w: &GitWorktree, claudes: &Option<Vec<instances::ClaudeInstance>>| {
+        let dir = std::path::Path::new(&w.path);
+        let claudes = claudes.as_ref()?;
+        Some(claudes.iter().any(|i| instances::is_inside(&i.cwd, dir)))
+    };
+    let claudes = list_claudes();
+
     // Several projects can share one repo (a project registered at a subdirectory),
     // so plans are per git common dir, not per project.
     let mut seen = HashSet::new();
@@ -547,20 +581,22 @@ pub fn run_wt_prune(
 
         let all = list_worktrees(&repo);
         let stale = all.iter().filter(|w| w.prunable).count();
+        let stale_verdict = stale_verdict(&repo, &all);
         let worktrees: Vec<_> = all
             .iter()
             .filter(|w| !w.prunable && is_agent_worktree(&w.path))
             .map(|w| {
                 (
                     w.clone(),
-                    worktree_verdict(&worktree_facts(w, now), min_idle),
+                    worktree_verdict(&worktree_facts(w, in_use(w, &claudes), now), min_idle),
                 )
             })
             .collect();
-        // Branches still checked out once the planned removals are done.
+        // Branches still checked out once the planned removals are done: to git, also those
+        // of a stale record that stays.
         let checked_out: HashSet<&str> = all
             .iter()
-            .filter(|w| !w.prunable)
+            .filter(|w| !w.prunable || stale_verdict != Verdict::Remove)
             .filter(|w| {
                 !worktrees
                     .iter()
@@ -586,6 +622,7 @@ pub fn run_wt_prune(
             worktrees,
             branches,
             stale,
+            stale_verdict,
         });
     }
 
@@ -629,10 +666,15 @@ pub fn run_wt_prune(
                 p.stale
             );
         }
+        if let Verdict::Keep(why) = &p.stale_verdict {
+            println!("  keep    the stale record(s)  — {why}");
+        }
         println!();
         n_wt += p.worktrees.iter().filter(|(_, v)| removable(v)).count();
         n_br += doomed.len();
-        n_stale += p.stale;
+        if removable(&p.stale_verdict) {
+            n_stale += p.stale;
+        }
     }
 
     if n_wt + n_br + n_stale == 0 {
@@ -658,29 +700,45 @@ pub fn run_wt_prune(
         }
     }
 
+    // Everything is looked at again: the question can stay open for long.
+    let claudes = list_claudes();
     let mut failures = 0;
     for p in &plans {
         let mut fail = |what: &str, e: anyhow::Error| {
             eprintln!("  {}: {} — {}", p.label, what, e);
             failures += 1;
         };
-        if p.stale > 0 {
-            if let Err(e) = git_run(&p.repo, &["worktree", "prune"]) {
+        if p.stale > 0 && removable(&p.stale_verdict) {
+            let pruned = match stale_verdict(&p.repo, &list_worktrees(&p.repo)) {
+                Verdict::Keep(why) => Err(anyhow::anyhow!(why)),
+                Verdict::Remove => git_run(&p.repo, &["worktree", "prune"]),
+            };
+            if let Err(e) = pruned {
                 fail("worktree prune", e);
             }
         }
         for (w, v) in &p.worktrees {
             // No --force: if the tree changed since the plan, git refuses, and we keep it.
+            // It does not look at commits, nor at who runs there.
             if removable(v) {
-                if let Err(e) = git_run(&p.repo, &["worktree", "remove", &w.path]) {
+                let facts = worktree_facts(w, in_use(w, &claudes), SystemTime::now());
+                if let Verdict::Keep(why) = worktree_verdict(&facts, min_idle) {
+                    fail(&w.path, anyhow::anyhow!(why));
+                    continue;
+                }
+                if let Err(e) = git_run(&p.repo, &[&REMOVE_WORKTREE[..], &[&w.path]].concat()) {
                     fail(&w.path, e);
                 }
             }
         }
         for (b, v) in &p.branches {
             // -D, not -d: -d judges "merged" against the current HEAD, while the
-            // check that matters — every commit is on a remote — was made above.
+            // check that matters is this one: every commit is on a remote.
             if removable(v) {
+                if let Verdict::Keep(why) = branch_verdict(false, branch_unpushed(&p.repo, b)) {
+                    fail(b, anyhow::anyhow!(why));
+                    continue;
+                }
                 if let Err(e) = git_run(&p.repo, &["branch", "-D", b]) {
                     fail(b, e);
                 }

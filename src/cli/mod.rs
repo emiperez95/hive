@@ -425,8 +425,9 @@ pub enum Command {
         /// Act right away — from inside, this cuts the reply off
         #[arg(long)]
         now: bool,
-        /// Then `hive wt delete` its worktree — only when every commit on the branch
-        /// is on a remote and nothing is uncommitted. Refused while it has children out.
+        /// Then `hive wt delete` its worktree — only when every commit, on its branch and
+        /// on what is checked out, is on a remote, nothing is uncommitted and no other
+        /// Claude runs there. Refused while it has children out.
         #[arg(long)]
         delete_worktree: bool,
     },
@@ -688,7 +689,8 @@ pub enum WtCommand {
         /// Keep the git branch after removing the worktree
         #[arg(long)]
         keep_branch: bool,
-        /// Skip confirmation prompt
+        /// Skip the question and the checks: uncommitted changes, unpushed commits and
+        /// the Claudes running there go too
         #[arg(long)]
         force: bool,
     },

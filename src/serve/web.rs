@@ -807,37 +807,36 @@ pub fn run_web_server(
             }
 
             // Close a live conversation's tmux window (the board's "Close window"):
-            // the TUI's `Del`. The window is looked up from the gather by id, never
-            // taken from the client — it is the target of a `kill-window`. History
-            // stays on disk, so the conversation becomes Closed and resumable.
+            // the TUI's `Del`. The window is looked up by id, never taken from the
+            // client — it is the target of a `kill-window` — and looked at again right
+            // before it. History stays on disk, so the conversation becomes Closed and
+            // resumable.
             (Method::Post, "/api/close-window") => {
                 let body = read_body(&mut request, &mut prebody);
-                let json = (|| -> Option<String> {
-                    let req: serde_json::Value = serde_json::from_str(&body).ok()?;
-                    let id = req.get("id")?.as_str()?;
-                    let placement = shared_conversations
-                        .lock()
-                        .ok()?
-                        .iter()
-                        .find(|c| c.id == id && c.lifecycle == "live")?
-                        .placement
-                        .clone()?;
-                    let target = crate::common::tmux::exact_window(
-                        &placement.session_name,
-                        &placement.window_index,
-                    );
-                    let ok = crate::common::tmux::command()
-                        .args(["kill-window", "-t", &target])
-                        .output()
-                        .is_ok_and(|o| o.status.success());
-                    if ok {
+                // On its own thread: it gathers again.
+                let shared_conversations = Arc::clone(&shared_conversations);
+                std::thread::spawn(move || {
+                    let json = (|| -> Option<String> {
+                        let req: serde_json::Value = serde_json::from_str(&body).ok()?;
+                        let id = req.get("id")?.as_str()?;
+                        let placement = shared_conversations
+                            .lock()
+                            .ok()?
+                            .iter()
+                            .find(|c| c.id == id && c.lifecycle == "live")?
+                            .placement
+                            .clone()?;
+                        let pane = placement.pane_id.as_deref();
+                        if let Err(e) = crate::common::conversations::close_window(id, pane) {
+                            return Some(serde_json::json!({ "error": e.to_string() }).to_string());
+                        }
                         crate::common::reports::note_ended(id, "window closed");
-                    }
-                    Some(format!(r#"{{"ok":{ok}}}"#))
-                })()
-                .unwrap_or_else(|| r#"{"error":"not a live conversation"}"#.to_string());
-                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                let _ = request.respond(Response::from_string(json).with_header(header));
+                        Some(r#"{"ok":true}"#.to_string())
+                    })()
+                    .unwrap_or_else(|| r#"{"error":"not a live conversation"}"#.to_string());
+                    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                    let _ = request.respond(Response::from_string(json).with_header(header));
+                });
             }
 
             // This machine's own conversations, for a machine that lists them
@@ -1920,52 +1919,38 @@ pub fn run_web_server(
 
             (Method::Post, "/api/freeze") => {
                 // Freeze one Claude window. The frontend posts the window's identity (it has
-                // it from /api/active); we kill that window and record it for resume.
+                // it from /api/active); we kill that window and record it for resume. What is
+                // recorded comes from our own list: pages, and other machines' hives, also
+                // send a `cwd` and a `window_name`, which are not read.
                 let body = read_body(&mut request, &mut prebody);
-                let json = (|| -> Option<String> {
-                    use crate::common::frozen::{freeze_window, FreezeTarget};
-                    let req: serde_json::Value = serde_json::from_str(&body).ok()?;
-                    let session_name = req.get("session")?.as_str()?.to_string();
-                    let window_index = req.get("window_index")?.as_str()?.to_string();
-                    let cwd = req.get("cwd")?.as_str()?.to_string();
-                    let window_name = req
-                        .get("window_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let claude_session_id = req
-                        .get("session_id")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    let note = req.get("note").and_then(|v| v.as_str()).unwrap_or("");
-                    // The caller's view of that window may be old (another machine's is
-                    // a poll behind, a phone's page older): never kill a window that now
-                    // holds a different conversation.
-                    let active = shared_active.lock().map(|d| d.clone()).unwrap_or_default();
-                    if let Some(why) = crate::serve::server::freeze_target_moved(
-                        &active,
-                        &session_name,
-                        &window_index,
-                        claude_session_id.as_deref(),
-                    ) {
-                        return Some(serde_json::json!({ "error": why }).to_string());
-                    }
-                    let target = FreezeTarget {
-                        session_name,
-                        window_index,
-                        window_name,
-                        cwd,
-                        claude_session_id,
-                        host: None,
-                    };
-                    match freeze_window(&target, note) {
-                        Ok(_) => Some(r#"{"ok":true}"#.to_string()),
-                        Err(e) => Some(format!(r#"{{"error":"{}"}}"#, e)),
-                    }
-                })()
-                .unwrap_or_else(|| r#"{"error":"invalid request"}"#.to_string());
-                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                let _ = request.respond(Response::from_string(json).with_header(header));
+                // On its own thread: it gathers again.
+                let shared_active = Arc::clone(&shared_active);
+                std::thread::spawn(move || {
+                    let json = (|| -> Option<String> {
+                        use crate::common::frozen::freeze_window;
+                        let req: serde_json::Value = serde_json::from_str(&body).ok()?;
+                        let session = req.get("session")?.as_str()?;
+                        let window_index = req.get("window_index")?.as_str()?;
+                        let id = req.get("session_id").and_then(|v| v.as_str());
+                        let note = req.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                        // The caller's view of that window may be old (another machine's is
+                        // a poll behind, a phone's page older): never kill a window that now
+                        // holds a different conversation.
+                        let active = shared_active.lock().map(|d| d.clone()).unwrap_or_default();
+                        let done =
+                            crate::serve::server::freeze_target(&active, session, window_index, id)
+                                .and_then(|target| {
+                                    freeze_window(&target, note).map_err(|e| e.to_string())
+                                });
+                        match done {
+                            Ok(_) => Some(r#"{"ok":true}"#.to_string()),
+                            Err(e) => Some(serde_json::json!({ "error": e }).to_string()),
+                        }
+                    })()
+                    .unwrap_or_else(|| r#"{"error":"invalid request"}"#.to_string());
+                    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                    let _ = request.respond(Response::from_string(json).with_header(header));
+                });
             }
 
             (Method::Post, "/api/resume") => {

@@ -16,7 +16,7 @@ use crate::common::claude_sessions::{self, ClaudeSessionStatus};
 use crate::common::frozen::{discard_frozen, freeze_window, FreezeTarget};
 use crate::common::registry::{Conversation, ConversationSidecar, Stage};
 use crate::common::reports::{self, Inbox, Wait, WaitMode};
-use crate::common::tmux::{exact_window, sh_quote};
+use crate::common::tmux::sh_quote;
 
 /// How long a deferred freeze/close waits for the turn to end before giving up.
 const TURN_TIMEOUT_SECS: u64 = 30 * 60;
@@ -212,43 +212,60 @@ fn own_worktree(c: &Conversation) -> Result<crate::common::worktree::WorktreeEnt
         })
 }
 
-/// After the window is gone: `hive wt delete` the worktree — only when every commit on
-/// its branch is on a remote and nothing is uncommitted. Otherwise it stays, and the
-/// reason goes to the output (`after-turn.log` when deferred).
+/// After the window is gone: `hive wt delete` the worktree, unless something would be lost
+/// with it ([`why_kept`]). Then it stays, and the reason goes to the output
+/// (`after-turn.log` when deferred).
 fn delete_own_worktree(wt: &crate::common::worktree::WorktreeEntry) -> Result<()> {
-    let unpushed = crate::common::prune::branch_unpushed(&wt.path, &wt.branch);
-    let dirty = crate::common::gitcmd::read_only(&wt.path, &["status", "--porcelain"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| !o.stdout.is_empty());
-    match (unpushed, dirty) {
-        (Some(0), Some(false)) => {
-            crate::cli::worktree::run_wt_delete(&wt.project_key, &wt.branch, false, true)
+    if let Some(why) = why_kept(wt) {
+        println!("Kept worktree {}/{}: {why}", wt.project_key, wt.branch);
+        return Ok(());
+    }
+    crate::cli::worktree::run_wt_delete(&wt.project_key, &wt.branch, false, true)
+}
+
+/// What deleting this worktree would take with it: another conversation (`hive wt delete`
+/// ends its session), commits that are on no remote, uncommitted changes. What can't be
+/// read counts as something. Both its branch and `HEAD` are asked: the branch goes too, and
+/// another one, or none, may be checked out there.
+fn why_kept(wt: &crate::common::worktree::WorktreeEntry) -> Option<String> {
+    use crate::common::{instances, prune};
+    let dir = std::path::Path::new(&wt.path);
+    match instances::claudes_at(&wt.session_name, dir).as_deref() {
+        Ok([]) => {}
+        Ok([other, ..]) => {
+            return Some(format!(
+                "another Claude is running there (window {} of '{}')",
+                other.window_index, other.session_name
+            ))
         }
-        (Some(0), _) => {
-            println!(
-                "Kept worktree {}/{}: it has uncommitted changes (or its state can't be read)",
-                wt.project_key, wt.branch
-            );
-            Ok(())
-        }
-        (Some(n), _) => {
-            println!(
-                "Kept worktree {}/{}: {n} commit(s) on {} are on no remote — push, then \
-                 `hive wt delete {} {}`",
-                wt.project_key, wt.branch, wt.branch, wt.project_key, wt.branch
-            );
-            Ok(())
-        }
-        (None, _) => {
-            println!(
-                "Kept worktree {}/{}: couldn't tell whether its commits are pushed",
-                wt.project_key, wt.branch
-            );
-            Ok(())
+        Err(e) => return Some(format!("couldn't tell whether a Claude runs there: {e}")),
+    }
+    for (what, unpushed) in [
+        (
+            wt.branch.as_str(),
+            prune::branch_unpushed(&wt.path, &wt.branch),
+        ),
+        (
+            "HEAD, which is not that branch,",
+            prune::head_unpushed(&wt.path),
+        ),
+    ] {
+        match unpushed {
+            Some(0) => {}
+            Some(n) => {
+                return Some(format!(
+                    "{n} commit(s) on {what} are on no remote — push, then `hive wt delete {} {}`",
+                    wt.project_key, wt.branch
+                ))
+            }
+            None => return Some("couldn't tell whether its commits are pushed".to_string()),
         }
     }
+    if prune::has_submodules(&wt.path) {
+        return Some("it has submodules, whose commits hive can't check".to_string());
+    }
+    (!prune::is_clean(&wt.path))
+        .then(|| "it has uncommitted changes (or its state can't be read)".to_string())
 }
 
 fn close_subject(
@@ -265,8 +282,9 @@ fn close_subject(
         defer(&args)?;
         if let Some(wt) = &delete {
             println!(
-                "  Then deletes worktree {}/{} if every commit is pushed and it is clean \
-                 (else it stays; the reason goes to ~/.hive/cache/after-turn.log).",
+                "  Then deletes worktree {}/{} if every commit is pushed, it is clean and no \
+                 other Claude runs there (else it stays; the reason goes to \
+                 ~/.hive/cache/after-turn.log).",
                 wt.project_key, wt.branch
             );
         }
@@ -278,14 +296,7 @@ fn close_subject(
         println!("  End your reply now; anything after it is cut off.");
         return Ok(());
     }
-    let target = exact_window(&p.session_name, &p.window_index);
-    let ok = crate::common::tmux::command()
-        .args(["kill-window", "-t", &target])
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !ok {
-        bail!("failed to close window '{target}'");
-    }
+    crate::common::conversations::close_window(s.conv.id.as_str(), p.pane_id.as_deref())?;
     crate::common::reports::note_ended(s.conv.id.as_str(), "closed");
     println!("Closed {}", short(s.conv.id.as_str()));
     match delete {
@@ -315,6 +326,7 @@ fn freeze_subject(s: &Subject, note: &str, now: bool) -> Result<()> {
         session_name: p.session_name.clone(),
         window_index: p.window_index.clone(),
         window_name: p.window_name.clone(),
+        pane_id: p.pane_id.clone(),
         cwd: s.conv.cwd.clone(),
         claude_session_id: Some(id.to_string()),
         // `hive freeze` acts on a conversation of this machine (see `placement`).
@@ -488,6 +500,7 @@ pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bo
         session_name: p.session_name.clone(),
         window_index: p.window_index.clone(),
         window_name: p.window_name.clone(),
+        pane_id: p.pane_id.clone(),
         cwd: s.conv.cwd.clone(),
         claude_session_id: Some(id.clone()),
         host: None,

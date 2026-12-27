@@ -794,6 +794,56 @@ pub fn persist_parents(reg: &ConversationRegistry) {
     }
 }
 
+// ── The window of a kill ────────────────────────────────────────────────────
+
+/// The pane that holds conversation `id` right now, for a `kill-window`. An error when that
+/// is not the one it was last `seen` in (`None`: the caller doesn't know, and the one that holds
+/// it now is taken); it ends with `nothing` ("nothing was closed").
+///
+/// A window index does not stay with its window, and what a caller holds is as old as its
+/// last gather: a prompt left open, a page. A pane id does stay, through every renumbering,
+/// but another Claude may run in it by now. So this gathers again.
+pub(crate) fn pane_to_kill(id: &str, seen: Option<&str>, nothing: &str) -> Result<String> {
+    pane_holding(&gather_conversations(), id, seen, nothing)
+}
+
+fn pane_holding(
+    reg: &ConversationRegistry,
+    id: &str,
+    seen: Option<&str>,
+    nothing: &str,
+) -> Result<String> {
+    let short: String = id.chars().take(8).collect();
+    let now = reg
+        .conversations
+        .get(id)
+        .and_then(|c| c.placement.as_ref())
+        .ok_or_else(|| anyhow!("{short} no longer runs in its window: {nothing}"))?;
+    match &now.pane_id {
+        Some(pane) if seen.is_none_or(|s| s == pane) => Ok(pane.clone()),
+        _ => Err(anyhow!(
+            "{short} has moved to window {} of '{}': {nothing}",
+            now.window_index,
+            now.session_name
+        )),
+    }
+}
+
+/// Close conversation `id`, last seen in `seen_pane`: kill its window. Its history stays on
+/// disk. Refused when that pane no longer holds it. The caller checks that the conversation
+/// is one of this machine.
+pub fn close_window(id: &str, seen_pane: Option<&str>) -> Result<()> {
+    let pane = pane_to_kill(id, seen_pane, "nothing was closed")?;
+    let killed = crate::common::tmux::command()
+        .args(["kill-window", "-t", &pane])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !killed {
+        anyhow::bail!("tmux did not close the window of pane {pane}");
+    }
+    Ok(())
+}
+
 // ── Reopen (resume a closed conversation) ───────────────────────────────────
 
 /// Resolve a conversation's target tmux session name from its logical parent: a
@@ -1285,5 +1335,32 @@ mod tests {
         // No transition time from Claude: nothing to cap with.
         let today = Some("2026-12-15T09:49:22+00:00".to_string());
         assert_eq!(cap_at_idle(today.clone(), None), today);
+    }
+
+    #[test]
+    fn a_kill_goes_to_the_pane_that_was_seen_or_nowhere() {
+        let at = |pane: &str| {
+            let place = TmuxPlacement {
+                session_name: "s".into(),
+                window_index: "4".into(),
+                window_name: String::new(),
+                pane_id: Some(pane.into()),
+            };
+            ConversationRegistry::from_shadow(
+                &HookState::default(),
+                &[],
+                &HashMap::from([("aaaaaaaa-1".to_string(), place)]),
+                &ConversationSidecar::default(),
+            )
+        };
+        let hit = |pane, id, seen| pane_holding(&at(pane), id, seen, "nothing was closed");
+        assert_eq!(hit("%7", "aaaaaaaa-1", Some("%7")).unwrap(), "%7");
+        assert_eq!(hit("%7", "aaaaaaaa-1", None).unwrap(), "%7");
+        // Resumed in another window meanwhile.
+        let why = hit("%9", "aaaaaaaa-1", Some("%7")).unwrap_err().to_string();
+        assert!(why.contains("moved to window 4 of 's'"), "{why}");
+        let why = hit("%7", "bbbbbbbb-1", Some("%7")).unwrap_err().to_string();
+        assert!(why.contains("bbbbbbbb no longer runs"), "{why}");
+        assert!(why.ends_with("nothing was closed"), "{why}");
     }
 }

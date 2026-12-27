@@ -315,8 +315,18 @@ impl ProjectRegistry {
         })
     }
 
+    /// Load, apply `f` and save, under a lock: two writers at once keep both changes. An
+    /// error from `f` saves nothing. The only way to write the file.
+    pub fn edit<R>(f: impl FnOnce(&mut Self) -> anyhow::Result<R>) -> anyhow::Result<R> {
+        let _lock = crate::common::persistence::write_lock("projects.lock");
+        let mut registry = Self::load();
+        let out = f(&mut registry)?;
+        registry.save()?;
+        Ok(out)
+    }
+
     /// Save the registry to disk atomically (write .tmp, rename).
-    pub fn save(&self) -> anyhow::Result<()> {
+    fn save(&self) -> anyhow::Result<()> {
         let path = get_projects_file_path()
             .ok_or_else(|| anyhow::anyhow!("Cannot determine config directory"))?;
         if let Some(parent) = path.parent() {
@@ -418,9 +428,8 @@ impl ProjectRegistry {
 /// worktree key (`project/branch`) too. Best-effort and silent: unknown key or
 /// already-active project writes nothing.
 pub fn activate_project(key: &str) {
-    let mut registry = ProjectRegistry::load();
-    if registry.unarchive(key) {
-        let _ = registry.save();
+    if ProjectRegistry::load().unarchive(key) {
+        let _ = ProjectRegistry::edit(|r| Ok(r.unarchive(key)));
     }
 }
 

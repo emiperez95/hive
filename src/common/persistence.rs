@@ -51,6 +51,19 @@ pub(crate) fn lock_cache_file(name: &str, max: std::time::Duration) -> Option<st
     lock_file(&dir.join(name), max)
 }
 
+/// The lock of a state file, held across a load-modify-save of it (`conversations.lock`,
+/// `frozen.lock`, `worktrees.lock`, `projects.lock`). Never across a tmux call or a hook:
+/// others wait for it. `None` after 2s, and the caller writes all the same: what it just
+/// loaded is fresh, and a change made without the lock is better than one not made.
+#[must_use]
+pub(crate) fn write_lock(name: &str) -> Option<std::fs::File> {
+    let lock = lock_cache_file(name, std::time::Duration::from_secs(2));
+    if lock.is_none() {
+        crate::common::debug::debug_log(&format!("{name} not taken: writing without it"));
+    }
+    lock
+}
+
 pub(crate) fn lock_file(path: &std::path::Path, max: std::time::Duration) -> Option<std::fs::File> {
     use std::os::unix::io::AsRawFd;
     let file = std::fs::OpenOptions::new()

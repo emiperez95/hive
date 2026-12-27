@@ -64,10 +64,12 @@ Measured for one minute of the real page (18 sessions): an idle chat of 270 mess
 ## Endpoint rules
 
 - Take an id, a session name or a registered key, and look the rest up here. The directory git runs in,
-  or a new conversation starts in, never comes from the request. One exception stands: `/api/freeze`
-  records the `cwd` it is sent, and the thaw starts there.
+  or a new conversation starts in, never comes from the request. `/api/freeze` takes the directory from
+  its own list too: pages and other machines' hives still send a `cwd`, which is not read.
 - An overlay is written only for a conversation that exists (`/api/stage`, `/api/conv-notes`).
-- `/api/freeze` refuses when the named window no longer holds the named conversation.
+- `/api/freeze` refuses when the named window no longer holds the named conversation; with no id it means
+  the one the window holds. `/api/close-window` takes the id alone. Both look again right before the kill,
+  which takes a gather, so they answer from their own thread.
 - `/api/send` types whatever it gets, open prompt or not, because the phone answers prompts with it. Don't
   use it for text hive writes.
 - Todo indices are 0-based.

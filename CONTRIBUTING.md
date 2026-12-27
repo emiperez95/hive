@@ -59,7 +59,7 @@ If you're touching something that interacts with `~/.claude/`, `~/.hive/`, tmux 
 The codebase is intentionally conservative:
 
 - **No async runtime.** Everything is synchronous. Don't add `tokio`, `async-std`, etc. The web server (`tiny_http`) is a blocking single-thread accept loop.
-- **State is files.** JSON and TOML are written atomically (write `.tmp`, rename); the `.txt` lists are rewritten in place. `conversations.json` is also edited under a lock, through `ConversationSidecar::edit`. See `src/common/persistence.rs` and `src/common/registry.rs`.
+- **State is files.** JSON and TOML are written atomically (write `.tmp`, rename); the `.txt` lists are rewritten in place. `conversations.json`, `frozen.json`, `worktrees.json` and `projects.toml` are also edited under a lock, each through its type's `edit`. See `src/common/persistence.rs` and `src/common/registry.rs`.
 - **Platform gating** uses `#[cfg(target_os = "macos")]` with empty stubs on other platforms. Don't leak macOS-only APIs into general code.
 - **`anyhow::Result`** for error handling throughout. User-facing errors go through `.context("...")` so the message stays readable.
 - **Default to no comments.** Reserve them for non-obvious *why* or a subtle invariant. Don't restate what the code does.

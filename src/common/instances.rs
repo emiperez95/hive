@@ -17,6 +17,7 @@
 //! the same behaviour as before, with the same same-cwd ambiguity.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use sysinfo::System;
 
@@ -202,6 +203,34 @@ pub fn detect_instances_in(sessions: &[TmuxSession]) -> Vec<ClaudeInstance> {
     detect_claude_instances(sessions, &sys, &children_map, &hook_index)
 }
 
+/// [`detect_all_instances`] for a decision to delete something: an error when tmux can't be
+/// asked. Asked again for a moment first: a server that is just ending answers with one.
+pub fn detect_all_checked() -> anyhow::Result<Vec<ClaudeInstance>> {
+    let mut tries = 3;
+    loop {
+        match crate::common::tmux::get_tmux_sessions_checked() {
+            Ok(sessions) => return Ok(detect_instances_in(&sessions)),
+            Err(e) if tries == 1 => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
+        }
+        tries -= 1;
+    }
+}
+
+/// Every Claude that would be hit if the worktree at `dir`, whose tmux session is `session`,
+/// were deleted: the ones in that session, and the ones in that directory from any other.
+pub fn claudes_at(session: &str, dir: &Path) -> anyhow::Result<Vec<ClaudeInstance>> {
+    let mut all = detect_all_checked()?;
+    all.retain(|i| i.session_name == session || is_inside(&i.cwd, dir));
+    Ok(all)
+}
+
+/// Is `cwd` the directory `dir`, or below it? Both resolved: tmux reports a pane's real path.
+pub fn is_inside(cwd: &str, dir: &Path) -> bool {
+    use crate::common::prune::real_path;
+    real_path(Path::new(cwd)).starts_with(real_path(dir))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +296,15 @@ mod tests {
         );
         // A shared directory: no borrowing at all.
         assert!(all[3].cwd_shared && all[3].session_id.is_none() && !all[3].session_from_cwd);
+    }
+
+    #[test]
+    fn a_directory_holds_what_is_below_it_and_not_its_namesake() {
+        let dir = Path::new("/nowhere/wt/feat");
+        assert!(is_inside("/nowhere/wt/feat", dir));
+        assert!(is_inside("/nowhere/wt/feat/api", dir));
+        assert!(!is_inside("/nowhere/wt/feat-2", dir));
+        assert!(!is_inside("/nowhere/wt", dir));
     }
 
     #[test]
