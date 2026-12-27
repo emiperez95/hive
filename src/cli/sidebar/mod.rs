@@ -2137,6 +2137,8 @@ mod tests {
             assert_eq!(is_dim, dimmed, "{line}");
             let all = (0..40).map(text).collect::<Vec<_>>().join("\n");
             assert!(all.contains(line), "{line}: {all}");
+            // `[change]` is whole or not there.
+            assert_eq!(all.contains("[ch"), line.contains("[change]"), "{all}");
         }
         a.open_mode_picker("abc".into(), false);
         let s = screen(&mut a, 40, 40);
@@ -2170,7 +2172,7 @@ mod tests {
         a.frozen = vec![serde_json::from_value(serde_json::json!({
             "key": "mgr", "session_name": "🐝 hive", "window_label": "Lead",
             "note": "Waiting: hive/a", "relative": "5m ago",
-            "marks": { "mode": "orchestrator", "waiting": "any" },
+            "marks": { "mode": "orchestrator", "mode_untold": "orchestrator", "waiting": "any" },
         }))
         .unwrap()];
         let items = a.items();
@@ -2181,6 +2183,7 @@ mod tests {
         let s = screen(&mut a, 40, 40);
         let line = s.lines().find(|l| l.contains("2 ◆ Orchestrator")).unwrap();
         assert!(s.contains("Mode · Lead") && line.contains('✓'), "{s}");
+        assert!(line.contains("not told yet"), "{s}");
     }
 
     #[test]

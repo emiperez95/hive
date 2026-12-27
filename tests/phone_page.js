@@ -739,7 +739,8 @@ const tests = {
 };
 
 // The mode icon of a row, on the page and on the board, and the words that go with it.
-const modeCode = section('// The hive mode of a conversation', 'function convTitle(s, w)');
+const modeCode = section('// The hive mode of a conversation', 'function convTitle(s, w)')
+  + section('function renderModeRow(c)', 'function refreshInfoMode()') + 'const esc = s => s;';
 const board = fs.readFileSync(process.argv[2].replace(/web\.html$/, 'board.html'), 'utf8');
 const boardModes = board.slice(board.indexOf('const MODES = ['), board.indexOf('// The card as the latest poll has it'));
 const shown = html => ({
@@ -759,7 +760,14 @@ tests['a mode Claude was not told of is dimmed and named, the same on both pages
     const x = JSON.stringify(marks);
     assert.deepEqual(shown(vm.runInContext(`modeMark({ session_id: 'a', marks: ${x} })`, web)), want);
     assert.deepEqual(shown(vm.runInContext(`modeMark(${x})`, card)), want);
+    // In words: the info sheet's button, and the board's menu.
+    const said = want.says || 'None';
+    const row = host => vm.runInContext(`renderModeRow({ id: 'a', s: { host: ${host} }, w: { marks: ${x} } })`, web);
+    assert.ok(row('null').includes(`>${want.icon ? want.icon + ' ' : ''}${said} · Change<`), row('null'));
+    assert.ok(row("'mini'").includes('>Set on mini<'));
+    assert.equal(vm.runInContext(`modeText(${x})`, card), said);
   }
+  assert.ok(board.includes('Mode<span class="sub">${modeText(now)} ▸</span>'));
   // Picked on the page, before the server's marks say so: not told either.
   const picked = (mode, marks) => shown(vm.runInContext(
     `modePending.a = { mode: ${JSON.stringify(mode)}, busy: true, until: 0 }; modeMark({ session_id: 'a', marks: ${JSON.stringify(marks)} })`, web));

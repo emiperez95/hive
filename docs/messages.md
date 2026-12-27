@@ -112,7 +112,8 @@ since an older running hive drops unknown fields below that level (`Conversation
     one older than a minute, carries nothing: a wrong mode is worse than none.
   - **Orchestrator and coordinator always. Ship and discuss only when nobody spawned the conversation;
     task never.** A child's brief goes with the context and `reports_to` stays on the old id, so the
-    protocol would have the new one build without a brief and report to a manager it doesn't have.
+    protocol would have the new one build without a brief and report to a manager it doesn't have. An
+    orchestrator's own children stay with the old id too: their reports go to the conversation left behind.
   - The conversation left behind keeps its own `mode`: it is what that one was told, and a resume brings
     the protocol back whole.
   - A mode chosen for the new conversation wins, before its first prompt too: only one with no mode and

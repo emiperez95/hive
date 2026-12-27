@@ -4913,19 +4913,18 @@ function untoldOf(x) {
   if (mode === (marks.mode || null)) return marks.mode_untold || null;
   return mode || marks.mode;
 }
+// The entry whose icon is drawn: the untold one first.
+const shownMode = x => MODES.find(m => m.key === (untoldOf(x) || modeOf(x))) || MODES[0];
 // "Ship", "Ship · not told yet", "Ship off · not told yet" or "None".
 function modeText(x) {
-  const untold = untoldOf(x);
-  const m = MODES.find(m => m.key === (untold || modeOf(x))) || MODES[0];
-  return m.label + (untold ? (modeOf(x) ? '' : ' off') + ' · not told yet' : '');
+  return shownMode(x).label + (untoldOf(x) ? (modeOf(x) ? '' : ' off') + ' · not told yet' : '');
 }
 // The icon drawn before a title — the same mark as the terminal sidebar and the board card.
 function modeMark(x) {
-  const untold = untoldOf(x);
-  const m = MODES.find(m => m.key === (untold || modeOf(x)));
-  if (!m || !m.icon) return '';
+  const m = shownMode(x);
+  if (!m.icon) return '';
   const says = 'Mode: ' + modeText(x);
-  return `<span class="mode-ic ${m.key}${untold ? ' untold' : ''}" title="${says}" aria-label="${says}">${m.icon}</span>`;
+  return `<span class="mode-ic ${m.key}${untoldOf(x) ? ' untold' : ''}" title="${says}" aria-label="${says}">${m.icon}</span>`;
 }
 function convTitle(s, w) {
   const card = w.session_id && boardById[w.session_id];
@@ -5405,7 +5404,7 @@ function renderModeRow(c) {
   // Another machine's mode is not on the wire (its marks are computed there), so a
   // remote row says where it is set rather than claim "None".
   const remote = !!c.s.host;
-  const m = MODES.find(m => m.key === (untoldOf(c.w) || modeOf(c.w))) || MODES[0];
+  const m = shownMode(c.w);
   const busy = !!(modePending[c.id] && modePending[c.id].busy);
   const text = remote ? 'Set on ' + esc(c.s.host) : `${m.icon ? m.icon + ' ' : ''}${modeText(c.w)} · Change`;
   return `<span class="m" style="font-weight:400;color:var(--on-surface-variant)">Mode</span><button type="button" class="link-btn" aria-haspopup="dialog" ${remote || busy ? 'disabled' : ''} onclick="openModePicker()">${text}</button>`;

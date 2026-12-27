@@ -1226,6 +1226,12 @@ mod tests {
         let remote_cards = build_board(&[remote], &active, &sc);
         assert_eq!(remote_cards[0].mode, None);
         assert_eq!(remote_cards[0].mode_untold, None);
+        // A newer dashboard's mode, read by this build: no mode, and still a card.
+        let mut newer = serde_json::to_value(&cards[1]).unwrap();
+        newer["mode"] = "later".into();
+        newer["mode_untold"] = "later".into();
+        let card: BoardCard = serde_json::from_value(newer).unwrap();
+        assert_eq!((card.mode, card.mode_untold), (None, None));
         // Never placed → Now; there is no Unsorted column.
         assert_eq!(cards[0].stage, Stage::Now);
         assert_eq!(cards[1].stage, Stage::Waiting);

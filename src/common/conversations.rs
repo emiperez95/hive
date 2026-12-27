@@ -1051,7 +1051,8 @@ mod tests {
         let e = evidence(Some(("b", true)), Some(("a", false)), Some("a"));
         assert_eq!(e.known().as_deref(), Some("b"));
         assert!(!e.is_fresh());
-        // After `/clear`, before the first prompt: still the conversation it left.
+        // A Claude that writes no transcript at `/clear` (2.1.358 does): until the first
+        // prompt still the conversation it left.
         let e = evidence(Some(("b", false)), Some(("a", false)), None);
         assert_eq!(e.known().as_deref(), Some("a"));
         let e = evidence(Some(("b", false)), None, Some("a"));

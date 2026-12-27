@@ -192,19 +192,14 @@ pub struct ForkPlan {
     pub copy_to: Option<PathBuf>,
 }
 
-/// Build the plan. `mid_turn`: the source is the conversation running this (a slash
-/// command), so its last tool call will look unfinished to the fork. `mode_off`: what
-/// `modes::fork_notice` has to say about the source's mode.
+/// Build the plan. `prompt` is the fork's first message ([`orientation`]).
 pub fn plan(
     src: &ForkSource,
     dst: &ForkTarget,
     new_id: &str,
-    directive: Option<&str>,
-    mid_turn: bool,
-    mode_off: Option<&str>,
+    prompt: &str,
     prompt_file: Option<&Path>,
 ) -> ForkPlan {
-    let prompt = orientation(&src.id, &src.cwd, &dst.cwd, directive, mid_turn, mode_off);
     let command = format!(
         "claude --resume {} --fork-session --session-id {} {}",
         src.id,
@@ -214,7 +209,7 @@ pub fn plan(
         // so a directive past a sentence used to lose the whole command.
         match prompt_file {
             Some(f) => cat_arg(f),
-            None => sh_quote(&prompt),
+            None => sh_quote(prompt),
         }
     );
     let copy_to = match (src.profile_dir(), dst.profile_dir()) {
@@ -231,7 +226,7 @@ pub fn plan(
     ForkPlan {
         new_id: new_id.to_string(),
         command,
-        prompt,
+        prompt: prompt.to_string(),
         prompt_file: prompt_file.map(Path::to_path_buf),
         copy_to,
     }
@@ -241,6 +236,8 @@ pub fn plan(
 ///
 /// Without it the fork wakes up mid-history believing it is the original — and, after
 /// a self-fork, looking at a `hive fork` call with no result that it may well retry.
+/// `mid_turn`: the source is the conversation running this (a slash command), so its last
+/// tool call will look unfinished. `mode_off`: what `modes::fork_notice` has to say.
 pub fn orientation(
     src_id: &str,
     src_cwd: &str,
@@ -309,23 +306,20 @@ pub fn fork(
     let new_id = new_uuid()?;
     let file = prompt_dir().map(|d| d.join(format!("{new_id}.txt")));
     // The fork starts with no mode, and the protocol is in the history it is given.
-    let sidecar = ConversationSidecar::load_strict();
-    let mode_off = crate::common::modes::fork_notice(match &sidecar {
-        Ok(sc) => Ok(sc.conversations.get(&src.id)),
-        Err(_) => Err(()), // named below, where the link to the source isn't recorded either
-    });
-    let plan_with = |f: Option<&Path>| {
-        plan(
-            src,
-            dst,
-            &new_id,
-            directive,
-            mid_turn,
-            mode_off.as_deref(),
-            f,
-        )
+    let mode_off = match ConversationSidecar::load_strict() {
+        Ok(sc) => crate::common::modes::fork_notice(sc.conversations.get(&src.id)),
+        // Why is said below, where the link to the source isn't recorded either.
+        Err(_) => Some(crate::common::modes::fork_notice_unknown()),
     };
-    let mut p = plan_with(file.as_deref());
+    let prompt = orientation(
+        &src.id,
+        &src.cwd,
+        &dst.cwd,
+        directive,
+        mid_turn,
+        mode_off.as_deref(),
+    );
+    let mut p = plan(src, dst, &new_id, &prompt, file.as_deref());
     let unwritten = match &p.prompt_file {
         Some(f) => write_prompt_file(f, &p.prompt)
             .err()
@@ -335,7 +329,7 @@ pub fn fork(
     if let Some(why) = unwritten {
         // No file to read back, so the prompt would have to be typed — and a typed
         // command past the limit is cut and never runs, while this reports a fork.
-        p = plan_with(None);
+        p = plan(src, dst, &new_id, &prompt, None);
         if p.command.len() > TYPED_COMMAND_MAX {
             return Err(anyhow!(
                 "{why}, and the command is too long to type ({} bytes)",
@@ -471,9 +465,7 @@ mod tests {
             &src(".claude-work"),
             &dst("/p/hive", Some("/h/.claude-work")),
             NEW,
-            None,
-            false,
-            None,
+            "hi",
             None,
         );
         assert!(p.command.starts_with(&format!(
@@ -492,9 +484,7 @@ mod tests {
             &src(".claude-work"),
             &dst("/wt/hive/feature", Some("/h/.claude-work")),
             NEW,
-            None,
-            false,
-            None,
+            "hi",
             None,
         );
         assert_eq!(p.copy_to, None);
@@ -506,9 +496,7 @@ mod tests {
             &src(".claude"),
             &dst("/p/hive", Some("/h/.claude-work")),
             NEW,
-            None,
-            false,
-            None,
+            "hi",
             None,
         );
         assert_eq!(
@@ -525,9 +513,7 @@ mod tests {
             &src(".claude"),
             &dst("/p/hive", None),
             NEW,
-            Some("don't run $(rm -rf ~) or `x`"),
-            true,
-            None,
+            "don't run $(rm -rf ~) or `x`",
             None,
         );
         let quoted = p.command.splitn(7, ' ').nth(6).unwrap();
@@ -539,27 +525,23 @@ mod tests {
     fn a_prompt_file_keeps_the_typed_command_short_whatever_the_directive() {
         let long = "word ".repeat(2000);
         let file = PathBuf::from(format!("/h/.hive/cache/prompts/{NEW}.txt"));
+        let prompt = orientation(
+            SRC,
+            "/p/hive",
+            "/wt/hive/a-long-branch-name",
+            Some(&long),
+            true,
+            None,
+        );
         let p = plan(
             &src(".claude"),
             &dst("/wt/hive/a-long-branch-name", None),
             NEW,
-            Some(&long),
-            true,
-            None,
+            &prompt,
             Some(&file),
         );
         // The whole orientation goes to the file, not just the directive…
-        assert_eq!(
-            p.prompt,
-            orientation(
-                SRC,
-                "/p/hive",
-                "/wt/hive/a-long-branch-name",
-                Some(&long),
-                true,
-                None
-            )
-        );
+        assert_eq!(p.prompt, prompt);
         assert_eq!(p.prompt_file.as_deref(), Some(file.as_path()));
         // …and none of it is typed.
         assert!(p.command.len() < 300, "typed: {} bytes", p.command.len());

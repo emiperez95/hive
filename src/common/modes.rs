@@ -248,26 +248,26 @@ pub fn untold(o: &ConversationOverlay, starting: bool) -> Option<Mode> {
 }
 
 /// What a fork's first message says about the mode of its source, one line. `None` when
-/// the source has no mode and none is left in its history. `Err`: the overlay can't be
-/// read, so whether there was one is not known.
-pub fn fork_notice(source: Result<Option<&ConversationOverlay>, ()>) -> Option<String> {
-    let whose = match source {
-        Err(()) => "If the original is in a hive mode, that mode".to_string(),
-        Ok(o) => {
-            let o = o?;
-            // Both, when it was switched and not told yet: the history holds the first.
-            let mut names: Vec<&str> = o.mode_injected.as_deref().into_iter().collect();
-            names.extend(o.mode.map(Mode::name).filter(|m| !names.contains(m)));
-            if names.is_empty() {
-                return None;
-            }
-            format!("The original's {} mode", names.join(" / "))
-        }
-    };
-    Some(format!(
+/// the source has no mode and none is left in its history.
+pub fn fork_notice(source: Option<&ConversationOverlay>) -> Option<String> {
+    let o = source?;
+    // Both, when it was switched and not told yet: the history holds the first.
+    let mut names: Vec<&str> = o.mode_injected.as_deref().into_iter().collect();
+    names.extend(o.mode.map(Mode::name).filter(|m| !names.contains(m)));
+    let whose = format!("The original's {} mode", names.join(" / "));
+    (!names.is_empty()).then(|| off_in_fork(&whose))
+}
+
+/// The same when the overlay can't be read, so whether the source has a mode is not known.
+pub fn fork_notice_unknown() -> String {
+    off_in_fork("If the original is in a hive mode, that mode")
+}
+
+fn off_in_fork(whose: &str) -> String {
+    format!(
         "{whose} is off in this fork: its protocol above no longer applies. If hive turns \
          a mode on here, it sends you the protocol again."
-    ))
+    )
 }
 
 /// The mode a conversation started by `/clear` takes from the one it replaces in the
@@ -275,7 +275,8 @@ pub fn fork_notice(source: Result<Option<&ConversationOverlay>, ()>) -> Option<S
 /// Ship and discuss only when nobody spawned it: a child's brief is gone with the context,
 /// and `reports_to` stays on the old id, so the protocol would send the new one to build
 /// without a brief and to report to a manager it does not have. Task never: it is one job
-/// for a manager.
+/// for a manager. (The children of an orchestrator stay with the old id too: what they
+/// report is in the inbox of the conversation left behind.)
 pub fn carried(old: &ConversationOverlay) -> Option<Mode> {
     old.mode.filter(|m| match m {
         Mode::Orchestrator | Mode::Coordinator => true,
@@ -312,16 +313,10 @@ fn cleared_file() -> Option<std::path::PathBuf> {
     Some(dir.join(format!("{pid}.json")))
 }
 
-/// Run by the `SessionEnd` hook of a `/clear`: conversation `id` is being replaced. Written
-/// only when it has a mode to pass on; a note left by an earlier `/clear` goes either way.
+/// Run by the `SessionEnd` hook of a `/clear`: conversation `id` is being replaced. Always
+/// noted, mode or not: what to carry is decided once, by [`carry_over`].
 pub fn note_cleared(id: &str) {
     let Some(file) = cleared_file() else { return };
-    let sidecar = ConversationSidecar::load();
-    if sidecar.conversations.get(id).and_then(carried).is_none() {
-        // Mostly there is none.
-        let _ = std::fs::remove_file(&file);
-        return;
-    }
     let note = Cleared {
         from: id.to_string(),
         at: chrono::Utc::now().timestamp(),
@@ -333,13 +328,16 @@ pub fn note_cleared(id: &str) {
         Ok(std::fs::rename(&tmp, &file)?)
     };
     if let Err(e) = write() {
-        crate::common::debug::debug_log(&format!("/clear of {id}: its mode is not kept: {e}"));
+        // One left by an earlier `/clear` would name the wrong conversation.
+        let _ = std::fs::remove_file(&file);
+        eprintln!("hive: the mode of {id} is not kept through /clear: {e}");
     }
 }
 
 /// Run by the `SessionStart` hook of a `/clear`, before [`hook_context`]: conversation
 /// `new` takes the mode of the one it replaces. The mode is read now, so one picked while
-/// the hooks ran counts; one already set on `new` stays.
+/// the hooks ran counts; one already set on `new` stays. A failure goes to stderr, which
+/// Claude shows in its hook log: a hook must not fail.
 pub fn carry_over(new: &str) {
     let Some(file) = cleared_file() else { return };
     let Ok(text) = std::fs::read_to_string(&file) else {
@@ -350,21 +348,21 @@ pub fn carry_over(new: &str) {
     let old = serde_json::from_str::<Cleared>(&text)
         .ok()
         .and_then(|c| c.replaced_by(new, chrono::Utc::now().timestamp()));
-    let sidecar = ConversationSidecar::load();
-    let Some(mode) = old
-        .and_then(|id| sidecar.conversations.get(&id).cloned())
-        .as_ref()
-        .and_then(carried)
-    else {
-        return;
+    let Some(old) = old else { return };
+    let carry = || -> anyhow::Result<()> {
+        // Strict: a file that can't be read is not a conversation without a mode.
+        let sidecar = ConversationSidecar::load_strict()?;
+        let Some(mode) = sidecar.conversations.get(&old).and_then(carried) else {
+            return Ok(());
+        };
+        ConversationSidecar::edit(new, |o| {
+            if o.mode.is_none() && o.mode_injected.is_none() {
+                o.mode = Some(mode);
+            }
+        })
     };
-    let edit = ConversationSidecar::edit(new, |o| {
-        if o.mode.is_none() && o.mode_injected.is_none() {
-            o.mode = Some(mode);
-        }
-    });
-    if let Err(e) = edit {
-        crate::common::debug::debug_log(&format!("/clear to {new}: its mode is not kept: {e}"));
+    if let Err(e) = carry() {
+        eprintln!("hive: the mode of {old} is not kept through /clear: {e}");
     }
 }
 
@@ -514,8 +512,8 @@ mod tests {
 
     #[test]
     fn a_fork_is_told_only_of_a_mode_its_source_had_or_was_told() {
-        let said = |m, i| fork_notice(Ok(Some(&overlay(m, i))));
-        assert_eq!(fork_notice(Ok(None)), None);
+        let said = |m, i| fork_notice(Some(&overlay(m, i)));
+        assert_eq!(fork_notice(None), None);
         assert_eq!(said(None, None), None);
         for (m, i) in [
             (Some(Mode::Ship), Some("ship")),
@@ -529,7 +527,7 @@ mod tests {
         let s = said(Some(Mode::Ship), Some("discuss")).unwrap();
         assert!(s.contains("discuss / ship mode is off"), "{s}");
         // Not known is said as not known, not left out.
-        assert!(fork_notice(Err(())).unwrap().starts_with("If the original"));
+        assert!(fork_notice_unknown().starts_with("If the original"));
     }
 
     #[test]
@@ -559,7 +557,9 @@ mod tests {
             at: 1000,
         };
         assert_eq!(note().replaced_by("new", 1001).as_deref(), Some("old"));
-        assert_eq!(note().replaced_by("new", 1000 + CLEARED_SECS + 1), None);
+        for (age, taken) in [(0, true), (CLEARED_SECS, true), (CLEARED_SECS + 1, false)] {
+            assert_eq!(note().replaced_by("new", 1000 + age).is_some(), taken);
+        }
         assert_eq!(note().replaced_by("new", 999), None);
         assert_eq!(note().replaced_by("old", 1001), None);
     }

@@ -291,6 +291,41 @@ fn clear_keeps_the_mode_and_sends_the_whole_protocol() {
     assert_eq!(w.prompt(NEW), "");
 }
 
+/// Not readable while the first hook runs only: nothing is lost. At the second: nothing is
+/// carried, and the file stays as it is.
+#[test]
+fn clear_with_an_overlay_that_cannot_be_read() {
+    let w = World::new("cleartorn");
+    w.told("orchestrator");
+    let file = w.root.join("home/.hive/cache/conversations.json");
+    let whole = std::fs::read_to_string(&file).unwrap();
+    let end = || w.hook_of(Some(PID), "SessionEnd", OLD, ("reason", "clear"));
+    let start = || w.hook_of(Some(PID), "SessionStart", NEW, ("source", "clear"));
+
+    std::fs::write(&file, "{ torn").unwrap();
+    end();
+    assert_eq!(start(), "");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ torn");
+
+    end();
+    std::fs::write(&file, whole).unwrap();
+    assert!(start().contains("orchestrator mode is ON"));
+}
+
+/// `hive mode` promises a message only when the hook will send one.
+#[test]
+fn the_command_says_told_at_the_next_prompt_only_when_it_is() {
+    let w = World::new("cli");
+    let mode = |m: &str| w.ok(&["mode", m, "--id", OLD]).contains("next prompt");
+    assert!(mode("ship"));
+    assert!(!mode("off"), "never told, so nothing to call off");
+    w.told("ship");
+    assert!(mode("off"));
+    assert!(mode("off"), "still not told");
+    assert!(w.prompt(OLD).contains("ship mode is off"));
+    assert!(!mode("off"));
+}
+
 #[test]
 fn a_mode_chosen_after_clear_wins_over_the_one_it_kept() {
     let w = World::new("after");
@@ -343,6 +378,10 @@ fn nothing_is_kept_when_it_is_not_certain_what_was_replaced() {
     // Claude does not say which process it is.
     end(None, "clear");
     assert_eq!(start(None), "");
+    // Another `/clear` came in between, from a conversation without a mode.
+    end(Some(PID), "clear");
+    w.hook_of(Some(PID), "SessionEnd", MANAGER, ("reason", "clear"));
+    assert_eq!(start(Some(PID)), "");
     // It is an old one.
     end(Some(PID), "clear");
     let file = w.root.join(format!("home/.hive/cache/cleared/{PID}.json"));

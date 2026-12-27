@@ -504,19 +504,26 @@ fn mode_of(id: &str) -> (Option<crate::common::modes::Mode>, bool) {
 
 /// What the TUI's mode selector (`o`) picked. Returns the footer's notice.
 fn set_mode(id: &str, mode: Option<crate::common::modes::Mode>) -> String {
-    let short = id.get(..8).unwrap_or(id);
     match crate::cli::msg::set_mode(id, mode, false) {
-        Ok(()) => match mode {
-            Some(m) => format!(
-                "{short} → {} {} mode (told at its next prompt)",
-                m.icon(),
-                m.name()
-            ),
-            None if mode_of(id).1 => format!("{short} → no mode (told at its next prompt)"),
-            None => format!("{short} → no mode"),
-        },
+        Ok(()) => {
+            let (_, untold) = mode_of(id);
+            mode_notice(id.get(..8).unwrap_or(id), mode, untold)
+        }
         Err(e) => format!("couldn't set the mode: {e}"),
     }
+}
+
+fn mode_notice(short: &str, mode: Option<crate::common::modes::Mode>, untold: bool) -> String {
+    let what = match mode {
+        Some(m) => format!("{} {} mode", m.icon(), m.name()),
+        None => "no mode".to_string(),
+    };
+    let when = if untold {
+        " (told at its next prompt)"
+    } else {
+        ""
+    };
+    format!("{short} → {what}{when}")
 }
 
 /// Set (or clear) a conversation's pinned flag (persisted overlay).
@@ -8593,5 +8600,24 @@ mod tests {
             .values()
             .any(|c| c.is_remote() && c.lifecycle == Lifecycle::Live));
         assert!(nothing_live_here(&only_remote));
+    }
+
+    #[test]
+    fn the_mode_notice_promises_a_message_only_when_one_will_come() {
+        use crate::common::modes::Mode;
+        assert_eq!(
+            mode_notice("abc", Some(Mode::Ship), true),
+            "abc → ⇡ ship mode (told at its next prompt)"
+        );
+        // Back to the mode Claude already follows.
+        assert_eq!(
+            mode_notice("abc", Some(Mode::Ship), false),
+            "abc → ⇡ ship mode"
+        );
+        assert_eq!(
+            mode_notice("abc", None, true),
+            "abc → no mode (told at its next prompt)"
+        );
+        assert_eq!(mode_notice("abc", None, false), "abc → no mode");
     }
 }
