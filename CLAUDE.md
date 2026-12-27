@@ -192,8 +192,8 @@ every profile, never edit one (`hive fork` copies one into another profile).
 
 ## Tests
 
-Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. `tests/ask.rs`, `remote_ask.rs`,
-`remote_view.rs` and `reopen.rs` need tmux (skipped without it, a failure in CI).
+Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. Those with a
+`no_tmux` guard (`ask.rs`, `new.rs`, `remote_view.rs`, …) need tmux (skipped without it, a failure in CI).
 
 - A test that runs `hive` sets its own `$HOME` and unsets `CLAUDE_CONFIG_DIR`, `CLAUDE_PID`,
   `CLAUDE_CODE_SESSION_ID`, `TMUX` and `TMUX_PANE`: run from a conversation, it would otherwise act on that

@@ -435,6 +435,9 @@ fn sweep_prompt_files(dir: &std::path::Path, max_age: std::time::Duration) {
 /// So is one with a control character: quoted or not, a typed tab is the shell's completion.
 /// If the file can't be written the prompt is typed after all (the old behaviour), and
 /// the reason goes to the debug log.
+///
+/// This keeps the text from the shell, not from claude's own argument parser: see
+/// `conversations::claude_with`. (`hive wt new --prompt` does not go through that yet.)
 pub fn prompt_arg(prompt: &str) -> String {
     prompt_arg_in(prompt_dir().as_deref(), prompt)
 }
@@ -531,6 +534,15 @@ pub fn switch_client_to(client_tty: &str, session: &str, window_index: Option<&s
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// Move one specific client to a pane, by its id: its session, window and pane become the
+/// ones the client shows, whichever are current by now.
+pub fn switch_client_to_pane(client_tty: &str, pane: &str) -> bool {
+    command()
+        .args(["switch-client", "-c", client_tty, "-t", pane])
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 /// Get session names attached to tmux clients other than the caller's.

@@ -89,6 +89,8 @@ impl World {
             .env("SHELL", "/bin/sh")
             .env("TMUX_TMPDIR", self.root.join("tmux"))
             .env("HIVE_NO_NOTIFY", "1")
+            // A shell that ends with the server would write it into a folder being removed.
+            .env("HISTFILE", "/dev/null")
             .current_dir(&self.root);
         support::isolated(c)
     }
@@ -101,6 +103,22 @@ impl World {
                 .env("HIVE_TERMINAL", "ghostty"),
             input,
         )
+    }
+
+    /// The workflow's own script; what it prints becomes a notification.
+    fn alfred(&self, project: &str, text: &str, env: &[(&str, &str)]) -> String {
+        let out = ok(run(
+            self.cmd("/bin/bash")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/alfred/new-conversation"
+                ))
+                .arg(text)
+                .env("hive_project", project)
+                .envs(env.iter().copied()),
+            "",
+        ));
+        String::from_utf8(out.stdout).unwrap()
     }
 
     /// Run `f`, then what the one `claude` it started was given: its folder, then its
@@ -141,6 +159,11 @@ impl World {
         self.tmux(&["list-windows", "-t", &format!("={session}")])
             .lines()
             .count()
+    }
+
+    /// The window that the attached client shows.
+    fn client_window(&self) -> String {
+        self.tmux(&["list-clients", "-F", "#{window_id}"])
     }
 
     /// The session that the attached client shows.
@@ -281,19 +304,6 @@ fn what_is_typed_in_alfred_reaches_claude_unchanged() {
     let w = World::new("c");
     w.session("N net", "net");
     let pwned = w.root.join("pwned").display().to_string();
-    let alfred = |text: &str| {
-        let out = ok(run(
-            w.cmd("/bin/bash")
-                .arg(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/assets/alfred/new-conversation"
-                ))
-                .arg(text)
-                .env("hive_project", "net"),
-            "",
-        ));
-        String::from_utf8(out.stdout).unwrap()
-    };
     let nasty = format!("it's \"x\" `touch {pwned}` $(touch {pwned}) \\ %s; !! ~ * #{{pane_id}} ;");
     let long = format!("{nasty}\n").repeat(40) + "the end";
     // (typed, the arguments claude gets)
@@ -311,9 +321,13 @@ fn what_is_typed_in_alfred_reaches_claude_unchanged() {
     ];
     for (typed, args) in cases {
         let got = w.started(|| {
-            let said = alfred(typed);
-            // No terminal is attached here, and that is said.
-            assert!(said.contains("no terminal is attached"), "{said}");
+            // No terminal is attached here, and only that is said.
+            let said = w.alfred("net", typed, &[]);
+            assert_eq!(
+                said,
+                "The conversation runs in N net, but no terminal is attached to tmux and \
+                 Ghostty could not be started"
+            );
         });
         assert_eq!(&got[1..], args, "typed: {typed:?}");
     }
@@ -323,22 +337,40 @@ fn what_is_typed_in_alfred_reaches_claude_unchanged() {
 #[test]
 fn alfred_is_told_what_went_wrong() {
     let w = World::new("d");
-    let alfred = || {
-        let out = ok(run(
-            w.cmd("/bin/bash")
-                .arg(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/assets/alfred/new-conversation"
-                ))
-                .arg("hi")
-                .env("hive_project", "nope"),
-            "",
-        ));
-        String::from_utf8(out.stdout).unwrap()
-    };
-    assert!(alfred().contains("unknown project 'nope'"));
-    std::fs::remove_file(w.root.join("home/.local/bin/hive")).unwrap();
-    assert!(alfred().contains("hive is not installed"));
+    let said = w.alfred("nope", "hi", &[]);
+    assert_eq!(said, "Error: unknown project 'nope'");
+    let hive = w.root.join("home/.local/bin/hive");
+    std::fs::remove_file(&hive).unwrap();
+    assert!(w.alfred("net", "hi", &[]).contains("is not installed"));
+    script(&hive, "exit 3");
+    assert_eq!(w.alfred("net", "hi", &[]), "hive failed (exit 3)");
+}
+
+/// Alfred runs them at the same time: each message gets its own window, whoever makes the
+/// session.
+#[test]
+fn messages_sent_at_once_all_start() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("g");
+    std::thread::scope(|s| {
+        for i in 0..4 {
+            let w = &w;
+            s.spawn(move || ok(w.hive(&["front", "--no-switch", &format!("message {i}")], "")));
+        }
+    });
+    let sent = wait_for("four conversations", || {
+        let mut sent: Vec<String> = std::fs::read_dir(w.root.join("started"))
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .map(|t| t.split('\0').nth(1).unwrap().to_string())
+            .collect();
+        sent.sort();
+        (sent.len() == 4).then_some(sent)
+    });
+    assert_eq!(sent, ["message 0", "message 1", "message 2", "message 3"]);
+    assert_eq!(w.windows(FRONT), 4);
 }
 
 #[test]
@@ -349,21 +381,38 @@ fn the_client_moves_to_it_and_no_switch_leaves_it_alone() {
     let w = World::new("e");
     w.session("N net", "net");
     w.attach("N net");
+    let skipped = w.root.join("home/.hive/cache/skipped.txt");
+    std::fs::write(&skipped, "N net\n").unwrap();
+    let is_skipped = || {
+        std::fs::read_to_string(&skipped)
+            .unwrap_or_default()
+            .contains("N net")
+    };
 
     // Its session is the one on screen: the window there stays.
-    let window = || w.tmux(&["display-message", "-p", "-t", "=N net:", "#{window_id}"]);
-    let before = window();
+    let before = w.client_window();
     w.started(|| {
         ok(w.hive(&["net", "--no-switch", "in the back"], ""));
     });
-    assert_eq!((window(), w.windows("N net")), (before, 2));
+    assert_eq!(w.client_window(), before);
+    assert_eq!(w.windows("N net"), 2);
+    assert!(is_skipped());
     assert_eq!(w.gui(), "");
 
-    script(&w.root.join("ghostty"), "");
+    // `open` fails: it runs, the client is on it, and that is an exit 0.
     let mut said = String::new();
-    w.started(|| {
-        said = err(&ok(w.hive(&["front", "in front"], "")));
-    });
+    w.started(|| said = err(&ok(w.hive(&["net", "in front"], ""))));
+    assert_eq!(w.windows("N net"), 3);
+    let new = w.tmux(&["list-windows", "-t", "=N net", "-F", "#{window_id}"]);
+    assert_eq!(Some(w.client_window().as_str()), new.lines().last());
+    assert!(!is_skipped());
+    assert!(said.contains("Ghostty could not be raised"), "{said}");
+
+    // As Alfred runs it, and all goes well: nothing to say.
+    script(&w.root.join("ghostty"), "");
+    let _ = std::fs::remove_file(w.root.join("gui"));
+    let ghostty = [("HIVE_TERMINAL", "ghostty")];
+    w.started(|| said = w.alfred("front", "from Alfred", &ghostty));
     assert_eq!(w.client(), FRONT);
     // Elsewhere there is no Ghostty to raise.
     if cfg!(target_os = "macos") {
@@ -373,6 +422,60 @@ fn the_client_moves_to_it_and_no_switch_leaves_it_alone() {
             "open -a Ghostty\nosascript\n",
             "raised, then focused"
         );
+    }
+
+    // The client is in another terminal: it moves, Ghostty is left alone, and that is said.
+    let _ = std::fs::remove_file(w.root.join("gui"));
+    w.started(|| said = w.alfred("net", "from a phone", &[]));
+    assert_eq!(w.client(), "N net");
+    assert!(said.contains("is not Ghostty"), "{said}");
+    assert_eq!(w.gui(), "");
+}
+
+/// Ghostty runs with no window open: it opens a plain shell, and no client comes.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_ghostty_that_does_not_attach_is_said_and_starts_it_once() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("h");
+    script(&w.root.join("ghostty"), "");
+    w.started(|| {
+        let out = ok(w.hive(&["front", "hello"], ""));
+        assert!(err(&out).contains("run `hive start` in Ghostty"), "{out:?}");
+    });
+    assert_eq!(w.windows(FRONT), 1);
+}
+
+/// The package Alfred imports: its files, and a plist that runs the script in it.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_workflow_packs() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new(repo.join("scripts/alfred-workflow.sh"))
+        .arg("--no-open")
+        .output()
+        .unwrap();
+    let file = String::from_utf8(ok(out).stdout).unwrap();
+    let list = Command::new("unzip")
+        .args(["-Z1", file.trim()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&list.stdout),
+        "info.plist\nnew-conversation\nicon.png\n"
+    );
+    let plist = repo.join("assets/alfred/info.plist");
+    let lint = Command::new("plutil")
+        .arg("-lint")
+        .arg(&plist)
+        .output()
+        .unwrap();
+    assert!(lint.status.success(), "{lint:?}");
+    let plist = std::fs::read_to_string(plist).unwrap();
+    for part in ["./new-conversation", "hive_project", "{var:hive_keyword}"] {
+        assert!(plist.contains(part), "{part}");
     }
 }
 
@@ -391,7 +494,7 @@ fn a_closed_ghostty_is_started_and_lands_on_it() {
         &w.root.join("ghostty"),
         &format!(
             "[ \"$({tmux} list-clients)\" ] || {tmux} new-session -d -s term {}",
-            sh_quote(&attach_command("N net"))
+            hive::common::tmux::sh_quote(&attach_command("N net"))
         ),
     );
     w.started(|| {
@@ -408,9 +511,4 @@ fn a_closed_ghostty_is_started_and_lands_on_it() {
         assert!(err(&out).contains("Automation"), "{out:?}");
     });
     assert_eq!(w.client(), "N net");
-}
-
-#[cfg(target_os = "macos")]
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }

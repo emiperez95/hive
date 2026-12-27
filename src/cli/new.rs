@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::cli::spawn::text_arg;
-use crate::common::conversations::start_conversation;
+use crate::common::conversations::{start_conversation, Started};
 use crate::common::persistence::unskip_session;
 use crate::common::terminal::{self, Terminal};
 use crate::common::tmux;
@@ -22,31 +22,33 @@ const ATTACH_WAIT: Duration = Duration::from_secs(10);
 
 pub fn run_new(project: &str, prompt: Option<String>, no_switch: bool) -> Result<()> {
     let prompt = text_arg(prompt)?;
-    let session = start_conversation(project, None, prompt.as_deref(), !no_switch)?;
+    let Started { session, pane } =
+        start_conversation(project, None, prompt.as_deref(), !no_switch)?;
     println!("Started a conversation in {session}");
     if no_switch {
         return Ok(());
     }
     // Opening a skipped session is choosing to work in it.
     unskip_session(&session);
-    if let Err(why) = show(&session) {
+    if let Err(why) = show(&pane) {
         eprintln!("The conversation runs in {session}, but {why}");
     }
     Ok(())
 }
 
-/// Put `session`, whose current window is the new one, in front of the person.
-fn show(session: &str) -> Result<(), String> {
+/// Put `pane` in front of the person.
+fn show(pane: &str) -> Result<(), String> {
     let tty = match attached_tty() {
         Some(tty) => tty,
         None => start_terminal()?,
     };
-    if !tmux::switch_client_to(&tty, session, None) {
+    if !tmux::switch_client_to_pane(&tty, pane) {
         return Err("the terminal could not be moved to it".into());
     }
-    // A client in another terminal is moved, but Ghostty is not what shows it.
+    // The client used last may be one over ssh, from a phone: say so, or nothing seems to
+    // have happened.
     if terminal::detect() != Some(Terminal::Ghostty) {
-        return Ok(());
+        return Err("the terminal used last is not Ghostty, so it was not raised".into());
     }
     if !terminal::raise() {
         return Err("Ghostty could not be raised".into());
@@ -64,9 +66,8 @@ fn show(session: &str) -> Result<(), String> {
 /// Start Ghostty and wait for its tmux client. It attaches by itself when its config has
 /// `initial-command = hive start`, to any session; the caller moves it from there.
 fn start_terminal() -> Result<String, String> {
-    let by_hand = "no terminal is attached to tmux: run `hive start` in one";
     if !terminal::raise() {
-        return Err(by_hand.into());
+        return Err("no terminal is attached to tmux and Ghostty could not be started".into());
     }
     let since = Instant::now();
     while since.elapsed() < ATTACH_WAIT {
@@ -75,7 +76,7 @@ fn start_terminal() -> Result<String, String> {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Err(by_hand.into())
+    Err("no terminal is attached to tmux: run `hive start` in Ghostty".into())
 }
 
 fn attached_tty() -> Option<String> {

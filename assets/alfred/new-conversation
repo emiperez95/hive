@@ -2,7 +2,7 @@
 # Alfred runs this with the typed text as $1 and `hive_project` from the workflow's
 # configuration. What it prints becomes a notification, so it prints only what went wrong.
 #
-# The text goes over stdin: as an argument, one that starts with `-` would be an option.
+# The text goes over stdin: as an argument, a message that is just `-` would mean stdin.
 
 hive="$HOME/.local/bin/hive"
 if [ ! -x "$hive" ]; then

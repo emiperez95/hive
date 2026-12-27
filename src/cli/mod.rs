@@ -124,7 +124,8 @@ pub enum Command {
         /// Start it without moving the tmux client or raising Ghostty
         #[arg(long)]
         no_switch: bool,
-        /// The first message (`-` reads stdin). None: an empty conversation
+        /// The first message, last on the line; one that starts with `-` goes after `--`
+        /// (`-` alone reads stdin). None: an empty conversation
         #[arg(trailing_var_arg = true)]
         prompt: Vec<String>,
     },
