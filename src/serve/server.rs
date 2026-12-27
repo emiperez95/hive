@@ -128,7 +128,9 @@ pub(crate) fn build_board(
         .filter_map(|c| {
             let win = windows.get(c.id.as_str()).copied();
             let overlay = sidecar.conversations.get(&c.id);
-            let kind = if c.lifecycle == "live" {
+            let kind = if c.foreman.is_some() && c.placement.is_none() {
+                "foreman"
+            } else if c.lifecycle == "live" {
                 if win.is_some_and(|(_, skipped)| skipped) {
                     "skipped"
                 } else {
@@ -869,6 +871,8 @@ pub(crate) fn elsewhere_rows(convs: &[ConversationView]) -> Vec<serde_json::Valu
     convs
         .iter()
         .filter(|c| c.lifecycle != "live" && !c.archived && !c.unreachable)
+        // Held by a foreman there: its machine would refuse too.
+        .filter(|c| c.foreman.is_none())
         .filter_map(|c| {
             let host = c.host.as_deref()?;
             let what = c
@@ -1005,6 +1009,7 @@ fn build_conversation_view(c: &Conversation, projects: &ProjectRegistry) -> Conv
     ConversationView {
         id: c.id.as_str().to_string(),
         host: c.host.clone(),
+        foreman: c.foreman.clone(),
         unreachable: c.host_unreachable,
         short_id,
         title: c.title.clone(),
@@ -1090,6 +1095,7 @@ mod tests {
     fn conv(id: &str, lifecycle: &str, frozen: bool) -> ConversationView {
         ConversationView {
             host: None,
+            foreman: None,
             unreachable: false,
             id: id.into(),
             short_id: id.chars().take(8).collect(),

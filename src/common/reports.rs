@@ -916,7 +916,7 @@ pub enum Standing {
 pub struct ChildFacts {
     pub reported: bool,
     pub ended: bool,
-    /// Has a tmux window here.
+    /// Runs here: in a tmux window, or in foreman.
     pub live: bool,
     pub frozen: bool,
     /// Spawned less than [`STARTING_SECS`] ago.
@@ -1036,7 +1036,7 @@ fn children_where(
                 standing: standing(ChildFacts {
                     reported: o.reported_at.is_some(),
                     ended: o.ended_at.is_some(),
-                    live: conv.is_some_and(|c| c.placement.is_some()),
+                    live: conv.is_some_and(|c| c.runs_here()),
                     frozen: frozen.get(id).is_some(),
                     starting: o
                         .spawned_at
@@ -1217,6 +1217,10 @@ pub fn wake_if_due(
         .get(manager)
         .is_some_and(|c| c.placement.is_some());
     if live || !wait.armed {
+        return Ok(false);
+    }
+    // Taken over by foreman: no window for it. Its entries stay in the inbox.
+    if crate::common::foreman::where_held(manager).is_some() {
         return Ok(false);
     }
     let frozen = FrozenState::load_strict()?;

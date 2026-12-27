@@ -242,6 +242,9 @@ fn why_kept(wt: &crate::common::worktree::WorktreeEntry) -> Option<String> {
         }
         Err(e) => return Some(format!("couldn't tell whether a Claude runs there: {e}")),
     }
+    if let [other, ..] = crate::common::foreman::held_in(dir).as_slice() {
+        return Some(format!("foreman runs a conversation there ({other})"));
+    }
     for (what, unpushed) in [
         (
             wt.branch.as_str(),
@@ -536,6 +539,9 @@ fn placement(c: &Conversation) -> Result<&crate::common::registry::TmuxPlacement
         bail!(why);
     }
     c.placement.as_ref().ok_or_else(|| {
+        if let Some(there) = c.in_foreman() {
+            return anyhow!("{} is {there}: it has no window here", short(c.id.as_str()));
+        }
         anyhow!(
             "{} isn't running in a tmux window here",
             short(c.id.as_str())

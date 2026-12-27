@@ -171,6 +171,10 @@ pub struct Conversation {
     /// [`ConversationRegistry::merge_remote`]; see [`Conversation::is_remote`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Runtime-only: foreman holds it now, under this name of its own (`common::foreman`).
+    /// Such a row is `Live`, usually with no placement: no window of ours runs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreman: Option<String>,
     /// Runtime-only: `host` did not answer its last poll, so this row is the last state
     /// that was seen of it. Never set on a local row.
     #[serde(skip)]
@@ -210,6 +214,17 @@ impl Conversation {
         let host = self.host.as_deref()?;
         let short: String = self.id.as_str().chars().take(8).collect();
         Some(format!("{short} runs on {host}, not here: {what} it there"))
+    }
+
+    /// A process runs it on this machine: in a window, or in foreman.
+    pub fn runs_here(&self) -> bool {
+        !self.is_remote() && (self.placement.is_some() || self.foreman.is_some())
+    }
+
+    /// `"in foreman: <its name there>"` for one that foreman holds and no window runs.
+    pub fn in_foreman(&self) -> Option<String> {
+        let key = self.foreman.as_ref().filter(|_| self.placement.is_none())?;
+        Some(format!("in foreman: {key}"))
     }
 
     /// The auth profile it runs under: the `<name>` of `~/.claude-<name>`, or `None` for
@@ -840,6 +855,7 @@ impl ConversationRegistry {
                     ports: Vec::new(),
                     pids: Vec::new(),
                     status_since_ms: None,
+                    foreman: None,
                     cache: None,
                     host: None,
                     host_unreachable: false,
@@ -904,6 +920,7 @@ impl ConversationRegistry {
                             ports: Vec::new(),
                             pids: Vec::new(),
                             status_since_ms: None,
+                            foreman: None,
                             cache: None,
                             host: None,
                             host_unreachable: false,
@@ -1269,6 +1286,7 @@ mod tests {
             ports: Vec::new(),
             pids: Vec::new(),
             status_since_ms: None,
+            foreman: None,
             cache: None,
             host: None,
             host_unreachable: false,
@@ -1725,6 +1743,7 @@ mod tests {
             ports: Vec::new(),
             pids: Vec::new(),
             status_since_ms: None,
+            foreman: None,
             cache: None,
             host: None,
             host_unreachable: false,

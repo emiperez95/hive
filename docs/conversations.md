@@ -2,9 +2,9 @@
 
 Code: `common/registry.rs` (model, overlay), `common/conversations.rs` (the gather),
 `common/instances.rs`, `common/claude_sessions.rs`, `common/jsonl.rs`, `common/frozen.rs`,
-`common/activity.rs`, `cli/conversations.rs` (the TUI).
+`common/activity.rs`, `common/foreman.rs`, `cli/conversations.rs` (the TUI).
 
-A conversation is `Live` only when a tmux window runs it now, else `Closed`. Frozen and archived are
+A conversation is `Live` only when a tmux window runs it now, or [foreman](#in-foreman) does, else `Closed`. Frozen and archived are
 facets, not states.
 
 ## Which conversation a window runs
@@ -65,10 +65,38 @@ opposite is not "idle": idle is `Waiting` only, never `Working`, `RunningWorkflo
   thread), **not the file's mtime**: Claude re-stamps the files of running sessions in bulk. The hook's
   time, then the mtime, count only when there is no entry. The mtime is the scan cache's key.
 - A run with only `sdk-cli` entries (`claude -p`) is not a conversation, unless it is in a window,
-  frozen, or someone touched its overlay (`drop_headless`). A new overlay field that hive writes by
+  frozen, foreman ran it ([below](#in-foreman)), or someone touched its overlay (`drop_headless`). A new overlay field that hive writes by
   itself for every conversation must be exempted in `only_cached_parent`.
 - **Prompt cache** (`cache_warmth.rs`): the expiry time is sent, never "warm" or "cold", so a cached
   scan can't go stale. The lifetime runs from the *start* of the last request. Unknown has no colour.
+
+## In foreman
+
+foreman, the planned successor of hive, runs Claude without a window, on the same transcripts. Two programs
+must never write one transcript, so hive reads what foreman publishes in `~/.local/state/foreman` and never
+writes there. A missing file, or one that can't be read, means that nothing is held.
+
+- **Held now**: `held.json`, `{pid, conversations: {id: {key, project, cwd, lane}}}`. Such a row is `Live` with
+  `foreman` set and, unless a window has it open too, no placement. Its status is unknown: foreman doesn't say.
+- **A dead `pid` does not free it.** Claude outlives a restart of foreman's daemon by minutes. It is free when the
+  daemon is gone and no process is a headless Claude of that id, read from its argv: a Claude in foreman's
+  sandbox writes no `sessions/<pid>.json`.
+- **Refused, with the reason** (`foreman::check`, asked right before the act and not taken from a row): thaw,
+  resume, recovery, waking a waiting manager, `hive msg`, `/api/send`, a todo sent into it. A new path that opens a known conversation or types into one
+  asks it too.
+- **`claude -c`**, the startup command of most projects, goes on with the newest conversation of the folder. Where
+  foreman holds one, `claude` is typed instead (`without_continue`).
+- A report to a held manager is filed as always, and announced in its window once foreman has let it go. Nothing wakes it at the
+  moment foreman lets go.
+- Forking is allowed, since the original is only read.
+- **Nothing is started in foreman's own folder** (`check_folder`): a lane's copy belongs to the lane, also a closed
+  one's. So a closed lane is listed and can be read, but only foreman goes on with it.
+- A lane goes under its project by its path, `worktrees/<project>/<lane>`. hive has no worktree entry for it, so
+  nothing offers to delete it.
+- **Ran there, closed now**: in its transcript it can't be told from a script's `claude -p`. What says it is `ran.json`,
+  `{conversations: {id: {}}}` with every conversation foreman ever ran, **which foreman does not write yet**. Until
+  then: a launch folder under `worktrees/`, or `policy/<first 8 of the id>.json`, which it keeps for each session it
+  started. That is a by-product, and closed ones go missing again if foreman cleans it up.
 
 ## Archived
 

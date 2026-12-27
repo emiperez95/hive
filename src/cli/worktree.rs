@@ -294,6 +294,9 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
             }
             Err(e) => println!("  Can't tell whether a Claude is running there: {e}"),
         }
+        for key in crate::common::foreman::held_in(&worktree_path) {
+            println!("  foreman runs a conversation there: {key}");
+        }
         print!("[y/N] ");
         std::io::Write::flush(&mut std::io::stdout()).ok();
 
@@ -578,7 +581,8 @@ pub fn run_wt_prune(
     let in_use = |w: &GitWorktree, claudes: &Option<Vec<instances::ClaudeInstance>>| {
         let dir = std::path::Path::new(&w.path);
         let claudes = claudes.as_ref()?;
-        Some(claudes.iter().any(|i| instances::is_inside(&i.cwd, dir)))
+        let here = |i: &instances::ClaudeInstance| instances::is_inside(&i.cwd, dir);
+        Some(claudes.iter().any(here) || !crate::common::foreman::held_in(dir).is_empty())
     };
     let claudes = list_claudes();
 

@@ -14,6 +14,8 @@ pub mod conversations;
 pub mod debug;
 // The remote view: other machines' conversations, polled and merged as rows here.
 pub mod federation;
+// Which conversations foreman (another program) runs: listed, never opened or typed into.
+pub mod foreman;
 // Split a conversation in two: `--resume <id> --fork-session` in another window.
 #[allow(dead_code)]
 pub mod fork;

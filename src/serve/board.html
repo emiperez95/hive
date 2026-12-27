@@ -127,6 +127,8 @@ let projectFilter = new Set(urlProjects != null ? urlProjects.split(',').filter(
 function runtime(c) {
   if (c.kind === 'frozen') return { label: 'frozen', v: '--rt-off' };
   if (c.kind === 'closed') return { label: 'closed', v: '--rt-off' };
+  // What it is doing there is not known here.
+  if (c.kind === 'foreman') return { label: 'in foreman', v: '--rt-off' };
   const st = c.status;
   if (c.attention === 0) return { label: 'needs you', v: '--rt-needs' };
   if (st && st.RunningWorkflow) return { label: 'flow', v: '--rt-flow' };
@@ -401,7 +403,7 @@ async function moveCard(c, stage) {
   if (wasClosed) await resumeCard(c);
   else if (c.kind === 'frozen' && stage === 'now') await thawCard(c);
   else if (stage === 'later' && hasWindow) await freezeCard(c, '');
-  else if (stage === 'done') await closeCard(c);
+  else if (stage === 'done' && c.kind !== 'foreman') await closeCard(c);
 }
 
 async function resumeCard(c) {
@@ -499,6 +501,7 @@ board.addEventListener('click', async e => {
   if (!c.placement) {
     if (c.kind === 'frozen') toast('Frozen — use Thaw to reopen it');
     if (c.kind === 'closed') toast('Closed — use Resume to reopen it');
+    if (c.kind === 'foreman') toast('In foreman — go on with it there');
     return;
   }
   const res = await post('/api/switch', { session: c.placement.session_name, window_index: c.placement.window_index });
@@ -596,7 +599,7 @@ function openMenu(c, x, y) {
   const parts = [`<div class="who">${esc(c.title || c.short_id)}</div>`];
   if (live) parts.push(item('open', '↗', 'Open'));
   else if (c.kind === 'closed') parts.push(item('resume', '▶', 'Resume'));
-  else parts.push(item('thaw', '▶', 'Resume (thaw)'));
+  else if (c.kind !== 'foreman') parts.push(item('thaw', '▶', 'Resume (thaw)'));
   parts.push('<hr><div class="sec">Move to</div>');
   for (const s of STAGES) {
     parts.push(`<button role="menuitem" data-act="stage" data-stage="${s.key ?? ''}" class="${cur === s.key ? 'cur' : ''}">

@@ -88,6 +88,10 @@ pub fn run_msg(args: MsgArgs) -> Result<()> {
         .get(&to)
         .and_then(|o| o.remote.clone())
         .or(via);
+    // Filed, it would lie in an inbox that foreman does not read.
+    if remote.is_none() {
+        crate::common::foreman::check(&to).map_err(|e| anyhow!("not sent: {e}"))?;
+    }
     let id = reports::new_msg_id();
     let reply_needed = args.reply_needed || args.wait;
     let msg = Report {

@@ -216,7 +216,7 @@ fn state_of(c: &Conversation) -> (State, Option<String>) {
         return (state, None);
     }
     let Some(status) = c.status.as_ref().map(|s| &s.status) else {
-        return (State::Running, None);
+        return (State::Running, c.in_foreman());
     };
     let needs = |what: String| (State::NeedsYou, Some(what));
     match status {

@@ -51,6 +51,7 @@ detached `hive deliver` types one pointer line. Losing the pointer loses nothing
 | on an open prompt | **held**: the Enter would approve the prompt |
 | no session record yet | held: it is still starting |
 | frozen or closed | not typed; announced on thaw or resume |
+| [in foreman](conversations.md#in-foreman) | not typed, and a waiting one is not woken; announced in its window once foreman has let it go |
 
 - **Typed is not submitted.** Only the pointer showing up in the manager's transcript counts as
   announced (`announce`) and moves `notified`. Without it Enter is pressed again, but **never when a

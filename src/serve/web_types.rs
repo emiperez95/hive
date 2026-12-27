@@ -165,6 +165,9 @@ pub struct ConversationView {
     /// here: a thaw or resume of it is forwarded to that machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// foreman holds it, under this name: live, and with no `placement` nothing here can open it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreman: Option<String>,
     /// `host` is not answering: this is the last state that was seen of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreachable: bool,
@@ -258,7 +261,8 @@ pub struct BoardCard {
     pub stage_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_note: Option<String>,
-    /// `live` | `skipped` | `frozen` | `closed` (only ever in Done).
+    /// `live` | `skipped` | `frozen` | `closed` (only ever in Done) | `foreman` (it runs there,
+    /// with no window here: it can only change column).
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<SessionStatus>,

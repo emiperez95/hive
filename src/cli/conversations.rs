@@ -30,6 +30,7 @@ use crate::common::conv_work::ConvWork;
 use crate::common::conversations::{
     gather_conversations, gather_conversations_federated, reopen_conversation,
 };
+use crate::common::foreman;
 use crate::common::frozen::{discard_frozen, freeze_window, relative_time, FreezeTarget};
 use crate::common::instances;
 use crate::common::jsonl;
@@ -782,11 +783,11 @@ fn remote_read_only(c: &Conversation) -> String {
 
 /// Whether no conversation is running on THIS machine: the state right after a reboot,
 /// which is what opens the recovery screen. Another machine's running conversations say
-/// nothing about whether this one just restarted.
+/// nothing about whether this one just restarted, and neither do foreman's.
 fn nothing_live_here(reg: &ConversationRegistry) -> bool {
     !reg.conversations
         .values()
-        .any(|c| c.lifecycle == Lifecycle::Live && !c.is_remote())
+        .any(|c| c.lifecycle == Lifecycle::Live && c.placement.is_some() && !c.is_remote())
 }
 
 /// The keys a remote row still takes: the ones that only look or move the cursor; the
@@ -837,6 +838,13 @@ fn bare_group_key(key: &str) -> &str {
         Some((bare, host)) if crate::common::config::valid_remote_name(host) => bare,
         _ => key,
     }
+}
+
+/// Why a live row has no window to close or freeze: foreman runs it.
+fn held_elsewhere(c: &Conversation) -> Option<String> {
+    let there = c.in_foreman()?;
+    let id = short_id(c.id.as_str());
+    Some(format!("{id} has no window here, it is {there}"))
 }
 
 /// Build a freeze target from a live conversation (its window placement + id). For a
@@ -1254,7 +1262,11 @@ fn build_active(
             .placement
             .as_ref()
             .map(|p| p.session_name.clone())
-            .unwrap_or_else(|| "(detached)".to_string());
+            .unwrap_or_else(|| match (&c.foreman, &c.parent) {
+                (Some(_), Some(parent)) => format!("{parent} (in foreman)"),
+                (Some(_), None) => "(in foreman)".to_string(),
+                _ => "(detached)".to_string(),
+            });
         grouped.entry(key).or_default().push(c);
     }
     // Surface EVERY live tmux session that has no live conversation as a bare
@@ -1734,6 +1746,8 @@ fn detail_of_row(
 /// tail — gathered OFF the UI thread so the detail screen paints instantly.
 struct ConvResources {
     running: bool,
+    /// It runs in foreman instead of a window.
+    in_foreman: Option<String>,
     cpu: f32,
     mem_kb: u64,
     processes: Vec<ProcessInfo>,
@@ -1958,6 +1972,7 @@ fn gather_conv_resources(conv: &Conversation) -> ConvResources {
     if conv.is_remote() {
         return ConvResources {
             running: conv.lifecycle.is_actionable_here(),
+            in_foreman: None,
             cpu: conv.cpu,
             mem_kb: conv.mem_kb,
             processes: Vec::new(),
@@ -1988,6 +2003,7 @@ fn gather_conv_resources(conv: &Conversation) -> ConvResources {
     }
     ConvResources {
         running,
+        in_foreman: conv.in_foreman(),
         cpu,
         mem_kb,
         processes,
@@ -2440,6 +2456,20 @@ fn conversations_loop(
 
     let mut showing_help = false;
 
+    // Say something in the footer of whichever screen is showing.
+    macro_rules! say {
+        ($msg:expr) => {{
+            let msg = ($msg, Instant::now());
+            if let Some(cd) = conv_detail.as_mut() {
+                cd.notice = Some(msg);
+            } else if let Some(d) = detail.as_mut() {
+                d.notice = Some(msg);
+            } else {
+                notice = Some(msg);
+            }
+        }};
+    }
+
     // Every "open this conversation" goes through here. A remote row that is running opens
     // its attach window; one that is frozen or closed there is resumed by its machine,
     // then opened. Only a row whose machine is silent cannot be opened: the footer says
@@ -2456,17 +2486,31 @@ fn conversations_loop(
                 return Ok(Action::ResumeRemote(Box::new(c)));
             }
             if c.is_remote() {
-                let msg = (where_it_runs(&c), Instant::now());
-                if let Some(cd) = conv_detail.as_mut() {
-                    cd.notice = Some(msg);
-                } else if let Some(d) = detail.as_mut() {
-                    d.notice = Some(msg);
-                } else {
-                    notice = Some(msg);
-                }
+                say!(where_it_runs(&c));
                 continue;
             }
+            // Asked now, not taken from the row: foreman may have opened it, or let it go.
+            if c.placement.is_none() {
+                if let Some(why) = foreman::where_held(c.id.as_str()) {
+                    say!(why);
+                    continue;
+                }
+                if c.foreman.is_some() {
+                    return Ok(Action::Reopen(Box::new(c)));
+                }
+            }
             return Ok(activate(&c));
+        }};
+    }
+
+    // Ask before closing a conversation's window. One that runs in foreman has none here.
+    macro_rules! confirm_close {
+        ($c:expr) => {{
+            let c: Conversation = $c;
+            match held_elsewhere(&c) {
+                Some(why) => say!(why),
+                None => confirm = Some(c),
+            }
         }};
     }
 
@@ -2726,7 +2770,7 @@ fn conversations_loop(
                         (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
                         sel = 0;
                     } else if c.lifecycle.is_actionable_here() {
-                        confirm = Some(c);
+                        confirm_close!(c);
                     }
                 }
                 // Fork. `f` here because the detail has no hint-jump to collide with;
@@ -2795,6 +2839,8 @@ fn conversations_loop(
                             freezing = Some(t);
                             freeze_note.clear();
                             conv_detail = None; // back to the list, which shows the note prompt
+                        } else if let Some(why) = held_elsewhere(&c) {
+                            say!(why);
                         }
                     }
                 }
@@ -3138,7 +3184,7 @@ fn conversations_loop(
                             (groups, convs, collapsed) =
                                 rebuild(&view, &reg, &flags.skipped, &query);
                         } else if c.lifecycle.is_actionable_here() {
-                            confirm = Some(c);
+                            confirm_close!(c);
                         }
                     }
                 }
@@ -3724,7 +3770,7 @@ fn conversations_loop(
                             (groups, convs, collapsed) =
                                 rebuild(&view, &reg, &flags.skipped, &query);
                         } else if c.lifecycle.is_actionable_here() {
-                            confirm = Some(c);
+                            confirm_close!(c);
                         }
                     }
                     // On a worktree → delete it (dir + branch + session), behind the
@@ -4074,6 +4120,8 @@ fn conversations_loop(
                         if let Some(t) = freeze_target_of(&c) {
                             freezing = Some(t);
                             freeze_note.clear();
+                        } else if let Some(why) = held_elsewhere(&c) {
+                            say!(why);
                         }
                     }
                 }
@@ -4089,7 +4137,7 @@ fn conversations_loop(
                         flags = Flags::load();
                         (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
                     } else if c.lifecycle.is_actionable_here() {
-                        confirm = Some(c);
+                        confirm_close!(c);
                     }
                 }
             }
@@ -5356,7 +5404,9 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &mut ConvDetailState, flags:
             };
             format!("tmux {} · win {}{}", p.session_name, p.window_index, wname)
         }
-        None => "closed — not running here".to_string(),
+        None => c
+            .in_foreman()
+            .unwrap_or_else(|| "closed — not running here".to_string()),
     };
     lines.push(field("where", vec![Span::raw(where_text)]));
     lines.push(field("cwd", vec![Span::raw(abbrev_home(&c.cwd))]));
@@ -5574,8 +5624,12 @@ fn render_conv_resources(
             Span::styled(mem_str(r.mem_kb), Style::default().fg(mem_color(r.mem_kb))),
         ]));
     } else {
+        let what = match &r.in_foreman {
+            Some(there) => format!("  {there}"),
+            None => "  not running here — Enter to resume".to_string(),
+        };
         lines.push(Line::from(Span::styled(
-            "  not running here — Enter to resume",
+            what,
             Style::default().add_modifier(Modifier::DIM),
         )));
     }
@@ -6666,7 +6720,8 @@ fn connect_worktree(project: &str, branch: &str) -> Result<String> {
         let config = projects.projects.get(project);
         let startup = config.and_then(|c| c.startup_command.as_deref());
         let env = config.map(|c| c.tmux_env()).unwrap_or_default();
-        if !ensure_tmux_session(&session, &entry.path, startup, &env) {
+        let startup = startup.map(|s| foreman::without_continue(s, &entry.path));
+        if !ensure_tmux_session(&session, &entry.path, startup.as_deref(), &env) {
             return Err(anyhow!("failed to create session '{session}'"));
         }
     }
@@ -6720,6 +6775,9 @@ fn short_id(id: &str) -> String {
 }
 
 fn status_label(session: &Conversation) -> &'static str {
+    if session.in_foreman().is_some() {
+        return "in foreman";
+    }
     match session.status.as_ref().map(|s| &s.status) {
         None => "-",
         Some(SessionStatus::Working) => "working",
@@ -6737,6 +6795,9 @@ fn status_label(session: &Conversation) -> &'static str {
 /// Short status label + classic-hive color (idle=cyan, plan/ask=magenta,
 /// perm/edit=yellow, flow=blue, work=darkgray). Empty label ⇒ closed (no status).
 fn status_span(c: &Conversation) -> (&'static str, Color) {
+    if c.in_foreman().is_some() {
+        return ("in foreman", Color::Cyan);
+    }
     match c.status.as_ref().map(|s| &s.status) {
         None => ("", Color::DarkGray),
         Some(SessionStatus::Waiting) => ("idle", Color::Cyan),
@@ -7598,6 +7659,7 @@ mod tests {
             ports: Vec::new(),
             pids: Vec::new(),
             status_since_ms: None,
+            foreman: None,
             cache: None,
             host: None,
             host_unreachable: false,
@@ -8227,6 +8289,7 @@ mod tests {
         // built separately and must not drift.
         let r = ConvResources {
             running: false,
+            in_foreman: None,
             cpu: 0.0,
             mem_kb: 0,
             processes: Vec::new(),

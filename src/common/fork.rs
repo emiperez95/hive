@@ -298,6 +298,8 @@ pub fn fork(
     directive: Option<&str>,
     mid_turn: bool,
 ) -> Result<Forked> {
+    // The original is only read, so one that foreman holds can be forked.
+    crate::common::foreman::check_folder(&dst.cwd)?;
     let new_id = new_uuid()?;
     let file = prompt_dir().map(|d| d.join(format!("{new_id}.txt")));
     let mut p = plan(src, dst, &new_id, directive, mid_turn, file.as_deref());

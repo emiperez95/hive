@@ -419,6 +419,10 @@ pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
         .get(key)
         .cloned()
         .ok_or_else(|| anyhow!("no frozen window for key '{key}'"))?;
+    if let Some(id) = &entry.claude_session_id {
+        crate::common::foreman::check(id)?;
+    }
+    crate::common::foreman::check_folder(&entry.cwd)?;
 
     // Restore by the cwd's owner, not by where the window happened to live at freeze
     // time — see `restore_session_name`.
@@ -443,7 +447,7 @@ pub fn thaw_window_in(key: &str, background: bool) -> Result<String> {
                     .get(id)
             )
         ),
-        None => "claude -c".to_string(),
+        None => crate::common::foreman::without_continue("claude -c", &entry.cwd),
     };
     let startup = match &entry.claude_config_dir {
         Some(_) => startup,

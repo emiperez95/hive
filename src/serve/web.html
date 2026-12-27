@@ -3031,7 +3031,7 @@ function renderResumeList() {
       : '<div class="loading"><span class="dot-pulse">Loading conversations...</span></div>';
     return;
   }
-  const items = conversations.filter(c => c.lifecycle === 'closed' && !c.frozen);
+  const items = conversations.filter(c => (c.lifecycle === 'closed' && !c.frozen) || inForeman(c));
   if (!items.length) {
     el.innerHTML = '<div class="loading">No resumable conversations</div>';
     return;
@@ -3058,20 +3058,24 @@ function renderResumeList() {
   el.innerHTML = html;
 }
 
+// foreman runs it, in no window of ours: listed, and not to be resumed here.
+const inForeman = c => !!c.foreman && !c.placement;
+
 function renderResumeItem(c) {
   const title = c.title || c.short_id;
   const rel = c.last_activity ? relativeTime(c.last_activity) : '';
   const profile = c.auth_profile ? `<span class="conv-profile">${esc(c.auth_profile)}</span>` : '';
-  return `<div class="session-item resume-item" onclick="resumeConversation('${esc(c.id)}', this)">
+  const there = inForeman(c);
+  return `<div class="session-item resume-item" ${there ? '' : `onclick="resumeConversation('${esc(c.id)}', this)"`}>
     <div class="emoji-box">${c.emoji || '\u{1F4AC}'}</div>
     <div class="info">
       <div class="name-row">
         <div class="name">${esc(title)}</div>
         <span class="resume-time">${cacheAge(rel, c.cache, 'cache-age', c.last_activity)}</span>
       </div>
-      <div class="meta"><span class="mono">${esc(c.short_id)}</span>${profile}</div>
+      <div class="meta"><span class="mono">${esc(c.short_id)}</span>${profile}${there ? '<span class="conv-profile">in foreman</span>' : ''}</div>
     </div>
-    <span class="material-symbols-outlined resume-icon">play_circle</span>
+    ${there ? '' : '<span class="material-symbols-outlined resume-icon">play_circle</span>'}
   </div>`;
 }
 
