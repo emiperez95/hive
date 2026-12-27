@@ -13,6 +13,7 @@ use crate::common::persistence::{
 use crate::common::projects::{connect_project, ProjectRegistry};
 use crate::common::tmux::sh_quote;
 use crate::common::tmux::{get_current_tmux_session_names, kill_tmux_session, send_text_to_pane};
+use crate::serve::guard::{local_name, Guard};
 use crate::serve::server::{build_conversation_views, gather_active_views};
 use crate::serve::web_types::{ConversationView, RunningTaskView, SessionView};
 use crate::serve::wire;
@@ -263,6 +264,12 @@ pub fn run_web_server(
     let bind_addr = format!("{host}:{port}");
     let server = Server::http(&bind_addr)
         .map_err(|e| anyhow::anyhow!("Failed to bind {}: {}", bind_addr, e))?;
+    // Not an address to open, and refused as one (`serve/guard.rs`).
+    let shown = if host == "0.0.0.0" {
+        "localhost"
+    } else {
+        &host
+    };
 
     let dev_path = if dev {
         let path = std::env::current_dir()
@@ -271,12 +278,12 @@ pub fn run_web_server(
         if path.exists() {
             eprintln!(
                 "Hive web dashboard running at http://{}:{} (dev mode)",
-                host, port
+                shown, port
             );
             eprintln!("  Serving HTML from: {}", path.display());
             Some(path)
         } else {
-            eprintln!("Hive web dashboard running at http://{}:{}", host, port);
+            eprintln!("Hive web dashboard running at http://{}:{}", shown, port);
             eprintln!(
                 "  warn: --dev but {} not found, using embedded HTML",
                 path.display()
@@ -284,13 +291,13 @@ pub fn run_web_server(
             None
         }
     } else {
-        eprintln!("Hive web dashboard running at http://{}:{}", host, port);
+        eprintln!("Hive web dashboard running at http://{}:{}", shown, port);
         None
     };
 
     // Print access URLs — only the ones that actually reach it.
     if lan {
-        if let Some(hostname) = get_local_hostname() {
+        if let Some(hostname) = local_name() {
             eprintln!("  Local: http://{}:{}", hostname, port);
         }
         for (label, ip) in get_all_ips(port) {
@@ -438,8 +445,15 @@ pub fn run_web_server(
     let jobs: Arc<crate::serve::dispatch::Jobs> = Arc::default();
     let focus: Arc<FocusSignal> = Arc::default();
 
+    let mut guard = Guard::new();
+
     // Handle HTTP requests (blocking)
     for mut request in server.incoming_requests() {
+        // Before anything else, and for every path: another website gets nothing done here.
+        if let Some(why) = guard.refusal(&request) {
+            wire::refused(request, why);
+            continue;
+        }
         let url = request.url().to_string();
         let method = request.method().clone();
         // tiny_http hands us path+query as one string, and the page may be opened
@@ -1649,10 +1663,13 @@ pub fn run_web_server(
 
             // A branch name for a todo. May call a model (~6s), so it answers from
             // its own thread — this loop serves every other request one at a time,
-            // and the sidebar polls on a 1.5s cadence.
-            (Method::Get, url) if path == "/api/todo-branch" => {
-                let session = query_param(url, "session");
-                let text = query_param(url, "text");
+            // and the sidebar polls on a 1.5s cadence. A `POST`, because a `GET` from another
+            // website can't always be told apart (`serve/guard.rs`).
+            (Method::Post, "/api/todo-branch") => {
+                let body = read_body(&mut request, &mut prebody);
+                let req: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                let field = |k: &str| req.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                let (session, text) = (field("session"), field("text"));
                 std::thread::spawn(move || {
                     let json = match (session, text) {
                         (Some(session), Some(text)) => {
@@ -2029,7 +2046,8 @@ pub fn run_web_server(
                     };
 
                     match crate::common::process::command("curl")
-                        .args(["-s", "--max-time", "10", &tts_url])
+                        // `-g`: `[1-9999]` in the address is not a range to fetch.
+                        .args(["-g", "-s", "--max-time", "10", &tts_url])
                         .output()
                     {
                         Ok(out) if out.status.success() => {
@@ -2382,19 +2400,6 @@ fn urldecode(s: &str) -> String {
         }
     }
     String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).to_string())
-}
-
-/// Get the machine's .local hostname (Bonjour/mDNS).
-fn get_local_hostname() -> Option<String> {
-    let output = std::process::Command::new("hostname").output().ok()?;
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if name.is_empty() {
-        None
-    } else if name.ends_with(".local") {
-        Some(name)
-    } else {
-        Some(format!("{}.local", name))
-    }
 }
 
 /// Try to get the machine's local network IP address.

@@ -72,7 +72,7 @@ impl World {
             return String::new();
         };
         s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
-        let _ = write!(s, "GET {path} HTTP/1.0\r\nHost: x\r\n\r\n");
+        let _ = write!(s, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n");
         let mut out = Vec::new();
         let _ = s.read_to_end(&mut out);
         String::from_utf8_lossy(&out)

@@ -310,7 +310,7 @@ exec '{}' "$@"
         let len = body.len();
         write!(
             s,
-            "{method} {path} HTTP/1.0\r\nHost: x\r\nContent-Length: {len}\r\n\r\n{body}"
+            "{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Length: {len}\r\n\r\n{body}"
         )
         .unwrap();
         let mut out = Vec::new();

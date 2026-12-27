@@ -166,9 +166,37 @@ pub fn json_as(request: Request, tag: String, body: impl FnOnce() -> String) {
 
 /// A page, its styles or its script. `no-cache`: the browser may keep it, but asks each time
 /// whether it is still the one, so a new build is never masked by an old copy.
+///
+/// Never shown inside another page: a site could lay hive's buttons under its own, and what is
+/// pressed there comes from hive's page (`serve/guard.rs` can't tell).
 pub fn page(request: Request, mime: &str, body: String) {
     let tag = exact_tag(&body);
-    let r = reply(&Asked::of(&request), mime, "no-cache", tag, || body);
+    let mut r = reply(&Asked::of(&request), mime, "no-cache", tag, || body);
+    r.headers.push(("X-Frame-Options", "DENY".to_string()));
+    write(request, r);
+}
+
+/// The answer to a request [`crate::serve::guard`] refuses. The reason is under `error`,
+/// where another machine's hive looks for it.
+///
+/// On its own thread, and only once the body has been read: tiny_http reads what is left of one
+/// when the request is dropped, with no time limit. A page that sent 100 MB and was left hung
+/// the request loop for good.
+pub fn refused(mut request: Request, why: &'static str) {
+    std::thread::spawn(move || {
+        if request.body_length().is_some() {
+            let _ = std::io::copy(request.as_reader(), &mut std::io::sink());
+        }
+        write_refusal(request, why);
+    });
+}
+
+fn write_refusal(request: Request, why: &str) {
+    let r = Reply {
+        status: 403,
+        headers: vec![("Content-Type", JSON.to_string())],
+        body: serde_json::json!({ "error": why }).to_string().into_bytes(),
+    };
     write(request, r);
 }
 

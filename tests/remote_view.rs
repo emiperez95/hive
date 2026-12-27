@@ -33,7 +33,7 @@ fn http(port: u16, method: &str, path: &str, body: &str) -> String {
     s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
     let _ = write!(
         s,
-        "{method} {path} HTTP/1.0\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let mut out = Vec::new();
@@ -61,7 +61,7 @@ fn ask(port: u16, path: &str, headers: &[(&str, &str)]) -> (u16, HashMap<String,
         .iter()
         .map(|(k, v)| format!("{k}: {v}\r\n"))
         .collect();
-    write!(s, "GET {path} HTTP/1.0\r\nHost: x\r\n{extra}\r\n").unwrap();
+    write!(s, "GET {path} HTTP/1.0\r\nHost: localhost\r\n{extra}\r\n").unwrap();
     let mut out = Vec::new();
     s.read_to_end(&mut out).unwrap();
     let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
