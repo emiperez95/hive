@@ -658,12 +658,13 @@ pub fn resolve_session_target(session: &str) -> Option<SessionTarget> {
 /// project / worktree registry. Does NOT switch — the TUI and the web each move a
 /// different client, so that's the caller's half.
 pub fn start_task_in_session(session: &str, prompt: &str) -> Result<String> {
-    start_in_session(session, Some(prompt))
+    start_in_session(session, Some(prompt), true)
 }
 
 /// Start a fresh conversation in a registered project (`branch` = `None`) or one of
 /// its worktrees, optionally with a first message. Returns the tmux session it runs
 /// in. Does NOT switch any client: the web calls this for a phone, which has none.
+/// `current`: see [`start_in_session`].
 ///
 /// This is what the web's "+" must do. `/api/connect` only ever created a missing
 /// session with the project's startup command, so picking a project that was already
@@ -672,6 +673,7 @@ pub fn start_conversation(
     project: &str,
     branch: Option<&str>,
     prompt: Option<&str>,
+    current: bool,
 ) -> Result<String> {
     let projects = ProjectRegistry::load();
     let config = projects
@@ -686,19 +688,24 @@ pub fn start_conversation(
             .session_name
             .clone(),
     };
-    start_in_session(&session, prompt.filter(|p| !p.trim().is_empty()))?;
+    start_in_session(&session, prompt.filter(|p| !p.trim().is_empty()), current)?;
     Ok(session)
 }
 
 /// The shared half of [`start_task_in_session`] and [`start_conversation`]: a new
 /// `claude` window (with `prompt` as its first message, when there is one).
-pub fn start_in_session(session: &str, prompt: Option<&str>) -> Result<String> {
-    let startup = match prompt {
-        Some(p) => format!("claude {}", crate::common::tmux::prompt_arg(p)),
-        None => "claude".to_string(),
-    };
+///
+/// `current` makes it the session's current window, which is what a caller that switches a
+/// client to the session wants. Without it, a client that is looking at the session stays
+/// where it is.
+pub fn start_in_session(session: &str, prompt: Option<&str>, current: bool) -> Result<String> {
+    let startup = claude_with(prompt);
     let target = resolve_session_target(session);
     if let Some(t) = &target {
+        // tmux opens the window in $HOME, without a word, when its directory is gone.
+        if !std::path::Path::new(&t.cwd).is_dir() {
+            return Err(anyhow!("'{}' has no folder at {}", t.project, t.cwd));
+        }
         activate_project(&t.project);
     }
     let tmux_target = crate::common::tmux::exact(session);
@@ -710,25 +717,32 @@ pub fn start_in_session(session: &str, prompt: Option<&str>) -> Result<String> {
 
     if alive {
         let mut cmd = crate::common::tmux::command();
-        cmd.args(["new-window", "-t", &tmux_target]);
+        cmd.args(["new-window", "-P", "-F", "#{pane_id}", "-t", &tmux_target]);
+        if !current {
+            cmd.arg("-d");
+        }
         if let Some(t) = &target {
             cmd.args(["-c", &t.cwd]);
             for (k, v) in &t.env {
                 cmd.arg("-e").arg(format!("{k}={v}"));
             }
         }
-        if !cmd.output().map(|o| o.status.success()).unwrap_or(false) {
-            return Err(anyhow!("failed to open a new window in '{session}'"));
+        // Typed into the pane tmux names, not the session's current one: the person may
+        // have moved to another window in between, and this ends in an Enter.
+        let pane = cmd
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|p| p.starts_with('%'))
+            .ok_or_else(|| anyhow!("failed to open a new window in '{session}'"))?;
+        let typed = crate::common::tmux::command()
+            .args(["send-keys", "-t", &pane, &startup, "Enter"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !typed {
+            return Err(anyhow!("failed to start claude in '{session}'"));
         }
-        let _ = crate::common::tmux::command()
-            .args([
-                "send-keys",
-                "-t",
-                &crate::common::tmux::exact_active_pane(session),
-                &startup,
-                "Enter",
-            ])
-            .output();
     } else {
         let t = target.ok_or_else(|| {
             anyhow!("session '{session}' isn't alive and matches no known project/worktree")
@@ -746,6 +760,22 @@ pub fn start_in_session(session: &str, prompt: Option<&str>) -> Result<String> {
         }
         None => format!("Started task in {session} — claude"),
     })
+}
+
+/// The command that starts Claude on `prompt`, for `send-keys`.
+///
+/// Claude reads its first argument before it takes it for a message (measured with 2.1.358):
+/// one that starts with `-` is an unknown option, and one that is a single word may be a
+/// subcommand, so `update` would update Claude. `--` settles the first but not the second;
+/// a space at the end settles that.
+fn claude_with(prompt: Option<&str>) -> String {
+    let Some(p) = prompt else {
+        return "claude".to_string();
+    };
+    let end = if p.starts_with('-') { "-- " } else { "" };
+    let word = !p.contains(char::is_whitespace);
+    let padded = format!("{p}{}", if word { " " } else { "" });
+    format!("claude {end}{}", crate::common::tmux::prompt_arg(&padded))
 }
 
 // ── Recovery frame ──────────────────────────────────────────────────────────
@@ -1028,6 +1058,15 @@ mod tests {
             hook_from_cwd: hook.is_some_and(|h| h.1),
             resume: resume.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn a_first_message_is_never_an_option_or_a_subcommand() {
+        assert_eq!(claude_with(None), "claude");
+        assert_eq!(claude_with(Some("fix the bug")), "claude 'fix the bug'");
+        assert_eq!(claude_with(Some("- buy milk")), "claude -- '- buy milk'");
+        assert_eq!(claude_with(Some("update")), "claude 'update '");
+        assert_eq!(claude_with(Some("--help")), "claude -- '--help '");
     }
 
     /// A Claude that just started names itself, and nothing else names it: not the

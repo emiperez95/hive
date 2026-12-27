@@ -432,6 +432,7 @@ fn sweep_prompt_files(dir: &std::path::Path, max_age: std::time::Duration) {
 /// isolated tmux server: a 3,000-byte quoted argument typed into a fresh window never
 /// ran, while `"$(cat file)"` delivered all 3,000 bytes. So a short single-line prompt
 /// is quoted inline; a long or multi-line one is parked in a file the command reads back.
+/// So is one with a control character: quoted or not, a typed tab is the shell's completion.
 /// If the file can't be written the prompt is typed after all (the old behaviour), and
 /// the reason goes to the debug log.
 pub fn prompt_arg(prompt: &str) -> String {
@@ -440,7 +441,7 @@ pub fn prompt_arg(prompt: &str) -> String {
 
 /// [`prompt_arg`] with the directory given, so the file-backed branch is testable.
 fn prompt_arg_in(dir: Option<&std::path::Path>, prompt: &str) -> String {
-    if prompt.len() <= INLINE_PROMPT_MAX && !prompt.contains('\n') {
+    if prompt.len() <= INLINE_PROMPT_MAX && !prompt.contains(char::is_control) {
         return sh_quote(prompt);
     }
     let nanos = std::time::SystemTime::now()

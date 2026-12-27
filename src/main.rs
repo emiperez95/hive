@@ -41,6 +41,15 @@ fn main() -> Result<()> {
         Some(Command::WindowPrev { pane }) => {
             cli::session::run_window_cycle(false, pane.as_deref())
         }
+        Some(Command::New {
+            project,
+            no_switch,
+            prompt,
+        }) => cli::new::run_new(
+            &project,
+            (!prompt.is_empty()).then(|| prompt.join(" ")),
+            no_switch,
+        ),
         Some(Command::Connect { key }) => cli::session::run_connect(&key),
         Some(Command::Fork {
             wt,

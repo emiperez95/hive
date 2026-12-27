@@ -128,6 +128,7 @@ hive conversations --list  # static listing, no TUI (also what you get when pipe
 hive cycle-next         # switch to next tmux session (skips skipped sessions)
 hive cycle-prev         # switch to previous tmux session
 hive connect <key>      # create/attach tmux session for a registered project
+hive new <key> [text]   # new conversation there, with text as its first message (also from Alfred: docs/alfred.md)
 ```
 
 ### Ghostty Panes and Sidebar

@@ -8,6 +8,7 @@ pub mod fork;
 pub mod hook;
 pub mod mode_picker;
 pub mod msg;
+pub mod new;
 pub mod open;
 pub mod overview;
 pub mod project;
@@ -112,6 +113,20 @@ pub enum Command {
         /// Triggering pane id (#{pane_id}) used to locate the current session
         #[arg(long)]
         pane: Option<String>,
+    },
+    /// Start a new conversation in a registered project's own checkout and bring it to the
+    /// front: the tmux client moves to it and Ghostty is raised. It has no manager and
+    /// reports to nobody (that is `hive ask`). Works outside tmux and without a terminal,
+    /// as Alfred calls it (docs/alfred.md).
+    New {
+        /// Registered project
+        project: String,
+        /// Start it without moving the tmux client or raising Ghostty
+        #[arg(long)]
+        no_switch: bool,
+        /// The first message (`-` reads stdin). None: an empty conversation
+        #[arg(trailing_var_arg = true)]
+        prompt: Vec<String>,
     },
     /// Create/attach to a tmux session for a registered project
     Connect {

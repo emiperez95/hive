@@ -1522,6 +1522,7 @@ pub fn run_web_server(
                         &project,
                         field("branch").as_deref(),
                         prompt.as_deref(),
+                        true,
                     )
                     .map_err(|e| format!("{e:#}"))?;
                     Ok(serde_json::json!({ "ok": true, "session": session }).to_string())

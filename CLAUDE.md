@@ -217,4 +217,5 @@ Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. `tests/ask.
 | `hive wt`, worktree cleanup, git probes | `docs/worktrees.md`, and `docs/hooks.md` for hook scripts |
 | `ios/`, the mic button of the phone page | `docs/ios-app.md` |
 | auth profiles (`CLAUDE_CONFIG_DIR`) | `docs/claude-auth-profiles.md` |
+| `hive new`, `assets/alfred/` | `docs/alfred.md` |
 | moving a project to another machine | `docs/moving-a-project.md` |

@@ -292,6 +292,25 @@ pub fn resize_sidebar_split(_points: i32) -> bool {
     false
 }
 
+/// Bring Ghostty to the front, starting it when it isn't running. By `open`, not
+/// AppleScript's `activate`: it needs no Automation permission, which a caller outside the
+/// terminal (Alfred) may not have.
+#[cfg(target_os = "macos")]
+pub fn raise() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    std::process::Command::new("open")
+        .args(["-a", Terminal::Ghostty.app()])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn raise() -> bool {
+    false
+}
+
 /// Move keyboard focus from the sidebar to the work split beside it, so a click
 /// in the sidebar doesn't leave every keystroke going to the sidebar.
 #[cfg(target_os = "macos")]
