@@ -170,7 +170,8 @@ every profile, never edit one (`hive fork` copies one into another profile).
   and `core.fsmonitor` in its config would run a program on `git status`. Network calls use
   `gitcmd::run_capped`.
 - The dashboard has no login and listens on the LAN. A new endpoint takes ids and registered keys that
-  hive looks up itself, never a path or a command, and creates no record for an unknown id.
+  hive looks up itself, never a path or a command, and creates no record for an unknown id. What another
+  website sends is refused before every handler (`serve/guard.rs`); an endpoint that changes something is a `POST`.
 
 ### Code
 

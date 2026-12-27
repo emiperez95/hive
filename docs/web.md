@@ -1,6 +1,6 @@
 # The dashboard: `hive web`, the board, usage, metrics, Chrome tabs
 
-Code: `serve/web.rs` (HTTP, endpoints), `serve/server.rs` (views, attention), `serve/dispatch.rs` (todo →
+Code: `serve/web.rs` (HTTP, endpoints), `serve/guard.rs` (what another website sends is refused), `serve/server.rs` (views, attention), `serve/dispatch.rs` (todo →
 work), `serve/metrics.rs`, `serve/wire.rs` (tags, compression, chats in parts), `serve/*.html`, `board-common.{css,js}`, `common/usage.rs`, `common/conv_work.rs`,
 `common/chrome.rs`. The endpoints are the `match` in `web.rs`.
 
@@ -27,6 +27,29 @@ by default, because it listens on the LAN **with no login**.
   [remote-view.md](remote-view.md).
 - The data thread also writes the recovery frame and the cached parents, so it is what keeps both right
   when no TUI is open.
+
+## Another website is refused (`serve/guard.rs`)
+
+There is no login, and a page open in the person's browser can send requests here. One check, before every
+handler and for every path, answers `403` with the reason. It is no login: whoever reaches the port with
+`curl` still does what they like.
+
+- **`Host` must be an address, `localhost` or this machine's own `.local` name.** Any other name is refused,
+  also a bare host name, a Tailscale name or one in `/etc/hosts`: with DNS rebinding another site gives its own
+  name this machine's address. So `[[remotes]] api` needs an address or the machine's `.local` name, and a
+  reverse proxy must send such a `Host`. The name is asked for again when an unknown `.local` one comes in,
+  every 10 s at most.
+- `host.docker.internal` is let in for `/metrics` alone, for Prometheus in Docker.
+- **`Origin`, when there is one, must be `http://` and the `Host`, port included.** A browser sends it with every
+  `POST`; `curl`, the iPhone app's own calls, the sidebar and other machines' hives send none and pass.
+- **`Sec-Fetch-Site` from elsewhere is refused**, another port of this machine included, except a link followed
+  to a page or to `/metrics`. Never to `/api/` or `/hls/`: some `GET`s there do work (`/api/todo-branch` runs Claude).
+- Pages carry `X-Frame-Options: DENY`, or a site could lay hive's buttons under its own.
+- `Content-Type` is not checked: `Origin` already stops such a `POST`, and the page sends `/api/web-event` as
+  `text/plain`.
+- **Not covered:** a `GET` that another site makes over a `.local` name or a LAN address, as an image would.
+  Browsers send no `Sec-Fetch-Site` there, so it looks like `curl`. The site can't read the answer. An
+  endpoint that changes something is therefore a `POST`.
 
 ## What an answer costs (`serve/wire.rs`)
 

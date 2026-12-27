@@ -10,7 +10,8 @@ out: [remote-view-learnings.md](remote-view-learnings.md), with setting up the o
 [[remotes]]                       # `hive remote add <name> --ssh … --api …`
 name = "homeserver"
 ssh  = "me@10.0.0.9"              # only to open a window
-api  = "http://10.0.0.9:8375"     # its `hive web`; without it nothing is listed
+api  = "http://10.0.0.9:8375"     # its `hive web`, by address or its own `.local` name (web.md)
+                                  # without it nothing is listed
 
 [web]
 export_closed_days = 14           # how long a closed conversation is reported to others

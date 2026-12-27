@@ -13,6 +13,7 @@ use crate::common::persistence::{
 use crate::common::projects::{connect_project, ProjectRegistry};
 use crate::common::tmux::sh_quote;
 use crate::common::tmux::{get_current_tmux_session_names, kill_tmux_session, send_text_to_pane};
+use crate::serve::guard::{local_name, Guard};
 use crate::serve::server::{build_conversation_views, gather_active_views};
 use crate::serve::web_types::{ConversationView, RunningTaskView, SessionView};
 use crate::serve::wire;
@@ -290,7 +291,7 @@ pub fn run_web_server(
 
     // Print access URLs — only the ones that actually reach it.
     if lan {
-        if let Some(hostname) = get_local_hostname() {
+        if let Some(hostname) = local_name() {
             eprintln!("  Local: http://{}:{}", hostname, port);
         }
         for (label, ip) in get_all_ips(port) {
@@ -438,8 +439,15 @@ pub fn run_web_server(
     let jobs: Arc<crate::serve::dispatch::Jobs> = Arc::default();
     let focus: Arc<FocusSignal> = Arc::default();
 
+    let mut guard = Guard::new();
+
     // Handle HTTP requests (blocking)
     for mut request in server.incoming_requests() {
+        // Before anything else, and for every path: another website gets nothing done here.
+        if let Some(why) = guard.refusal(&request) {
+            wire::refused(request, why);
+            continue;
+        }
         let url = request.url().to_string();
         let method = request.method().clone();
         // tiny_http hands us path+query as one string, and the page may be opened
@@ -2382,19 +2390,6 @@ fn urldecode(s: &str) -> String {
         }
     }
     String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).to_string())
-}
-
-/// Get the machine's .local hostname (Bonjour/mDNS).
-fn get_local_hostname() -> Option<String> {
-    let output = std::process::Command::new("hostname").output().ok()?;
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if name.is_empty() {
-        None
-    } else if name.ends_with(".local") {
-        Some(name)
-    } else {
-        Some(format!("{}.local", name))
-    }
 }
 
 /// Try to get the machine's local network IP address.
