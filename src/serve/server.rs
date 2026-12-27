@@ -173,6 +173,9 @@ pub(crate) fn build_board(
                 // Another machine's mode is in ITS overlay, not on the wire; a local
                 // closed copy of the same id must not lend it an old one.
                 mode: overlay.filter(|_| c.host.is_none()).and_then(|o| o.mode),
+                mode_untold: overlay
+                    .filter(|_| c.host.is_none())
+                    .and_then(crate::common::reports::mode_untold),
             })
         })
         .collect();
@@ -1214,12 +1217,21 @@ mod tests {
         // The mode rides on the card (the `⇡` before its title); unset is absent.
         assert_eq!(cards[1].mode, Some(crate::common::modes::Mode::Ship));
         assert_eq!(cards[0].mode, None);
+        // Nothing was injected yet, so Claude has not been told.
+        assert_eq!(cards[1].mode_untold, Some(crate::common::modes::Mode::Ship));
 
         // A card that lives on another machine never takes a mode from this overlay.
         let mut remote = conv("x", "live", false);
         remote.host = Some("mini".into());
         let remote_cards = build_board(&[remote], &active, &sc);
         assert_eq!(remote_cards[0].mode, None);
+        assert_eq!(remote_cards[0].mode_untold, None);
+        // A newer dashboard's mode, read by this build: no mode, and still a card.
+        let mut newer = serde_json::to_value(&cards[1]).unwrap();
+        newer["mode"] = "later".into();
+        newer["mode_untold"] = "later".into();
+        let card: BoardCard = serde_json::from_value(newer).unwrap();
+        assert_eq!((card.mode, card.mode_untold), (None, None));
         // Never placed → Now; there is no Unsorted column.
         assert_eq!(cards[0].stage, Stage::Now);
         assert_eq!(cards[1].stage, Stage::Waiting);

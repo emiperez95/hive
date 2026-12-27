@@ -13,8 +13,26 @@
 //! every prompt costs one file read and writes only when something changed.
 //! `--append-system-prompt` is not used: it is fixed for the process, so a mode could
 //! never be turned off.
+//!
+//! A new conversation that comes out of another one:
+//!
+//! - **A fork has no mode** (`fork.rs`), but its history holds the protocol, which nothing
+//!   would ever call off. So its first message does ([`fork_notice`]).
+//! - **`/clear` keeps the mode** of a person's own window: the new conversation gets it with
+//!   the whole protocol, its context being empty. `SessionEnd` (`clear`, the old id) leaves
+//!   a note for the same Claude process and `SessionStart` (`clear`, the new id) takes it
+//!   ([`note_cleared`], [`carry_over`]). Measured with 2.1.358: Claude waits for the first
+//!   hook before it runs the second, and both get its pid in `CLAUDE_PID`. Without a fresh
+//!   note nothing is carried: a wrong mode is worse than none. What is not: [`carried`].
+//! - **The conversation left behind keeps its own mode**: that is what it was told, and
+//!   resuming it brings the protocol back whole, like any resume.
+//!
+//! [`untold`] is what the views draw dimmed: a mode set, or turned off, that Claude has not
+//! been told about yet.
 
 use serde::{Deserialize, Serialize};
+
+use crate::common::registry::{ConversationOverlay, ConversationSidecar};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,6 +177,9 @@ pub fn about(m: Option<Mode>) -> &'static str {
     }
 }
 
+/// What the views add where a mode is spelled out and Claude has not been told ([`untold`]).
+pub const UNTOLD: &str = "not told yet";
+
 pub fn modes_dir() -> Option<std::path::PathBuf> {
     dirs::home_dir().map(|h| h.join(".hive").join("modes"))
 }
@@ -213,11 +234,142 @@ pub fn off_notice(mode: &str) -> String {
     format!("[hive] {mode} mode is off: stop that protocol and wait for instructions.")
 }
 
+/// The mode Claude has still to be told about: the one it is in, or, turned off, the one
+/// it was in. By the hook's own rule, so what is shown and what is sent can't differ.
+/// `starting`: a child hive started a moment ago. Its first hook delivers the mode, so
+/// until then it is on its way, not late.
+pub fn untold(o: &ConversationOverlay, starting: bool) -> Option<Mode> {
+    match decide(o.mode, o.mode_injected.as_deref(), false) {
+        Inject::Full(_) if starting && o.mode_injected.is_none() => None,
+        Inject::Full(m) => Some(m),
+        Inject::Off(was) => Mode::parse(&was),
+        Inject::Reminder(_) | Inject::Nothing => None,
+    }
+}
+
+/// What a fork's first message says about the mode of its source, one line. `None` when
+/// the source has no mode and none is left in its history.
+pub fn fork_notice(source: Option<&ConversationOverlay>) -> Option<String> {
+    let o = source?;
+    // Both, when it was switched and not told yet: the history holds the first.
+    let mut names: Vec<&str> = o.mode_injected.as_deref().into_iter().collect();
+    names.extend(o.mode.map(Mode::name).filter(|m| !names.contains(m)));
+    let whose = format!("The original's {} mode", names.join(" / "));
+    (!names.is_empty()).then(|| off_in_fork(&whose))
+}
+
+/// The same when the overlay can't be read, so whether the source has a mode is not known.
+pub fn fork_notice_unknown() -> String {
+    off_in_fork("If the original is in a hive mode, that mode")
+}
+
+fn off_in_fork(whose: &str) -> String {
+    format!(
+        "{whose} is off in this fork: its protocol above no longer applies. If hive turns \
+         a mode on here, it sends you the protocol again."
+    )
+}
+
+/// The mode a conversation started by `/clear` takes from the one it replaces in the
+/// window. Orchestrator and coordinator always: they are how a person uses the window.
+/// Ship and discuss only when nobody spawned it: a child's brief is gone with the context,
+/// and `reports_to` stays on the old id, so the protocol would send the new one to build
+/// without a brief and to report to a manager it does not have. Task never: it is one job
+/// for a manager. (The children of an orchestrator stay with the old id too: what they
+/// report is in the inbox of the conversation left behind.)
+pub fn carried(old: &ConversationOverlay) -> Option<Mode> {
+    old.mode.filter(|m| match m {
+        Mode::Orchestrator | Mode::Coordinator => true,
+        Mode::Discuss | Mode::Ship => old.reports_to.is_none(),
+        Mode::Task => false,
+    })
+}
+
+/// Left by `SessionEnd` for the `SessionStart` of the same Claude process.
+#[derive(Debug, Serialize, Deserialize)]
+struct Cleared {
+    from: String,
+    /// Unix seconds.
+    at: i64,
+}
+
+/// The two hooks of a `/clear` run one right after the other. Older than this, the note is
+/// from another one, or its pid now belongs to another Claude.
+const CLEARED_SECS: i64 = 60;
+
+impl Cleared {
+    /// The conversation `new` replaces, when that is certain.
+    fn replaced_by(self, new: &str, now: i64) -> Option<String> {
+        let fresh = (0..=CLEARED_SECS).contains(&(now - self.at));
+        (fresh && self.from != new).then_some(self.from)
+    }
+}
+
+/// The note of the Claude process that runs this hook. `None` when Claude did not say
+/// which one it is.
+fn cleared_file() -> Option<std::path::PathBuf> {
+    let pid: u32 = std::env::var("CLAUDE_PID").ok()?.parse().ok()?;
+    let dir = crate::common::persistence::cache_dir()?.join("cleared");
+    Some(dir.join(format!("{pid}.json")))
+}
+
+/// Run by the `SessionEnd` hook of a `/clear`: conversation `id` is being replaced. Always
+/// noted, mode or not: what to carry is decided once, by [`carry_over`].
+pub fn note_cleared(id: &str) {
+    let Some(file) = cleared_file() else { return };
+    let note = Cleared {
+        from: id.to_string(),
+        at: chrono::Utc::now().timestamp(),
+    };
+    let write = || -> anyhow::Result<()> {
+        std::fs::create_dir_all(file.parent().unwrap_or(&file))?;
+        let tmp = file.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string(&note)?)?;
+        Ok(std::fs::rename(&tmp, &file)?)
+    };
+    if let Err(e) = write() {
+        // One left by an earlier `/clear` would name the wrong conversation.
+        let _ = std::fs::remove_file(&file);
+        eprintln!("hive: the mode of {id} is not kept through /clear: {e}");
+    }
+}
+
+/// Run by the `SessionStart` hook of a `/clear`, before [`hook_context`]: conversation
+/// `new` takes the mode of the one it replaces. The mode is read now, so one picked while
+/// the hooks ran counts; one already set on `new` stays. A failure goes to stderr, which
+/// Claude shows in its hook log: a hook must not fail.
+pub fn carry_over(new: &str) {
+    let Some(file) = cleared_file() else { return };
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return;
+    };
+    // Taken once, whatever comes of it.
+    let _ = std::fs::remove_file(&file);
+    let old = serde_json::from_str::<Cleared>(&text)
+        .ok()
+        .and_then(|c| c.replaced_by(new, chrono::Utc::now().timestamp()));
+    let Some(old) = old else { return };
+    let carry = || -> anyhow::Result<()> {
+        // Strict: a file that can't be read is not a conversation without a mode.
+        let sidecar = ConversationSidecar::load_strict()?;
+        let Some(mode) = sidecar.conversations.get(&old).and_then(carried) else {
+            return Ok(());
+        };
+        ConversationSidecar::edit(new, |o| {
+            if o.mode.is_none() && o.mode_injected.is_none() {
+                o.mode = Some(mode);
+            }
+        })
+    };
+    if let Err(e) = carry() {
+        eprintln!("hive: the mode of {old} is not kept through /clear: {e}");
+    }
+}
+
 /// Run by hive's `UserPromptSubmit` and `SessionStart` hooks: the text to inject for
 /// conversation `id`, recording it as injected. `None` — the common case, no mode —
 /// costs one read of `conversations.json` and a substring check.
 pub fn hook_context(id: &str, fresh_context: bool) -> Option<String> {
-    use crate::common::registry::ConversationSidecar;
     let file = crate::common::persistence::cache_dir()?.join("conversations.json");
     // Neither field can be set without the word appearing in the file.
     if !std::fs::read_to_string(&file).ok()?.contains("\"mode") {
@@ -331,6 +483,85 @@ mod tests {
         assert_eq!(decide(None, None, false), Inject::Nothing);
         assert_eq!(decide(None, None, true), Inject::Nothing);
         assert_eq!(Inject::Nothing.recorded(Some("x")), Some("x".into()));
+    }
+
+    fn overlay(mode: Option<Mode>, injected: Option<&str>) -> ConversationOverlay {
+        ConversationOverlay {
+            mode,
+            mode_injected: injected.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_mode_is_untold_until_the_hook_has_sent_it() {
+        let ship = Some(Mode::Ship);
+        assert_eq!(untold(&overlay(ship, None), false), ship);
+        assert_eq!(untold(&overlay(ship, Some("ship")), false), None);
+        // Switched: the new one is untold.
+        assert_eq!(untold(&overlay(ship, Some("discuss")), false), ship);
+        // Turned off: the one Claude still follows.
+        assert_eq!(untold(&overlay(None, Some("ship")), false), ship);
+        assert_eq!(untold(&overlay(None, None), false), None);
+        assert_eq!(untold(&overlay(None, Some("later")), false), None);
+        // A child that is starting is told in a moment. Not so a switch made meanwhile.
+        assert_eq!(untold(&overlay(ship, None), true), None);
+        assert_eq!(untold(&overlay(ship, Some("discuss")), true), ship);
+        assert_eq!(untold(&overlay(None, Some("ship")), true), ship);
+    }
+
+    #[test]
+    fn a_fork_is_told_only_of_a_mode_its_source_had_or_was_told() {
+        let said = |m, i| fork_notice(Some(&overlay(m, i)));
+        assert_eq!(fork_notice(None), None);
+        assert_eq!(said(None, None), None);
+        for (m, i) in [
+            (Some(Mode::Ship), Some("ship")),
+            (Some(Mode::Ship), None),
+            // Turned off in the source, which has not been told yet.
+            (None, Some("ship")),
+        ] {
+            let s = said(m, i).unwrap();
+            assert!(s.starts_with("The original's ship mode is off in this fork"));
+        }
+        let s = said(Some(Mode::Ship), Some("discuss")).unwrap();
+        assert!(s.contains("discuss / ship mode is off"), "{s}");
+        // Not known is said as not known, not left out.
+        assert!(fork_notice_unknown().starts_with("If the original"));
+    }
+
+    #[test]
+    fn clear_keeps_a_persons_mode_and_not_a_childs_job() {
+        let own = |m| carried(&overlay(Some(m), None));
+        let child = |m| {
+            carried(&ConversationOverlay {
+                reports_to: Some("mgr".into()),
+                ..overlay(Some(m), None)
+            })
+        };
+        for m in [Mode::Orchestrator, Mode::Coordinator] {
+            assert_eq!((own(m), child(m)), (Some(m), Some(m)));
+        }
+        for m in [Mode::Discuss, Mode::Ship] {
+            assert_eq!((own(m), child(m)), (Some(m), None));
+        }
+        assert_eq!((own(Mode::Task), child(Mode::Task)), (None, None));
+        // Off counts as off, told or not.
+        assert_eq!(carried(&overlay(None, Some("ship"))), None);
+    }
+
+    #[test]
+    fn only_a_fresh_note_of_another_conversation_says_what_was_replaced() {
+        let note = || Cleared {
+            from: "old".into(),
+            at: 1000,
+        };
+        assert_eq!(note().replaced_by("new", 1001).as_deref(), Some("old"));
+        for (age, taken) in [(0, true), (CLEARED_SECS, true), (CLEARED_SECS + 1, false)] {
+            assert_eq!(note().replaced_by("new", 1000 + age).is_some(), taken);
+        }
+        assert_eq!(note().replaced_by("new", 999), None);
+        assert_eq!(note().replaced_by("old", 1001), None);
     }
 
     #[test]

@@ -491,28 +491,39 @@ fn edit_overlay(id: &str, f: impl FnOnce(&mut ConversationOverlay)) -> Result<()
     ConversationSidecar::edit(id, f)
 }
 
-/// The mode on record, read afresh: the conversation may have changed its own.
-fn mode_of(id: &str) -> Option<crate::common::modes::Mode> {
-    ConversationSidecar::load()
-        .conversations
-        .get(id)
-        .and_then(|o| o.mode)
+/// The mode on record, read afresh: the conversation may have changed its own. And whether
+/// Claude has still to be told of it.
+fn mode_of(id: &str) -> (Option<crate::common::modes::Mode>, bool) {
+    let sidecar = ConversationSidecar::load();
+    let o = sidecar.conversations.get(id);
+    (
+        o.and_then(|o| o.mode),
+        o.and_then(crate::common::reports::mode_untold).is_some(),
+    )
 }
 
 /// What the TUI's mode selector (`o`) picked. Returns the footer's notice.
 fn set_mode(id: &str, mode: Option<crate::common::modes::Mode>) -> String {
-    let short = id.get(..8).unwrap_or(id);
     match crate::cli::msg::set_mode(id, mode, false) {
-        Ok(()) => match mode {
-            Some(m) => format!(
-                "{short} → {} {} mode (told at its next prompt)",
-                m.icon(),
-                m.name()
-            ),
-            None => format!("{short} → no mode"),
-        },
+        Ok(()) => {
+            let (_, untold) = mode_of(id);
+            mode_notice(id.get(..8).unwrap_or(id), mode, untold)
+        }
         Err(e) => format!("couldn't set the mode: {e}"),
     }
+}
+
+fn mode_notice(short: &str, mode: Option<crate::common::modes::Mode>, untold: bool) -> String {
+    let what = match mode {
+        Some(m) => format!("{} {} mode", m.icon(), m.name()),
+        None => "no mode".to_string(),
+    };
+    let when = if untold {
+        " (told at its next prompt)"
+    } else {
+        ""
+    };
+    format!("{short} → {what}{when}")
 }
 
 /// Set (or clear) a conversation's pinned flag (persisted overlay).
@@ -3484,7 +3495,8 @@ fn conversations_loop(
         });
         let wiz_error = wizard.as_ref().and_then(|w| w.error.clone());
         if let Some(p) = mode_picker.as_mut() {
-            p.set_current(mode_of(&p.id));
+            let (mode, untold) = mode_of(&p.id);
+            p.set_current(mode, untold);
         }
         terminal.draw(|frame| {
             draw(
@@ -4094,7 +4106,7 @@ fn conversations_loop(
                 if let Some(c) = selected_conv(&rows, &convs) {
                     let id = c.id.as_str().to_string();
                     let title = c.title.clone().unwrap_or_else(|| short_id(&id));
-                    let now = mode_of(&id);
+                    let (now, _) = mode_of(&id);
                     mode_picker = Some(ModePicker::new(id, title, now));
                 }
             }
@@ -8588,5 +8600,24 @@ mod tests {
             .values()
             .any(|c| c.is_remote() && c.lifecycle == Lifecycle::Live));
         assert!(nothing_live_here(&only_remote));
+    }
+
+    #[test]
+    fn the_mode_notice_promises_a_message_only_when_one_will_come() {
+        use crate::common::modes::Mode;
+        assert_eq!(
+            mode_notice("abc", Some(Mode::Ship), true),
+            "abc → ⇡ ship mode (told at its next prompt)"
+        );
+        // Back to the mode Claude already follows.
+        assert_eq!(
+            mode_notice("abc", Some(Mode::Ship), false),
+            "abc → ⇡ ship mode"
+        );
+        assert_eq!(
+            mode_notice("abc", None, true),
+            "abc → no mode (told at its next prompt)"
+        );
+        assert_eq!(mode_notice("abc", None, false), "abc → no mode");
     }
 }

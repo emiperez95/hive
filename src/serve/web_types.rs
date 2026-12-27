@@ -303,8 +303,20 @@ pub struct BoardCard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_note: Option<String>,
     /// The conversation's hive mode (its icon: `Mode::icon`), from its overlay.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Lenient, as in the marks: a newer dashboard's mode must not cost the whole board.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::common::registry::lenient_mode"
+    )]
     pub mode: Option<crate::common::modes::Mode>,
+    /// As in [`ConvMarks`](crate::common::reports::ConvMarks::mode_untold).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::common::registry::lenient_mode"
+    )]
+    pub mode_untold: Option<crate::common::modes::Mode>,
 }
 
 /// Where a live conversation currently runs, for routing send/switch/freeze.

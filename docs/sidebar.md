@@ -39,6 +39,7 @@ rule computed in the client would drift from `Ctrl+g` and the pages. It needs `h
   Frozen fold. Children nest under their parent in the Live view, frozen ones included.
 - In the Attention view, a refresh within 2 s of the pointer being over the list is held, so rows don't
   move under it.
+- A mode's icon is dimmed while Claude has not been told of it, or that it is off (`mode_untold` in the marks).
 - The mode selector keeps the **id** it was opened on, and the todo dialog its session and pane: a switch
   behind them must not change the target.
 - Notes are saved as you type and flushed when the focused conversation changes, so text never lands on

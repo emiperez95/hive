@@ -105,7 +105,8 @@ fn branch_tag(branch: Option<&str>, room: usize) -> String {
 
 /// What goes before a row's title: `↳ ` for a spawned child (the tree), then the
 /// mode's icon — `◆` orchestrator, `❖` coordinator, `✎` discuss (magenta), `⇡` ship
-/// (blue), `⚑` task (dim). Nothing for a plain row.
+/// (blue), `⚑` task (dim). Dimmed while Claude has not been told of the mode, or that it
+/// is off. Nothing for a plain row.
 fn lead_marks(
     tree: u8,
     marks: Option<&crate::common::reports::ConvMarks>,
@@ -117,14 +118,19 @@ fn lead_marks(
     if tree > 0 {
         v.push(Span::styled("↳ ", card.fg(t.faint)));
     }
-    if let Some(m) = marks.and_then(|m| m.mode) {
+    let untold = marks.and_then(|m| m.mode_untold);
+    if let Some(m) = untold.or(marks.and_then(|m| m.mode)) {
         let fg = match m {
             Mode::Ship => t.primary,
             Mode::Discuss => ratatui::style::Color::Magenta,
             Mode::Orchestrator | Mode::Coordinator => t.text,
             Mode::Task => t.faint,
         };
-        v.push(Span::styled(format!("{} ", m.icon()), card.fg(fg)));
+        let mut style = card.fg(fg);
+        if untold.is_some() {
+            style = style.add_modifier(Modifier::DIM);
+        }
+        v.push(Span::styled(format!("{} ", m.icon()), style));
     }
     v
 }
@@ -828,24 +834,37 @@ impl App {
         ]))
     }
 
-    /// `Mode ◆ orchestrator [change]`, then what it owes, what is unread, who it
+    /// `Mode ◆ orchestrator [change]` (`◆ orchestrator · not told yet` until Claude is
+    /// told, `◆ orchestrator off · not told yet` after turning it off), then what it owes, what is unread, who it
     /// waits on, and its children — each line only when there is something to say.
     fn mode_lines(&self, conv: &Conv, w: usize) -> Vec<Line<'static>> {
         let dim = self.theme.dim();
         let m = conv.marks.clone().unwrap_or_default();
-        let (icon, name) = match m.mode {
-            Some(mode) => (mode.icon(), mode.name()),
-            None => (" ", "none"),
+        let (icon, name) = match (m.mode, m.mode_untold) {
+            (Some(mode), _) => (mode.icon(), mode.name().to_string()),
+            (None, Some(was)) => (was.icon(), format!("{} off", was.name())),
+            (None, None) => (" ", "none".to_string()),
         };
-        let mut lines = vec![Line::from(vec![
-            Span::styled(" Mode ", dim),
-            Span::styled(format!("{icon} "), Style::default().fg(self.theme.primary)),
-            Span::styled(
-                name.to_string(),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" [change]", dim),
-        ])];
+        let mut icon_style = Style::default().fg(self.theme.primary);
+        let mut spans = vec![Span::styled(" Mode ", dim)];
+        if m.mode_untold.is_some() {
+            icon_style = icon_style.add_modifier(Modifier::DIM);
+        }
+        spans.push(Span::styled(format!("{icon} "), icon_style));
+        spans.push(Span::styled(
+            name,
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        if m.mode_untold.is_some() {
+            let untold = crate::common::modes::UNTOLD;
+            spans.push(Span::styled(format!(" · {untold}"), dim));
+        }
+        // The whole line is the button, so its label gives way in a narrow panel.
+        let used: usize = spans.iter().map(|s| width(&s.content)).sum();
+        if used + " [change]".len() <= w || m.mode_untold.is_none() {
+            spans.push(Span::styled(" [change]", dim));
+        }
+        let mut lines = vec![Line::from(spans)];
         if let Some(parent) = &m.reports_to {
             let who = self
                 .convs
@@ -1260,7 +1279,7 @@ impl App {
         // Follow a change made elsewhere; a conversation that left the list keeps the
         // mode it was last seen with.
         if let Some(t) = super::mode_target(&self.convs, &self.frozen, &p.picker.id) {
-            p.picker.set_current(t.mode);
+            p.picker.set_current(t.mode, t.untold);
         }
         let drawn = p.picker.draw(f, area, self.theme.primary, self.theme.dim());
         // Inside the box nothing falls through to what's drawn underneath.

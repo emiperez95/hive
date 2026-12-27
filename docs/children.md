@@ -30,6 +30,7 @@ build on: [messages.md](messages.md).
   copied into the target profile first.
 - A conversation can fork itself mid-turn. The fork then sees the `hive fork` call without a result, so
   its opening message says it succeeded; otherwise it forks again.
+- A fork starts with no mode, and its opening message calls off the source's ([messages.md](messages.md#modes)).
 - The opening message is one line, since it may have to be typed, where a newline is Enter.
 
 ## Spawn and report

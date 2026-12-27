@@ -192,17 +192,14 @@ pub struct ForkPlan {
     pub copy_to: Option<PathBuf>,
 }
 
-/// Build the plan. `mid_turn`: the source is the conversation running this (a slash
-/// command), so its last tool call will look unfinished to the fork.
+/// Build the plan. `prompt` is the fork's first message ([`orientation`]).
 pub fn plan(
     src: &ForkSource,
     dst: &ForkTarget,
     new_id: &str,
-    directive: Option<&str>,
-    mid_turn: bool,
+    prompt: &str,
     prompt_file: Option<&Path>,
 ) -> ForkPlan {
-    let prompt = orientation(&src.id, &src.cwd, &dst.cwd, directive, mid_turn);
     let command = format!(
         "claude --resume {} --fork-session --session-id {} {}",
         src.id,
@@ -212,7 +209,7 @@ pub fn plan(
         // so a directive past a sentence used to lose the whole command.
         match prompt_file {
             Some(f) => cat_arg(f),
-            None => sh_quote(&prompt),
+            None => sh_quote(prompt),
         }
     );
     let copy_to = match (src.profile_dir(), dst.profile_dir()) {
@@ -229,7 +226,7 @@ pub fn plan(
     ForkPlan {
         new_id: new_id.to_string(),
         command,
-        prompt,
+        prompt: prompt.to_string(),
         prompt_file: prompt_file.map(Path::to_path_buf),
         copy_to,
     }
@@ -239,12 +236,15 @@ pub fn plan(
 ///
 /// Without it the fork wakes up mid-history believing it is the original — and, after
 /// a self-fork, looking at a `hive fork` call with no result that it may well retry.
+/// `mid_turn`: the source is the conversation running this (a slash command), so its last
+/// tool call will look unfinished. `mode_off`: what `modes::fork_notice` has to say.
 pub fn orientation(
     src_id: &str,
     src_cwd: &str,
     dst_cwd: &str,
     directive: Option<&str>,
     mid_turn: bool,
+    mode_off: Option<&str>,
 ) -> String {
     let short = &src_id[..src_id.len().min(8)];
     let mut s = format!(
@@ -256,6 +256,9 @@ pub fn orientation(
             " The `hive fork` call that looks unfinished above is what created you — it \
              succeeded; do not run it again.",
         );
+    }
+    if let Some(off) = mode_off {
+        s.push_str(&format!(" {off}"));
     }
     if src_cwd != dst_cwd {
         s.push_str(&format!(
@@ -302,7 +305,21 @@ pub fn fork(
     crate::common::foreman::check_folder(&dst.cwd)?;
     let new_id = new_uuid()?;
     let file = prompt_dir().map(|d| d.join(format!("{new_id}.txt")));
-    let mut p = plan(src, dst, &new_id, directive, mid_turn, file.as_deref());
+    // The fork starts with no mode, and the protocol is in the history it is given.
+    let mode_off = match ConversationSidecar::load_strict() {
+        Ok(sc) => crate::common::modes::fork_notice(sc.conversations.get(&src.id)),
+        // Why is said below, where the link to the source isn't recorded either.
+        Err(_) => Some(crate::common::modes::fork_notice_unknown()),
+    };
+    let prompt = orientation(
+        &src.id,
+        &src.cwd,
+        &dst.cwd,
+        directive,
+        mid_turn,
+        mode_off.as_deref(),
+    );
+    let mut p = plan(src, dst, &new_id, &prompt, file.as_deref());
     let unwritten = match &p.prompt_file {
         Some(f) => write_prompt_file(f, &p.prompt)
             .err()
@@ -312,7 +329,7 @@ pub fn fork(
     if let Some(why) = unwritten {
         // No file to read back, so the prompt would have to be typed — and a typed
         // command past the limit is cut and never runs, while this reports a fork.
-        p = plan(src, dst, &new_id, directive, mid_turn, None);
+        p = plan(src, dst, &new_id, &prompt, None);
         if p.command.len() > TYPED_COMMAND_MAX {
             return Err(anyhow!(
                 "{why}, and the command is too long to type ({} bytes)",
@@ -448,8 +465,7 @@ mod tests {
             &src(".claude-work"),
             &dst("/p/hive", Some("/h/.claude-work")),
             NEW,
-            None,
-            false,
+            "hi",
             None,
         );
         assert!(p.command.starts_with(&format!(
@@ -468,8 +484,7 @@ mod tests {
             &src(".claude-work"),
             &dst("/wt/hive/feature", Some("/h/.claude-work")),
             NEW,
-            None,
-            false,
+            "hi",
             None,
         );
         assert_eq!(p.copy_to, None);
@@ -481,8 +496,7 @@ mod tests {
             &src(".claude"),
             &dst("/p/hive", Some("/h/.claude-work")),
             NEW,
-            None,
-            false,
+            "hi",
             None,
         );
         assert_eq!(
@@ -499,8 +513,7 @@ mod tests {
             &src(".claude"),
             &dst("/p/hive", None),
             NEW,
-            Some("don't run $(rm -rf ~) or `x`"),
-            true,
+            "don't run $(rm -rf ~) or `x`",
             None,
         );
         let quoted = p.command.splitn(7, ' ').nth(6).unwrap();
@@ -512,25 +525,23 @@ mod tests {
     fn a_prompt_file_keeps_the_typed_command_short_whatever_the_directive() {
         let long = "word ".repeat(2000);
         let file = PathBuf::from(format!("/h/.hive/cache/prompts/{NEW}.txt"));
+        let prompt = orientation(
+            SRC,
+            "/p/hive",
+            "/wt/hive/a-long-branch-name",
+            Some(&long),
+            true,
+            None,
+        );
         let p = plan(
             &src(".claude"),
             &dst("/wt/hive/a-long-branch-name", None),
             NEW,
-            Some(&long),
-            true,
+            &prompt,
             Some(&file),
         );
         // The whole orientation goes to the file, not just the directive…
-        assert_eq!(
-            p.prompt,
-            orientation(
-                SRC,
-                "/p/hive",
-                "/wt/hive/a-long-branch-name",
-                Some(&long),
-                true
-            )
-        );
+        assert_eq!(p.prompt, prompt);
         assert_eq!(p.prompt_file.as_deref(), Some(file.as_path()));
         // …and none of it is typed.
         assert!(p.command.len() < 300, "typed: {} bytes", p.command.len());
@@ -546,33 +557,43 @@ mod tests {
 
     #[test]
     fn orientation_names_the_move_only_when_there_is_one() {
-        let here = orientation(SRC, "/p/hive", "/p/hive", None, false);
+        let here = orientation(SRC, "/p/hive", "/p/hive", None, false, None);
         assert!(here.contains("fork of conversation 41ba8d5c"));
         assert!(!here.contains("You now run in"));
 
-        let moved = orientation(SRC, "/p/hive", "/wt/x", None, false);
+        let moved = orientation(SRC, "/p/hive", "/wt/x", None, false, None);
         assert!(moved.contains("You now run in /wt/x, not /p/hive"));
         assert!(moved.contains("Uncommitted changes"));
     }
 
     #[test]
     fn a_self_fork_is_told_its_unfinished_call_succeeded() {
-        assert!(orientation(SRC, "/a", "/a", None, true).contains("do not run it again"));
-        assert!(!orientation(SRC, "/a", "/a", None, false).contains("do not run it again"));
+        assert!(orientation(SRC, "/a", "/a", None, true, None).contains("do not run it again"));
+        assert!(!orientation(SRC, "/a", "/a", None, false, None).contains("do not run it again"));
+    }
+
+    #[test]
+    fn a_fork_of_a_conversation_with_a_mode_is_told_it_is_off() {
+        let off = "The original's ship mode is off in this fork.";
+        let o = orientation(SRC, "/a", "/b", Some("do it"), true, Some(off));
+        // Before the task, so that the task is not read under the old protocol.
+        assert!(o.find(off).unwrap() < o.find("Your task").unwrap(), "{o}");
+        assert!(!orientation(SRC, "/a", "/b", None, true, None).contains("mode"));
     }
 
     #[test]
     fn orientation_carries_the_directive_or_asks_to_wait() {
         assert!(
-            orientation(SRC, "/a", "/a", Some("  write the tests "), false)
+            orientation(SRC, "/a", "/a", Some("  write the tests "), false, None)
                 .ends_with("Your task in this fork: write the tests")
         );
-        assert!(orientation(SRC, "/a", "/a", Some("   "), false).contains("wait for instructions"));
+        assert!(orientation(SRC, "/a", "/a", Some("   "), false, None)
+            .contains("wait for instructions"));
     }
 
     #[test]
     fn the_prompt_has_no_newline_for_the_shell_to_read_as_enter() {
-        let o = orientation(SRC, "/a", "/b", Some("line one\n\nline two"), true);
+        let o = orientation(SRC, "/a", "/b", Some("line one\n\nline two"), true, None);
         assert!(!o.contains('\n'));
         assert!(o.ends_with("Your task in this fork: line one line two"));
     }

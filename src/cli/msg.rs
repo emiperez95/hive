@@ -287,7 +287,12 @@ pub fn run_mode(mode: &str, id: Option<String>) -> Result<()> {
             (None, Some(b)) => println!("\n{}", modes::off_notice(b.name())),
             _ => {}
         }
-    } else if wanted != before {
+    } else if ConversationSidecar::load()
+        .conversations
+        .get(&target)
+        .and_then(crate::common::reports::mode_untold)
+        .is_some()
+    {
         println!("  it is told at its next prompt");
     }
     Ok(())

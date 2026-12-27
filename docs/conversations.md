@@ -28,6 +28,10 @@ facets, not states.
 7. **A guess**: the newest transcript of that directory that no sibling window holds, never a headless
    run's. Several plain `claude` in one directory can be mismatched.
 
+After `/clear` the window is listed as the new conversation from the next refresh, before its first prompt:
+Claude writes that transcript (with the `/clear` in it) at once, and its record names it (measured with 2.1.358).
+A Claude that wrote it later would be listed as the conversation it left until then (2 and 3).
+
 ## Status
 
 Claude's record decides when there is one (`reconcile_with_claude`); hive only adds detail.

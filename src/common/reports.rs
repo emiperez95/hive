@@ -899,6 +899,19 @@ pub const UNARMED_HOLD_SECS: i64 = 35 * 60;
 /// A child with no window this soon after `hive spawn` is still starting.
 pub const STARTING_SECS: i64 = 180;
 
+/// Spawned so recently that its Claude may not be up yet.
+fn starting(o: &crate::common::registry::ConversationOverlay) -> bool {
+    let age = o.spawned_at.as_deref().and_then(secs_since);
+    age.is_some_and(|s| s < STARTING_SECS)
+}
+
+/// The mode that views show as not told yet ([`modes::untold`](crate::common::modes::untold)).
+pub fn mode_untold(
+    o: &crate::common::registry::ConversationOverlay,
+) -> Option<crate::common::modes::Mode> {
+    crate::common::modes::untold(o, starting(o))
+}
+
 /// Where one child stands, as far as a waiting manager cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Standing {
@@ -1038,11 +1051,7 @@ fn children_where(
                     ended: o.ended_at.is_some(),
                     live: conv.is_some_and(|c| c.runs_here()),
                     frozen: frozen.get(id).is_some(),
-                    starting: o
-                        .spawned_at
-                        .as_deref()
-                        .and_then(secs_since)
-                        .is_some_and(|s| s < STARTING_SECS),
+                    starting: starting(o),
                     remote: o.remote.is_some(),
                 }),
                 place: match &o.remote {
@@ -1284,6 +1293,15 @@ pub struct ConvMarks {
         deserialize_with = "crate::common::registry::lenient_mode"
     )]
     pub mode: Option<crate::common::modes::Mode>,
+    /// The mode Claude has still to be told about at its next prompt (`modes::untold`):
+    /// `mode` itself, or, when `mode` is none, the one that was turned off. Drawn as that
+    /// mode's icon, dimmed. Absent from an older dashboard: then nothing is dimmed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::common::registry::lenient_mode"
+    )]
+    pub mode_untold: Option<crate::common::modes::Mode>,
     /// The conversation that spawned this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reports_to: Option<String>,
@@ -1412,6 +1430,7 @@ pub fn conv_marks(
         .flatten();
     let m = ConvMarks {
         mode: overlay.and_then(|o| o.mode),
+        mode_untold: overlay.and_then(mode_untold),
         reports_to: overlay.and_then(|o| o.reports_to.clone()),
         depth: depth(id, sidecar).min(255) as u8,
         mark: mark_of(owed, unread, armed.is_some()),
@@ -2181,6 +2200,43 @@ mod tests {
         assert!(serde_json::to_string(&asked)
             .unwrap()
             .contains("\"shared\":true"));
+    }
+
+    #[test]
+    fn marks_say_when_a_mode_is_not_told_yet_but_not_of_a_child_that_is_starting() {
+        use crate::common::modes::Mode;
+        use crate::common::registry::{ConversationOverlay, ConversationSidecar};
+        let untold = |o: ConversationOverlay| {
+            let mut sc = ConversationSidecar::default();
+            sc.conversations.insert("x".into(), o);
+            conv_marks("x", &sc).and_then(|m| m.mode_untold)
+        };
+        let ship = |spawned_at: Option<i64>| ConversationOverlay {
+            mode: Some(Mode::Ship),
+            spawned_at: spawned_at
+                .map(|s| (chrono::Utc::now() - chrono::Duration::seconds(s)).to_rfc3339()),
+            ..Default::default()
+        };
+        assert_eq!(untold(ship(None)), Some(Mode::Ship));
+        assert_eq!(untold(ship(Some(5))), None);
+        assert_eq!(untold(ship(Some(STARTING_SECS + 5))), Some(Mode::Ship));
+        // Off and not told yet is a mark of its own, though `mode` is none.
+        let off = ConversationOverlay {
+            mode_injected: Some("ship".into()),
+            ..Default::default()
+        };
+        assert_eq!(untold(off), Some(Mode::Ship));
+    }
+
+    #[test]
+    fn marks_of_another_build_still_load() {
+        use crate::common::modes::Mode;
+        let read = |v: serde_json::Value| serde_json::from_value::<ConvMarks>(v).unwrap();
+        // An older dashboard sends no such field, a newer one a mode without a name here.
+        let old = read(serde_json::json!({ "mode": "ship" }));
+        assert_eq!((old.mode, old.mode_untold), (Some(Mode::Ship), None));
+        let new = read(serde_json::json!({ "mode": "ship", "mode_untold": "later" }));
+        assert_eq!((new.mode, new.mode_untold), (Some(Mode::Ship), None));
     }
 
     #[test]
