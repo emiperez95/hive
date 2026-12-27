@@ -1661,6 +1661,7 @@ impl App {
 pub(crate) struct ModeTarget {
     title: String,
     pub(crate) mode: Option<Mode>,
+    pub(crate) untold: bool,
     host: Option<String>,
 }
 
@@ -1669,6 +1670,7 @@ pub(crate) fn mode_target(convs: &[Conv], frozen: &[FrozenItem], id: &str) -> Op
         return Some(ModeTarget {
             title: c.title.clone(),
             mode: c.marks.as_ref().and_then(|m| m.mode),
+            untold: c.marks.as_ref().is_some_and(|m| m.mode_untold.is_some()),
             host: c.host.clone(),
         });
     }
@@ -1679,6 +1681,7 @@ pub(crate) fn mode_target(convs: &[Conv], frozen: &[FrozenItem], id: &str) -> Op
             f.window_label.clone()
         },
         mode: f.marks.as_ref().and_then(|m| m.mode),
+        untold: f.marks.as_ref().is_some_and(|m| m.mode_untold.is_some()),
         host: f.host.clone(),
     })
 }
@@ -2086,6 +2089,59 @@ mod tests {
             body,
             serde_json::json!({ "id": "abc", "mode": "orchestrator" })
         );
+    }
+
+    /// The icon stays where it is and goes dim; Details and the selector say it in words.
+    #[test]
+    fn a_mode_claude_was_not_told_of_is_dimmed_and_named() {
+        use ratatui::style::Modifier;
+        let mut a = app();
+        // (mode, untold) → the row's icon, dimmed or not, and the Details line.
+        for (mode, untold, icon, dimmed, line) in [
+            (Some(Mode::Ship), None, "⇡", false, "Mode ⇡ ship [change]"),
+            (
+                Some(Mode::Orchestrator),
+                Some(Mode::Orchestrator),
+                "◆",
+                true,
+                "Mode ◆ orchestrator · not told yet",
+            ),
+            (
+                None,
+                Some(Mode::Orchestrator),
+                "◆",
+                true,
+                "Mode ◆ orchestrator off · not told yet",
+            ),
+            (
+                None,
+                Some(Mode::Ship),
+                "⇡",
+                true,
+                "Mode ⇡ ship off · not told yet [change]",
+            ),
+        ] {
+            a.convs[0].marks = Some(crate::common::reports::ConvMarks {
+                mode,
+                mode_untold: untold,
+                ..Default::default()
+            });
+            let mut term = Terminal::new(TestBackend::new(40, 40)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            let text = |y| (0..40).map(|x| buf[(x, y)].symbol()).collect::<String>();
+            let row = (0..40).find(|y| text(*y).contains("fix the bug")).unwrap();
+            assert!(text(row).contains(&format!("{icon} fix the bug")));
+            let cell = (0..40).find(|x| buf[(*x, row)].symbol() == icon).unwrap();
+            let is_dim = buf[(cell, row)].modifier.contains(Modifier::DIM);
+            assert_eq!(is_dim, dimmed, "{line}");
+            let all = (0..40).map(text).collect::<Vec<_>>().join("\n");
+            assert!(all.contains(line), "{line}: {all}");
+        }
+        a.open_mode_picker("abc".into(), false);
+        let s = screen(&mut a, 40, 40);
+        let none = s.lines().find(|l| l.contains("1   None")).unwrap();
+        assert!(none.contains("not told yet"), "{s}");
     }
 
     #[test]

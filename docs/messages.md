@@ -103,6 +103,24 @@ since an older running hive drops unknown fields below that level (`Conversation
   (`mode_injected`) so the hook stays cheap. The hook must stay fast (it is on every prompt).
 - `--append-system-prompt` is NOT used: it is fixed for the process, so ship could not be
   turned off.
+- **A fork has no mode.** Its history holds the source's protocol, so its first message says that the
+  source's mode is off in the fork (`modes::fork_notice`). Said only when the source has a mode, or was
+  told one that has not been called off yet (`mode_injected`). A mode set on the fork later comes whole.
+- **`/clear` keeps the mode**: the new conversation in the window gets it, with the whole protocol.
+  - The old id comes from Claude: `SessionEnd` with reason `clear` leaves it in `cache/cleared/<pid>.json`,
+    and `SessionStart` with source `clear` of the same process (`CLAUDE_PID`) takes it. A missing note, or
+    one older than a minute, carries nothing: a wrong mode is worse than none.
+  - **Orchestrator and coordinator always. Ship and discuss only when nobody spawned the conversation;
+    task never.** A child's brief goes with the context and `reports_to` stays on the old id, so the
+    protocol would have the new one build without a brief and report to a manager it doesn't have.
+  - The conversation left behind keeps its own `mode`: it is what that one was told, and a resume brings
+    the protocol back whole.
+  - A mode chosen for the new conversation wins, before its first prompt too: only one with no mode and
+    nothing injected takes the old one's.
+- **Not told yet**: until the hook has sent a change, the views draw the mode's icon dimmed and say "not
+  told yet" where the mode is spelled out; after turning a mode off, that mode's icon and "off". It is
+  `modes::untold`, by the hook's own rule, sent as `mode_untold` beside `mode`. A child in its first
+  minutes (`STARTING_SECS`) is not marked: its first hook delivers the mode.
 - `hive spawn --ship` sets `mode: ship` before Claude starts and launches with
   `--permission-mode auto`. Turning ship off does not leave auto mode (that is Claude's
   Shift+Tab).

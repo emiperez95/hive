@@ -447,8 +447,9 @@ impl WindowEvidence<'_> {
 
     /// The id that is certain: the record's when its transcript exists (it follows
     /// `/clear`), else the pane's hook entry, else the launch id. The hook and the launch
-    /// id stay above a record without a transcript: after `/clear` the window is listed as
-    /// the conversation it left until the new one has a prompt.
+    /// id stay above a record without a transcript: a Claude that writes none at `/clear`
+    /// is listed as the conversation it left until the new one has a prompt. (2.1.358
+    /// writes it at once, so there the record wins from the next refresh.)
     fn known(&self) -> Option<String> {
         let record = self.record.filter(|_| self.record_has_transcript);
         let pane_hook = self.hook.filter(|_| !self.hook_from_cwd);

@@ -738,6 +738,35 @@ const tests = {
   },
 };
 
+// The mode icon of a row, on the page and on the board, and the words that go with it.
+const modeCode = section('// The hive mode of a conversation', 'function convTitle(s, w)');
+const board = fs.readFileSync(process.argv[2].replace(/web\.html$/, 'board.html'), 'utf8');
+const boardModes = board.slice(board.indexOf('const MODES = ['), board.indexOf('// The card as the latest poll has it'));
+const shown = html => ({
+  icon: html.replace(/<[^>]*>/g, ''), dimmed: / untold"/.test(html), says: (/title="Mode: ([^"]*)"/.exec(html) || [])[1],
+});
+tests['a mode Claude was not told of is dimmed and named, the same on both pages'] = () => {
+  const web = vm.createContext({ Date }), card = vm.createContext({});
+  vm.runInContext(modeCode, web);
+  vm.runInContext(boardModes, card);
+  const nothing = { icon: '', dimmed: false, says: undefined };
+  for (const [marks, want] of [
+    [{}, nothing],
+    [{ mode: 'ship' }, { icon: '⇡', dimmed: false, says: 'Ship' }],
+    [{ mode: 'ship', mode_untold: 'ship' }, { icon: '⇡', dimmed: true, says: 'Ship · not told yet' }],
+    [{ mode_untold: 'ship' }, { icon: '⇡', dimmed: true, says: 'Ship off · not told yet' }],
+  ]) {
+    const x = JSON.stringify(marks);
+    assert.deepEqual(shown(vm.runInContext(`modeMark({ session_id: 'a', marks: ${x} })`, web)), want);
+    assert.deepEqual(shown(vm.runInContext(`modeMark(${x})`, card)), want);
+  }
+  // Picked on the page, before the server's marks say so: not told either.
+  const picked = (mode, marks) => shown(vm.runInContext(
+    `modePending.a = { mode: ${JSON.stringify(mode)}, busy: true, until: 0 }; modeMark({ session_id: 'a', marks: ${JSON.stringify(marks)} })`, web));
+  assert.deepEqual(picked('discuss', { mode: 'ship' }), { icon: '✎', dimmed: true, says: 'Discuss · not told yet' });
+  assert.deepEqual(picked(null, { mode: 'ship' }), { icon: '⇡', dimmed: true, says: 'Ship off · not told yet' });
+};
+
 (async () => {
   let failed = 0;
   for (const [name, test] of Object.entries(tests)) {

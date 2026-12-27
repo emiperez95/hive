@@ -19,6 +19,8 @@ pub struct ModePicker {
     title: String,
     /// The mode the conversation has now: the marked option.
     current: Option<Mode>,
+    /// Claude has not been told of `current` yet: its row says so.
+    untold: bool,
     options: Vec<Option<Mode>>,
     sel: usize,
     scroll: usize,
@@ -46,6 +48,7 @@ impl ModePicker {
             id,
             title,
             current,
+            untold: false,
             options,
             sel,
             scroll: 0,
@@ -54,7 +57,8 @@ impl ModePicker {
 
     /// Follow a change made elsewhere while it is open (the conversation may set its
     /// own mode): `task` comes and goes with being the current one, always last.
-    pub fn set_current(&mut self, current: Option<Mode>) {
+    pub fn set_current(&mut self, current: Option<Mode>, untold: bool) {
+        self.untold = untold;
         if current != self.current {
             self.current = current;
             self.options = modes::choices(current);
@@ -156,7 +160,17 @@ impl ModePicker {
             let mut line = Line::from(vec![
                 Span::styled(format!("{} ", i + 1), Style::default().fg(accent)),
                 Span::styled(name, bold),
-                Span::styled(fit_cells(modes::about(*m), about), dim),
+                Span::styled(
+                    fit_cells(
+                        if on && self.untold {
+                            modes::UNTOLD
+                        } else {
+                            modes::about(*m)
+                        },
+                        about,
+                    ),
+                    dim,
+                ),
                 Span::styled(if on { " ✓" } else { "  " }, Style::default().fg(accent)),
             ]);
             if i == self.sel {
@@ -236,12 +250,26 @@ mod tests {
     #[test]
     fn task_comes_and_goes_with_the_current_mode_while_open() {
         let mut p = ModePicker::new("id".into(), "t".into(), Some(Mode::Task));
-        p.set_current(Some(Mode::Ship));
+        p.set_current(Some(Mode::Ship), false);
         assert_eq!(p.key(KeyCode::Char('6')), Picked::Open);
         assert_eq!(p.key(KeyCode::Enter), Picked::Set(Some(Mode::Ship)));
-        p.set_current(Some(Mode::Task));
+        p.set_current(Some(Mode::Task), false);
         assert_eq!(p.key(KeyCode::Char('6')), Picked::Set(Some(Mode::Task)));
         assert!(draw(&mut p, 40, 20).0.contains("⚑ Task"));
+    }
+
+    #[test]
+    fn the_current_row_says_when_claude_was_not_told() {
+        let mut p = ModePicker::new("id".into(), "t".into(), None);
+        for current in [Some(Mode::Ship), None] {
+            p.set_current(current, true);
+            let (s, _) = draw(&mut p, 40, 20);
+            let told: Vec<&str> = s.lines().filter(|l| l.contains("not told yet")).collect();
+            assert_eq!(told.len(), 1, "{s}");
+            assert!(told[0].contains(modes::label(current)) && told[0].contains('✓'));
+        }
+        p.set_current(None, false);
+        assert!(!draw(&mut p, 40, 20).0.contains("not told yet"));
     }
 
     #[test]

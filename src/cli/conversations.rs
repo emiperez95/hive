@@ -491,12 +491,15 @@ fn edit_overlay(id: &str, f: impl FnOnce(&mut ConversationOverlay)) -> Result<()
     ConversationSidecar::edit(id, f)
 }
 
-/// The mode on record, read afresh: the conversation may have changed its own.
-fn mode_of(id: &str) -> Option<crate::common::modes::Mode> {
-    ConversationSidecar::load()
-        .conversations
-        .get(id)
-        .and_then(|o| o.mode)
+/// The mode on record, read afresh: the conversation may have changed its own. And whether
+/// Claude has still to be told of it.
+fn mode_of(id: &str) -> (Option<crate::common::modes::Mode>, bool) {
+    let sidecar = ConversationSidecar::load();
+    let o = sidecar.conversations.get(id);
+    (
+        o.and_then(|o| o.mode),
+        o.and_then(crate::common::reports::mode_untold).is_some(),
+    )
 }
 
 /// What the TUI's mode selector (`o`) picked. Returns the footer's notice.
@@ -509,6 +512,7 @@ fn set_mode(id: &str, mode: Option<crate::common::modes::Mode>) -> String {
                 m.icon(),
                 m.name()
             ),
+            None if mode_of(id).1 => format!("{short} → no mode (told at its next prompt)"),
             None => format!("{short} → no mode"),
         },
         Err(e) => format!("couldn't set the mode: {e}"),
@@ -3484,7 +3488,8 @@ fn conversations_loop(
         });
         let wiz_error = wizard.as_ref().and_then(|w| w.error.clone());
         if let Some(p) = mode_picker.as_mut() {
-            p.set_current(mode_of(&p.id));
+            let (mode, untold) = mode_of(&p.id);
+            p.set_current(mode, untold);
         }
         terminal.draw(|frame| {
             draw(
@@ -4094,7 +4099,7 @@ fn conversations_loop(
                 if let Some(c) = selected_conv(&rows, &convs) {
                     let id = c.id.as_str().to_string();
                     let title = c.title.clone().unwrap_or_else(|| short_id(&id));
-                    let now = mode_of(&id);
+                    let (now, _) = mode_of(&id);
                     mode_picker = Some(ModePicker::new(id, title, now));
                 }
             }

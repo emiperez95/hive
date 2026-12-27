@@ -13,6 +13,7 @@
   .mode-ic { margin-right: 5px; font-weight: 700; font-style: normal; color: var(--muted); }
   .mode-ic.ship { color: var(--accent); }
   .mode-ic.discuss { color: var(--rt-flow); }
+  .mode-ic.untold { opacity: 0.4; }   /* Claude is told at its next prompt */
   .card .reason {
     font-size: 12px; color: var(--s-blocked); background: color-mix(in srgb, var(--s-blocked) 10%, transparent);
     border-radius: 4px; padding: 3px 6px; line-height: 1.35;
@@ -214,9 +215,13 @@ const MODES = [
 ];
 // The entry for a mode; an unknown or missing one reads as None.
 const modeInfo = mode => MODES.find(m => m.key === (mode || null)) || MODES[0];
-function modeMark(mode) {
-  const m = modeInfo(mode);
-  return m.icon ? `<span class="mode-ic ${mode}" title="${m.label} mode">${m.icon}</span>` : '';
+// "Ship", "Ship · not told yet", "Ship off · not told yet" or "None". `mode_untold` is the
+// mode Claude has still to be told about: the current one, or the one that was turned off.
+const modeText = c => modeInfo(c.mode_untold || c.mode).label +
+  (c.mode_untold ? (c.mode ? '' : ' off') + ' · not told yet' : '');
+function modeMark(c) {
+  const m = modeInfo(c.mode_untold || c.mode);
+  return m.icon ? `<span class="mode-ic ${m.key}${c.mode_untold ? ' untold' : ''}" title="Mode: ${modeText(c)}">${m.icon}</span>` : '';
 }
 // The card as the latest poll has it: the menu's copy is from when it opened.
 const latest = c => cards.find(x => x.id === c.id) || c;
@@ -242,7 +247,7 @@ function cardHtml(c) {
       <span class="rt ${c.unseen ? 'pulse' : ''}" style="--rt:var(${rt.v})"><i></i>${rt.label}</span>
       ${usedAge(c)}
     </div>
-    <div class="title ${c.title ? '' : 'untitled'}">${modeMark(c.mode)}${esc(c.title || '(untitled)')}</div>
+    <div class="title ${c.title ? '' : 'untitled'}">${modeMark(c)}${esc(c.title || '(untitled)')}</div>
     ${c.stage === 'waiting' && c.stage_note ? `<div class="reason">⏳ ${esc(c.stage_note)}</div>` : ''}
     ${note ? `<div class="note">📝 ${esc(note)}</div>` : ''}
     <div class="foot">
@@ -606,8 +611,9 @@ function openMenu(c, x, y) {
       <span class="dot" style="background:${stageVar(s.key)}"></span>${s.label}${cur === s.key ? '<span class="check">✓</span>' : ''}</button>`);
   }
   parts.push('<hr>');
-  const curMode = modeInfo(latest(c).mode);
-  parts.push(`<button role="menuitem" data-act="modes" aria-haspopup="menu"><span class="ic">${curMode.icon || '○'}</span>Mode<span class="sub">${curMode.label} ▸</span></button>`);
+  const now = latest(c);
+  const curMode = modeInfo(now.mode_untold || now.mode);
+  parts.push(`<button role="menuitem" data-act="modes" aria-haspopup="menu"><span class="ic">${curMode.icon || '○'}</span>Mode<span class="sub">${modeText(now)} ▸</span></button>`);
   parts.push('<hr>');
   if (live) {
     parts.push(item('freeze', '💤', 'Freeze…'));

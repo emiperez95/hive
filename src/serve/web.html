@@ -2058,6 +2058,7 @@
   .mode-ic { display: inline-block; margin-right: 5px; font-weight: 700; color: var(--on-surface-variant); }
   .mode-ic.ship { color: var(--primary); }
   .mode-ic.discuss { color: #8f7ee7; }
+  .mode-ic.untold { opacity: 0.4; }   /* Claude is told at its next prompt */
   .mode-opt { display: flex; align-items: center; gap: 12px; }
   .mode-opt i { width: 18px; text-align: center; font-style: normal; font-weight: 700; }
   .mode-opt div { flex: 1; }
@@ -2948,7 +2949,7 @@ function renderSessionItem(s, isSkipped) {
       <div class="emoji-box">${displayEmoji}</div>
       <div class="info">
         <div class="name-row">
-          <div class="name">${windows.length === 1 ? modeMark(modeOf(windows[0])) : ''}${esc(displayName)}</div>
+          <div class="name">${windows.length === 1 ? modeMark(windows[0]) : ''}${esc(displayName)}</div>
           ${!isSkipped ? `<div class="status-indicator">
             <span class="status-dot" style="background:${si.dotColor}"></span>
             <span class="status-label" style="color:${si.color}">${si.label}</span>
@@ -2970,7 +2971,7 @@ function renderWindowRow(s, w) {
   const meta = [cpu].filter(Boolean).join(' · ');
   return `<div class="window-item" onclick="selectWindow('${encodeURIComponent(s.name)}','${encodeURIComponent(w.pane_id)}')">
     <span class="w-dot" style="background:${si.dotColor}"></span>
-    <span class="w-name">${modeMark(modeOf(w))}${esc(label)}</span>
+    <span class="w-name">${modeMark(w)}${esc(label)}</span>
     ${meta ? `<span class="w-meta">${esc(meta)}</span>` : ''}
     <span class="w-status" style="color:${si.color}">${si.label}</span>
   </div>`;
@@ -3010,7 +3011,7 @@ function renderFrozenItem(f) {
   return `<div class="frozen-item" onclick="thawFrozen('${key}')">
     <div class="frozen-emoji">\u{1F4A4}</div>
     <div class="frozen-info">
-      <div class="frozen-name">${modeMark(modeOf(f))}${esc(rest || f.session_name)}${win}</div>
+      <div class="frozen-name">${modeMark(f)}${esc(rest || f.session_name)}${win}</div>
       <div class="frozen-note">${note}</div>
     </div>
     <div class="frozen-time">${cacheAge(f.relative, f.cache, 'cache-age')}</div>
@@ -4904,11 +4905,27 @@ function modeOf(x) {
   if (!p.busy && (server === p.mode || Date.now() > p.until)) { delete modePending[id]; return server; }
   return p.mode;
 }
+// The mode Claude has still to be told about, by the server's word: the current one, or the
+// one that was turned off. For one picked here a moment ago, until the marks agree: that one.
+function untoldOf(x) {
+  const mode = modeOf(x);
+  const marks = (x && x.marks) || {};
+  if (mode === (marks.mode || null)) return marks.mode_untold || null;
+  return mode || marks.mode;
+}
+// "Ship", "Ship · not told yet", "Ship off · not told yet" or "None".
+function modeText(x) {
+  const untold = untoldOf(x);
+  const m = MODES.find(m => m.key === (untold || modeOf(x))) || MODES[0];
+  return m.label + (untold ? (modeOf(x) ? '' : ' off') + ' · not told yet' : '');
+}
 // The icon drawn before a title — the same mark as the terminal sidebar and the board card.
-function modeMark(mode) {
-  const m = MODES.find(m => m.key === mode);
+function modeMark(x) {
+  const untold = untoldOf(x);
+  const m = MODES.find(m => m.key === (untold || modeOf(x)));
   if (!m || !m.icon) return '';
-  return `<span class="mode-ic ${mode}" title="${m.label} mode" aria-label="${m.label} mode">${m.icon}</span>`;
+  const says = 'Mode: ' + modeText(x);
+  return `<span class="mode-ic ${m.key}${untold ? ' untold' : ''}" title="${says}" aria-label="${says}">${m.icon}</span>`;
 }
 function convTitle(s, w) {
   const card = w.session_id && boardById[w.session_id];
@@ -4951,7 +4968,7 @@ function renderConvRow(s, w, place) {
       <div class="emoji-box">${emoji || '\u{1F4BB}'}${ping}</div>
       <div class="info">
         <div class="name-row">
-          <div class="name">${modeMark(modeOf(w))}${esc(convTitle(s, w))}</div>
+          <div class="name">${modeMark(w)}${esc(convTitle(s, w))}</div>
           <div class="status-indicator">
             <span class="status-dot" style="background:${si.dotColor}"></span>
             <span class="status-label" style="color:${si.color}">${si.label}</span>
@@ -5388,9 +5405,9 @@ function renderModeRow(c) {
   // Another machine's mode is not on the wire (its marks are computed there), so a
   // remote row says where it is set rather than claim "None".
   const remote = !!c.s.host;
-  const m = MODES.find(m => m.key === modeOf(c.w)) || MODES[0];
+  const m = MODES.find(m => m.key === (untoldOf(c.w) || modeOf(c.w))) || MODES[0];
   const busy = !!(modePending[c.id] && modePending[c.id].busy);
-  const text = remote ? 'Set on ' + esc(c.s.host) : `${m.icon ? m.icon + ' ' : ''}${m.label} · Change`;
+  const text = remote ? 'Set on ' + esc(c.s.host) : `${m.icon ? m.icon + ' ' : ''}${modeText(c.w)} · Change`;
   return `<span class="m" style="font-weight:400;color:var(--on-surface-variant)">Mode</span><button type="button" class="link-btn" aria-haspopup="dialog" ${remote || busy ? 'disabled' : ''} onclick="openModePicker()">${text}</button>`;
 }
 function refreshInfoMode() {

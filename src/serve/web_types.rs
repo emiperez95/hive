@@ -305,6 +305,9 @@ pub struct BoardCard {
     /// The conversation's hive mode (its icon: `Mode::icon`), from its overlay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<crate::common::modes::Mode>,
+    /// As in [`ConvMarks`](crate::common::reports::ConvMarks::mode_untold).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_untold: Option<crate::common::modes::Mode>,
 }
 
 /// Where a live conversation currently runs, for routing send/switch/freeze.
