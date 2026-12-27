@@ -1177,6 +1177,12 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
         ),
         None => println!("  ! the worktree's git state could not be read — the report says so"),
     }
+    if crate::common::foreman::where_held(&manager).is_some() {
+        println!(
+            "  it is in foreman, which does not read this inbox: it is told in a window of hive's, \
+             once foreman has let it go"
+        );
+    }
     // The pointer is a nudge; the report is already safe in the inbox.
     match reports::spawn_detached(&["deliver", &manager]) {
         Ok(()) if report.shared => {
@@ -1235,6 +1241,8 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
             let up = crate::common::claude_sessions::load_all()
                 .iter()
                 .any(|s| s.session_id.as_deref() == Some(manager) && s.status.is_some());
+            // Open in a window while foreman holds it: not now, as if it were still starting.
+            let up = up && crate::common::foreman::where_held(manager).is_none();
             let status = conv.and_then(|c| c.status.as_ref()).filter(|_| up);
             match (reports::gate(placed.is_some(), status), placed) {
                 // It asked to wait and its freeze is still to come: a line typed now
@@ -1752,12 +1760,15 @@ pub fn run_children(id: Option<String>) -> Result<()> {
         let window = conv
             .and_then(|c| c.placement.as_ref())
             .map(|p| format!("'{}' window {}", p.session_name, p.window_index));
+        let line = match conv.and_then(Conversation::in_foreman) {
+            Some(there) => there,
+            None => child_line(child_run(conv), reported.as_deref(), ask, window.as_deref()),
+        };
         println!(
-            "{}  {:<28}  {:<12}  {}",
+            "{}  {:<28}  {:<12}  {line}",
             short(id),
             place,
             tier_label(o.model.as_deref(), o.effort.as_deref()),
-            child_line(child_run(conv), reported.as_deref(), ask, window.as_deref())
         );
     }
     let unread = Inbox::of(&manager).map_or(0, |i| entries.len().saturating_sub(i.state().read));

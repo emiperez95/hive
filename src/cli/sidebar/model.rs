@@ -298,6 +298,7 @@ pub fn state_word(st: &Option<SessionStatus>) -> &'static str {
 pub fn card_state(c: &BoardCard) -> (&str, Option<SessionStatus>) {
     match c.kind.as_str() {
         k @ ("frozen" | "closed") => (k, None),
+        "foreman" => ("in foreman", None),
         _ => (state_word(&c.status), c.status.clone()),
     }
 }

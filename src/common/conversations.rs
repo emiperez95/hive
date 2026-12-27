@@ -14,6 +14,7 @@ use sysinfo::System;
 
 use crate::common::activity::{self, WindowSeen};
 use crate::common::claude_sessions;
+use crate::common::foreman::Foreman;
 use crate::common::frozen::FrozenState;
 use crate::common::instances;
 use crate::common::jsonl;
@@ -75,7 +76,7 @@ fn gather_conversations_inner(
     // Cached scan: unchanged transcripts (by mtime) skip the head+tail re-parse,
     // so repeat refreshes and popup re-opens stay snappy.
     let disk = jsonl::scan_all_disk_conversations_cached();
-    let disk_ids: Vec<String> = disk.iter().map(|d| d.id.clone()).collect();
+    let mut disk_ids: Vec<String> = disk.iter().map(|d| d.id.clone()).collect();
     let sidecar = ConversationSidecar::load();
     // One-shot headless runs (`claude -p`, SDK calls): never guessed as a window's
     // conversation below, and left out of the registry further down.
@@ -93,6 +94,7 @@ fn gather_conversations_inner(
     // Full process argv (one `ps`) so we can read `claude --resume <id>` — the
     // per-window conversation id that survives hook-state pruning.
     let cmdlines = build_cmdline_map();
+    let foreman = Foreman::load(&cmdlines);
     let claude_records = claude_sessions::load_all();
     let sessions = crate::common::tmux::get_tmux_sessions().unwrap_or_default();
     let instances = instances::detect_instances_in(&sessions);
@@ -170,11 +172,14 @@ fn gather_conversations_inner(
         }
         // Never a headless run's transcript: an automation calling `claude -p` in this
         // directory writes the newest file there, and the window would be listed as
-        // that run while the conversation it really holds reads as closed.
+        // that run while the conversation it really holds reads as closed. Nor one that
+        // foreman runs, which writes there without a window.
         let candidate = jsonl::list_jsonls_for_cwd_by_recency(&inst.cwd)
             .into_iter()
             .find(|id| {
-                !headless.contains(id.as_str()) && !(inst.cwd_shared && claimed.contains(id))
+                !headless.contains(id.as_str())
+                    && !foreman.held().contains_key(id)
+                    && !(inst.cwd_shared && claimed.contains(id))
             });
         if let Some(c) = candidate {
             claimed.insert(c.clone());
@@ -197,7 +202,25 @@ fn gather_conversations_inner(
         }
     }
 
+    // One that foreman has just started may have no transcript yet: like such a window.
+    let on_disk: HashSet<&str> = disk.iter().map(|d| d.id.as_str()).collect();
+    for (id, e) in foreman.held() {
+        if !on_disk.contains(id.as_str()) {
+            disk_ids.push(id.clone());
+            fresh.insert(id.clone(), e.cwd.clone());
+        }
+    }
     let mut reg = ConversationRegistry::from_shadow(&hook, &disk_ids, &live_placements, &sidecar);
+    for (id, e) in foreman.held() {
+        if let Some(c) = reg.conversations.get_mut(id) {
+            c.foreman = Some(e.key.clone());
+            c.lifecycle = Lifecycle::Live;
+            if c.placement.is_none() {
+                // Of the window it was in before. foreman does not say what it is doing.
+                c.status = None;
+            }
+        }
+    }
     // A conversation with no transcript has no launch directory on record: its pane's.
     for (id, cwd) in &fresh {
         if let Some(c) = reg.conversations.get_mut(id) {
@@ -245,7 +268,7 @@ fn gather_conversations_inner(
     // the transcript basename, so we pass it as the exact `session_id`. Claude's record,
     // further down, settles most of them, and then the transcript is not read.
     for c in reg.conversations.values_mut() {
-        if !c.lifecycle.is_actionable_here() {
+        if !c.lifecycle.is_actionable_here() || c.placement.is_none() {
             continue;
         }
         let sid = c.id.as_str().to_string();
@@ -310,8 +333,14 @@ fn gather_conversations_inner(
     reg.apply_frozen(&FrozenState::load());
 
     // One-shot headless runs are not conversations (see `drop_headless`). After the
-    // frozen overlay, which is one of the things that keeps one.
-    reg.drop_headless(&headless, &sidecar);
+    // frozen overlay, which is one of the things that keeps one. What foreman ran looks the
+    // same in its transcript, and is a conversation.
+    let one_shot: HashSet<&str> = disk
+        .iter()
+        .filter(|d| d.headless && !foreman.ran(&d.id, d.cwd.as_deref()))
+        .map(|d| d.id.as_str())
+        .collect();
+    reg.drop_headless(&one_shot, &sidecar);
 
     // Settle each conversation's parent against the one cached in the overlay (see
     // `registry::settle_parent`): a cached parent is never re-derived from a shifting cwd.
@@ -321,12 +350,18 @@ fn gather_conversations_inner(
     let projects = ProjectRegistry::load();
     let registered =
         |k: &str| worktrees.worktrees.contains_key(k) || projects.projects.contains_key(k);
+    // A lane of foreman's works in a copy no path here knows: it goes under its project.
+    let parent_of = |cwd: &str| {
+        let lane = foreman.lane_project(cwd).filter(|p| registered(p));
+        lane.map(str::to_string)
+            .or_else(|| registry::resolve_parent(cwd, &worktrees, &projects))
+    };
     let mut pending = Vec::new();
     for (id, c) in reg.conversations.iter_mut() {
         let launch = disk_map.get(id.as_str()).and_then(|d| d.cwd.as_deref());
-        let from_launch = launch.and_then(|l| registry::resolve_parent(l, &worktrees, &projects));
+        let from_launch = launch.and_then(parent_of);
         let from_hook = if launch.is_none() {
-            registry::resolve_parent(&c.cwd, &worktrees, &projects)
+            parent_of(&c.cwd)
         } else {
             None
         };
@@ -880,6 +915,8 @@ pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -
     if let Some(why) = c.remote_refusal("resume") {
         anyhow::bail!(why);
     }
+    crate::common::foreman::check(c.id.as_str())?;
+    crate::common::foreman::check_folder(&c.cwd)?;
     // Resuming work in a project un-archives it — same rule as opening an archived
     // conversation, one level up. Shared by the TUI and the web's /api/resume.
     if let Some(parent) = c.parent.as_deref() {

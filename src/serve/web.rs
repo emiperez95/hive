@@ -4,6 +4,7 @@
 //! and interacting with Claude sessions from a mobile browser.
 
 use crate::common::config::{HiveConfig, WEB_SESSION};
+use crate::common::foreman;
 use crate::common::persistence::{
     edit_active_todos, edit_todos, load_auto_approve_sessions, load_completed_todos,
     load_favorite_sessions, load_session_todos, load_skipped_sessions, save_auto_approve_sessions,
@@ -1074,21 +1075,25 @@ pub fn run_web_server(
 
                     // Resolve the target pane from cached data. A window (pane id) targets
                     // that specific Claude; otherwise fall back to the session's primary pane.
-                    let pane = shared_active
+                    let (pane, id) = shared_active
                         .lock()
                         .ok()
                         .and_then(|data| {
                             let s = data.iter().find(|s| s.name == req.session)?;
-                            match &req.window {
-                                Some(pid) => s
-                                    .windows
-                                    .iter()
-                                    .find(|w| &w.pane_id == pid)
-                                    .and_then(|w| w.pane.clone()),
-                                None => s.pane.clone(),
-                            }
+                            // The session's own pane is that of its first window.
+                            let (w, pane) = match &req.window {
+                                Some(pid) => {
+                                    let w = s.windows.iter().find(|w| &w.pane_id == pid)?;
+                                    (Some(w), w.pane.clone())
+                                }
+                                None => (s.windows.first(), s.pane.clone()),
+                            };
+                            Some((pane?, w.and_then(|w| w.session_id.clone())))
                         })
                         .ok_or_else(|| "Session not found or has no Claude pane".to_string())?;
+                    if let Some(why) = id.as_deref().and_then(foreman::where_held) {
+                        return Err(why);
+                    }
 
                     send_text_to_pane(&pane.0, &pane.1, &pane.2, &req.text);
                     Ok(())
@@ -1096,7 +1101,7 @@ pub fn run_web_server(
 
                 let (status, body) = match result {
                     Ok(()) => (200, r#"{"ok":true}"#.to_string()),
-                    Err(msg) => (400, format!(r#"{{"error":"{}"}}"#, msg)),
+                    Err(msg) => (400, serde_json::json!({ "error": msg }).to_string()),
                 };
 
                 let header = Header::from_bytes("Content-Type", "application/json").unwrap();
@@ -1699,13 +1704,13 @@ pub fn run_web_server(
                     match mode.as_str() {
                         "send" => {
                             let pane_id = field("window").ok_or("missing window")?;
-                            let (pane, status) = shared_active
+                            let (pane, status, id) = shared_active
                                 .lock()
                                 .ok()
                                 .and_then(|data| {
                                     let s = data.iter().find(|s| s.name == session)?;
                                     let w = s.windows.iter().find(|w| w.pane_id == pane_id)?;
-                                    Some((w.pane.clone()?, w.status.clone()))
+                                    Some((w.pane.clone()?, w.status.clone(), w.session_id.clone()))
                                 })
                                 .ok_or("that conversation isn't running")?;
                             // Checked HERE, not trusted from the client: typing into
@@ -1713,6 +1718,9 @@ pub fn run_web_server(
                             // Enter picks the default option.
                             if status.as_ref().is_some_and(|s| s.blocks_human()) {
                                 return Err("it's waiting on a decision — answer that first".into());
+                            }
+                            if let Some(why) = id.as_deref().and_then(foreman::where_held) {
+                                return Err(why);
                             }
                             send_text_to_pane(&pane.0, &pane.1, &pane.2, &text);
                             Ok(r#"{"ok":true}"#.into())
@@ -1872,19 +1880,27 @@ pub fn run_web_server(
                 let sidecar = crate::common::registry::ConversationSidecar::load();
                 // What is set aside on OTHER machines (frozen or closed there) goes
                 // below; the caches are for this machine's own rows.
-                let (caches, elsewhere) = shared_conversations
+                let (caches, elsewhere, in_foreman) = shared_conversations
                     .lock()
                     .map(|convs| {
+                        // Not set aside: it runs there, and can't be thawed.
+                        let in_foreman: std::collections::HashSet<String> = convs
+                            .iter()
+                            .filter(|c| c.foreman.is_some())
+                            .map(|c| c.id.clone())
+                            .collect();
                         let caches: std::collections::HashMap<String, _> = convs
                             .iter()
                             .filter_map(|c| Some((c.id.clone(), c.cache?)))
                             .collect();
-                        (caches, crate::serve::server::elsewhere_rows(&convs))
+                        let elsewhere = crate::serve::server::elsewhere_rows(&convs);
+                        (caches, elsewhere, in_foreman)
                     })
                     .unwrap_or_default();
                 let mut list: Vec<serde_json::Value> = state
                     .sorted()
                     .iter()
+                    .filter(|e| !in_foreman.contains(&e.key()))
                     .map(|e| {
                         serde_json::json!({
                             "key": e.key(),

@@ -11,7 +11,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 /// `dir` resolved, or `None` when it is not there. Panics on a directory that other tmux
 /// servers use, also through a link: the system's temporary ones, and `inherited`, the one
@@ -96,5 +96,32 @@ pub fn kill_server(dir: &Path) {
         // It ended by itself, with its last window.
         Ok(o) if String::from_utf8_lossy(&o.stderr).contains("no server running") => {}
         other => eprintln!("the tmux server at {socket:?} was not ended: {other:?}"),
+    }
+}
+
+/// A child and whatever it started, ended together when this is dropped, also by a test that
+/// fails. A script's `sleep` outlives the script.
+pub struct Group(Child);
+
+impl Group {
+    pub fn start(c: &mut Command) -> Group {
+        use std::os::unix::process::CommandExt;
+        let c = c.process_group(0);
+        c.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Group(c.spawn().unwrap())
+    }
+
+    pub fn id(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        // SAFETY: the group was made for this child, which has not been waited for yet.
+        unsafe { libc::killpg(self.0.id() as i32, libc::SIGKILL) };
+        let _ = self.0.wait();
     }
 }

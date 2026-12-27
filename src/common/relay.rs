@@ -183,7 +183,7 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
                     || reg
                         .conversations
                         .get(id.as_str())
-                        .is_some_and(|c| c.placement.is_some())
+                        .is_some_and(|c| c.runs_here())
             })
             .cloned()
             .collect();

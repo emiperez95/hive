@@ -841,6 +841,34 @@ fn close_keeps_a_worktree_where_another_conversation_runs() {
     assert!(wt.is_dir());
 }
 
+/// foreman runs one there, without a window.
+#[test]
+fn close_keeps_a_worktree_where_foreman_runs_a_conversation() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("fore");
+    let feat = w.feat();
+    w.script("foreman", "sleep 600\n");
+    let daemon = w.root.join("bin/foreman");
+    let daemon = support::Group::start(&mut w.cmd(daemon.to_str().unwrap()));
+    let state = w.root.join("home/.local/state/foreman");
+    std::fs::create_dir_all(&state).unwrap();
+    let held = serde_json::json!({ "pid": daemon.id(), "conversations": {
+        B: { "key": "front/@bbbbbbbb", "project": "front", "cwd": feat },
+    }});
+    std::fs::write(state.join("held.json"), held.to_string()).unwrap();
+    w.claude(FEAT, A, &feat);
+    let said = w.close_with_worktree(A);
+    assert!(said.contains("foreman runs a conversation there"), "{said}");
+    assert!(feat.exists());
+    let (_, said) = w.hive(&["wt", "delete", "front", "feat"], "n\n");
+    assert!(
+        said.contains("foreman runs a conversation there: front/@bbbbbbbb"),
+        "{said}"
+    );
+}
+
 #[test]
 fn wt_delete_needs_force_for_commits_that_exist_only_there() {
     if no_tmux() {

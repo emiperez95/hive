@@ -45,6 +45,7 @@ the gather (common/conversations.rs; every 1 s in `hive web`, 2 s in the TUI)
 | `src/common/registry.rs`, `conversations.rs` | the model and its overlay; the gather |
 | `src/common/instances.rs`, `claude_sessions.rs`, `jsonl.rs` | which windows run Claude; Claude's own records; transcripts |
 | `src/common/tmux.rs`, `gitcmd.rs`, `process.rs` | the helpers the rules below are about |
+| `src/common/foreman.rs` | the conversations another program, foreman, holds |
 | `src/common/frozen.rs`, `activity.rs` | freeze / thaw; the activity log and the recovery frame |
 | `src/common/fork.rs`, `reports.rs`, `modes.rs` | fork; spawn, messages and waits; modes |
 | `src/common/worktree.rs`, `prune.rs`, `worktree_health.rs` | worktree lifecycle, cleanup, git state |
@@ -94,6 +95,12 @@ every profile, never edit one (`hive fork` copies one into another profile).
   goes through `prompt_arg`, which has a long one read from a file (limit: `TYPED_COMMAND_MAX`).
 - Hidden sessions (`__hive_web`, `__hive_remote`, `__hive_view_*`) never appear in a list or a cycle
   (`config::is_hidden_session`).
+
+### foreman
+
+- **A conversation that foreman holds is never opened or typed into**: two programs would write one
+  transcript. A path that opens a known conversation or types into one asks `foreman::check` right before
+  it does. hive never writes in foreman's folder (`~/.local/state/foreman`).
 
 ### State files
 
@@ -199,7 +206,7 @@ Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. `tests/ask.
 
 | Before touching | Read |
 |---|---|
-| the gather, window → conversation, status, "last used", parents, freeze / thaw, recovery, the TUI lists, `hive overview` / `read` | `docs/conversations.md` |
+| the gather, window → conversation, status, "last used", parents, foreman, freeze / thaw, recovery, the TUI lists, `hive overview` / `read` | `docs/conversations.md` |
 | `hive fork`, `spawn`, `ask`, `report`, `wait`, `children`, `freeze`, `close`, `stage` | `docs/children.md` |
 | `hive msg`, `hive inbox`, `hive mode`, `assets/modes/` | `docs/messages.md` |
 | `cli/sidebar/`, attention order, pings, Ghostty | `docs/sidebar.md` |

@@ -540,12 +540,10 @@ pub fn connect_project(session_name: &str) -> bool {
 
     let sess_name = ProjectRegistry::session_name(key, config);
     let root = expand_tilde(&config.project_root);
-    ensure_tmux_session(
-        &sess_name,
-        &root.to_string_lossy(),
-        config.startup_command.as_deref(),
-        &config.tmux_env(),
-    )
+    let root = root.to_string_lossy();
+    let startup = config.startup_command.as_deref();
+    let startup = startup.map(|s| crate::common::foreman::without_continue(s, &root));
+    ensure_tmux_session(&sess_name, &root, startup.as_deref(), &config.tmux_env())
 }
 
 #[cfg(test)]
