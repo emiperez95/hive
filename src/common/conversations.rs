@@ -22,9 +22,7 @@ use crate::common::ports::get_listening_ports_for_pids;
 use crate::common::process::{
     build_cmdline_map, get_process_info, parse_attach_id, parse_resume_id,
 };
-use crate::common::projects::{
-    activate_project, ensure_tmux_session, ensure_tmux_session_named, ProjectRegistry,
-};
+use crate::common::projects::{activate_project, ensure_tmux_session_named, ProjectRegistry};
 use crate::common::registry::{
     self, Conversation, ConversationRegistry, ConversationSidecar, ConversationStatus, Lifecycle,
     TmuxPlacement,
@@ -658,12 +656,27 @@ pub fn resolve_session_target(session: &str) -> Option<SessionTarget> {
 /// project / worktree registry. Does NOT switch — the TUI and the web each move a
 /// different client, so that's the caller's half.
 pub fn start_task_in_session(session: &str, prompt: &str) -> Result<String> {
-    start_in_session(session, Some(prompt))
+    start_in_session(session, Some(prompt), true)?;
+    // Not the command typed: a long prompt is in there as a `$(cat …)` of a cache file.
+    let head: String = prompt.chars().take(60).collect();
+    let more = if prompt.chars().count() > 60 {
+        "…"
+    } else {
+        ""
+    };
+    Ok(format!("Started task in {session} — claude '{head}{more}'"))
+}
+
+/// Where [`start_conversation`] put a conversation.
+pub struct Started {
+    pub session: String,
+    /// Its pane's id (`%12`).
+    pub pane: String,
 }
 
 /// Start a fresh conversation in a registered project (`branch` = `None`) or one of
-/// its worktrees, optionally with a first message. Returns the tmux session it runs
-/// in. Does NOT switch any client: the web calls this for a phone, which has none.
+/// its worktrees, optionally with a first message. Returns where it runs. Does NOT switch any client: the web calls this for a phone, which has none.
+/// `current`: see [`start_in_session`].
 ///
 /// This is what the web's "+" must do. `/api/connect` only ever created a missing
 /// session with the project's startup command, so picking a project that was already
@@ -672,7 +685,8 @@ pub fn start_conversation(
     project: &str,
     branch: Option<&str>,
     prompt: Option<&str>,
-) -> Result<String> {
+    current: bool,
+) -> Result<Started> {
     let projects = ProjectRegistry::load();
     let config = projects
         .projects
@@ -686,66 +700,112 @@ pub fn start_conversation(
             .session_name
             .clone(),
     };
-    start_in_session(&session, prompt.filter(|p| !p.trim().is_empty()))?;
-    Ok(session)
+    let pane = start_in_session(&session, prompt.filter(|p| !p.trim().is_empty()), current)?;
+    Ok(Started { session, pane })
 }
 
 /// The shared half of [`start_task_in_session`] and [`start_conversation`]: a new
-/// `claude` window (with `prompt` as its first message, when there is one).
-pub fn start_in_session(session: &str, prompt: Option<&str>) -> Result<String> {
-    let startup = match prompt {
-        Some(p) => format!("claude {}", crate::common::tmux::prompt_arg(p)),
-        None => "claude".to_string(),
-    };
+/// `claude` window (with `prompt` as its first message, when there is one). Returns the id
+/// of its pane: the session's current window may be another one a moment later.
+///
+/// `current` makes it the session's current window, which is what a caller that switches a
+/// client to the session wants. Without it, a client that is looking at the session stays
+/// where it is.
+pub fn start_in_session(session: &str, prompt: Option<&str>, current: bool) -> Result<String> {
     let target = resolve_session_target(session);
     if let Some(t) = &target {
+        // tmux opens the window in $HOME, without a word, when its directory is gone.
+        if !std::path::Path::new(&t.cwd).is_dir() {
+            return Err(anyhow!("'{}' has no folder at {}", t.project, t.cwd));
+        }
         activate_project(&t.project);
     }
-    let tmux_target = crate::common::tmux::exact(session);
-    let alive = crate::common::tmux::command()
-        .args(["has-session", "-t", &tmux_target])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    if alive {
-        let mut cmd = crate::common::tmux::command();
-        cmd.args(["new-window", "-t", &tmux_target]);
-        if let Some(t) = &target {
-            cmd.args(["-c", &t.cwd]);
-            for (k, v) in &t.env {
-                cmd.arg("-e").arg(format!("{k}={v}"));
-            }
-        }
-        if !cmd.output().map(|o| o.status.success()).unwrap_or(false) {
-            return Err(anyhow!("failed to open a new window in '{session}'"));
-        }
-        let _ = crate::common::tmux::command()
-            .args([
-                "send-keys",
-                "-t",
-                &crate::common::tmux::exact_active_pane(session),
-                &startup,
-                "Enter",
-            ])
-            .output();
+    let pane = if session_alive(session) {
+        open_window(session, target.as_ref(), current)?
     } else {
         let t = target.ok_or_else(|| {
             anyhow!("session '{session}' isn't alive and matches no known project/worktree")
         })?;
-        if !ensure_tmux_session(session, &t.cwd, Some(&startup), &t.env) {
-            return Err(anyhow!("failed to create session '{session}'"));
+        match create_session(session, &t) {
+            Ok(pane) => pane,
+            // Another start made it in between: this message still gets its own window.
+            Err(_) if session_alive(session) => open_window(session, Some(&t), current)?,
+            Err(e) => return Err(e),
+        }
+    };
+    // Into the pane tmux named, not the session's active one: the person, or another start,
+    // may have changed that in between, and this ends in an Enter.
+    let mut keys = crate::common::tmux::command();
+    keys.args(["send-keys", "-t", &pane, &claude_with(prompt), "Enter"]);
+    if let Err(e) = tmux_output(&mut keys) {
+        // Nothing runs in it. Best effort: the error below is what matters.
+        let _ = crate::common::tmux::command()
+            .args(["kill-pane", "-t", &pane])
+            .output();
+        return Err(anyhow!("failed to start claude in '{session}': {e}"));
+    }
+    Ok(pane)
+}
+
+fn session_alive(session: &str) -> bool {
+    crate::common::tmux::command()
+        .args(["has-session", "-t", &crate::common::tmux::exact(session)])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A new window in a live session; the id of its pane.
+fn open_window(session: &str, target: Option<&SessionTarget>, current: bool) -> Result<String> {
+    let mut cmd = crate::common::tmux::command();
+    cmd.args(["new-window", "-P", "-F", "#{pane_id}"]);
+    cmd.args(["-t", &crate::common::tmux::exact(session)]);
+    if !current {
+        cmd.arg("-d");
+    }
+    if let Some(t) = target {
+        cmd.args(["-c", &t.cwd]);
+        for (k, v) in &t.env {
+            cmd.arg("-e").arg(format!("{k}={v}"));
         }
     }
-    // Not `startup`: a long prompt is in there as a `$(cat …)` of a cache file.
-    Ok(match prompt {
-        Some(p) => {
-            let head: String = p.chars().take(60).collect();
-            let more = if p.chars().count() > 60 { "…" } else { "" };
-            format!("Started task in {session} — claude '{head}{more}'")
-        }
-        None => format!("Started task in {session} — claude"),
-    })
+    tmux_output(&mut cmd).map_err(|e| anyhow!("failed to open a new window in '{session}': {e}"))
+}
+
+/// A new session; the id of its pane. An error when it exists.
+fn create_session(session: &str, t: &SessionTarget) -> Result<String> {
+    let mut cmd = crate::common::tmux::command();
+    cmd.args(["new-session", "-d", "-P", "-F", "#{pane_id}"]);
+    cmd.args(["-s", session, "-c", &t.cwd]);
+    for (k, v) in &t.env {
+        cmd.arg("-e").arg(format!("{k}={v}"));
+    }
+    tmux_output(&mut cmd).map_err(|e| anyhow!("failed to create session '{session}': {e}"))
+}
+
+/// What a tmux command printed, or why it failed, in tmux's words.
+fn tmux_output(cmd: &mut std::process::Command) -> Result<String> {
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The command that starts Claude on `prompt`, for `send-keys`.
+///
+/// Claude reads its first argument before it takes it for a message (measured with 2.1.358):
+/// one that starts with `-` is an unknown option, and one that is a single word may be a
+/// subcommand, so `update` would update Claude. `--` settles the first but not the second;
+/// a space at the end settles that.
+fn claude_with(prompt: Option<&str>) -> String {
+    // Trimmed first: `prompt_arg` may drop trailing newlines, and the space with them.
+    let Some(p) = prompt.map(str::trim_end) else {
+        return "claude".to_string();
+    };
+    let end = if p.starts_with('-') { "-- " } else { "" };
+    let word = !p.contains(char::is_whitespace);
+    let padded = format!("{p}{}", if word { " " } else { "" });
+    format!("claude {end}{}", crate::common::tmux::prompt_arg(&padded))
 }
 
 // ── Recovery frame ──────────────────────────────────────────────────────────
@@ -1028,6 +1088,16 @@ mod tests {
             hook_from_cwd: hook.is_some_and(|h| h.1),
             resume: resume.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn a_first_message_is_never_an_option_or_a_subcommand() {
+        assert_eq!(claude_with(None), "claude");
+        assert_eq!(claude_with(Some("fix the bug")), "claude 'fix the bug'");
+        assert_eq!(claude_with(Some("- buy milk")), "claude -- '- buy milk'");
+        assert_eq!(claude_with(Some("update")), "claude 'update '");
+        assert_eq!(claude_with(Some("update\n")), "claude 'update '");
+        assert_eq!(claude_with(Some("--help")), "claude -- '--help '");
     }
 
     /// A Claude that just started names itself, and nothing else names it: not the

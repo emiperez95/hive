@@ -432,15 +432,19 @@ fn sweep_prompt_files(dir: &std::path::Path, max_age: std::time::Duration) {
 /// isolated tmux server: a 3,000-byte quoted argument typed into a fresh window never
 /// ran, while `"$(cat file)"` delivered all 3,000 bytes. So a short single-line prompt
 /// is quoted inline; a long or multi-line one is parked in a file the command reads back.
+/// So is one with a control character: quoted or not, a typed tab is the shell's completion.
 /// If the file can't be written the prompt is typed after all (the old behaviour), and
 /// the reason goes to the debug log.
+///
+/// This keeps the text from the shell, not from claude's own argument parser: see
+/// `conversations::claude_with`. (`hive wt new --prompt` does not go through that yet.)
 pub fn prompt_arg(prompt: &str) -> String {
     prompt_arg_in(prompt_dir().as_deref(), prompt)
 }
 
 /// [`prompt_arg`] with the directory given, so the file-backed branch is testable.
 fn prompt_arg_in(dir: Option<&std::path::Path>, prompt: &str) -> String {
-    if prompt.len() <= INLINE_PROMPT_MAX && !prompt.contains('\n') {
+    if prompt.len() <= INLINE_PROMPT_MAX && !prompt.contains(char::is_control) {
         return sh_quote(prompt);
     }
     let nanos = std::time::SystemTime::now()
@@ -530,6 +534,15 @@ pub fn switch_client_to(client_tty: &str, session: &str, window_index: Option<&s
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// Move one specific client to a pane, by its id: its session, window and pane become the
+/// ones the client shows, whichever are current by now.
+pub fn switch_client_to_pane(client_tty: &str, pane: &str) -> bool {
+    command()
+        .args(["switch-client", "-c", client_tty, "-t", pane])
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 /// Get session names attached to tmux clients other than the caller's.

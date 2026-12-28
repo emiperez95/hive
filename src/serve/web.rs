@@ -1518,13 +1518,14 @@ pub fn run_web_server(
                         );
                         return Ok(format!(r#"{{"ok":true,"job":{id}}}"#));
                     }
-                    let session = crate::common::conversations::start_conversation(
+                    let started = crate::common::conversations::start_conversation(
                         &project,
                         field("branch").as_deref(),
                         prompt.as_deref(),
+                        true,
                     )
                     .map_err(|e| format!("{e:#}"))?;
-                    Ok(serde_json::json!({ "ok": true, "session": session }).to_string())
+                    Ok(serde_json::json!({ "ok": true, "session": started.session }).to_string())
                 })()
                 .unwrap_or_else(|e| serde_json::json!({ "error": e }).to_string());
                 let header = Header::from_bytes("Content-Type", "application/json").unwrap();

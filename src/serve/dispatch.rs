@@ -304,6 +304,7 @@ pub fn start_worktree_job(
                 crate::common::conversations::start_in_session(
                     &session,
                     (!prompt.is_empty()).then_some(prompt.as_str()),
+                    true,
                 )?;
             }
             Ok(session)

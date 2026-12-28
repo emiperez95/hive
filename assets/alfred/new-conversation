@@ -1,0 +1,18 @@
+#!/bin/bash
+# Alfred runs this with the typed text as $1 and `hive_project` from the workflow's
+# configuration. What it prints becomes a notification, so it prints only what went wrong.
+#
+# The text goes over stdin: as an argument, a message that is just `-` would mean stdin.
+
+hive="$HOME/.local/bin/hive"
+if [ ! -x "$hive" ]; then
+    echo "hive is not installed at $hive"
+    exit 0
+fi
+
+said=$(printf '%s' "$1" | "$hive" new -- "$hive_project" - 2>&1 >/dev/null)
+code=$?
+if [ "$code" -ne 0 ] && [ -z "$said" ]; then
+    said="hive failed (exit $code)"
+fi
+printf '%s' "$said"
