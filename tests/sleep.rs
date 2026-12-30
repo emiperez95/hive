@@ -417,12 +417,10 @@ fn it_stays_awake_when_something_would_be_lost() {
     let list = json!({"pid": me, "conversations": {A: {"key": "lane", "project": "proj",
         "cwd": w.root.join("proj"), "lane": "lane"}}});
     std::fs::write(held.join("held.json"), list.to_string()).unwrap();
-    let mut other = w.cmd("sh");
-    other.args([
-        "-c",
-        "exec -a \"$0\" sleep 60",
-        &format!("claude -p --resume {A}"),
-    ]);
+    // A headless Claude of it, by its argv.
+    use std::os::unix::process::CommandExt;
+    let mut other = w.cmd("sleep");
+    other.arg0(format!("claude -p --resume {A}")).arg("60");
     let other = support::Group::start(&mut other);
     refused("in foreman");
     drop(other);
