@@ -205,6 +205,9 @@ fn parse_time(t: Option<&str>) -> Option<DateTime<Utc>> {
     Some(DateTime::parse_from_rfc3339(t?).ok()?.with_timezone(&Utc))
 }
 
+/// Said of a sleeping conversation, whose state is that of an idle one.
+const ASLEEP: &str = "asleep: Enter in its window, or a message, loads Claude";
+
 /// What a conversation is doing, and what that is about.
 fn state_of(c: &Conversation) -> (State, Option<String>) {
     if !c.lifecycle.is_actionable_here() {
@@ -213,7 +216,11 @@ fn state_of(c: &Conversation) -> (State, Option<String>) {
         } else {
             State::Closed
         };
-        return (state, None);
+        let asleep = c.is_asleep().then(|| ASLEEP.to_string());
+        return (state, asleep);
+    }
+    if c.is_asleep() {
+        return (State::Idle, Some(ASLEEP.into()));
     }
     let Some(status) = c.status.as_ref().map(|s| &s.status) else {
         return (State::Running, c.in_foreman());

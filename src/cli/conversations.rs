@@ -316,7 +316,18 @@ fn recover_rows(
         let idx = w.window_index.parse::<u32>().unwrap_or(u32::MAX);
         rows.push((w.session_name.as_str(), idx, c.clone()));
     }
-    rows.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    // One that sleeps is on record by itself: also when the frame is from before it did, or
+    // an older hive wrote it, which takes its window for one that closed.
+    for (id, c) in &reg.conversations {
+        let gone = c.is_asleep() && c.lifecycle != Lifecycle::Live && !c.is_remote();
+        if gone && !windows.contains_key(id) {
+            rows.push(("", u32::MAX, c.clone()));
+        }
+    }
+    rows.sort_by(|a, b| {
+        let id = |r: &(&str, u32, Conversation)| r.2.id.as_str().to_string();
+        (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| id(a).cmp(&id(b)))
+    });
     rows.into_iter().map(|(_, _, c)| c).collect()
 }
 
@@ -2780,7 +2791,7 @@ fn conversations_loop(
                         flags = Flags::load();
                         (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
                         sel = 0;
-                    } else if c.lifecycle.is_actionable_here() {
+                    } else if c.lifecycle.is_actionable_here() || c.is_asleep() {
                         confirm_close!(c);
                     }
                 }
@@ -2853,6 +2864,17 @@ fn conversations_loop(
                         } else if let Some(why) = held_elsewhere(&c) {
                             say!(why);
                         }
+                    }
+                }
+                KeyCode::Char('S') => {
+                    let c = conv_detail.as_ref().unwrap().conv.clone();
+                    if c.is_asleep() || c.lifecycle.is_actionable_here() {
+                        let said = sleep_or_wake(&c);
+                        reg = gather_conversations_federated(&mut sys);
+                        (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
+                        let now = reg.conversations.get(c.id.as_str()).unwrap_or(&c);
+                        conv_detail = Some(spawn_conv_detail(now));
+                        say!(said);
                     }
                 }
                 // Todos (session-level): `a` add, `1-9` mark the Nth done, `d`+digit
@@ -3194,7 +3216,7 @@ fn conversations_loop(
                             detail.as_mut().unwrap().show_all = show_all;
                             (groups, convs, collapsed) =
                                 rebuild(&view, &reg, &flags.skipped, &query);
-                        } else if c.lifecycle.is_actionable_here() {
+                        } else if c.lifecycle.is_actionable_here() || c.is_asleep() {
                             confirm_close!(c);
                         }
                     }
@@ -3781,7 +3803,7 @@ fn conversations_loop(
                             flags = Flags::load();
                             (groups, convs, collapsed) =
                                 rebuild(&view, &reg, &flags.skipped, &query);
-                        } else if c.lifecycle.is_actionable_here() {
+                        } else if c.lifecycle.is_actionable_here() || c.is_asleep() {
                             confirm_close!(c);
                         }
                     }
@@ -4138,6 +4160,16 @@ fn conversations_loop(
                     }
                 }
             }
+            // `S` puts a conversation to sleep, and wakes one that sleeps, in its window.
+            KeyCode::Char('S') => {
+                if let Some(c) = selected_conv(&rows, &convs) {
+                    if c.is_asleep() || c.lifecycle.is_actionable_here() {
+                        say!(sleep_or_wake(&c));
+                        reg = gather_conversations_federated(&mut sys);
+                        (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
+                    }
+                }
+            }
             // Del: discard a frozen conversation, or close a live one (confirm).
             // (Archiving a project lives in the search branch above — Browse never
             // reaches this match — and on `a` in the project detail.)
@@ -4148,7 +4180,7 @@ fn conversations_loop(
                         reg = gather_conversations_federated(&mut sys);
                         flags = Flags::load();
                         (groups, convs, collapsed) = rebuild(&view, &reg, &flags.skipped, &query);
-                    } else if c.lifecycle.is_actionable_here() {
+                    } else if c.lifecycle.is_actionable_here() || c.is_asleep() {
                         confirm_close!(c);
                     }
                 }
@@ -4201,7 +4233,7 @@ fn draw(
         View::Active => (
             "active",
             format!("{live} running · {} sessions", groups.len()),
-            " → detail · Enter switch · f jump · z freeze · R recover · t todos · P pin · o mode · F fork · Del close · v★ m ! s · M ring · G mute-all · / search · ? · q",
+            " → detail · Enter switch · f jump · S sleep · z freeze · R recover · t todos · P pin · o mode · F fork · Del close · v★ m ! s · M ring · G mute-all · / search · ? · q",
         ),
         View::Browse => (
             "projects",
@@ -5416,10 +5448,16 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &mut ConvDetailState, flags:
             };
             format!("tmux {} · win {}{}", p.session_name, p.window_index, wname)
         }
-        None => c
-            .in_foreman()
-            .unwrap_or_else(|| "closed — not running here".to_string()),
+        None => c.in_foreman().unwrap_or_else(|| match c.is_asleep() {
+            true => "asleep, and no window shows it — Enter opens its view".to_string(),
+            false => "closed — not running here".to_string(),
+        }),
     };
+    if let Some(since) = c.asleep.as_deref().filter(|_| c.placement.is_some()) {
+        let since = relative_time(since);
+        let text = format!("{since} — Enter in its window (or S here) loads Claude");
+        lines.push(field("asleep", vec![Span::raw(text.trim().to_string())]));
+    }
     lines.push(field("where", vec![Span::raw(where_text)]));
     lines.push(field("cwd", vec![Span::raw(abbrev_home(&c.cwd))]));
     if !c.note.trim().is_empty() {
@@ -5600,7 +5638,7 @@ fn draw_conv_detail(frame: &mut ratatui::Frame, cd: &mut ConvDetailState, flags:
             if cd.conv.is_remote() {
                 " Lives on another machine · Enter opens it over ssh · c reconnect · the rest is done there · Esc back"
             } else {
-                " Enter switch · Tab pages · v★ m ! s · z freeze · P pin · f fork · M ring · e note · a/1-9/d todo · o chrome · Del close · Esc back"
+                " Enter switch · Tab pages · v★ m ! s · S sleep · z freeze · P pin · f fork · M ring · e note · a/1-9/d todo · o chrome · Del close · Esc back"
             },
             Style::default().fg(Color::DarkGray),
         ))
@@ -5865,6 +5903,10 @@ fn help_lines() -> Vec<Line<'static>> {
         key(
             "Enter on … more",
             "Browse lists the latest 5 per section — reveal the rest / fold back",
+        ),
+        key(
+            "S",
+            "Put the selected conversation to sleep (its window stays, Claude ends), or wake it",
         ),
         key(
             "z",
@@ -6308,6 +6350,8 @@ fn conv_line(
     };
     let marker = if c.is_frozen() {
         "💤"
+    } else if c.is_asleep() {
+        "☾"
     } else if c.lifecycle.is_actionable_here() {
         "●"
     } else {
@@ -6350,6 +6394,9 @@ fn conv_line(
         Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::DIM)
+    } else if c.is_asleep() {
+        // As closed ones, but not dimmed: its window is there.
+        Style::default().fg(Color::Gray)
     } else if c.lifecycle.is_actionable_here() {
         Style::default().fg(live_color(c))
     } else {
@@ -6610,8 +6657,30 @@ fn reopen(c: &Conversation) -> Result<String> {
     let frozen = c.is_frozen();
     let session = crate::common::conversations::reopen_conversation(c, get_current_tmux_session())?;
     attach_or_switch(&session);
-    let verb = if frozen { "Thawed" } else { "Reopened" };
+    let verb = match (frozen, c.is_asleep()) {
+        (true, _) => "Thawed",
+        (_, true) => "Opened the view of",
+        _ => "Reopened",
+    };
     Ok(format!("{verb} {} in {session}", short_id(c.id.as_str())))
+}
+
+/// `S`: put `c` to sleep, or wake it. What the footer says.
+fn sleep_or_wake(c: &Conversation) -> String {
+    let id = c.id.as_str();
+    let done = if c.is_asleep() {
+        crate::common::asleep::wake(id)
+            .map(|w| format!("{} is awake in {}", short_id(id), w.session()))
+    } else {
+        crate::common::asleep::put_to_sleep(id).map(|()| {
+            format!(
+                "{} sleeps: Enter in its window loads Claude. {}",
+                short_id(id),
+                crate::cli::sleep::LOST
+            )
+        })
+    };
+    done.unwrap_or_else(|e| e.to_string())
 }
 
 /// Fork `c` into a new window beside it: the session it runs in, else the one its
@@ -6768,6 +6837,11 @@ fn close_conversation(conv: &Conversation) -> Result<()> {
     if let Some(why) = conv.remote_refusal("close") {
         return Err(anyhow!(why));
     }
+    if conv.is_asleep() && conv.placement.is_none() {
+        crate::common::asleep::forget(conv.id.as_str());
+        crate::common::reports::note_ended(conv.id.as_str(), "closed");
+        return Ok(());
+    }
     let p = conv
         .placement
         .as_ref()
@@ -6790,6 +6864,9 @@ fn status_label(session: &Conversation) -> &'static str {
     if session.in_foreman().is_some() {
         return "in foreman";
     }
+    if session.is_asleep() {
+        return "asleep";
+    }
     match session.status.as_ref().map(|s| &s.status) {
         None => "-",
         Some(SessionStatus::Working) => "working",
@@ -6809,6 +6886,9 @@ fn status_label(session: &Conversation) -> &'static str {
 fn status_span(c: &Conversation) -> (&'static str, Color) {
     if c.in_foreman().is_some() {
         return ("in foreman", Color::Cyan);
+    }
+    if c.is_asleep() {
+        return ("asleep", Color::DarkGray);
     }
     match c.status.as_ref().map(|s| &s.status) {
         None => ("", Color::DarkGray),
@@ -6901,6 +6981,8 @@ pub fn render_conversations(reg: &ConversationRegistry) -> String {
         for s in sessions {
             let marker = if s.is_frozen() {
                 "💤"
+            } else if s.is_asleep() {
+                "☾"
             } else if s.lifecycle.is_actionable_here() {
                 "●"
             } else {
@@ -7647,6 +7729,21 @@ mod tests {
         assert_eq!(rows[0].id.as_str(), "known");
     }
 
+    /// An older hive that wrote the frame saw no Claude in its window, and left it out.
+    #[test]
+    fn a_sleeping_conversation_without_a_window_is_offered_though_the_frame_lacks_it() {
+        let mut gone = mk("gone", Lifecycle::Closed, Some("hive"), None);
+        gone.asleep = Some("2026-12-30T10:00:00Z".into());
+        let mut shown = mk("shown", Lifecycle::Live, Some("hive"), None);
+        shown.asleep = gone.asleep.clone();
+        let closed = mk("closed", Lifecycle::Closed, Some("hive"), None);
+        let reg = registry_of(vec![gone, shown, closed]);
+        let rows = recover_rows(&HashMap::new(), &reg);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id.as_str(), "gone");
+        assert_eq!(status_span(&rows[0]).0, "asleep");
+    }
+
     fn mk(id: &str, lc: Lifecycle, parent: Option<&str>, last: Option<&str>) -> Conversation {
         Conversation {
             id: ConversationId::from(id),
@@ -7672,6 +7769,7 @@ mod tests {
             pids: Vec::new(),
             status_since_ms: None,
             foreman: None,
+            asleep: None,
             cache: None,
             host: None,
             host_unreachable: false,

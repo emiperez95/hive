@@ -18,6 +18,8 @@ pub mod remote;
 pub mod session;
 pub mod setup;
 pub mod sidebar;
+pub mod sleep;
+pub mod sleep_view;
 pub mod spawn;
 pub mod stage;
 pub mod stats;
@@ -446,6 +448,30 @@ pub enum Command {
         /// Claude runs there. Refused while it has children out.
         #[arg(long)]
         delete_worktree: bool,
+    },
+    /// Put an idle conversation to sleep: Claude ends and frees its memory, and its window
+    /// stays and shows a quick view of the conversation
+    ///
+    /// Enter there loads Claude again, and so does a message to it. Refused, with the reason,
+    /// while it works, waits for you, has something running or scheduled, or holds a draft.
+    /// "Allow for this session" answers are lost, and hive can't see them: Claude asks again.
+    /// From inside Claude it waits for the turn to end.
+    Sleep {
+        /// Conversation to put to sleep (default: the Claude conversation running this command)
+        id: Option<String>,
+        /// Try right away instead of at the end of the turn
+        #[arg(long)]
+        now: bool,
+    },
+    /// Load Claude for a sleeping conversation, in its window (nobody's screen moves)
+    Wake { id: String },
+    /// Draw the view of a sleeping conversation (its window runs this)
+    #[command(hide = true)]
+    SleepView {
+        id: String,
+        /// Say what this window was: the view ended by itself
+        #[arg(long)]
+        ended: bool,
     },
     /// Block until Claude process <pid> ends its turn (used by deferred freeze/close)
     #[command(hide = true)]

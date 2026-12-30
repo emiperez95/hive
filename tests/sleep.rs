@@ -1,0 +1,719 @@
+//! `hive sleep` and `hive wake`, end to end: a private `$HOME`, a private tmux server and a
+//! fake `claude` that draws an input box, keeps a record and a transcript like Claude does,
+//! and logs how it was started.
+//!
+//! Needs `tmux` on PATH: skipped with a message without it, a failure in CI.
+
+mod support;
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+const RULE: &str = "────────────────────────────────";
+
+struct World {
+    root: PathBuf,
+    path: String,
+}
+
+impl World {
+    fn new(tag: &str) -> World {
+        // Canonical: a pane's cwd is the resolved path. Short: a socket path is limited.
+        let root = std::fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("hive-slp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in [
+            "bin",
+            "home/.hive/cache",
+            "home/.claude/sessions",
+            "tmux",
+            "proj",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let fake = root.join("bin/claude");
+        // `box` holds what is in the input box; `slow` delays the start, as a slow shell does.
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/bin/sh
+root='{root}'
+printf '%s|%s|%s\n' "${{CLAUDE_CONFIG_DIR:-default}}" "$PWD" "$*" >> "$root/started"
+cfg="${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
+while [ $# -gt 0 ]; do
+  case "$1" in --session-id|--resume) id=$2; shift;; esac
+  shift
+done
+slug=$(printf %s "$PWD" | tr / -)
+mkdir -p "$cfg/sessions" "$cfg/projects/$slug"
+t="$cfg/projects/$slug/$id.jsonl"
+[ -e "$t" ] || printf '{{"type":"user","cwd":"%s","sessionId":"%s","timestamp":"%s","message":{{"role":"user","content":"hi"}}}}\n{{"type":"assistant","effort":"max","timestamp":"%s","message":{{"role":"assistant","content":[{{"type":"text","text":"The answer is 42"}}]}}}}\n' "$PWD" "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$t"
+printf '{{"pid":%s,"sessionId":"%s","status":"idle","startedAt":%s000}}' $$ "$id" "$(date +%s)" > "$cfg/sessions/$$.json"
+trap 'trap "" HUP; rm -f "$cfg/sessions/$$.json"' EXIT
+trap 'exit 0' HUP TERM
+printf '{RULE}\n❯ %s\n{RULE}\n' "$(cat "$root/box" 2>/dev/null)"
+while read -r line; do
+  printf '{{"type":"user","timestamp":"%s","message":{{"role":"user","content":"%s"}}}}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(printf %s "$line" | tr -d '"\\')" >> "$t"
+done
+"#,
+                root = root.display()
+            ),
+        )
+        .unwrap();
+        Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+        std::fs::write(
+            root.join("home/.hive/projects.toml"),
+            format!(
+                "[projects.proj]\nemoji = \"P\"\nproject_root = \"{}/proj\"\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+        let path = format!(
+            "{}:{}",
+            root.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        World { root, path }
+    }
+
+    fn cmd(&self, program: &str) -> Command {
+        let mut c = Command::new(program);
+        c.env("HOME", self.root.join("home"))
+            .env("PATH", &self.path)
+            .env("SHELL", "/bin/sh")
+            .env("TMUX_TMPDIR", self.root.join("tmux"))
+            .env("HIVE_NO_NOTIFY", "1")
+            .env(
+                "LC_ALL",
+                if cfg!(target_os = "macos") {
+                    "en_US.UTF-8"
+                } else {
+                    "C.UTF-8"
+                },
+            )
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env_remove("CLAUDE_PID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CLAUDE_CONFIG_DIR");
+        support::isolated(c)
+    }
+
+    fn hive(&self, args: &[&str]) -> (bool, String) {
+        let out = self
+            .cmd(env!("CARGO_BIN_EXE_hive"))
+            .args(args)
+            .output()
+            .unwrap();
+        let text = [&out.stdout[..], &out.stderr[..]].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let (ok, out) = self.hive(args);
+        assert!(ok, "hive {args:?} failed: {out}");
+        out
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        let (ok, out) = self.hive(args);
+        assert!(!ok, "hive {args:?} should fail: {out}");
+        out
+    }
+
+    fn tmux(&self, args: &[&str]) -> String {
+        let out = self.cmd("tmux").args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    }
+
+    /// A window that runs `id`, in the project's session; the id of its pane.
+    fn open(&self, id: &str) -> String {
+        let cwd = self.root.join("proj");
+        let cwd = cwd.to_str().unwrap();
+        let there = self.tmux(&["list-sessions", "-F", "#{session_name}"]);
+        let mut args = vec!["new-session", "-d", "-s", "P proj", "-x", "100", "-y", "30"];
+        if !there.is_empty() {
+            args = vec!["new-window", "-d", "-t", "=P proj"];
+        }
+        args.extend(["-P", "-F", "#{pane_id}", "-c", cwd]);
+        let pane = self.tmux(&args);
+        let start = format!("claude --session-id {id}");
+        self.tmux(&["send-keys", "-t", &pane, &start, "Enter"]);
+        self.record(id);
+        wait_for("its input box", || {
+            self.screen(&pane).matches(RULE).nth(1).map(drop)
+        });
+        pane
+    }
+
+    fn screen(&self, pane: &str) -> String {
+        self.tmux(&["capture-pane", "-p", "-t", pane])
+    }
+
+    /// Claude's record of `id`, once it is there.
+    fn record(&self, id: &str) -> PathBuf {
+        wait_for("its session record", || self.records(id).pop())
+    }
+
+    /// The records of the Claudes that run `id` now. One whose process is gone can stay: the
+    /// hangup that ends the fake also ends its `rm`, now and then.
+    fn records(&self, id: &str) -> Vec<PathBuf> {
+        let dir = std::fs::read_dir(self.root.join("home/.claude/sessions")).unwrap();
+        dir.flatten()
+            .map(|f| f.path())
+            .filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains(id)))
+            .filter(|p| runs(p.file_stem().unwrap().to_str().unwrap()))
+            .collect()
+    }
+
+    fn set(&self, id: &str, key: &str, value: Value) {
+        let p = self.record(id);
+        let mut r: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        r[key] = value;
+        std::fs::write(p, r.to_string()).unwrap();
+    }
+
+    fn transcript(&self, id: &str) -> PathBuf {
+        let slug = self.root.join("proj").to_str().unwrap().replace('/', "-");
+        self.root
+            .join("home/.claude/projects")
+            .join(slug)
+            .join(format!("{id}.jsonl"))
+    }
+
+    fn add(&self, id: &str, lines: &[Value]) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.transcript(id))
+            .unwrap();
+        for l in lines {
+            writeln!(f, "{l}").unwrap();
+        }
+    }
+
+    fn read(&self, file: &str) -> String {
+        std::fs::read_to_string(self.root.join(file)).unwrap_or_default()
+    }
+
+    /// How often `id` was started again.
+    fn resumed(&self, id: &str) -> Vec<String> {
+        let resume = format!("--resume {id}");
+        let log = self.read("started");
+        let mine = log.lines().filter(|l| l.contains(&resume));
+        mine.map(str::to_string).collect()
+    }
+
+    fn overlays(&self) -> Value {
+        serde_json::from_str(&self.read("home/.hive/cache/conversations.json")).unwrap_or_default()
+    }
+
+    fn asleep(&self, id: &str) -> bool {
+        !self.overlays()["conversations"][id]["asleep"].is_null()
+    }
+
+    fn edit_overlay(&self, id: &str, f: impl FnOnce(&mut Value)) {
+        let mut all = self.overlays();
+        f(&mut all["conversations"][id]);
+        let p = self.root.join("home/.hive/cache/conversations.json");
+        std::fs::write(p, all.to_string()).unwrap();
+    }
+
+    /// `hive msg` as `from`, which is told by the environment of its Bash tool.
+    fn msg(&self, from: &str, to: &str, text: &str) {
+        let mut c = self.cmd(env!("CARGO_BIN_EXE_hive"));
+        c.args(["msg", to, "--", text])
+            .env("CLAUDE_CODE_SESSION_ID", from);
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    fn sleep(&self, id: &str, pane: &str) {
+        self.ok(&["sleep", id]);
+        wait_for("the view", || {
+            let s = self.screen(pane);
+            (s.contains("Enter loads Claude") && s.contains("The answer is 42")).then_some(())
+        });
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        support::kill_server(&self.root.join("tmux"));
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Skips where tmux is missing, and fails there in CI.
+fn no_tmux() -> bool {
+    let missing = Command::new("tmux").arg("-V").output().is_err();
+    if missing {
+        assert!(std::env::var_os("CI").is_none(), "tmux is not installed");
+        eprintln!("skipped: tmux is not installed");
+    }
+    missing
+}
+
+fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let t = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn runs(pid: &str) -> bool {
+    // SAFETY: signal 0 is sent to nobody.
+    pid.parse().is_ok_and(|p| unsafe { libc::kill(p, 0) } == 0)
+}
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+#[test]
+fn enter_in_the_view_brings_the_same_conversation_back_with_its_flags() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("enter");
+    let pane = w.open(A);
+    w.open(B);
+    std::fs::write(
+        w.root.join("home/.hive/cache/conversations.json"),
+        json!({"conversations": {A: {"model": "opus", "permission_mode": "auto"}}}).to_string(),
+    )
+    .unwrap();
+    let before = w.tmux(&["list-panes", "-a", "-F", "#{pane_id} #{window_index}"]);
+    w.sleep(A, &pane);
+    assert!(w.asleep(A));
+    assert!(w.records(A).is_empty(), "its Claude is still there");
+    // The window kept its place, and the other one its Claude.
+    let after = w.tmux(&["list-panes", "-a", "-F", "#{pane_id} #{window_index}"]);
+    assert_eq!(after, before);
+    assert_eq!(w.records(B).len(), 1);
+    // Still in the lists, and said to sleep.
+    let list = w.ok(&["conversations", "--list"]);
+    let row = list.lines().find(|l| l.contains("aaaaaaaa")).unwrap();
+    assert!(row.contains("☾") && row.contains("asleep"), "{list}");
+    assert!(w.ok(&["overview"]).contains("asleep"));
+
+    // Nothing but Enter does anything, and typed text starts nothing.
+    w.tmux(&["send-keys", "-t", &pane, "hello"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(w.asleep(A) && w.resumed(A).is_empty());
+    w.tmux(&["send-keys", "-t", &pane, "Enter"]);
+    w.record(A);
+    wait_for("the sleep to end", || (!w.asleep(A)).then_some(()));
+    let runs = w.resumed(A);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    for flag in [
+        "--model 'opus'",
+        "--permission-mode 'auto'",
+        "--effort 'max'",
+    ] {
+        // The shell took the quotes.
+        let flag = flag.replace('\'', "");
+        assert!(runs[0].contains(&flag), "{flag}: {runs:?}");
+    }
+    assert!(runs[0].starts_with("default|"), "{runs:?}");
+    assert_eq!(
+        w.tmux(&["list-panes", "-a", "-F", "#{pane_id} #{window_index}"]),
+        before
+    );
+}
+
+#[test]
+fn it_stays_awake_when_something_would_be_lost() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("refuse");
+    let pane = w.open(A);
+    let refused = |why: &str| {
+        let out = w.fails(&["sleep", A]);
+        assert!(out.contains(why), "{why:?} is not in: {out}");
+        assert!(!w.asleep(A) && w.records(A).len() == 1, "{why}");
+    };
+    for (status, why) in [
+        ("busy", "it is working"),
+        ("waiting", "waits for an answer"),
+        ("shell", "running in the background"),
+        ("dreaming", "not known for certain"),
+    ] {
+        w.set(A, "status", json!(status));
+        refused(why);
+    }
+    w.set(A, "status", json!("idle"));
+
+    // What this run of Claude has on, and not what an earlier one had.
+    let call = |name: &str, at: &str, result: Value| {
+        w.add(
+            A,
+            &[
+                json!({"type": "assistant", "timestamp": at, "message": {"content": [
+                    {"type": "tool_use", "id": name, "name": name, "input": {}}]}}),
+                json!({"type": "user", "timestamp": at, "toolUseResult": result, "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": name, "content": "ok"}]}}),
+            ],
+        );
+    };
+    let kept = std::fs::read(w.transcript(A)).unwrap();
+    let hourly = json!({"id": "x", "recurring": true, "humanSchedule": "Every hour"});
+    call("CronCreate", &now(), hourly.clone());
+    refused("session cron or /loop");
+    std::fs::write(w.transcript(A), &kept).unwrap();
+    let soon = chrono::Utc::now().timestamp_millis() + 600_000;
+    call("ScheduleWakeup", &now(), json!({"scheduledFor": soon}));
+    refused("a wakeup is scheduled");
+    std::fs::write(w.transcript(A), &kept).unwrap();
+    call(
+        "Monitor",
+        &now(),
+        json!({"taskId": "m", "persistent": true}),
+    );
+    refused("a Monitor is watching");
+    std::fs::write(w.transcript(A), &kept).unwrap();
+    w.set(A, "startedAt", Value::Null);
+    refused("when its Claude started is not known");
+    let started = chrono::Utc::now().timestamp_millis() - 60_000;
+    w.set(A, "startedAt", json!(started));
+    call("CronCreate", "2026-01-01T00:00:00Z", hourly);
+
+    // A draft, and a screen without an input box.
+    let redraw = |text: &str| {
+        w.tmux(&["send-keys", "-t", &pane, "-R"]);
+        let tty = w.tmux(&["display-message", "-p", "-t", &pane, "#{pane_tty}"]);
+        std::fs::write(tty, text).unwrap();
+        let first = text.lines().next().unwrap_or("").to_string();
+        wait_for("the screen", || {
+            w.screen(&pane).contains(&first).then_some(())
+        });
+    };
+    redraw(&format!(
+        "draft\r\n{RULE}\r\n❯ half a thought\r\n{RULE}\r\n"
+    ));
+    refused("holds a draft");
+    redraw(&format!("dialog\r\n{RULE}\r\n ❯ No, exit\r\n"));
+    refused("not on the screen");
+
+    // foreman runs it.
+    let held = w.root.join("home/.local/state/foreman");
+    std::fs::create_dir_all(&held).unwrap();
+    let me = std::process::id();
+    let list = json!({"pid": me, "conversations": {A: {"key": "lane", "project": "proj",
+        "cwd": w.root.join("proj"), "lane": "lane"}}});
+    std::fs::write(held.join("held.json"), list.to_string()).unwrap();
+    let mut other = w.cmd("sh");
+    other.args([
+        "-c",
+        "exec -a \"$0\" sleep 60",
+        &format!("claude -p --resume {A}"),
+    ]);
+    let other = support::Group::start(&mut other);
+    refused("in foreman");
+    drop(other);
+    std::fs::remove_file(held.join("held.json")).unwrap();
+
+    // Only a suggestion in the box, and only an old cron: now it may.
+    redraw(&format!(
+        "ok\r\n{RULE}\r\n❯ \x1b[2mrun the tests\x1b[0m\r\n{RULE}\r\n"
+    ));
+    w.ok(&["sleep", A]);
+    assert!(w.asleep(A));
+    assert!(w.fails(&["sleep", A]).contains("asleep already"));
+}
+
+#[test]
+fn asked_from_inside_it_waits_for_the_turn_to_end() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("inside");
+    let pane = w.open(A);
+    w.set(A, "status", json!("busy"));
+    let record = w.record(A);
+    let pid = record.file_stem().unwrap().to_str().unwrap().to_string();
+    // As from Claude's own Bash tool: in the pane's environment.
+    let tmux_env = w.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &pane,
+        "#{socket_path},#{pid},0",
+    ]);
+    let mut c = w.cmd(env!("CARGO_BIN_EXE_hive"));
+    let c = c
+        .args(["sleep"])
+        .env("TMUX", tmux_env)
+        .env("TMUX_PANE", &pane)
+        .env("CLAUDE_PID", &pid)
+        .env("CLAUDE_CODE_SESSION_ID", A);
+    let out = c.output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{out:?}");
+    assert!(said.contains("when this turn ends") && said.contains("Allow for this session"));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!w.asleep(A) && w.records(A).len() == 1);
+    w.set(A, "status", json!("idle"));
+    wait_for("the view", || {
+        w.screen(&pane).contains("Enter loads Claude").then_some(())
+    });
+    assert!(w.asleep(A));
+}
+
+#[test]
+fn a_message_wakes_it_and_reaches_its_claude() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("msg");
+    let pane = w.open(A);
+    w.open(B);
+    w.sleep(A, &pane);
+    w.msg(B, A, "the build is green");
+    wait_for("the pointer in its transcript", || {
+        std::fs::read_to_string(w.transcript(A))
+            .is_ok_and(|t| t.contains("[hive msg]"))
+            .then_some(())
+    });
+    assert_eq!(w.resumed(A).len(), 1);
+    assert!(!w.asleep(A));
+    assert!(w.ok(&["inbox", "--id", A]).contains("the build is green"));
+}
+
+#[test]
+fn a_message_that_cannot_wake_it_stays_and_the_view_says_so() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("held");
+    let pane = w.open(A);
+    w.open(B);
+    w.sleep(A, &pane);
+    // Its folder is gone for a while: no Claude can be started there.
+    let (proj, away) = (w.root.join("proj"), w.root.join("away"));
+    std::fs::rename(&proj, &away).unwrap();
+    w.msg(B, A, "hello");
+    wait_for("the view to say it", || {
+        w.screen(&pane).contains("1 message waiting").then_some(())
+    });
+    assert!(w.asleep(A) && w.resumed(A).is_empty());
+    // Enter says why, and does it once it can.
+    w.tmux(&["send-keys", "-t", &pane, "Enter"]);
+    wait_for("the reason", || {
+        w.screen(&pane).contains("is gone").then_some(())
+    });
+    std::fs::rename(&away, &proj).unwrap();
+    w.tmux(&["send-keys", "-t", &pane, "Enter"]);
+    wait_for("the pointer in its transcript", || {
+        std::fs::read_to_string(w.transcript(A))
+            .is_ok_and(|t| t.contains("[hive msg]"))
+            .then_some(())
+    });
+    assert_eq!(w.resumed(A).len(), 1);
+}
+
+#[test]
+fn two_wakes_at_once_start_one_claude() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("two");
+    let pane = w.open(A);
+    w.open(B);
+    w.sleep(A, &pane);
+    let wakes: Vec<_> = (0..3)
+        .map(|_| {
+            w.cmd(env!("CARGO_BIN_EXE_hive"))
+                .args(["wake", A])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    w.tmux(&["send-keys", "-t", &pane, "Enter"]);
+    w.msg(B, A, "hello");
+    let said: Vec<String> = wakes
+        .into_iter()
+        .map(|c| c.wait_with_output().unwrap())
+        .map(|o| {
+            assert!(o.status.success(), "{o:?}");
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        })
+        .collect();
+    assert!(said.iter().any(|s| s.contains("awake already")), "{said:?}");
+    wait_for("the pointer in its transcript", || {
+        std::fs::read_to_string(w.transcript(A))
+            .is_ok_and(|t| t.contains("[hive msg]"))
+            .then_some(())
+    });
+    assert_eq!(w.resumed(A).len(), 1, "{:?}", w.resumed(A));
+    assert_eq!(w.records(A).len(), 1);
+}
+
+#[test]
+fn it_is_still_asleep_after_a_reboot_and_wakes_in_its_session() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("reboot");
+    let pane = w.open(A);
+    w.sleep(A, &pane);
+    support::kill_server(&w.root.join("tmux"));
+    let list = w.ok(&["conversations", "--list"]);
+    let row = list.lines().find(|l| l.contains("aaaaaaaa")).unwrap();
+    assert!(row.contains("☾") && row.contains("asleep"), "{list}");
+    // Another conversation is started where it was: it is not taken for this one.
+    w.open(B);
+    assert!(w.asleep(A));
+    w.ok(&["wake", A]);
+    assert!(!w.asleep(A));
+    let shown = w.tmux(&["list-windows", "-t", "=P proj", "-F", "#{window_index}"]);
+    assert_eq!(shown.lines().count(), 2, "a window of its own");
+    assert_eq!(w.resumed(A).len(), 1);
+}
+
+#[test]
+fn a_view_that_is_killed_leaves_a_shell_and_the_conversation_asleep() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("crash");
+    let pane = w.open(A);
+    w.sleep(A, &pane);
+    // The child of this pane's shell, and not another test's view.
+    let shell = w.tmux(&["display-message", "-p", "-t", &pane, "#{pane_pid}"]);
+    let out = w.cmd("ps").args(["-axo", "pid=,ppid="]).output().unwrap();
+    let all = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut pids = all
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>());
+    let pid = pids.find(|p| p[1] == shell).unwrap()[0].to_string();
+    w.cmd("kill").args(["-9", &pid]).status().unwrap();
+    wait_for("what is left to be said", || {
+        w.screen(&pane)
+            .contains(&format!("hive wake {A}"))
+            .then_some(())
+    });
+    assert!(w.asleep(A));
+    // A shell that works.
+    w.tmux(&["send-keys", "-t", &pane, "echo still-$((40+2))", "Enter"]);
+    wait_for("the shell", || {
+        w.screen(&pane).contains("still-42").then_some(())
+    });
+    let list = w.ok(&["conversations", "--list"]);
+    assert!(list
+        .lines()
+        .any(|l| l.contains("aaaaaaaa") && l.contains("asleep")));
+    w.ok(&["wake", A]);
+    assert_eq!(w.resumed(A).len(), 1);
+}
+
+#[test]
+fn a_sleeping_child_is_out_and_not_filed_as_ended() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("child");
+    let pane = w.open(A);
+    w.open(B);
+    std::fs::write(
+        w.root.join("home/.hive/cache/conversations.json"),
+        json!({"conversations": {A: {"reports_to": B, "spawned_at": "2026-01-01T00:00:00Z",
+            "parent": "proj"}}})
+        .to_string(),
+    )
+    .unwrap();
+    w.sleep(A, &pane);
+    let kids = w.ok(&["children", "--id", B]);
+    assert!(kids.contains("asleep"), "{kids}");
+    // Without its view too.
+    support::kill_server(&w.root.join("tmux"));
+    let kids = w.ok(&["children", "--id", B]);
+    assert!(kids.contains("asleep"), "{kids}");
+    assert!(w.overlays()["conversations"][A]["ended_at"].is_null());
+    assert!(!w.ok(&["inbox", "--id", B]).contains("WITHOUT"));
+    // Closed by hand it has ended, and its manager is told.
+    w.ok(&["close", "--id", A]);
+    assert!(!w.asleep(A));
+    assert!(!w.overlays()["conversations"][A]["ended_at"].is_null());
+}
+
+#[test]
+fn closing_freezing_and_resuming_by_hand_end_the_sleep() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("ends");
+    let (a, b) = (w.open(A), w.open(B));
+    w.sleep(A, &a);
+    w.sleep(B, &b);
+    w.ok(&["freeze", "--id", A, "--", "later"]);
+    assert!(!w.asleep(A));
+    assert!(w.read("home/.hive/cache/frozen.json").contains(A));
+    w.ok(&["close", "--id", B]);
+    assert!(!w.asleep(B));
+    assert_eq!(w.tmux(&["list-panes", "-a"]), "", "both windows are gone");
+
+    // Resumed without hive, while the overlay still has it asleep: it is awake, and its hook
+    // takes the record away.
+    let pane = w.open(B);
+    w.edit_overlay(B, |o| {
+        *o = json!({"asleep": {"at": "2026-12-30T10:00:00Z"}})
+    });
+    let list = w.ok(&["conversations", "--list"]);
+    let row = list.lines().find(|l| l.contains("bbbbbbbb")).unwrap();
+    assert!(!row.contains("asleep"), "{list}");
+    let mut hook = w.cmd(env!("CARGO_BIN_EXE_hive"));
+    let mut hook = hook
+        .args(["hook", "UserPromptSubmit"])
+        .env("TMUX_PANE", &pane)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    let line = json!({"session_id": B, "cwd": w.root.join("proj")});
+    writeln!(hook.stdin.take().unwrap(), "{line}").unwrap();
+    assert!(hook.wait().unwrap().success());
+    assert!(!w.asleep(B));
+}
+
+/// `hive web` of a build from before this one caches parents into the same file: it writes the
+/// fields it knows, and the others as it read them.
+#[test]
+fn an_older_builds_rewrite_leaves_it_asleep() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("older");
+    let pane = w.open(A);
+    w.sleep(A, &pane);
+    w.edit_overlay(A, |o| {
+        o["parent"] = json!("proj");
+        o["stage"] = json!("now");
+    });
+    // A field of a build after this one, for the same reason.
+    w.edit_overlay(A, |o| o["asleep"]["later"] = json!(1));
+    let list = w.ok(&["conversations", "--list"]);
+    assert!(list
+        .lines()
+        .any(|l| l.contains("aaaaaaaa") && l.contains("asleep")));
+    w.ok(&["wake", A]);
+    assert_eq!(w.resumed(A).len(), 1);
+}

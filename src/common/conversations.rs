@@ -95,7 +95,7 @@ fn gather_conversations_inner(
     let foreman = Foreman::load(&cmdlines);
     let claude_records = claude_sessions::load_all();
     let sessions = crate::common::tmux::get_tmux_sessions().unwrap_or_default();
-    let instances = instances::detect_instances_in(&sessions);
+    let instances = instances::detect_instances_in(&sessions, &cmdlines);
     // `claimed` prevents two windows resolving to the same transcript.
     let mut claimed: HashSet<String> = HashSet::new();
 
@@ -106,6 +106,12 @@ fn gather_conversations_inner(
     // Windows whose Claude has not written a transcript yet: id → the pane's directory.
     let mut fresh: HashMap<String, String> = HashMap::new();
     for mut inst in instances {
+        // A view names its conversation, and has no record or hook of its own.
+        if inst.asleep {
+            claimed.extend(inst.session_id.clone());
+            pending.push((inst.session_id.clone(), inst));
+            continue;
+        }
         let argv = || inst.pids.iter().filter_map(|pid| cmdlines.get(pid));
         let has_transcript = |id: &str| jsonl::find_jsonl_by_session_id(&inst.cwd, id).is_some();
         let record = claude_sessions::session_in_tree(&claude_records, &inst.pids)
@@ -159,6 +165,12 @@ fn gather_conversations_inner(
         pending.push((sid, inst));
     }
 
+    // Nor one that sleeps: whatever runs it names it.
+    let sleeps = |id: &str| {
+        let o = sidecar.conversations.get(id);
+        o.is_some_and(|o| o.asleep.is_some())
+    };
+
     // Pass 2 — FILL unresolved windows (no hook, plain `claude` with no id in argv,
     // e.g. state.json pruned). A single-window cwd takes its newest transcript; a
     // shared cwd takes the newest transcript not already claimed by a sibling window
@@ -176,6 +188,7 @@ fn gather_conversations_inner(
             .into_iter()
             .find(|id| {
                 !headless.contains(id.as_str())
+                    && !sleeps(id)
                     && !foreman.held().contains_key(id)
                     && !(inst.cwd_shared && claimed.contains(id))
             });
@@ -185,8 +198,17 @@ fn gather_conversations_inner(
         }
     }
 
+    // Views first: when a Claude runs the same conversation after all (resumed by hand in
+    // another window), that one is where it is.
+    pending.sort_by_key(|(_, inst)| !inst.asleep);
+    let mut views: HashSet<String> = HashSet::new();
     for (sid, inst) in pending {
         if let Some(sid) = sid {
+            if inst.asleep {
+                views.insert(sid.clone());
+            } else {
+                views.remove(&sid);
+            }
             id_pids.insert(sid.clone(), inst.pids.clone());
             live_placements.insert(
                 sid,
@@ -217,6 +239,17 @@ fn gather_conversations_inner(
                 // Of the window it was in before. foreman does not say what it is doing.
                 c.status = None;
             }
+        }
+    }
+    // Asleep: its last status is of the Claude that was ended.
+    let asleep_at = |id: &str| {
+        let o = sidecar.conversations.get(id)?;
+        Some(o.asleep.as_ref()?.at.clone())
+    };
+    for id in &views {
+        if let Some(c) = reg.conversations.get_mut(id) {
+            c.asleep = Some(asleep_at(id).unwrap_or_default());
+            c.status = None;
         }
     }
     // A conversation with no transcript has no launch directory on record: its pane's.
@@ -266,7 +299,7 @@ fn gather_conversations_inner(
     // the transcript basename, so we pass it as the exact `session_id`. Claude's record,
     // further down, settles most of them, and then the transcript is not read.
     for c in reg.conversations.values_mut() {
-        if !c.lifecycle.is_actionable_here() || c.placement.is_none() {
+        if !c.lifecycle.is_actionable_here() || c.placement.is_none() || c.is_asleep() {
             continue;
         }
         let sid = c.id.as_str().to_string();
@@ -329,6 +362,14 @@ fn gather_conversations_inner(
     // conversation, and settling is what gives it a project from its frozen cwd.
     // Run after, it stayed parentless and showed as `(unassigned)`.
     reg.apply_frozen(&FrozenState::load());
+
+    // Asleep with no view of it anywhere. One that runs is awake, whatever the overlay says,
+    // and one frozen since is frozen.
+    for (id, c) in reg.conversations.iter_mut() {
+        if c.lifecycle.is_closed_like() && !c.is_frozen() {
+            c.asleep = asleep_at(id);
+        }
+    }
 
     // One-shot headless runs are not conversations (see `drop_headless`). After the
     // frozen overlay, which is one of the things that keeps one. What foreman ran looks the
@@ -940,6 +981,7 @@ pub fn close_window(id: &str, seen_pane: Option<&str>) -> Result<()> {
     if !killed {
         anyhow::bail!("tmux did not close the window of pane {pane}");
     }
+    crate::common::asleep::forget(id);
     Ok(())
 }
 
@@ -989,6 +1031,11 @@ pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -
     // legacy entries), and removes the frozen.json entry.
     if c.is_frozen() {
         return crate::common::frozen::thaw_window(c.id.as_str());
+    }
+
+    // Its view comes back; Enter there, or a message, loads Claude.
+    if c.is_asleep() {
+        return crate::common::asleep::open_view(c);
     }
 
     let startup = format!(
@@ -1139,6 +1186,7 @@ mod tests {
             pid: 1,
             session_id: Some("a".into()),
             status: Some(status),
+            started_at: None,
             status_updated_at: Some(1),
             waiting_for: None,
             job_id: None,

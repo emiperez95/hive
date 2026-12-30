@@ -22,7 +22,7 @@ use std::path::Path;
 use sysinfo::System;
 
 use crate::common::process::{
-    build_children_map, collect_descendants, get_process_info, is_claude_process,
+    build_children_map, build_cmdline_map, collect_descendants, get_process_info, is_claude_process,
 };
 use crate::common::types::TmuxSession;
 use crate::ipc::messages::{HookState, SessionState};
@@ -49,6 +49,10 @@ pub struct ClaudeInstance {
     /// hook session can't be told apart from its siblings by cwd alone, so callers must not
     /// borrow a sibling's session/status via the cwd fallback when this is set.
     pub cwd_shared: bool,
+    /// No Claude runs here: the pane shows the quick view of `session_id`, which was put to
+    /// sleep (`common::asleep`). It holds its conversation like a Claude does, so whatever
+    /// asks who is in a session or a directory must see it.
+    pub asleep: bool,
     /// PIDs of the Claude pane's process tree (the pane pid + descendants).
     pub pids: Vec<u32>,
 }
@@ -120,6 +124,7 @@ pub fn detect_claude_instances(
     sys: &System,
     children_map: &HashMap<u32, Vec<u32>>,
     hook_index: &HookIndex,
+    cmdlines: &HashMap<u32, String>,
 ) -> Vec<ClaudeInstance> {
     let mut instances = Vec::new();
 
@@ -129,20 +134,28 @@ pub fn detect_claude_instances(
                 let mut pids = vec![pane.pid];
                 collect_descendants(children_map, pane.pid, &mut pids);
 
+                // First: the path of the hive that draws it may well say "claude".
+                let view = pids
+                    .iter()
+                    .filter_map(|pid| cmdlines.get(pid))
+                    .find_map(|cmd| crate::common::asleep::view_id(cmd));
                 let has_claude = pids.iter().any(|&pid| {
                     get_process_info(sys, pid)
                         .map(|info| is_claude_process(&info))
                         .unwrap_or(false)
                 });
-                if !has_claude {
+                if !has_claude && view.is_none() {
                     continue;
                 }
 
                 // Pane-bound match only here; the cwd fallback is resolved below, where we
                 // know whether the cwd is shared by multiple Claude windows.
-                let session_id = hook_index
-                    .resolve_pane(&pane.id)
-                    .map(|s| s.session_id.clone());
+                let asleep = view.is_some();
+                let session_id = view.or_else(|| {
+                    hook_index
+                        .resolve_pane(&pane.id)
+                        .map(|s| s.session_id.clone())
+                });
 
                 instances.push(ClaudeInstance {
                     session_name: session.name.clone(),
@@ -153,6 +166,7 @@ pub fn detect_claude_instances(
                     session_id,
                     session_from_cwd: false,
                     cwd_shared: false,
+                    asleep,
                     pids,
                 });
             }
@@ -187,12 +201,17 @@ fn fill_from_cwd(instances: &mut [ClaudeInstance], hook_index: &HookIndex) {
 /// per-refresh use, where the caller should reuse a long-lived `System` and build the
 /// indexes once. Returns empty if tmux isn't running.
 pub fn detect_all_instances() -> Vec<ClaudeInstance> {
-    detect_instances_in(&crate::common::tmux::get_tmux_sessions().unwrap_or_default())
+    let sessions = crate::common::tmux::get_tmux_sessions().unwrap_or_default();
+    detect_instances_in(&sessions, &build_cmdline_map())
 }
 
 /// [`detect_all_instances`] over a listing the caller already has: the gather calls it on
 /// every refresh and keeps the listing for the session view.
-pub fn detect_instances_in(sessions: &[TmuxSession]) -> Vec<ClaudeInstance> {
+/// `cmdlines`: every process's argv, which the gather has too.
+pub fn detect_instances_in(
+    sessions: &[TmuxSession],
+    cmdlines: &HashMap<u32, String>,
+) -> Vec<ClaudeInstance> {
     if sessions.is_empty() {
         return Vec::new();
     }
@@ -200,7 +219,7 @@ pub fn detect_instances_in(sessions: &[TmuxSession]) -> Vec<ClaudeInstance> {
     let children_map = build_children_map();
     let hook_state = HookState::load();
     let hook_index = HookIndex::build(&hook_state);
-    detect_claude_instances(sessions, &sys, &children_map, &hook_index)
+    detect_claude_instances(sessions, &sys, &children_map, &hook_index, cmdlines)
 }
 
 /// [`detect_all_instances`] for a decision to delete something: an error when tmux can't be
@@ -209,7 +228,7 @@ pub fn detect_all_checked() -> anyhow::Result<Vec<ClaudeInstance>> {
     let mut tries = 3;
     loop {
         match crate::common::tmux::get_tmux_sessions_checked() {
-            Ok(sessions) => return Ok(detect_instances_in(&sessions)),
+            Ok(sessions) => return Ok(detect_instances_in(&sessions, &build_cmdline_map())),
             Err(e) if tries == 1 => return Err(e),
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
         }
@@ -265,6 +284,7 @@ mod tests {
             session_id: session_id.map(str::to_string),
             session_from_cwd: false,
             cwd_shared: false,
+            asleep: false,
             pids: Vec::new(),
         }
     }

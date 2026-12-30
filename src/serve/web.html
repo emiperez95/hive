@@ -2844,7 +2844,16 @@ function closeModal(event) {
 }
 
 // --- Status helpers ---
+// The sleeping conversation that `s` is: a window, or a session that holds nothing else.
+function sleeper(s) {
+  if (!s) return null;
+  if (s.asleep != null) return s;
+  const ws = s.windows || [];
+  return ws.length && !s.status && ws.every(w => w.asleep != null) ? ws[0] : null;
+}
 function statusInfo(s) {
+  // Put to sleep (`hive sleep`): a window with a view of it, and no Claude to type into.
+  if (sleeper(s)) return { label: 'Asleep', cls: 'working', color: 'var(--outline)', dotColor: 'var(--outline)', needsAction: false };
   if (!s || !s.status) return { label: 'No Claude', cls: 'working', color: 'var(--outline)', dotColor: 'var(--outline)', needsAction: false };
   const st = s.status;
   if (st === 'Waiting') return { label: 'Idle', cls: 'idle', color: 'var(--secondary)', dotColor: 'var(--secondary)', needsAction: false };
@@ -3067,11 +3076,12 @@ function renderResumeItem(c) {
   const rel = c.last_activity ? relativeTime(c.last_activity) : '';
   const profile = c.auth_profile ? `<span class="conv-profile">${esc(c.auth_profile)}</span>` : '';
   const there = inForeman(c);
+  const asleep = c.asleep != null ? '\u263E ' : '';
   return `<div class="session-item resume-item" ${there ? '' : `onclick="resumeConversation('${esc(c.id)}', this)"`}>
     <div class="emoji-box">${c.emoji || '\u{1F4AC}'}</div>
     <div class="info">
       <div class="name-row">
-        <div class="name">${esc(title)}</div>
+        <div class="name">${asleep}${esc(title)}</div>
         <span class="resume-time">${cacheAge(rel, c.cache, 'cache-age', c.last_activity)}</span>
       </div>
       <div class="meta"><span class="mono">${esc(c.short_id)}</span>${profile}${there ? '<span class="conv-profile">in foreman</span>' : ''}</div>
@@ -3105,13 +3115,37 @@ async function resumeConversation(id, el) {
   }
 }
 
+// Load Claude for a sleeping conversation, in its own window.
+async function wakeConversation(id, el) {
+  el.disabled = true;
+  el.textContent = 'Waking…';
+  let why = null;
+  try {
+    const r = await (await fetch('/api/resume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id })
+    })).json();
+    why = r.error || null;
+  } catch (e) { why = 'the dashboard did not answer'; }
+  if (why) {
+    alert('Not woken: ' + why);
+    el.disabled = false;
+    el.textContent = 'Asleep · tap to wake';
+  }
+  lastSessionsJson = '';
+  fetchSessions();
+}
+
 function updateDetailBadges(s) {
   const si = statusInfo(s);
   document.getElementById('detailDot').style.background = si.dotColor;
 
   const badges = document.getElementById('detailBadges');
   const detail = statusDetail(s);
-  const badgeHtml = detail ? `<span class="badge attention">${esc(detail)}</span>` : '';
+  const w = sleeper(s);
+  const badgeHtml = detail ? `<span class="badge attention">${esc(detail)}</span>`
+    : w ? `<button class="badge" style="border:0;cursor:pointer" onclick="wakeConversation('${esc(w.session_id)}', this)">Asleep · tap to wake</button>` : '';
   badges.innerHTML = badgeHtml;
 
   const wrapper = document.getElementById('detailStatus');
@@ -4955,7 +4989,7 @@ function renderCacheRow(cache) {
   return `<div class="stat-row"><span class="m" style="font-weight:400;color:var(--on-surface-variant)">Prompt cache</span><span class="cache-age" data-cache="${state}">${text}</span></div>`;
 }
 function renderConvRow(s, w, place) {
-  const si = (w.attention === 1)
+  const si = (w.attention === 1 && w.asleep == null)
     ? { label: 'Review', color: 'var(--primary)', dotColor: 'var(--primary)' }
     : statusInfo(w);
   const { emoji } = extractEmoji(s.name);
@@ -5301,6 +5335,7 @@ function renderTodoStart() {
   const blocked = w && statusInfo(w).needsAction;
   let why = '';
   if (!w) why = 'No single conversation is selected in this session.';
+  else if (w.asleep != null) why = `"${convTitle(s, w)}" is asleep: wake it first.`;
   else if (blocked) why = `Not now: "${convTitle(s, w)}" is waiting on a decision, and sending would answer it.`;
   let h = `<div class="ts-text">${esc(ts.text)}</div>`;
   h += `<button class="ts-opt" ${why ? 'disabled' : ''} onclick="todoDispatch('send')"><b>Send to this conversation</b>

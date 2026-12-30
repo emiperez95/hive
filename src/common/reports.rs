@@ -932,6 +932,8 @@ pub struct ChildFacts {
     /// Runs here: in a tmux window, or in foreman.
     pub live: bool,
     pub frozen: bool,
+    /// Put to sleep: Claude loads again for it when a message comes, or by hand.
+    pub asleep: bool,
     /// Spawned less than [`STARTING_SECS`] ago.
     pub starting: bool,
     /// It runs on another machine (`hive ask <project>@<remote>`): no window here says
@@ -940,13 +942,13 @@ pub struct ChildFacts {
     pub remote: bool,
 }
 
-/// A FROZEN child is `Out`, not ended: it was set aside, its work is still there and
+/// A sleeping child is `Out` like a running one. A FROZEN child is `Out`, not ended: it was set aside, its work is still there and
 /// it reports when thawed. Counting it as ended would wake a manager to merge work
 /// that is not finished. The cost: an `--all` manager waits until someone thaws it.
 pub fn standing(f: ChildFacts) -> Standing {
     if f.reported || f.ended {
         Standing::Settled
-    } else if f.live || f.frozen || f.starting || f.remote {
+    } else if f.live || f.frozen || f.asleep || f.starting || f.remote {
         Standing::Out
     } else {
         Standing::Lost
@@ -1051,6 +1053,7 @@ fn children_where(
                     ended: o.ended_at.is_some(),
                     live: conv.is_some_and(|c| c.runs_here()),
                     frozen: frozen.get(id).is_some(),
+                    asleep: o.asleep.is_some(),
                     starting: starting(o),
                     remote: o.remote.is_some(),
                 }),

@@ -353,6 +353,10 @@ pub const EVENT_WINDOW_CLOSE: &str = "window_close";
 pub const EVENT_WINDOW_FREEZE: &str = "window_freeze";
 /// Lifecycle: a frozen window was thawed.
 pub const EVENT_WINDOW_THAW: &str = "window_thaw";
+/// Lifecycle: a conversation was put to sleep: its window stays, without a Claude.
+pub const EVENT_WINDOW_SLEEP: &str = "window_sleep";
+/// Lifecycle: a sleeping conversation has its Claude again.
+pub const EVENT_WINDOW_WAKE: &str = "window_wake";
 /// Lifecycle: a whole session was killed.
 pub const EVENT_SESSION_KILL: &str = "session_kill";
 /// Focus: hive switched the active session/window (cycle/window commands). Note: only
@@ -518,6 +522,16 @@ pub fn log_window_thaw(sid: &str, session: &str) {
 }
 
 /// Log a whole-session kill.
+pub fn log_window_sleep(sid: &str, session: &str) {
+    append_event(&ActivityEntry::new(EVENT_WINDOW_SLEEP, Utc::now()).with(sid, session, "", ""));
+}
+
+/// Append a `window_wake` event.
+pub fn log_window_wake(sid: &str, session: &str) {
+    append_event(&ActivityEntry::new(EVENT_WINDOW_WAKE, Utc::now()).with(sid, session, "", ""));
+}
+
+/// Append a `session_kill` event.
 pub fn log_session_kill(session: &str) {
     append_event(&ActivityEntry::new(EVENT_SESSION_KILL, Utc::now()).with("", session, "", ""));
 }

@@ -69,12 +69,12 @@ pub fn turn_ended(status: Option<ClaudeSessionStatus>) -> bool {
 }
 
 /// The conversation to act on, and whether it is the one running this command.
-struct Subject {
-    conv: Conversation,
-    mid_turn: bool,
+pub(crate) struct Subject {
+    pub(crate) conv: Conversation,
+    pub(crate) mid_turn: bool,
 }
 
-fn subject(id: Option<String>) -> Result<Subject> {
+pub(crate) fn subject(id: Option<String>) -> Result<Subject> {
     let running = crate::cli::fork::running_conversation_id();
     let wanted = id.or_else(|| running.clone()).ok_or_else(|| {
         anyhow!("not inside a Claude conversation — pass --id <uuid> (or use the board / TUI)")
@@ -278,6 +278,13 @@ fn close_subject(
     now: bool,
     delete: Option<crate::common::worktree::WorktreeEntry>,
 ) -> Result<()> {
+    // Its view is gone, so there is no window to close: only the sleep ends.
+    if s.conv.is_asleep() && s.conv.placement.is_none() && delete.is_none() {
+        crate::common::asleep::forget(s.conv.id.as_str());
+        crate::common::reports::note_ended(s.conv.id.as_str(), "closed");
+        println!("Closed {}, which was asleep", short(s.conv.id.as_str()));
+        return Ok(());
+    }
     let p = placement(&s.conv)?;
     if s.mid_turn && !now {
         let mut args = vec!["close", "--now", "--id", s.conv.id.as_str()];
@@ -552,7 +559,7 @@ fn placement(c: &Conversation) -> Result<&crate::common::registry::TmuxPlacement
 /// Hand `hive <args>` to a waiter on the tmux server that runs it once this turn ends.
 /// `run-shell -b` runs in the server, not this pane, so it survives the window it
 /// kills. Output goes to `after-turn.log` — a failure there has no window to land in.
-fn defer(args: &[&str]) -> Result<()> {
+pub(crate) fn defer(args: &[&str]) -> Result<()> {
     if std::env::var_os("TMUX").is_none() {
         bail!("not inside tmux — nothing to defer to; pass --now");
     }

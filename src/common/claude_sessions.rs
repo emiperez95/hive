@@ -74,6 +74,9 @@ pub struct ClaudeSession {
     /// Epoch millis of the last status *transition*.
     #[serde(rename = "statusUpdatedAt")]
     pub status_updated_at: Option<i64>,
+    /// When the process started (epoch ms).
+    #[serde(rename = "startedAt")]
+    pub started_at: Option<i64>,
     /// What the session is waiting on, when Claude supplies it.
     #[serde(rename = "waitingFor")]
     pub waiting_for: Option<String>,

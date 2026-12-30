@@ -568,7 +568,10 @@ impl App {
                     Span::styled(" ", card),
                     mark,
                     Span::styled(format!("{:>3} ", c.age), card.fg(age_fg)),
-                    Span::styled("● ", card.fg(t.state(&c.status))),
+                    Span::styled(
+                        if c.asleep { "☾ " } else { "● " },
+                        card.fg(t.state(&c.status)),
+                    ),
                 ]);
                 out.push(Line::from(spans), whole(w));
                 // The attention view is ungrouped, so each row says where it lives.

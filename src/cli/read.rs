@@ -173,7 +173,7 @@ fn transcript(messages: &[ConversationMessage], last: usize, full: bool) -> Stri
 
 /// Was this said to Claude, rather than written by Claude Code as a user entry? A slash
 /// command's output and an interruption are shown, but nobody is asking anything.
-fn starts_exchange(text: &str) -> bool {
+pub(crate) fn starts_exchange(text: &str) -> bool {
     let t = text.trim();
     !t.is_empty()
         && !t.starts_with("<local-command-stdout>")
@@ -264,7 +264,7 @@ fn quoted(text: &str, full: bool) -> String {
     out
 }
 
-fn local_time(rfc3339: &str) -> String {
+pub(crate) fn local_time(rfc3339: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(rfc3339)
         .map(|t| {
             t.with_timezone(&chrono::Local)
