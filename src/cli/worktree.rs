@@ -582,7 +582,10 @@ pub fn run_wt_prune(
         let dir = std::path::Path::new(&w.path);
         let claudes = claudes.as_ref()?;
         let here = |i: &instances::ClaudeInstance| instances::is_inside(&i.cwd, dir);
-        Some(claudes.iter().any(here) || !crate::common::foreman::held_in(dir).is_empty())
+        // One that sleeps without its view is in no window.
+        let sleeping = crate::common::asleep::sleeping_in(dir).ok()?;
+        let held = !crate::common::foreman::held_in(dir).is_empty();
+        Some(claudes.iter().any(here) || held || !sleeping.is_empty())
     };
     let claudes = list_claudes();
 

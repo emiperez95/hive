@@ -19,6 +19,7 @@ const RULE: &str = "────────────────────
 struct World {
     root: PathBuf,
     path: String,
+    web: Option<(std::process::Child, u16)>,
 }
 
 impl World {
@@ -38,7 +39,7 @@ impl World {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         let fake = root.join("bin/claude");
-        // `box` holds what is in the input box; `slow` delays the start, as a slow shell does.
+        // With a file `dies` it ends right after its start, like a Claude that can't resume.
         std::fs::write(
             &fake,
             format!(
@@ -46,6 +47,7 @@ impl World {
 root='{root}'
 printf '%s|%s|%s\n' "${{CLAUDE_CONFIG_DIR:-default}}" "$PWD" "$*" >> "$root/started"
 cfg="${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
+if [ -e "$root/dies" ]; then sleep 1; echo "No conversation found"; exit 1; fi
 while [ $# -gt 0 ]; do
   case "$1" in --session-id|--resume) id=$2; shift;; esac
   shift
@@ -57,7 +59,7 @@ t="$cfg/projects/$slug/$id.jsonl"
 printf '{{"pid":%s,"sessionId":"%s","status":"idle","startedAt":%s000}}' $$ "$id" "$(date +%s)" > "$cfg/sessions/$$.json"
 trap 'trap "" HUP; rm -f "$cfg/sessions/$$.json"' EXIT
 trap 'exit 0' HUP TERM
-printf '{RULE}\n❯ %s\n{RULE}\n' "$(cat "$root/box" 2>/dev/null)"
+printf '{RULE}\n❯ \n{RULE}\n'
 while read -r line; do
   printf '{{"type":"user","timestamp":"%s","message":{{"role":"user","content":"%s"}}}}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(printf %s "$line" | tr -d '"\\')" >> "$t"
 done
@@ -80,7 +82,11 @@ done
             root.join("bin").display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        World { root, path }
+        World {
+            root,
+            path,
+            web: None,
+        }
     }
 
     fn cmd(&self, program: &str) -> Command {
@@ -229,6 +235,44 @@ done
         std::fs::write(p, all.to_string()).unwrap();
     }
 
+    fn start_web(&mut self) {
+        let any = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = any.local_addr().unwrap().port();
+        drop(any);
+        let child = self
+            .cmd(env!("CARGO_BIN_EXE_hive"))
+            .args(["web", "--port", &port.to_string(), "--bind", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.web = Some((child, port));
+        wait_for("web server up", || {
+            std::net::TcpStream::connect(("127.0.0.1", port)).ok()
+        });
+    }
+
+    fn http(&self, method: &str, path: &str, body: &str) -> String {
+        use std::io::{Read, Write};
+        let port = self.web.as_ref().unwrap().1;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+        let len = body.len();
+        write!(
+            s,
+            "{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Length: {len}\r\n\r\n{body}"
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        let out = String::from_utf8_lossy(&out).into_owned();
+        out.split_once("\r\n\r\n").map_or("", |x| x.1).to_string()
+    }
+
+    fn post(&self, path: &str, body: Value) -> String {
+        self.http("POST", path, &body.to_string())
+    }
+
     /// `hive msg` as `from`, which is told by the environment of its Bash tool.
     fn msg(&self, from: &str, to: &str, text: &str) {
         let mut c = self.cmd(env!("CARGO_BIN_EXE_hive"));
@@ -249,6 +293,10 @@ done
 
 impl Drop for World {
     fn drop(&mut self) {
+        if let Some((mut web, _)) = self.web.take() {
+            let _ = web.kill();
+            let _ = web.wait();
+        }
         support::kill_server(&self.root.join("tmux"));
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -320,14 +368,8 @@ fn enter_in_the_view_brings_the_same_conversation_back_with_its_flags() {
     wait_for("the sleep to end", || (!w.asleep(A)).then_some(()));
     let runs = w.resumed(A);
     assert_eq!(runs.len(), 1, "{runs:?}");
-    for flag in [
-        "--model 'opus'",
-        "--permission-mode 'auto'",
-        "--effort 'max'",
-    ] {
-        // The shell took the quotes.
-        let flag = flag.replace('\'', "");
-        assert!(runs[0].contains(&flag), "{flag}: {runs:?}");
+    for flag in ["--model opus", "--permission-mode auto", "--effort max"] {
+        assert!(runs[0].contains(flag), "{flag}: {runs:?}");
     }
     assert!(runs[0].starts_with("default|"), "{runs:?}");
     assert_eq!(
@@ -358,6 +400,19 @@ fn it_stays_awake_when_something_would_be_lost() {
         refused(why);
     }
     w.set(A, "status", json!("idle"));
+
+    // A message that is on its way to it, and a lock that can't be had.
+    let inbox = w.root.join("home/.hive/cache/inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let line = json!({"child": B, "at": now(), "summary": "done", "cwd": ""});
+    std::fs::write(inbox.join(format!("{A}.jsonl")), format!("{line}\n")).unwrap();
+    refused("a message for it is on its way");
+    std::fs::remove_dir_all(&inbox).unwrap();
+    std::fs::write(&inbox, "").unwrap();
+    let out = w.fails(&["sleep", A]);
+    assert!(out.contains("can't be taken") && !w.asleep(A), "{out}");
+    assert!(w.fails(&["wake", A]).contains("can't be taken"));
+    std::fs::remove_file(&inbox).unwrap();
 
     // What this run of Claude has on, and not what an earlier one had.
     let call = |name: &str, at: &str, result: Value| {
@@ -534,6 +589,8 @@ fn two_wakes_at_once_start_one_claude() {
     let pane = w.open(A);
     w.open(B);
     w.sleep(A, &pane);
+    // The shell is slow, so the first wake has typed the command long before it is a process.
+    std::fs::write(w.root.join("home/.profile"), "sleep 2\n").unwrap();
     let wakes: Vec<_> = (0..3)
         .map(|_| {
             w.cmd(env!("CARGO_BIN_EXE_hive"))
@@ -692,10 +749,10 @@ fn closing_freezing_and_resuming_by_hand_end_the_sleep() {
     assert!(!w.asleep(B));
 }
 
-/// `hive web` of a build from before this one caches parents into the same file: it writes the
-/// fields it knows, and the others as it read them.
+/// Another build writes the same file. One from before this feature keeps `asleep` as it read it
+/// (the unit test in `common/asleep.rs` has its shape), and a later one may add to it.
 #[test]
-fn an_older_builds_rewrite_leaves_it_asleep() {
+fn what_another_build_writes_beside_it_leaves_it_asleep() {
     if no_tmux() {
         return;
     }
@@ -713,5 +770,197 @@ fn an_older_builds_rewrite_leaves_it_asleep() {
         .lines()
         .any(|l| l.contains("aaaaaaaa") && l.contains("asleep")));
     w.ok(&["wake", A]);
+    assert_eq!(w.resumed(A).len(), 1);
+}
+
+/// An error on Claude's side ends it at once: it is not awake then, and nothing is lost.
+#[test]
+fn a_claude_that_ends_as_it_starts_leaves_it_asleep() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("dies");
+    let pane = w.open(A);
+    w.sleep(A, &pane);
+    std::fs::write(w.root.join("dies"), "").unwrap();
+    let out = w.fails(&["wake", A]);
+    assert!(out.contains("still counts as asleep"), "{out}");
+    assert!(w.asleep(A) && w.records(A).is_empty());
+    assert!(w.screen(&pane).contains("No conversation found"));
+    let log = w.read("home/.hive/cache/after-turn.log");
+    assert!(log.contains("still counts as asleep"), "{log}");
+    std::fs::remove_file(w.root.join("dies")).unwrap();
+    w.ok(&["wake", A]);
+    assert!(!w.asleep(A));
+    assert_eq!(w.records(A).len(), 1);
+}
+
+#[test]
+fn a_claude_resumed_by_hand_wins_over_the_view() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("hand");
+    let pane = w.open(A);
+    w.sleep(A, &pane);
+    let cwd = w.root.join("proj");
+    let args = [
+        "new-window",
+        "-d",
+        "-t",
+        "=P proj",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-c",
+    ];
+    let hand = w.tmux(&[&args[..], &[cwd.to_str().unwrap()]].concat());
+    let resume = format!("claude --resume {A}");
+    w.tmux(&["send-keys", "-t", &hand, &resume, "Enter"]);
+    w.record(A);
+    let list = w.ok(&["conversations", "--list"]);
+    let row = list.lines().find(|l| l.contains("aaaaaaaa")).unwrap();
+    assert!(!row.contains("asleep"), "{list}");
+    // The view says where it runs, and starts no other.
+    w.tmux(&["send-keys", "-t", &pane, "Enter"]);
+    wait_for("the view to say it", || {
+        w.screen(&pane).contains("awake already").then_some(())
+    });
+    assert_eq!(w.resumed(A).len(), 1);
+    assert_eq!(w.records(A).len(), 1);
+}
+
+#[test]
+fn it_wakes_under_the_profile_it_ran_under() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("profile");
+    let pane = w.open(A);
+    w.sleep(A, &pane);
+    // Another profile is the session's by now: this one still belongs to the default.
+    let work = w.root.join("home/.claude-work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.to_str().unwrap();
+    w.tmux(&[
+        "set-environment",
+        "-t",
+        "=P proj",
+        "CLAUDE_CONFIG_DIR",
+        work,
+    ]);
+    w.ok(&["wake", A]);
+    assert!(
+        w.resumed(A)[0].starts_with("default|"),
+        "{:?}",
+        w.resumed(A)
+    );
+
+    // One of the other profile, in a session without it.
+    w.tmux(&[
+        "set-environment",
+        "-t",
+        "=P proj",
+        "-r",
+        "CLAUDE_CONFIG_DIR",
+    ]);
+    let cwd = w.root.join("proj");
+    let env = format!("CLAUDE_CONFIG_DIR={work}");
+    let args = [
+        "new-window",
+        "-d",
+        "-t",
+        "=P proj",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-e",
+        &env,
+        "-c",
+    ];
+    let b = w.tmux(&[&args[..], &[cwd.to_str().unwrap()]].concat());
+    let start = format!("claude --session-id {B}");
+    w.tmux(&["send-keys", "-t", &b, &start, "Enter"]);
+    wait_for("its input box", || {
+        w.screen(&b).matches(RULE).nth(1).map(drop)
+    });
+    w.sleep(B, &b);
+    w.ok(&["wake", B]);
+    assert!(w.resumed(B)[0].starts_with(work), "{:?}", w.resumed(B));
+}
+
+/// The pages: nothing is typed into the view, Wake loads Claude, and an old page's second Wake
+/// starts no other.
+#[test]
+fn the_dashboard_wakes_it_once_and_types_nothing_into_the_view() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("web");
+    let (a, b) = (w.open(A), w.open(B));
+    w.sleep(A, &a);
+    w.sleep(B, &b);
+    w.start_web();
+    wait_for("the dashboard to list it", || {
+        w.http("GET", "/api/active", "").contains(A).then_some(())
+    });
+    for (path, mode) in [("/api/send", ""), ("/api/todo-dispatch", "send")] {
+        let body = json!({"session": "P proj", "window": a, "text": "hello", "mode": mode});
+        let said = w.post(path, body);
+        assert!(said.contains("it is asleep"), "{path}: {said}");
+    }
+    assert!(w.asleep(A) && w.resumed(A).is_empty());
+    for _ in 0..2 {
+        let said = w.post("/api/resume", json!({"id": A}));
+        assert!(said.contains(r#""ok":true"#), "{said}");
+    }
+    assert_eq!(w.resumed(A).len(), 1);
+    assert_eq!(w.tmux(&["list-panes", "-a"]).lines().count(), 2);
+    let sent = w.post(
+        "/api/send",
+        json!({"session": "P proj", "window": a, "text": "hello"}),
+    );
+    assert!(sent.contains(r#""ok":true"#), "{sent}");
+    // The session is killed from a page: that is no reboot.
+    assert!(w.asleep(B));
+    w.post("/api/kill-session", json!({"session": "P proj"}));
+    wait_for("the sleep to end", || (!w.asleep(B)).then_some(()));
+}
+
+/// After a reboot the recovery screen offers it, and brings back its view, not Claude.
+#[test]
+fn the_recovery_screen_brings_the_view_back() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("recover");
+    let pane = w.open(A);
+    w.sleep(A, &pane);
+    support::kill_server(&w.root.join("tmux"));
+    let hive = env!("CARGO_BIN_EXE_hive");
+    let tui = format!("'{hive}' conversations; exec sh");
+    w.tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        "tui",
+        "-x",
+        "120",
+        "-y",
+        "30",
+        &tui,
+    ]);
+    wait_for("the recovery screen", || {
+        w.screen("=tui:").contains("Enter recover 1").then_some(())
+    });
+    w.tmux(&["send-keys", "-t", "=tui:", "Enter"]);
+    wait_for("the view", || {
+        w.screen("=P proj:")
+            .contains("Enter loads Claude")
+            .then_some(())
+    });
+    assert!(w.asleep(A) && w.resumed(A).is_empty());
+    w.tmux(&["send-keys", "-t", "=P proj:", "Enter"]);
+    wait_for("the sleep to end", || (!w.asleep(A)).then_some(()));
     assert_eq!(w.resumed(A).len(), 1);
 }

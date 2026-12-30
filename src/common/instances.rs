@@ -228,7 +228,15 @@ pub fn detect_all_checked() -> anyhow::Result<Vec<ClaudeInstance>> {
     let mut tries = 3;
     loop {
         match crate::common::tmux::get_tmux_sessions_checked() {
-            Ok(sessions) => return Ok(detect_instances_in(&sessions, &build_cmdline_map())),
+            Ok(sessions) => {
+                let cmdlines = build_cmdline_map();
+                // This process is in it, so an empty one means that `ps` failed: views of
+                // sleeping conversations would be missing here.
+                if cmdlines.is_empty() {
+                    anyhow::bail!("the running processes can't be listed");
+                }
+                return Ok(detect_instances_in(&sessions, &cmdlines));
+            }
             Err(e) if tries == 1 => return Err(e),
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
         }

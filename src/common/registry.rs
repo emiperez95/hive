@@ -222,7 +222,8 @@ impl Conversation {
         Some(format!("{short} runs on {host}, not here: {what} it there"))
     }
 
-    /// A process runs it on this machine: in a window, or in foreman.
+    /// A process runs it on this machine: in a window, or in foreman. Also true of one
+    /// that sleeps with its view in a window (`is_asleep`).
     pub fn runs_here(&self) -> bool {
         !self.is_remote() && (self.placement.is_some() || self.foreman.is_some())
     }

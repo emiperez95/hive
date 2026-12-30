@@ -521,7 +521,7 @@ pub fn log_window_thaw(sid: &str, session: &str) {
     append_event(&ActivityEntry::new(EVENT_WINDOW_THAW, Utc::now()).with(sid, session, "", ""));
 }
 
-/// Log a whole-session kill.
+/// Append a `window_sleep` event.
 pub fn log_window_sleep(sid: &str, session: &str) {
     append_event(&ActivityEntry::new(EVENT_WINDOW_SLEEP, Utc::now()).with(sid, session, "", ""));
 }

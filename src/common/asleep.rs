@@ -25,7 +25,7 @@ use crate::common::process::{
     parse_attach_id, parse_resume_id,
 };
 use crate::common::registry::{Conversation, ConversationRegistry, ConversationSidecar};
-use crate::common::reports::{short, Inbox};
+use crate::common::reports::{short, Inbox, InboxLock};
 use crate::common::tmux::{self, display_message_for_pane, sh_quote};
 use crate::common::{foreman, frozen, jsonl};
 
@@ -37,6 +37,9 @@ const END_WAIT: Duration = Duration::from_secs(5);
 /// How long a started Claude may take to show up as a process: a shell that is slow to start.
 const START_WAIT: Duration = Duration::from_secs(30);
 
+/// A Claude without a record of its own counts as running after this long.
+const STAYS: Duration = Duration::from_secs(3);
+
 /// A sleeping conversation, on its overlay (`ConversationOverlay::asleep`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Asleep {
@@ -47,6 +50,9 @@ pub struct Asleep {
     /// directory, and what ends the sleep when that session is killed.
     #[serde(default)]
     pub session_name: String,
+    /// The conversation's directory: nothing that is deleted by itself may take it away.
+    #[serde(default)]
+    pub cwd: String,
     /// The profile it ran under (`CLAUDE_CONFIG_DIR`; none = the default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
@@ -101,9 +107,14 @@ fn shell_command(pane: &str) -> String {
 /// then goes to the view or to a shell. Asked right before; the processes are only listed for
 /// one on record.
 pub fn has_no_claude(id: &str) -> bool {
-    let sidecar = ConversationSidecar::load();
-    let o = sidecar.conversations.get(id);
-    o.is_some_and(|o| o.asleep.is_some()) && running_claude(id).is_none()
+    match ConversationSidecar::load_strict() {
+        Ok(s) => {
+            let o = s.conversations.get(id);
+            o.is_some_and(|o| o.asleep.is_some()) && running_claude(id).is_none()
+        }
+        // No record to go by: the window itself says it.
+        Err(_) => pane_of_view(id).is_ok_and(|p| p.is_some()),
+    }
 }
 
 /// The process that runs `id`, by Claude's own record of it.
@@ -119,11 +130,15 @@ fn running_claude(id: &str) -> Option<u32> {
     records.iter().map(|r| r.pid).find(claude)
 }
 
-/// The pane that shows the view of `id` now.
-fn pane_of_view(id: &str) -> Option<String> {
+/// The pane that shows the view of `id` now. An error is not "none".
+fn pane_of_view(id: &str) -> Result<Option<String>> {
     let cmdlines = build_cmdline_map();
     let children = build_children_map();
-    let sessions = tmux::get_tmux_sessions().ok()?;
+    // This process is in both.
+    if cmdlines.is_empty() || children.is_empty() {
+        bail!("the running processes can't be listed");
+    }
+    let sessions = tmux::get_tmux_sessions_checked()?;
     let panes = sessions
         .iter()
         .flat_map(|s| &s.windows)
@@ -135,7 +150,7 @@ fn pane_of_view(id: &str) -> Option<String> {
             .filter_map(|pid| cmdlines.get(pid))
             .any(|cmd| view_id(cmd).as_deref() == Some(id))
     });
-    shown.next().map(|p| p.id.clone())
+    Ok(shown.next().map(|p| p.id.clone()))
 }
 
 // ── Going to sleep ──────────────────────────────────────────────────────────
@@ -149,11 +164,22 @@ struct Ready {
     asleep: Asleep,
 }
 
+/// The lock that going to sleep and waking are done under. Without it two of them could start
+/// two Claudes, so one that can't be taken stops them.
+fn locked(id: &str) -> Result<InboxLock> {
+    Inbox::of(id)?.wake_lock().ok_or_else(|| {
+        anyhow!(
+            "the lock of {} can't be taken (~/.hive/cache/inbox): nothing was done",
+            short(id)
+        )
+    })
+}
+
 /// Put conversation `id` to sleep. An error says why it stays awake, and then nothing was
 /// done to it.
 pub fn put_to_sleep(id: &str) -> Result<()> {
+    let _lock = locked(id)?;
     let inbox = Inbox::of(id)?;
-    let _lock = inbox.wake_lock();
     let ready = ready(id, &gather_conversations())?;
     if inbox.unannounced() > 0 {
         bail!("{} stays awake: a message for it is on its way", short(id));
@@ -174,15 +200,20 @@ pub fn put_to_sleep(id: &str) -> Result<()> {
         )
     });
     if let Err(e) = ended {
-        forget(id);
+        // Left behind, the record says nothing while its Claude runs.
+        let _ = forget(id);
         bail!("{} stays awake: {e}", short(id));
     }
     end_process(ready.claude);
     // Its hook, on a prompt sent in that same moment, takes the record away.
+    // No error: it sleeps by now, and its window says so without the record.
     let record = ready.asleep.clone();
-    ConversationSidecar::edit(id, |o| {
+    let kept = ConversationSidecar::edit(id, |o| {
         o.asleep.get_or_insert(record);
-    })?;
+    });
+    if let Err(e) = kept {
+        debug_log(&format!("asleep {id}: not on record: {e}"));
+    }
     crate::common::activity::log_window_sleep(id, &ready.asleep.session_name);
     Ok(())
 }
@@ -260,6 +291,7 @@ fn ready(id: &str, reg: &ConversationRegistry) -> Result<Ready> {
         asleep: Asleep {
             at: now.to_rfc3339(),
             session_name: p.session_name.clone(),
+            cwd: c.cwd.clone(),
             config_dir,
             effort: last_effort(&transcript),
         },
@@ -413,9 +445,10 @@ impl Woken {
 }
 
 /// Load Claude for sleeping conversation `id`, in the window of its view. No tmux client is
-/// moved. An error says why it still sleeps.
+/// moved. An error says why it still sleeps, or that it isn't asleep, or that it runs and
+/// only the record of its sleep couldn't be removed.
 pub fn wake(id: &str) -> Result<Woken> {
-    let _lock = Inbox::of(id)?.wake_lock();
+    let _lock = locked(id)?;
     wake_locked(id, &gather_conversations())
 }
 
@@ -429,15 +462,16 @@ pub fn wake_locked(id: &str, reg: &ConversationRegistry) -> Result<Woken> {
         .conversations
         .get(id)
         .ok_or_else(|| anyhow!("the transcript of {} is gone", short(id)))?;
-    if let (false, Some(p)) = (c.is_asleep(), &c.placement) {
-        forget(id);
+    if !c.is_asleep() {
+        let Some(p) = &c.placement else {
+            bail!("{} is not asleep", short(id));
+        };
+        // It says nothing while a Claude runs, and its hook tries again.
+        let _ = forget(id);
         return Ok(Woken::WasAwake {
             session: p.session_name.clone(),
             window: p.window_index.clone(),
         });
-    }
-    if !c.is_asleep() {
-        bail!("{} is not asleep", short(id));
     }
     let asleep = overlay.and_then(|o| o.asleep.clone()).unwrap_or_default();
     can_start(id, c)?;
@@ -475,7 +509,11 @@ pub fn wake_locked(id: &str, reg: &ConversationRegistry) -> Result<Woken> {
             (session, pane)
         }
     };
-    wait_for_claude(id, &pane)?;
+    if let Err(e) = wait_for_claude(id, &pane) {
+        // A shell slower than that may still start it: then what waits is announced.
+        crate::common::reports::deliver_after_reopen(id);
+        return Err(e);
+    }
 
     let recorded = ConversationSidecar::edit(id, |o| {
         o.asleep = None;
@@ -519,18 +557,30 @@ fn with_profile(startup: &str, config_dir: Option<&str>, session: &str) -> Strin
     }
 }
 
-/// Block until the Claude just typed into `pane` is a process. From then on a gather sees it.
+/// Block until the Claude just typed into `pane` runs `id`: its record says so, or its process
+/// stays. From then on a gather sees it. One that ends at once has said why in its window.
 fn wait_for_claude(id: &str, pane: &str) -> Result<()> {
     let start = Instant::now();
+    let mut seen: Option<Instant> = None;
     loop {
         let pids = pane_pids(pane)?;
         let cmdlines: HashMap<u32, String> = build_cmdline_map();
-        if pids
+        let there = pids
             .iter()
             .filter_map(|pid| cmdlines.get(pid))
-            .any(|cmd| parse_resume_id(cmd).as_deref() == Some(id))
-        {
-            return Ok(());
+            .any(|cmd| parse_resume_id(cmd).as_deref() == Some(id));
+        match seen {
+            Some(_) if !there => bail!(
+                "Claude ended as soon as it started, so {} still counts as asleep: its window \
+                 says why",
+                short(id)
+            ),
+            Some(since) if since.elapsed() >= STAYS => return Ok(()),
+            _ if there && running_claude(id).is_some_and(|pid| pids.contains(&pid)) => {
+                return Ok(())
+            }
+            None if there => seen = Some(Instant::now()),
+            _ => {}
         }
         if start.elapsed() >= START_WAIT {
             bail!(
@@ -550,7 +600,7 @@ fn wait_for_claude(id: &str, pane: &str) -> Result<()> {
 /// reboot, or when the view was ended. Its session, for the caller to go to.
 pub fn open_view(c: &Conversation) -> Result<String> {
     let id = c.id.as_str();
-    let _lock = Inbox::of(id)?.wake_lock();
+    let _lock = locked(id)?;
     foreman::check(id)?;
     let overlay = ConversationSidecar::load_strict()?.conversations.remove(id);
     // A wake was faster than the list this comes from.
@@ -558,7 +608,7 @@ pub fn open_view(c: &Conversation) -> Result<String> {
         .and_then(|o| o.asleep)
         .ok_or_else(|| anyhow!("{} is not asleep any more", short(id)))?;
     can_start(id, c)?;
-    if let Some(pane) = pane_of_view(id) {
+    if let Some(pane) = pane_of_view(id)? {
         let session = display_message_for_pane(&pane, "#{session_name}");
         return session.ok_or_else(|| anyhow!("pane {pane} is gone"));
     }
@@ -571,6 +621,13 @@ pub fn open_view(c: &Conversation) -> Result<String> {
         Some(&view_command(id)),
         false,
     )?;
+    // Best effort: it is what a killed session ends the sleep by, and the view is up.
+    let there = session.clone();
+    let _ = ConversationSidecar::edit(id, |o| {
+        if let Some(a) = &mut o.asleep {
+            a.session_name = there;
+        }
+    });
     Ok(session)
 }
 
@@ -626,19 +683,41 @@ fn open_window(
 
 // ── The end of a sleep that is no wake ──────────────────────────────────────
 
-/// `id` does not sleep any more: it runs, or it was closed or frozen. Best effort: what is left
-/// behind lists a closed conversation as asleep, and loses nothing.
-pub fn forget(id: &str) {
+/// `id` does not sleep any more: it runs, or it was closed or frozen. A record left behind by
+/// an error lists a closed conversation as asleep, and loses nothing.
+pub fn forget(id: &str) -> Result<()> {
+    let s = ConversationSidecar::load_strict()?;
+    let recorded = s.conversations.get(id).is_some_and(|o| o.asleep.is_some());
     // The common case costs one read.
-    let recorded = |s: &ConversationSidecar| {
-        let o = s.conversations.get(id);
-        o.is_some_and(|o| o.asleep.is_some())
-    };
-    if recorded(&ConversationSidecar::load()) {
-        if let Err(e) = ConversationSidecar::edit(id, |o| o.asleep = None) {
-            debug_log(&format!("asleep {id}: not taken off: {e}"));
-        }
+    if recorded {
+        ConversationSidecar::edit(id, |o| o.asleep = None)?;
     }
+    Ok(())
+}
+
+/// Close sleeping conversation `id`, which no window shows: only its sleep ends, and whoever
+/// spawned it is told. An error when it was woken, or its view opened, meanwhile.
+pub fn close_unseen(id: &str) -> Result<()> {
+    let _lock = locked(id)?;
+    if running_claude(id).is_some() || pane_of_view(id)?.is_some() {
+        bail!("{} is in a window again: nothing was closed", short(id));
+    }
+    forget(id)?;
+    crate::common::reports::note_ended(id, "closed");
+    Ok(())
+}
+
+/// The sleeping conversations whose directory is `dir` or below it, with or without a view.
+pub fn sleeping_in(dir: &Path) -> Result<Vec<String>> {
+    let all = ConversationSidecar::load_strict()?.conversations;
+    Ok(all
+        .into_iter()
+        .filter(|(_, o)| {
+            let cwd = o.asleep.as_ref().map(|a| a.cwd.as_str());
+            cwd.is_some_and(|c| !c.is_empty() && crate::common::instances::is_inside(c, dir))
+        })
+        .map(|(id, _)| id)
+        .collect())
 }
 
 /// tmux session `name` was killed on purpose, with the views in it.
@@ -649,9 +728,11 @@ pub fn forget_session(name: &str) {
         .filter(|(_, o)| o.asleep.as_ref().is_some_and(|a| a.session_name == name))
         .map(|(id, _)| id.clone())
         .collect();
-    // One whose view was opened again in another session is not in this one.
-    for id in ids.iter().filter(|id| pane_of_view(id).is_none()) {
-        forget(id);
+    // One whose view is in another session is not in this one. In doubt it goes on sleeping.
+    for id in ids {
+        if pane_of_view(&id).is_ok_and(|p| p.is_none()) {
+            let _ = forget(&id);
+        }
     }
 }
 
@@ -662,7 +743,8 @@ pub fn seen_running(id: &str) {
     let text = file.and_then(|f| std::fs::read_to_string(f).ok());
     // On every prompt: parsed only when some conversation sleeps.
     if text.is_some_and(|t| t.contains("\"asleep\"")) {
-        forget(id);
+        // The next prompt tries again, and a hook must not fail.
+        let _ = forget(id);
     }
 }
 
@@ -704,6 +786,7 @@ mod tests {
         sc.conversations.entry(ID.into()).or_default().asleep = Some(Asleep {
             at: "2026-12-30T10:00:00Z".into(),
             session_name: "🐝 hive".into(),
+            cwd: "/p".into(),
             config_dir: None,
             effort: Some("high".into()),
         });

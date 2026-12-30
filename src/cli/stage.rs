@@ -48,8 +48,10 @@ enum WindowAction {
 /// Waiting and Later park the window; Done ends it; Now brings a parked one back. A
 /// frozen conversation has no window to freeze or close, so Done drops its frozen entry
 /// instead (the transcript stays).
-fn window_action(stage: Stage, has_window: bool, frozen: bool) -> WindowAction {
+/// One that sleeps with no view of it has none either, and Done ends its sleep.
+fn window_action(stage: Stage, has_window: bool, frozen: bool, asleep: bool) -> WindowAction {
     match (stage, has_window) {
+        (Stage::Done, false) if asleep => WindowAction::Close,
         (Stage::Waiting | Stage::Later, true) => WindowAction::Freeze,
         (Stage::Done, true) => WindowAction::Close,
         (Stage::Done, false) if frozen => WindowAction::DiscardFrozen,
@@ -126,7 +128,12 @@ pub fn run_stage(stage: &str, reason: Option<String>, id: Option<String>, now: b
         ),
         _ => println!("{} → {label}", short(&id)),
     }
-    match window_action(stage, s.conv.placement.is_some(), s.conv.is_frozen()) {
+    match window_action(
+        stage,
+        s.conv.placement.is_some(),
+        s.conv.is_frozen(),
+        s.conv.is_asleep(),
+    ) {
         WindowAction::Nothing => Ok(()),
         WindowAction::Freeze => {
             let freeze_note = match (stage, note) {
@@ -242,6 +249,15 @@ fn why_kept(wt: &crate::common::worktree::WorktreeEntry) -> Option<String> {
         }
         Err(e) => return Some(format!("couldn't tell whether a Claude runs there: {e}")),
     }
+    match crate::common::asleep::sleeping_in(dir).as_deref() {
+        Ok([]) => {}
+        Ok([other, ..]) => return Some(format!("{} sleeps there", short(other))),
+        Err(e) => {
+            return Some(format!(
+                "couldn't tell whether a conversation sleeps there: {e}"
+            ))
+        }
+    }
     if let [other, ..] = crate::common::foreman::held_in(dir).as_slice() {
         return Some(format!("foreman runs a conversation there ({other})"));
     }
@@ -280,8 +296,7 @@ fn close_subject(
 ) -> Result<()> {
     // Its view is gone, so there is no window to close: only the sleep ends.
     if s.conv.is_asleep() && s.conv.placement.is_none() && delete.is_none() {
-        crate::common::asleep::forget(s.conv.id.as_str());
-        crate::common::reports::note_ended(s.conv.id.as_str(), "closed");
+        crate::common::asleep::close_unseen(s.conv.id.as_str())?;
         println!("Closed {}, which was asleep", short(s.conv.id.as_str()));
         return Ok(());
     }
@@ -646,17 +661,23 @@ mod tests {
     #[test]
     fn each_column_does_the_right_thing_to_the_window() {
         use WindowAction::*;
-        assert_eq!(window_action(Stage::Now, true, false), Nothing);
-        assert_eq!(window_action(Stage::Waiting, true, false), Freeze);
-        assert_eq!(window_action(Stage::Later, true, false), Freeze);
-        assert_eq!(window_action(Stage::Done, true, false), Close);
+        assert_eq!(window_action(Stage::Now, true, false, false), Nothing);
+        assert_eq!(window_action(Stage::Waiting, true, false, false), Freeze);
+        assert_eq!(window_action(Stage::Later, true, false, false), Freeze);
+        assert_eq!(window_action(Stage::Done, true, false, false), Close);
         // Already frozen: nothing more to park, and Done has no window to close.
-        assert_eq!(window_action(Stage::Later, false, true), Nothing);
-        assert_eq!(window_action(Stage::Done, false, true), DiscardFrozen);
-        assert_eq!(window_action(Stage::Now, false, true), Thaw);
-        assert_eq!(window_action(Stage::Now, false, false), Nothing);
+        assert_eq!(window_action(Stage::Later, false, true, false), Nothing);
+        assert_eq!(
+            window_action(Stage::Done, false, true, false),
+            DiscardFrozen
+        );
+        assert_eq!(window_action(Stage::Now, false, true, false), Thaw);
+        assert_eq!(window_action(Stage::Now, false, false, false), Nothing);
+        // Asleep with no view of it: there is something to end, and nothing to park.
+        assert_eq!(window_action(Stage::Done, false, false, true), Close);
+        assert_eq!(window_action(Stage::Later, false, false, true), Nothing);
         // Already closed.
-        assert_eq!(window_action(Stage::Done, false, false), Nothing);
+        assert_eq!(window_action(Stage::Done, false, false, false), Nothing);
     }
 
     #[test]

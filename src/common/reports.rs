@@ -395,8 +395,9 @@ impl Inbox {
     }
 
     /// The one lock around everything that depends on "is this manager frozen and
-    /// waiting": the freeze `hive wait` ends in, the wake, and typing a pointer.
-    /// Blocks; each holder keeps it for seconds at most. Without it a report filed
+    /// waiting" or asleep: the freeze `hive wait` ends in, the wake, typing a pointer, going to
+    /// sleep and waking from it (`asleep`). Blocks; a holder keeps it for seconds, a wake from
+    /// sleep until its Claude is up, 30 s at most. `None` = it can't be taken at all. Without it a report filed
     /// while the manager's window is being killed is typed into that window (and
     /// counted as announced), and two reports wake the manager twice.
     pub fn wake_lock(&self) -> Option<InboxLock> {

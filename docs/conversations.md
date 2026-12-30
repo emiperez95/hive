@@ -146,7 +146,8 @@ ended. Where it is shown is the pane whose process tree runs `hive sleep-view <i
 time: no pane id is recorded, since after a reboot it names another pane.
 
 - With a view, the row is `Live` with a placement and **no status**: `reports::gate` then holds, and nothing is typed.
-  `instances` lists the view like a Claude (`ClaudeInstance::asleep`), so a worktree under it is not deleted by itself.
+  `instances` lists the view like a Claude (`ClaudeInstance::asleep`).
+- A worktree under a sleeping conversation is not deleted by itself, with or without a view (`asleep::sleeping_in`).
 - Without one (it crashed, a reboot), the row is `Closed` with `asleep` still set. It is listed as asleep, `R` offers it, and
   opening it brings the view back, not Claude.
 - A Claude that runs the conversation wins over the record, and its next hook removes it (`asleep::seen_running`).
@@ -171,10 +172,11 @@ meanwhile can't get in between. The flags are those of a thaw, and `--effort` of
 Claude brings the model and the permission mode back by itself, not the effort. A flag only given by hand
 (`--dangerously-skip-permissions`, `--add-dir`) is lost, as with a thaw.
 
-- **One Claude, never two**: going to sleep and waking hold `<id>.wake.lock`. A wake keeps it until its Claude is a process
-  (at most 30 s), and going to sleep until the old one has ended (0.45 s; it is told to after 5 s), so the next in line sees it.
+- **One Claude, never two**: going to sleep and waking hold `<id>.wake.lock`. A wake keeps it until its Claude has a record, or
+  its process stays for 3 s (at most 30 s), and going to sleep until the old one has ended (0.45 s; it is told to after 5 s), so the next in line sees it.
+  Without the lock neither is done. `/api/resume` starts nothing for a conversation that runs: an old page asks twice.
 - The view runs `hive wake` in a session of its own, since the wake ends the view. A wake that fails leaves the view, which
-  says why.
+  says why. When the view is gone by then, the reason is in the window, or in `cache/after-turn.log`.
 
 **The view** reads only the end of the transcript, line by line, and more when someone scrolls up. It opens at the start of
 Claude's last answer. Text goes through `sleep_view::clean`: no escape or control sequence of a transcript is drawn. Its

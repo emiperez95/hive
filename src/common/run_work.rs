@@ -41,7 +41,7 @@ pub fn alive(transcript: &Path, started_ms: i64, now_ms: i64) -> Result<Option<S
     while let Some(id) = cleared_from(&chain[chain.len() - 1])? {
         let before = transcript.with_file_name(format!("{id}.jsonl"));
         // Not there, or not written in this run: nothing of this run is in it.
-        if chain.contains(&before) || !written_since(&before, started_ms) {
+        if chain.contains(&before) || !written_since(&before, started_ms)? {
             break;
         }
         if chain.len() > MAX_CLEARED {
@@ -52,7 +52,7 @@ pub fn alive(transcript: &Path, started_ms: i64, now_ms: i64) -> Result<Option<S
     // Oldest first: what one conversation started, a later one may have ended.
     let mut work = Work::default();
     for file in chain.iter().rev() {
-        for sub in subagents(file, started_ms) {
+        for sub in subagents(file, started_ms)? {
             work.read(&sub, started_ms)?;
         }
         work.read(file, started_ms)?;
@@ -60,20 +60,13 @@ pub fn alive(transcript: &Path, started_ms: i64, now_ms: i64) -> Result<Option<S
     Ok(work.alive(now_ms))
 }
 
-/// Every line of `file` that `wanted` picks, as text.
-fn lines_with(
-    file: &Path,
-    mut wanted: impl FnMut(&str) -> bool,
-    mut each: impl FnMut(&str),
-) -> Result<()> {
+/// Every line of `file`, as text.
+fn each_line(file: &Path, mut each: impl FnMut(&str)) -> Result<()> {
     use std::io::BufRead;
     let mut reader = std::io::BufReader::new(std::fs::File::open(file)?);
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line)? > 0 {
-        let text = String::from_utf8_lossy(&line);
-        if wanted(&text) {
-            each(&text);
-        }
+        each(&String::from_utf8_lossy(&line));
         line.clear();
     }
     Ok(())
@@ -82,45 +75,51 @@ fn lines_with(
 /// The conversation that `/clear` left for the one in `file`, when it names one.
 fn cleared_from(file: &Path) -> Result<Option<String>> {
     let mut id = None;
-    lines_with(
-        file,
-        |t| t.contains("\"derived-from\""),
-        |t| {
+    each_line(file, |t| {
+        if id.is_none() && t.contains("\"derived-from\"") {
             let entry: Value = serde_json::from_str(t).unwrap_or_default();
-            if id.is_none() && entry["type"] == "derived-from" {
+            if entry["type"] == "derived-from" {
                 id = cleared_id(&entry);
             }
-        },
-    )?;
+        }
+    })?;
     Ok(id)
 }
 
-fn written_since(path: &Path, ms: i64) -> bool {
-    let modified = std::fs::metadata(path).and_then(|m| m.modified());
-    let since = modified
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-    since.is_some_and(|d| d.as_millis() as i64 >= ms)
+/// Was `path` written since `ms`? No, when it is not there; an error when that can't be told.
+fn written_since(path: &Path, ms: i64) -> Result<bool> {
+    let modified = match std::fs::metadata(path).and_then(|m| m.modified()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        m => m?,
+    };
+    let since = modified.duration_since(std::time::UNIX_EPOCH)?;
+    Ok(since.as_millis() as i64 >= ms)
 }
 
 /// The transcripts of this conversation's subagents that were written in this run: a
 /// subagent's Monitor runs in the same process.
-fn subagents(transcript: &Path, started_ms: i64) -> Vec<PathBuf> {
+fn subagents(transcript: &Path, started_ms: i64) -> Result<Vec<PathBuf>> {
     let mut dirs = vec![transcript.with_extension("").join("subagents")];
     let mut out = Vec::new();
     while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let entries = match std::fs::read_dir(dir) {
+            // Most conversations have none.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
             let path = entry.path();
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if entry.file_type()?.is_dir() {
                 dirs.push(path);
             } else if path.extension().is_some_and(|e| e == "jsonl")
-                && written_since(&path, started_ms)
+                && written_since(&path, started_ms)?
             {
                 out.push(path);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// When something ends by itself (epoch ms); `None` = never, or not known.
@@ -138,30 +137,24 @@ struct Work {
 impl Work {
     /// Add what `file` tells of this run.
     fn read(&mut self, file: &Path, started_ms: i64) -> Result<()> {
-        // A result names its call by the id only, so once there is a call every one is read.
-        let calls = std::cell::Cell::new(!self.calls.is_empty());
-        lines_with(
-            file,
-            |t| {
-                TOOLS.iter().any(|w| t.contains(w))
-                    || t.contains("<task-notification>")
-                    || (calls.get() && t.contains("\"tool_result\""))
-            },
-            |t| {
-                let Ok(entry) = serde_json::from_str::<Value>(t) else {
-                    return;
-                };
-                // An entry without a time counts as this run's.
-                let at = entry["timestamp"]
-                    .as_str()
-                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-                    .map(|t| t.timestamp_millis());
-                if at.is_none_or(|t| t >= started_ms) {
-                    self.entry(&entry, t, at);
-                }
-                calls.set(!self.calls.is_empty());
-            },
-        )
+        each_line(file, |t| {
+            let wanted = TOOLS.iter().any(|w| t.contains(w))
+                || t.contains("<task-notification>")
+                // A result names its call by the id only.
+                || (!self.calls.is_empty() && t.contains("\"tool_result\""));
+            let entry = wanted.then(|| serde_json::from_str::<Value>(t));
+            let Some(Ok(entry)) = entry else {
+                return;
+            };
+            // An entry without a time counts as this run's.
+            let at = entry["timestamp"]
+                .as_str()
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| t.timestamp_millis());
+            if at.is_none_or(|t| t >= started_ms) {
+                self.entry(&entry, t, at);
+            }
+        })
     }
 
     fn entry(&mut self, entry: &Value, text: &str, at: Option<i64>) {
@@ -189,9 +182,10 @@ impl Work {
                     }
                 }
                 ("user", Some("tool_result")) => {
-                    let call = b["tool_use_id"].as_str().and_then(|i| self.calls.remove(i));
+                    let id = b["tool_use_id"].as_str().unwrap_or_default();
+                    let call = self.calls.remove(id);
                     if let Some((name, what)) = call.filter(|_| b["is_error"] != true) {
-                        self.result(&name, what, &entry["toolUseResult"], at);
+                        self.result(&name, id, what, &entry["toolUseResult"], at);
                     }
                 }
                 _ => {}
@@ -199,8 +193,10 @@ impl Work {
         }
     }
 
-    fn result(&mut self, name: &str, what: String, r: &Value, at: Option<i64>) {
-        let id = |key: &str| r[key].as_str().unwrap_or("?").to_string();
+    /// `call`: the id of the call. What is started under no readable id of its own goes by
+    /// that one, so nothing takes it for ended.
+    fn result(&mut self, name: &str, call: &str, what: String, r: &Value, at: Option<i64>) {
+        let id = |key: &str| r[key].as_str().unwrap_or(call).to_string();
         match name {
             "ScheduleWakeup" if r["stopped"] == true => self.wakeups.clear(),
             "ScheduleWakeup" => self.wakeups.push(r["scheduledFor"].as_i64()),
@@ -228,6 +224,11 @@ impl Work {
 
     fn alive(&self, now_ms: i64) -> Option<String> {
         let still = |until: &Until| until.is_none_or(|t| t + SLACK_MS > now_ms);
+        // Asked for, and no result: it may be on.
+        let starts = ["ScheduleWakeup", "CronCreate", "Monitor"];
+        if let Some((name, _)) = self.calls.values().find(|(n, _)| starts.contains(&&**n)) {
+            return Some(format!("its {name} has no result that can be read"));
+        }
         if self.wakeups.iter().any(still) {
             return Some("a wakeup is scheduled (a /loop, or ScheduleWakeup)".into());
         }
@@ -361,6 +362,39 @@ mod tests {
         assert_eq!(at(&d.write("c.jsonl", &[set(true), ended]), 5), None);
         let stop = call(4, "TaskStop", json!({}), json!({"task_id": "bl2ac0x5i"}));
         assert_eq!(at(&d.write("d.jsonl", &[set(true), stop]), 5), None);
+    }
+
+    #[test]
+    fn a_call_without_a_result_and_ids_that_cannot_be_read_may_be_on() {
+        let d = Dir::new("lost");
+        for name in ["ScheduleWakeup", "CronCreate", "Monitor"] {
+            let mut only = call(1, name, json!({}), json!({}));
+            only.truncate(1);
+            let p = d.write("a.jsonl", &[only]);
+            assert!(at(&p, 5).unwrap().contains(name));
+        }
+        // A deletion that names nothing ends nothing, and two unknown ones are two.
+        let made = |min| call(min, "CronCreate", json!({}), json!({"recurring": true}));
+        let gone = call(3, "CronDelete", json!({}), json!("?"));
+        let p = d.write("b.jsonl", &[made(1), made(2), gone]);
+        assert!(at(&p, 5).is_some());
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_are_an_error_and_not_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = Dir::new("closed");
+        let p = d.write("a.jsonl", &[]);
+        let sub = d.write("a/subagents/agent-1.jsonl", &[]);
+        let dir = sub.parent().unwrap();
+        let mode = |m| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        // Root reads it all the same.
+        let blocked = std::fs::read_dir(dir).is_err();
+        let got = alive(&p, START, START);
+        mode(0o700);
+        assert!(!blocked || got.is_err());
+        assert!(alive(&d.0.join("none.jsonl"), START, START).is_err());
     }
 
     /// The transcript goes on through every resume; what an earlier process ran is gone.

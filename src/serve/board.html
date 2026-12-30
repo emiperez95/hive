@@ -395,7 +395,8 @@ async function moveCard(c, stage) {
   if (elsewhere(c)) return;
   if ((c.stage ?? null) === stage) return;
   // A closed card has no window to park, and off Done it would leave the board.
-  if (c.kind === 'closed' && stage !== 'now') { toast('Closed — move it to Now to resume it'); return; }
+  const asleep = c.asleep != null;
+  if (c.kind === 'closed' && !asleep && stage !== 'now') { toast('Closed — move it to Now to resume it'); return; }
   if (stage === 'waiting') { askReason(c); return; }
   const hasWindow = c.kind !== 'frozen' && c.kind !== 'closed' && !!c.placement;
   // Later and Done act on the drop with no dialog, so don't let a stray drag end a running turn.
@@ -408,7 +409,8 @@ async function moveCard(c, stage) {
   const wasClosed = c.kind === 'closed';
   // Not moved: its window is left alone too.
   if (!await setStage(c.id, stage)) return;
-  if (wasClosed) await resumeCard(c);
+  if (asleep && wasClosed && stage !== 'done') { if (stage === 'now') await wakeCard(c); }
+  else if (wasClosed && !asleep) await resumeCard(c);
   else if (c.kind === 'frozen' && stage === 'now') await thawCard(c);
   else if (stage === 'later' && hasWindow) await freezeCard(c, '');
   else if (stage === 'done' && c.kind !== 'foreman') await closeCard(c);
@@ -635,6 +637,8 @@ function openMenu(c, x, y) {
     parts.push(item('skip', c.kind === 'skipped' ? '↩' : '⏭', c.kind === 'skipped' ? 'Unskip session' : 'Skip session'));
     parts.push('<hr>');
     parts.push(item('close', '✕', 'Close window…', 'class="danger"'));
+  } else if (c.asleep != null && !c.host) {
+    parts.push(item('close', '✕', 'Close…', 'class="danger"'));
   } else if (c.kind === 'frozen') {
     parts.push(item('discard', '🗑', 'Discard…', 'class="danger"'));
   }

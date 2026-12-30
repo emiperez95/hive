@@ -34,6 +34,7 @@ use crate::common::reports::{short, Inbox};
 /// messages nearly always.
 const FIRST_BYTES: u64 = 256 * 1024;
 const MOST_BYTES: u64 = 64 * 1024 * 1024;
+/// Past this the first screen no longer waits for a question, only for an answer.
 const FAR_BACK: u64 = 4 * 1024 * 1024;
 /// How many exchanges are wanted before the first screen is drawn.
 const EXCHANGES: usize = 2;
@@ -71,7 +72,7 @@ fn say_ended(id: &str) -> Result<()> {
     let _ = Command::new("stty").arg("sane").status();
     // The alternate screen, the mouse, pasting, the cursor and the colours.
     print!("\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m\r");
-    if asleep_since(id).is_some() {
+    if !matches!(asleep_since(id), Ok(None)) {
         let title = jsonl::latest_transcript(id).and_then(|(_, c)| c.title);
         println!(
             "The view of \"{}\" ended. The conversation still sleeps, nothing is lost:\n\n  \
@@ -83,9 +84,10 @@ fn say_ended(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn asleep_since(id: &str) -> Option<String> {
-    let mut all = ConversationSidecar::load().conversations;
-    Some(all.remove(id)?.asleep?.at)
+/// Since when it sleeps; `None` = it doesn't.
+fn asleep_since(id: &str) -> Result<Option<String>> {
+    let mut all = ConversationSidecar::load_strict()?.conversations;
+    Ok(all.remove(id).and_then(|o| o.asleep).map(|a| a.at))
 }
 
 // ── State ───────────────────────────────────────────────────────────────────
@@ -95,7 +97,8 @@ struct View {
     title: String,
     place: String,
     transcript: Option<PathBuf>,
-    /// How much of the transcript's end is read, and whether that is all of it.
+    /// How much of the transcript's end is read, and whether nothing before it will be: that is
+    /// all of it, or the most that is read, or it can't be read.
     bytes: u64,
     whole: bool,
     messages: Vec<ConversationMessage>,
@@ -188,7 +191,11 @@ impl View {
         let changed = file.and_then(|f| std::fs::metadata(f).ok()?.modified().ok());
         if changed.is_none() || changed != self.overlay_seen {
             self.overlay_seen = changed;
-            self.since = asleep_since(&self.id);
+            match asleep_since(&self.id) {
+                Ok(since) => self.since = since,
+                // Not "awake": what was known stays.
+                Err(e) => self.notice = Some(one_line(&e.to_string(), 300)),
+            }
         }
         self.waiting = Inbox::of(&self.id).map_or(0, |i| i.unannounced());
     }
@@ -450,6 +457,9 @@ fn lines_of(
     let mut at = 0;
     let mut tools: Vec<String> = Vec::new();
     let flush = |tools: &mut Vec<String>, out: &mut Vec<Line<'static>>| {
+        if tools.is_empty() {
+            return;
+        }
         let hidden = tools.len().saturating_sub(TOOL_RUN);
         if hidden > 0 {
             let s = if hidden == 1 { "" } else { "s" };
@@ -461,16 +471,12 @@ fn lines_of(
         for t in tools.drain(..).skip(hidden) {
             out.push(Line::styled(format!("    · {t}"), dim));
         }
-        if hidden > 0 || !out.is_empty() && !out[out.len() - 1].spans.is_empty() {
-            out.push(Line::default());
-        }
+        out.push(Line::default());
     };
     for (i, m) in messages.iter().enumerate() {
         let text = clean(m.text.trim());
         if !text.is_empty() {
-            if !tools.is_empty() {
-                flush(&mut tools, &mut out);
-            }
+            flush(&mut tools, &mut out);
             if Some(i) == answer {
                 at = out.len();
             }
@@ -509,9 +515,7 @@ fn lines_of(
             tools.push(one_line(&clean(&what), width.saturating_sub(8)));
         }
     }
-    if !tools.is_empty() {
-        flush(&mut tools, &mut out);
-    }
+    flush(&mut tools, &mut out);
     if out.is_empty() {
         out.push(Line::styled("    (no messages)", dim));
     }
@@ -705,6 +709,56 @@ mod tests {
         let s = screen(&mut v, 80, 20);
         assert!(s.iter().any(|l| l.contains("a question")));
         assert!(s.iter().any(|l| l.trim() == "yes"));
+    }
+
+    /// Scrolling up reads further back, and the text on the screen stays where it was.
+    #[test]
+    fn scrolling_up_reads_on_to_the_first_message() {
+        let path = std::env::temp_dir().join(format!("hive-view-{}.jsonl", std::process::id()));
+        let line = |role: &str, content: serde_json::Value| {
+            serde_json::json!({"type": role, "message": {"content": content}}).to_string()
+        };
+        let mut all = Vec::new();
+        for i in 1..=60 {
+            all.push(line("user", format!("question {i}").into()));
+            let big = "x".repeat(20_000);
+            all.push(line(
+                "user",
+                serde_json::json!([{"type": "tool_result", "content": big}]),
+            ));
+            let text = serde_json::json!([{"type": "text", "text": format!("answer {i}")}]);
+            all.push(line("assistant", text));
+        }
+        std::fs::write(&path, all.join("\n")).unwrap();
+        let mut v = View {
+            transcript: Some(path.clone()),
+            whole: false,
+            bytes: FIRST_BYTES,
+            ..view(Vec::new())
+        };
+        v.read();
+        let s = screen(&mut v, 80, 20);
+        assert!(s.iter().any(|l| l.contains("answer 60")), "{s:#?}");
+        assert!(!v.whole);
+        let mut last = s;
+        for _ in 0..600 {
+            v.key(KeyCode::Up, KeyModifiers::NONE);
+            let s = screen(&mut v, 80, 20);
+            // One line down, or it was at the top.
+            assert!(s[4..17] == last[3..16] || s == last, "{last:#?}\n{s:#?}");
+            last = s;
+        }
+        assert!(v.whole && last[4].contains("question 1"), "{last:#?}");
+        std::fs::remove_file(&path).unwrap();
+        v.read();
+        assert!(v.notice.unwrap().contains("can't be read"));
+    }
+
+    #[test]
+    fn typed_and_pasted_text_only_says_what_enter_does() {
+        let mut v = view(vec![message("assistant", "yes")]);
+        v.key(KeyCode::Char('h'), KeyModifiers::NONE);
+        assert!(v.waking.is_none() && v.notice.as_deref() == Some(TYPE_AFTER));
     }
 
     #[test]

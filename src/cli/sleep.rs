@@ -41,10 +41,23 @@ pub fn run_wake(id: &str) -> Result<()> {
         subject(Some(id.to_string()))?.conv.id.as_str().to_string()
     };
     let id = id.as_str();
+    let woken = asleep::wake(id).inspect_err(|e| {
+        // The view that runs this may be gone by now, and nobody reads the pipe.
+        use std::io::Write;
+        let log = crate::common::persistence::cache_dir().map(|d| d.join("after-turn.log"));
+        let file = log.and_then(|p| {
+            let mut o = std::fs::OpenOptions::new();
+            o.append(true).create(true).open(p).ok()
+        });
+        if let Some(mut f) = file {
+            let now = chrono::Local::now().format("%F %T");
+            let _ = f.write_all(format!("{now} wake {}: {e}\n", short(id)).as_bytes());
+        }
+    })?;
     // Not `println!`: the view that runs this ends in the middle of it, and its end of the
     // pipe with it.
     use std::io::Write;
-    let _ = match asleep::wake(id)? {
+    let _ = match woken {
         Woken::Started { session } => {
             writeln!(std::io::stdout(), "Woke {} in '{session}'", short(id))
         }

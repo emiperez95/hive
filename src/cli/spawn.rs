@@ -1239,6 +1239,12 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
             // waiter of its own for the pointer. When it can't be, the message stays in the
             // inbox, and the view says that one waits.
             if conv.is_some_and(|c| c.is_asleep()) {
+                if _wake.is_none() {
+                    bail!(
+                        "deliver {}: its lock can't be taken, so it still sleeps",
+                        short(manager)
+                    );
+                }
                 let woken = crate::common::asleep::wake_locked(manager, &reg)?;
                 println!(
                     "deliver {}: woke it in '{}'",

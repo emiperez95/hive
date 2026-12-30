@@ -165,10 +165,10 @@ fn gather_conversations_inner(
         pending.push((sid, inst));
     }
 
-    // Nor one that sleeps: whatever runs it names it.
-    let sleeps = |id: &str| {
-        let o = sidecar.conversations.get(id);
-        o.is_some_and(|o| o.asleep.is_some())
+    // Since when a conversation sleeps, by its record.
+    let asleep_at = |id: &str| {
+        let o = sidecar.conversations.get(id)?;
+        Some(o.asleep.as_ref()?.at.clone())
     };
 
     // Pass 2 — FILL unresolved windows (no hook, plain `claude` with no id in argv,
@@ -183,12 +183,13 @@ fn gather_conversations_inner(
         // Never a headless run's transcript: an automation calling `claude -p` in this
         // directory writes the newest file there, and the window would be listed as
         // that run while the conversation it really holds reads as closed. Nor one that
-        // foreman runs, which writes there without a window.
+        // foreman runs, which writes there without a window. Nor one that sleeps: what runs
+        // it again names it.
         let candidate = jsonl::list_jsonls_for_cwd_by_recency(&inst.cwd)
             .into_iter()
             .find(|id| {
                 !headless.contains(id.as_str())
-                    && !sleeps(id)
+                    && asleep_at(id).is_none()
                     && !foreman.held().contains_key(id)
                     && !(inst.cwd_shared && claimed.contains(id))
             });
@@ -242,10 +243,6 @@ fn gather_conversations_inner(
         }
     }
     // Asleep: its last status is of the Claude that was ended.
-    let asleep_at = |id: &str| {
-        let o = sidecar.conversations.get(id)?;
-        Some(o.asleep.as_ref()?.at.clone())
-    };
     for id in &views {
         if let Some(c) = reg.conversations.get_mut(id) {
             c.asleep = Some(asleep_at(id).unwrap_or_default());
@@ -981,7 +978,8 @@ pub fn close_window(id: &str, seen_pane: Option<&str>) -> Result<()> {
     if !killed {
         anyhow::bail!("tmux did not close the window of pane {pane}");
     }
-    crate::common::asleep::forget(id);
+    crate::common::asleep::forget(id)
+        .map_err(|e| anyhow!("its window is closed, but it is still listed as asleep: {e}"))?;
     Ok(())
 }
 
@@ -1012,6 +1010,8 @@ pub fn target_session(c: &Conversation) -> Option<String> {
 /// attach the caller's tmux client (the TUI does that itself after; a web request
 /// must not). `fallback_session` is used when the conversation has no resolvable
 /// parent (the TUI passes the current tmux session; the web passes None).
+///
+/// One that sleeps with no window gets its view back, in its own session, and no Claude.
 pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -> Result<String> {
     // Its transcript is on another machine. Resuming here would at best fail, and at worst
     // (the same id on this disk, from a copied project) continue a stale copy.
@@ -1081,27 +1081,20 @@ pub fn reopen_conversation(c: &Conversation, fallback_session: Option<String>) -
     if alive {
         // Add a window to the existing session and resume in it.
         let mut cmd = crate::common::tmux::command();
-        cmd.args(["new-window", "-t", &tmux_target, "-c", &c.cwd]);
+        cmd.args(["new-window", "-P", "-F", "#{pane_id}"]);
+        cmd.args(["-t", &tmux_target, "-c", &c.cwd]);
         for (k, v) in &env {
             cmd.arg("-e").arg(format!("{k}={v}"));
         }
         if let Some(name) = &window_name {
             cmd.args(["-n", name]);
         }
-        if !cmd.output().map(|o| o.status.success()).unwrap_or(false) {
-            return Err(anyhow!("failed to open a new window in '{target}'"));
-        }
-        // new-window made it the session's current window; type the resume into its
-        // active PANE. `exact` alone is a session target — send-keys rejects it and
-        // the window would sit at a bare shell (see `tmux::exact_active_pane`).
+        // Typed into the pane tmux names: another start may have made its own window the
+        // session's current one by then.
+        let pane = tmux_output(&mut cmd)
+            .map_err(|e| anyhow!("failed to open a new window in '{target}': {e}"))?;
         let _ = crate::common::tmux::command()
-            .args([
-                "send-keys",
-                "-t",
-                &crate::common::tmux::exact_active_pane(&target),
-                &startup,
-                "Enter",
-            ])
+            .args(["send-keys", "-t", &pane, &startup, "Enter"])
             .output();
     } else if !ensure_tmux_session_named(
         &target,

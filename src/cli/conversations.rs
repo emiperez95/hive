@@ -325,8 +325,8 @@ fn recover_rows(
         }
     }
     rows.sort_by(|a, b| {
-        let id = |r: &(&str, u32, Conversation)| r.2.id.as_str().to_string();
-        (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| id(a).cmp(&id(b)))
+        let by_id = || a.2.id.as_str().cmp(b.2.id.as_str());
+        (a.0, a.1).cmp(&(b.0, b.1)).then_with(by_id)
     });
     rows.into_iter().map(|(_, _, c)| c).collect()
 }
@@ -6838,9 +6838,7 @@ fn close_conversation(conv: &Conversation) -> Result<()> {
         return Err(anyhow!(why));
     }
     if conv.is_asleep() && conv.placement.is_none() {
-        crate::common::asleep::forget(conv.id.as_str());
-        crate::common::reports::note_ended(conv.id.as_str(), "closed");
-        return Ok(());
+        return crate::common::asleep::close_unseen(conv.id.as_str());
     }
     let p = conv
         .placement

@@ -1114,6 +1114,11 @@ mod tests {
     fn a_parked_card_ignores_its_last_known_status() {
         let frozen = card("f", "later", "frozen", None, "x");
         assert_eq!(card_state(&frozen), ("frozen", None));
+        for kind in ["live", "closed"] {
+            let mut nap = card("n", "now", kind, None, "x");
+            nap.asleep = Some(String::new());
+            assert_eq!(card_state(&nap), ("asleep", None), "{kind}");
+        }
         let live = card("l", "now", "live", None, "x");
         assert_eq!(card_state(&live), ("work", Some(SessionStatus::Working)));
     }

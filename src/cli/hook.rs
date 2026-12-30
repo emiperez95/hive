@@ -158,13 +158,15 @@ pub fn run_hook(event_type: &str) -> Result<()> {
         return Ok(());
     }
 
+    // A Claude that starts or takes a prompt is awake, however it was started.
+    if matches!(event_type, "SessionStart" | "UserPromptSubmit") {
+        crate::common::asleep::seen_running(&session_id);
+    }
+
     // Modes (`common/modes.rs`): a SessionStart has no HookEvent of its own — it only
     // re-injects a mode's protocol (whole after a compact or a resume, the first time
     // otherwise). After `/clear` this is a new conversation, which first takes the mode of
     // the one it replaces. A prompt gets the protocol, a one-line reminder, or the off notice.
-    if matches!(event_type, "SessionStart" | "UserPromptSubmit") {
-        crate::common::asleep::seen_running(&session_id);
-    }
     if event_type == "SessionStart" {
         let source = json.get("source").and_then(|v| v.as_str()).unwrap_or("");
         let fresh = matches!(source, "compact" | "resume");

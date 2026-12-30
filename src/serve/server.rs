@@ -1159,6 +1159,11 @@ mod tests {
             conv("skip", "live", false),
             conv("ice", "closed", true),
             conv("gone", "closed", false),
+            // Asleep after a reboot: no window, and still on the board.
+            ConversationView {
+                asleep: Some("2026-12-30T10:00:00Z".into()),
+                ..conv("nap", "closed", false)
+            },
         ];
         let active = vec![
             session("a", false, vec![win("live", None, "")]),
@@ -1170,7 +1175,8 @@ mod tests {
             .map(|c| (c.id.as_str(), c.kind.as_str()))
             .collect();
         // A plain closed conversation is not on the board; frozen sorts last.
-        assert_eq!(kinds.len(), 3);
+        assert_eq!(kinds.len(), 4);
+        assert!(kinds.contains(&("nap", "closed")));
         assert!(kinds.contains(&("live", "live")));
         assert!(kinds.contains(&("skip", "skipped")));
         assert_eq!(kinds.last(), Some(&("ice", "frozen")));
