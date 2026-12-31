@@ -44,8 +44,8 @@ Both answer from the server's data, so the sidebar and the phone page agree (`ra
 - **Hide sleeping** (`Z`, `z`) works in every view and is off by default. A line at the top says how many that view
   leaves out, and a click there shows them. The Live view names the projects that are gone from it altogether, and the
   Projects view counts the hidden ones per project.
-- **`hideable` is the server's word**: asleep, no ping nobody saw, no message unread, owed a reply or still waiting for
-  one. The client only keeps the conversation that is on its screen. A sleeping row of another machine is never
+- **`hideable` is the server's word**: asleep, no ping nobody saw, no message unread or owed a reply, and not asleep
+  for one (`hive msg --wait`; a question sent without waiting shows as `?` on the one that was asked). The client only keeps the conversation that is on its screen. A sleeping row of another machine is never
   hidden: its messages are not on the wire, so whether it owes a reply can't be told here.
 - The rows are left out before the list is built, so the rest reads as if they were not there: a child whose manager is
   hidden stands under its own project with its branch, and takes its own children along. A frozen child of a hidden

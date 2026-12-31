@@ -1922,12 +1922,73 @@ mod tests {
         assert!(!a.settle_list());
         assert_eq!(a.hidden, HashSet::from(["def".to_string()]));
         // A list that would hide it waits too, in every view.
-        a.on_msg(Msg::Active(Ok(Vec::new())));
-        assert_eq!(a.sessions.len(), 1);
-        a.pending = None;
+        let mut next = a.sessions.clone();
+        next[0].windows[1].window_name = "renamed".into();
+        a.on_msg(Msg::Active(Ok(next)));
+        assert_eq!(a.convs[1].title, "the other one");
         a.hover = None;
         assert!(a.settle_list());
+        assert_eq!(a.convs[1].title, "renamed");
         assert_eq!(a.hidden, HashSet::from(["abc".to_string()]));
+    }
+
+    #[test]
+    fn the_views_whose_rows_can_move_hold_a_refresh_under_the_pointer() {
+        for (view, holds) in [
+            (View::Recent, true),
+            (View::Attention, true),
+            (View::Live, false),
+            (View::Projects, false),
+        ] {
+            let mut a = sleepy();
+            a.prefs.hide_asleep = false;
+            a.refresh_hidden();
+            a.prefs.view = view;
+            screen(&mut a, 40, 40);
+            a.hover = Some((5, 2, Instant::now()));
+            a.on_msg(Msg::Active(Ok(Vec::new())));
+            assert_eq!(a.pending.is_some(), holds, "{view:?}");
+            assert_eq!(a.convs.is_empty(), !holds, "{view:?}");
+            a.hover = None;
+            assert_eq!(a.settle_list(), holds, "{view:?}");
+            assert!(a.convs.is_empty(), "{view:?}");
+        }
+    }
+
+    #[test]
+    fn r_and_z_draw_recent_and_hide_what_sleeps_and_the_line_shows_it_again() {
+        let mut a = sleepy();
+        a.prefs.hide_asleep = false;
+        let first = &mut a.sessions[0].windows[0];
+        first.status = Some(SessionStatus::Working);
+        first.asleep = None;
+        first.hideable = false;
+        first.attention = 3;
+        first.state_secs = Some(2400);
+        a.sessions[0].windows[1].recent_day = 1;
+        a.rebuild();
+        a.on_key(KeyEvent::from(KeyCode::Char('r')));
+        let s = screen(&mut a, 40, 40);
+        let line = |s: &str, what: &str| s.lines().position(|l| l.contains(what));
+        let at = |what| line(&s, what).unwrap_or_else(|| panic!("no {what}: {s}"));
+        assert!(at("TODAY") < at("fix the bug"), "{s}");
+        assert!(at("fix the bug") < at("YESTERDAY"), "{s}");
+        assert!(at("YESTERDAY") < at("the other one"), "{s}");
+        let row = s.lines().nth(at("fix the bug")).unwrap();
+        assert!(row.contains("now") && !row.contains("40m"), "{s}");
+        a.on_key(KeyEvent::from(KeyCode::Char('z')));
+        let s = screen(&mut a, 40, 40);
+        assert_eq!(line(&s, "the other one"), None, "{s}");
+        // Anywhere on the line. (Not through `click`, which hands the focus to the terminal.)
+        let y = line(&s, "1 asleep").unwrap() as u16;
+        let Some(Hit::Item(i)) = a.hit_at(20, y) else {
+            panic!("{s}");
+        };
+        let item = a.items()[i].clone();
+        a.activate(&item);
+        assert!(screen(&mut a, 40, 40).contains("the other one"));
+        let button = |a: &App, ctl| (0..40).any(|x| a.hit_at(x, 0) == Some(Hit::Ctl(ctl)));
+        assert!(button(&a, Ctl::Recent) && button(&a, Ctl::HideAsleep));
     }
 
     #[test]

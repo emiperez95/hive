@@ -276,7 +276,8 @@ pub fn conv_rows(
                 } else {
                     age_since(w.last_activity.as_deref())
                 },
-                used: if w.attention == 3 {
+                // As `rank_recent` places it: a silent machine's row goes by its time.
+                used: if w.attention == 3 && !s.unreachable {
                     dur(0)
                 } else {
                     age_since(w.last_activity.as_deref())
@@ -2002,6 +2003,11 @@ mod tests {
         let convs = conv_rows(&s, &hive(), now());
         assert_eq!((&*convs[0].used, &*convs[0].age), ("now", "2m"));
         assert_eq!((&*convs[1].used, &*convs[1].age), ("30m", "2m"));
+        let [mut away] = s;
+        away.host = Some("mini".into());
+        away.unreachable = true;
+        let convs = conv_rows(&[away], &Projects::default(), now());
+        assert_eq!(convs[0].used, "30m", "that may be over");
     }
 
     #[test]

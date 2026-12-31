@@ -309,6 +309,21 @@ const tests = {
     assert.equal(p.rows().length, 8);
   },
 
+  // The page's own accordion: `openList` draws a session with a stand-in.
+  async 'an open session lists only its awake windows and counts the others'() {
+    const p = openList(mixed());
+    p.run('var expandedSessions = new Set(), windowLabel = w => w.title, modeMark = () => "", statusInfo = () => ({});'
+      + 'var renderWindowRow = (s, w) => "[" + w.title + "]";'
+      + section('function renderSessionItem(', '// One row inside an expanded accordion').replace('function renderSessionItem', 'var drawSession = function'));
+    const drawn = () => {
+      const html = p.run('drawSession(sessions[1], false)');
+      return [html.match(/\[.*?\]/g).join(''), /grid_view<\/span>(.*?)</.exec(html)[1]];
+    };
+    assert.deepEqual(drawn(), ['[third nap][second]', '2 windows']);
+    p.run('toggleHideAsleep()');
+    assert.deepEqual(drawn(), ['[second]', '1 of 2 asleep']);
+  },
+
   async 'one the server does not mark, or that is open here, is never hidden'() {
     const list = mixed();
     delete list[1].windows[0].hideable; // it sleeps, and something is open

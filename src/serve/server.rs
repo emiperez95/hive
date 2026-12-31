@@ -1717,6 +1717,26 @@ mod tests {
         );
     }
 
+    /// The order of the data thread: the pings are worked out first.
+    #[test]
+    fn one_that_finished_and_fell_asleep_is_hidden_only_once_it_was_looked_at() {
+        let mut pings = UnseenPings::default();
+        let mut step = |status, asleep: bool, focused: &[(&str, &str)]| {
+            let mut w = win("a", status, "");
+            w.asleep = asleep.then(String::new);
+            let mut views = [session("s", false, vec![w])];
+            let on = focused.iter().map(|(s, w)| (s.to_string(), w.to_string()));
+            mark_pings(&mut views, &mut pings, &on.collect());
+            mark_hideable(&mut views);
+            views[0].windows[0].hideable
+        };
+        assert!(!step(Some(SessionStatus::Working), false, &[]));
+        assert!(!step(Some(SessionStatus::Waiting), false, &[]));
+        assert!(!step(None, true, &[]), "its ping is still there");
+        assert!(step(None, true, &[("s", "1")]));
+        assert!(step(None, true, &[]));
+    }
+
     #[test]
     fn only_a_sleeping_conversation_that_wants_nothing_may_be_hidden() {
         use crate::common::reports::{ConvMarks, WaitMode};

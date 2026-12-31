@@ -1388,7 +1388,8 @@ pub struct ConvMarks {
 
 impl ConvMarks {
     /// Something is open between it and someone else: a message it has not read, a question it
-    /// owes a reply to, or its own question that nobody answered yet.
+    /// owes a reply to, or a reply it sleeps for (`hive msg --wait`). Not a question it sent
+    /// without waiting: it went on, and the one that was asked shows `?`.
     pub fn has_open_messages(&self) -> bool {
         self.owed > 0 || self.unread > 0 || self.waiting == Some(WaitMode::Reply)
     }

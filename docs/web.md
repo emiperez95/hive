@@ -119,7 +119,8 @@ into some other program. Starting a todo never completes it.
   The choice stays on the device (`hive.attentionNewestFirst`); the tab's arrow shows it.
 - **The Recent tab and the moon in the header** draw what the server says (`recent_rank`, `recent_day`, `hideable`):
   the rules are in [sidebar.md](sidebar.md#recent-and-hiding-what-sleeps). Lists take their rows through `awake(s)`,
-  which also keeps the conversation that is open here. The quiet line with the count sits above the list, outside of it.
+  which also keeps the conversation that is open here. A working row reads "for 40m" here in Recent too,
+  where the sidebar, which has no room for the word, reads `now`. The quiet line with the count sits above the list, outside of it.
   The choice stays on the device (`hive.hideAsleep`). Resume hides nothing: it lists closed conversations.
 - The mic button and the gear in the header show only inside the iPhone app, which fills the message
   box and never sends: see [ios-app.md](ios-app.md).
