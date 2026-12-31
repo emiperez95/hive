@@ -784,7 +784,8 @@ fn settle(manager: &str, remote: &str, r: &Report) -> Result<()> {
             child_on(o, manager, remote)
                 && match r.kind() {
                     Kind::Report => o.reported_at.is_none(),
-                    Kind::Ended => unsettled(o),
+                    // One that only sleeps there can still report.
+                    Kind::Ended => !r.is_quiet() && unsettled(o),
                     Kind::Msg => false,
                 }
         });

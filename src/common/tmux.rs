@@ -332,6 +332,8 @@ pub struct ClientInfo {
     pub window_index: String,
     pub activity: i64,
     pub control: bool,
+    /// The active pane of that window.
+    pub pane_id: String,
 }
 
 /// Parse `list-clients` output. Split out from the command for unit testing.
@@ -346,6 +348,7 @@ pub(crate) fn parse_clients(output: &str) -> Vec<ClientInfo> {
             let window_index = f.next()?.trim().to_string();
             let activity = f.next().unwrap_or("0").trim().parse().unwrap_or(0);
             let control = f.next().unwrap_or("0").trim() == "1";
+            let pane_id = f.next().unwrap_or_default().trim().to_string();
             if tty.is_empty() {
                 return None;
             }
@@ -355,6 +358,7 @@ pub(crate) fn parse_clients(output: &str) -> Vec<ClientInfo> {
                 window_index,
                 activity,
                 control,
+                pane_id,
             })
         })
         .collect()
@@ -497,7 +501,7 @@ pub fn list_clients() -> Vec<ClientInfo> {
         .args([
             "list-clients",
             "-F",
-            "#{client_tty}\t#{client_session}\t#{window_index}\t#{client_activity}\t#{client_control_mode}",
+            "#{client_tty}\t#{client_session}\t#{window_index}\t#{client_activity}\t#{client_control_mode}\t#{pane_id}",
         ])
         .output()
         .ok()

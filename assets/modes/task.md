@@ -19,7 +19,7 @@ mode is off", stop following this protocol and wait for instructions.
      hive msg parent --wait -- '<what you want to do, exactly, and why>'
      ```
 
-     Your window is frozen when the turn ends and woken when the answer arrives; read it
+     You are put to sleep when the turn ends and woken when the answer arrives; read it
      with `hive inbox`. Only a clear yes to that exact action counts. On a no, or an
      unclear answer, don't do it, and say so in the report.
    - **Plan first** (`hive ask --plan`; your brief says PLAN FIRST): look without changing

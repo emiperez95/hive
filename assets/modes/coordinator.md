@@ -73,7 +73,7 @@ instructions.
   combine them: what the human asked, answered, then what is still open. Don't paste the
   reports. A report that starts with `BLOCKED:`, or an area that ended without one, is
   said plainly.
-- **Wait only when nothing is open with the human.** `hive wait --any` freezes this window
+- **Wait only when nothing is open with the human.** `hive wait --any` puts you to sleep
   until an area reports or asks. Run it ONLY when everything the human raised in this
   conversation is answered or handed to an area, and no question to the human is open.
   When unsure, do not wait: reports reach you anyway.

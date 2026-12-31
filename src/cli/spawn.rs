@@ -1253,6 +1253,13 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
                     );
                     return Ok(());
                 }
+                // Its own wait says what wakes it. The wake announces all that came by then.
+                if sleeps_for_wait(manager) {
+                    if !reports::wake_if_due(manager, &reg)? {
+                        println!("deliver {}: kept for when its wait is met", short(manager));
+                    }
+                    return Ok(());
+                }
                 let woken = crate::common::asleep::wake_locked(manager, &reg)?;
                 println!(
                     "deliver {}: woke it in '{}'",
@@ -1368,6 +1375,15 @@ fn waits(manager: &str) -> bool {
         .conversations
         .get(manager)
         .is_some_and(|o| o.wait.is_some())
+}
+
+/// Did it stop for a `hive wait`? A wait that is only asked for does not count.
+fn sleeps_for_wait(manager: &str) -> bool {
+    ConversationSidecar::load()
+        .conversations
+        .get(manager)
+        .and_then(|o| o.wait.as_ref())
+        .is_some_and(|w| w.armed)
 }
 
 /// [`reports::hold_for_unarmed`] with its facts read.
@@ -1676,6 +1692,7 @@ fn child_state(run: ChildRun, reported: Option<&str>, ask: Option<&OpenAsk>) -> 
         }
         ChildRun::Idle => "idle",
         ChildRun::Frozen => "frozen",
+        ChildRun::Asleep if ask.is_some() => "asleep",
         ChildRun::Asleep => "asleep (a message wakes it)",
         ChildRun::Closed => "closed",
     };
@@ -1735,10 +1752,10 @@ fn wait_line(wait: &reports::Wait, a: &reports::Assessment) -> String {
     match (wait.armed, a.met) {
         (true, true) => format!("waiting ({mode}) — met: it is being woken"),
         (true, false) => format!(
-            "frozen, waiting ({mode}) for: {} — thaw it to wake it by hand",
+            "stopped, waiting ({mode}) for: {} — Enter in its window wakes it by hand",
             out.join(", ")
         ),
-        (false, _) => format!("asked to wait ({mode}) — not frozen for it (yet)"),
+        (false, _) => format!("asked to wait ({mode}) — still awake"),
     }
 }
 

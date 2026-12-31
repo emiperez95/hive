@@ -184,12 +184,63 @@ pub struct ModelPrice {
     pub cache_read: f64,
 }
 
+/// What hive does by itself with a conversation nobody uses (`common::auto_sleep`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AutoSleep {
+    #[default]
+    Off,
+    /// Write down what it would do, and do nothing.
+    Log,
+    On,
+}
+
+/// The `[sleep]` block of `config.toml`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SleepConfig {
+    /// `"on"`, `"log"` or `"off"` (the default). Anything else is off: a word that is not
+    /// understood must not end a Claude, nor cost the rest of the file.
+    #[serde(default, deserialize_with = "auto_sleep")]
+    pub auto: AutoSleep,
+    /// Unused for at least this long. A cache lives an hour, but some only five minutes.
+    #[serde(default = "default_after_minutes")]
+    pub after_minutes: u32,
+}
+
+fn default_after_minutes() -> u32 {
+    60
+}
+
+fn auto_sleep<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AutoSleep, D::Error> {
+    Ok(match toml::Value::deserialize(d)?.as_str() {
+        Some("on") => AutoSleep::On,
+        Some("log") => AutoSleep::Log,
+        _ => AutoSleep::Off,
+    })
+}
+
+impl SleepConfig {
+    pub fn min_idle(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.after_minutes) * 60)
+    }
+}
+
+impl Default for SleepConfig {
+    fn default() -> Self {
+        SleepConfig {
+            auto: AutoSleep::Off,
+            after_minutes: default_after_minutes(),
+        }
+    }
+}
+
 /// The parsed `config.toml`. Unknown tables (e.g. a legacy `[defaults]`) are
 /// ignored, so this can grow without disturbing what's already on disk.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HiveConfig {
     #[serde(default)]
     pub web: WebConfig,
+    #[serde(default)]
+    pub sleep: SleepConfig,
     /// `[[remotes]]` — the other machines whose conversations are listed here.
     #[serde(default)]
     pub remotes: Vec<RemoteConfig>,
@@ -394,6 +445,22 @@ ssh = "me@10.0.0.9"
 api = "http://10.0.0.9:8375"
 hive_path = "/Users/me/.local/bin/hive-boxes"
 "#;
+
+    #[test]
+    fn automatic_sleep_is_off_unless_a_known_word_turns_it_on() {
+        let auto = |text: &str| toml::from_str::<HiveConfig>(text).unwrap().sleep;
+        assert_eq!(auto("").auto, AutoSleep::Off);
+        assert_eq!(auto("").after_minutes, 60);
+        assert_eq!(auto("[sleep]\nafter_minutes = 90").auto, AutoSleep::Off);
+        assert_eq!(auto("[sleep]\nauto = \"log\"").auto, AutoSleep::Log);
+        assert_eq!(auto("[sleep]\nauto = \"on\"").auto, AutoSleep::On);
+        // And the rest of the file is still read.
+        for odd in ["true", "\"always\"", "3"] {
+            let c: HiveConfig =
+                toml::from_str(&format!("[web]\nport = 9\n[sleep]\nauto = {odd}")).unwrap();
+            assert_eq!((c.sleep.auto, c.web.port), (AutoSleep::Off, 9), "{odd}");
+        }
+    }
 
     #[test]
     fn a_config_written_by_the_earlier_build_loads_whole() {

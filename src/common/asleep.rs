@@ -7,6 +7,8 @@
 //! - **One lock** (`Inbox::wake_lock`) is held around going to sleep and waking, the one a
 //!   freeze by `hive wait` and a message's delivery take. A wake keeps it until its Claude is
 //!   seen running, so a second one finds that and starts nothing.
+//! - **`hive wait` sleeps too.** Its wait then decides which messages wake it
+//!   (`reports::wake_if_due`); any message wakes the others.
 //! - **`respawn-pane` does both changes**, in the window: the pane, its place and its name
 //!   stay. Its command ends in a shell, so a view that crashes leaves no dead tab.
 
@@ -166,7 +168,7 @@ struct Ready {
 
 /// The lock that going to sleep and waking are done under. Without it two of them could start
 /// two Claudes, so one that can't be taken stops them.
-fn locked(id: &str) -> Result<InboxLock> {
+pub fn locked(id: &str) -> Result<InboxLock> {
     Inbox::of(id)?.wake_lock().ok_or_else(|| {
         anyhow!(
             "the lock of {} can't be taken (~/.hive/cache/inbox): nothing was done",
@@ -179,12 +181,32 @@ fn locked(id: &str) -> Result<InboxLock> {
 /// done to it.
 pub fn put_to_sleep(id: &str) -> Result<()> {
     let _lock = locked(id)?;
-    let inbox = Inbox::of(id)?;
-    let ready = ready(id, &gather_conversations())?;
-    if inbox.unannounced() > 0 {
+    let reg = gather_conversations();
+    let ready = may_sleep(id, &reg)?;
+    end_claude(id, ready)
+}
+
+/// [`put_to_sleep`] for a caller that holds [`locked`] and gathered under it: the end of a
+/// turn that ran `hive wait`, whose wait is on record. A message does not stop this one,
+/// since the wait says which of them wake it.
+pub fn put_to_sleep_waiting(id: &str, reg: &ConversationRegistry) -> Result<()> {
+    end_claude(id, ready(id, reg)?)
+}
+
+/// Could `id` be put to sleep now? An error says what is in the way. Does nothing to it.
+pub fn check(id: &str, reg: &ConversationRegistry) -> Result<()> {
+    may_sleep(id, reg).map(drop)
+}
+
+fn may_sleep(id: &str, reg: &ConversationRegistry) -> Result<Ready> {
+    let ready = ready(id, reg)?;
+    if Inbox::of(id)?.unannounced() > 0 {
         bail!("{} stays awake: a message for it is on its way", short(id));
     }
+    Ok(ready)
+}
 
+fn end_claude(id: &str, ready: Ready) -> Result<()> {
     // Before Claude goes: whatever happens from here on, the conversation is on record.
     let record = ready.asleep.clone();
     ConversationSidecar::edit(id, |o| o.asleep = Some(record))?;

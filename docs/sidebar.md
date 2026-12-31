@@ -35,7 +35,7 @@ rule computed in the client would drift from `Ctrl+g` and the pages. It needs `h
 
 - Counts of "one conversation in this worktree" are per list, by what that list draws: such a row sits
   under its project as `⎇ branch`, without a heading of its own.
-- A manager frozen by its own `hive wait` stays in its place with `⧗`. One frozen by hand goes to the
+- A manager that waits (`hive wait`) sleeps in its place, with `⧗`. So does one frozen by an older hive for its wait. One frozen by hand goes to the
   Frozen fold. Children nest under their parent in the Live view, frozen ones included.
 - In the Attention view, a refresh within 2 s of the pointer being over the list is held, so rows don't
   move under it.

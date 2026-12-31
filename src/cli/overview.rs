@@ -590,16 +590,23 @@ fn add_git(o: &mut Overview, dirs: usize, answers: Vec<(String, Option<WorktreeH
 }
 
 /// Say which resting conversations wait for an answer, and whether it is to a plan. A row
-/// that already says what it needs keeps that.
+/// that already says what it needs keeps that; one that sleeps says both.
 fn add_asks(o: &mut Overview, asks: &HashMap<String, OpenAsk>) {
     let rows = o
         .projects
         .iter_mut()
         .flat_map(|p| &mut p.places)
         .flat_map(|p| &mut p.conversations)
-        .filter(|r| matches!(r.state, State::Idle | State::Frozen) && r.detail.is_none());
+        .filter(|r| matches!(r.state, State::Idle | State::Frozen))
+        .filter(|r| r.detail.as_deref().is_none_or(|d| d == ASLEEP));
     for r in rows {
-        r.detail = asks.get(&r.id).map(OpenAsk::describe);
+        let Some(ask) = asks.get(&r.id).map(OpenAsk::describe) else {
+            continue;
+        };
+        r.detail = Some(match r.detail {
+            Some(_) => format!("asleep, {ask}"),
+            None => ask,
+        });
     }
 }
 

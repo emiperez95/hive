@@ -13,7 +13,7 @@ The base entity is the **conversation**, not the tmux session — so a conversat
 ## Features
 
 - **Conversation overview** — every Claude conversation, live or resumable, with CPU/memory and real-time status
-- **Sleep / wake** — `hive sleep` ends an idle Claude to free its memory and keeps its window, with a quick view of the conversation; Enter there, or a message, loads Claude again
+- **Sleep / wake** — `hive sleep` ends an idle Claude to free its memory and keeps its window, with a quick view of the conversation; Enter there, or a message, loads Claude again. With `[sleep] auto = "on"` in `~/.hive/config.toml` hive does it by itself once the prompt cache has expired (`"log"` only writes down what it would do, `hive sleep --dry-run` says it now)
 - **Freeze / thaw** — park one Claude window (killing its process, freeing the RAM) and resume it later from its transcript
 - **Detail views** — per-project todos, worktrees and conversations; per-conversation ports, Chrome tab matching, process tree, transcript tail
 - **Search** — search across registered projects, their worktrees, and conversations

@@ -160,6 +160,21 @@ time: no pane id is recorded, since after a reboot it names another pane.
 - Closing, freezing, and killing its session end the sleep (`asleep::forget`). Closing its tmux window by hand does not: that
   looks like a reboot.
 
+**By itself** (`common/auto_sleep.rs`), when `~/.hive/config.toml` says so, and only while `hive web` runs:
+
+```toml
+[sleep]
+auto = "log"         # "off" (default), "log" or "on"
+after_minutes = 60   # not used for at least this long
+```
+
+- A conversation is due when it is idle, **its prompt cache has expired** (the next message reads it whole again either
+  way, so sleeping costs no tokens), and neither it was used nor its Claude loaded for `after_minutes`. Not when it is pinned, or was
+  on a screen in the last 10 minutes. Then the conditions below decide, as for one put to sleep by hand.
+- `log` only writes what it would do to `cache/auto-sleep.log`; `on` writes what it did. `hive sleep --dry-run` says it for every
+  conversation now, with the reason why the others stay awake.
+- The config is read before each pass, once a minute. Five conversations a pass, the longest unused first.
+
 **It stays awake, with the reason**, unless all of this is certain (`asleep::ready`):
 
 - Claude's own record says `idle`, and is the only record in the window. `shell` is background work.
@@ -169,7 +184,8 @@ time: no pane id is recorded, since after a reboot it names another pane.
   it in a `derived-from` entry.
 - The input box is empty on the screen: the last two rules with a `❯` line between them. Dim text is Claude's
   suggestion. A draft stashed with Ctrl+S leaves an empty box and only the words "draft stashed" above it.
-- foreman does not hold it, it is on this machine, and no message for it is on its way.
+- foreman does not hold it, it is on this machine, and no message for it is on its way (unless it goes to sleep for a
+  `hive wait`, which says what wakes it).
 
 "Allow for this session" answers end with the process. hive can't see them, so the command says it.
 

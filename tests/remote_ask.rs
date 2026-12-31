@@ -64,7 +64,8 @@ slug=$(printf %s "$PWD" | tr / -)
 mkdir -p "$cfg/sessions" "$cfg/projects/$slug"
 t="$cfg/projects/$slug/$id.jsonl"
 [ -f "$t" ] || printf '{{"type":"user","cwd":"%s","sessionId":"%s","timestamp":"%s","message":{{"role":"user","content":"hi"}}}}\n' "$PWD" "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$t"
-printf '{{"pid":%s,"sessionId":"%s","status":"idle"}}' $$ "$id" > "$cfg/sessions/$$.json"
+printf '{{"pid":%s,"sessionId":"%s","status":"idle","startedAt":%s000}}' $$ "$id" "$(date +%s)" > "$cfg/sessions/$$.json"
+printf '\n────────────────\n❯ \n────────────────\n'
 sleep 600
 "#,
                 log = root.join("started").display()
@@ -539,13 +540,11 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
         "{children}"
     );
 
-    // ── The manager waits for it: frozen on A ──
+    // ── The manager waits for it: asleep on A ──
     wait_for("the manager to be seen", || {
-        w.hive("a", &["wait", "--all", "--id", &manager, "--now"])
-            .0
-            .then_some(())
+        w.hive("a", &["wait", "--all", "--id", &manager, "--now"]);
+        (w.overlay("a", &manager)["wait"]["armed"] == true).then_some(())
     });
-    assert!(w.overlay("a", &manager)["wait"]["armed"] == true);
 
     // ── A question from the child, answered from A: it wakes the manager, or the two would
     //    wait for each other ──

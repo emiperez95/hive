@@ -126,13 +126,15 @@ tmux session (`PLAN WAITING: …`, no reply needed). Measured with a real Claude
 
 ## Wait
 
-`hive wait` freezes the manager at the end of its turn, and hive thaws it when the wait is met.
+`hive wait` puts the manager to [sleep](conversations.md#asleep) at the end of its turn: its tab stays, and hive loads
+its Claude again when the wait is met. (Until 0.1.186 it froze it. One frozen that way is still thawed.)
 
-- **Only a manager that asked is woken**, and only once its wait is `armed`, which the freeze step sets.
-  One frozen by hand is never woken.
-- The freeze step checks the wait again: a report may have landed inside the turn.
-- Any thaw ends the wait. Thaw a manager to wake it by hand.
-- The wake opens the window in the background; nobody's screen moves.
+- **The wait decides which messages wake it** (`reports::wake_if_due`), once it is `armed`, which the second step
+  sets. The others stay in its inbox until then. A sleeper without a wait is woken by any message.
+- The second step checks the wait again: a report may have landed inside the turn.
+- **When something would be lost with its Claude it stays awake** (`asleep::ready`: background work, a draft), and the wait
+  is taken back: reports are typed into it as usual. The reason is in `cache/after-turn.log`.
+- Any wake ends the wait. Enter in its window wakes it by hand.
 
 | Child (`reports::standing`) | For `--all` |
 |---|---|
@@ -148,6 +150,9 @@ tmux session (`PLAN WAITING: …`, no reply needed). Measured with a real Claude
 - `--all` also wakes on a question from a child that is out and waits for the answer (`Assessment::asks`): it
   can't report before it has one, so both would sleep for ever. `hive wait` refuses to start while such a
   question is open.
+- **A child that sleeps without having reported** files nothing by itself. Automatic sleep tells a waiting manager of it,
+  once for each time it sleeps (`auto_sleep::quiet_children`), and `--all` wakes on that too. The entry reads like an ending to an
+  older hive, but the child is still out. Not told: a child that waits itself, asks something, or has children out.
 - `--any` counts inbox lines after the wait began, not the `read` counter, which the manager moves.
 
 ## Acting on yourself

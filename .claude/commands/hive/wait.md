@@ -1,11 +1,11 @@
 ---
-description: Stop running until the conversations you spawned are done — this window is frozen when the turn ends and woken when they report
+description: Stop running until the conversations you spawned are done — this one sleeps from the end of the turn and is woken when they report
 argument-hint: "[all | any]"
 allowed-tools: Bash(hive wait:*), Bash(hive children:*), Bash(hive inbox:*)
 ---
 
-Wait for spawned conversations with `hive wait`. This conversation's window is frozen
-once this turn ends (no Claude process while it waits) and is thawed, with a
+Wait for spawned conversations with `hive wait`. This conversation is put to
+sleep once this turn ends (its window stays, with no Claude process) and is woken, with a
 `[hive report]` line telling you to run `hive inbox`, when the wait is met.
 
 Arguments: `$ARGUMENTS`
@@ -34,7 +34,9 @@ No argument, or anything that doesn't say "any" → `--all`.
 ## Rules
 
 - Run it LAST: finish everything else you meant to do this turn first.
-- After it succeeds reply with ONE short line and stop. The window closes as soon as
-  your reply ends; anything after is cut off.
+- After it succeeds reply with ONE short line and stop. Claude ends as soon as
+  your reply does; anything after is cut off.
+- If something would be lost with this process (work in the background, a draft), it stays
+  awake and does not wait. Reports then reach you as usual.
 - When you are woken, run `hive inbox`, then carry on (review, merge if that was the plan).
 - If it fails, show the error. `hive wait --help` lists the flags.

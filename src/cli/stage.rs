@@ -43,15 +43,18 @@ enum WindowAction {
     Close,
     DiscardFrozen,
     Thaw,
+    Wake,
 }
 
 /// Waiting and Later park the window; Done ends it; Now brings a parked one back. A
 /// frozen conversation has no window to freeze or close, so Done drops its frozen entry
 /// instead (the transcript stays).
-/// One that sleeps with no view of it has none either, and Done ends its sleep.
+/// One that sleeps is woken by Now: that is where a `hive wait` is taken back. With no view of
+/// it there is no window either, and Done ends its sleep.
 fn window_action(stage: Stage, has_window: bool, frozen: bool, asleep: bool) -> WindowAction {
     match (stage, has_window) {
         (Stage::Done, false) if asleep => WindowAction::Close,
+        (Stage::Now, _) if asleep => WindowAction::Wake,
         (Stage::Waiting | Stage::Later, true) => WindowAction::Freeze,
         (Stage::Done, true) => WindowAction::Close,
         (Stage::Done, false) if frozen => WindowAction::DiscardFrozen,
@@ -149,6 +152,7 @@ pub fn run_stage(stage: &str, reason: Option<String>, id: Option<String>, now: b
             println!("Closed {} — no longer frozen", short(&id));
             Ok(())
         }
+        WindowAction::Wake => crate::cli::sleep::run_wake(&id),
         WindowAction::Thaw => {
             let session = crate::common::conversations::reopen_conversation(&s.conv, None)?;
             println!("Thawed {} into {session}", short(&id));
@@ -366,8 +370,9 @@ fn freeze_subject(s: &Subject, note: &str, now: bool) -> Result<()> {
 
 /// `hive wait --all | --any`: the manager stops running until its children are done.
 /// Run from the manager it records the wait and defers to the turn's end; the deferred
-/// step (`--now`) checks the wait again and freezes the window — or, when the wait was
-/// met in the meantime, leaves it running and has the pointer typed instead.
+/// step (`--now`) checks the wait again and puts it to sleep. When the wait was met in the
+/// meantime, or something would be lost with its Claude, it stays awake, and what comes for it
+/// is typed as usual.
 pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bool) -> Result<()> {
     if mode == WaitMode::Reply && !msg.as_deref().is_some_and(reports::is_msg_id) {
         bail!("--reply takes a message id (m_…), as `hive msg` printed it");
@@ -411,18 +416,22 @@ pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bo
         );
     }
 
-    // From here to the freeze nothing else may type into, freeze or wake this manager.
-    let _lock = (!deferred).then(|| inbox.wake_lock()).flatten();
+    // The wait on record holds messages back for a sleep that is not coming.
+    let take_back = || {
+        if !fresh {
+            let _ = ConversationSidecar::edit(&id, |o| o.wait = None);
+        }
+    };
+    // From here to the sleep nothing else may type into, freeze or wake this manager.
+    let _lock = match deferred {
+        true => None,
+        false => Some(crate::common::asleep::locked(&id).inspect_err(|_| take_back())?),
+    };
     let reg = crate::common::conversations::gather_conversations();
     // Strict: "nothing to wait for" and "all have ended" must come from files that were read.
     let files =
         ConversationSidecar::load_strict().and_then(|s| Ok((s, FrozenState::load_strict()?)));
-    let (sidecar, frozen) = files.inspect_err(|_| {
-        // The wait on record holds messages back for a freeze that is not coming now.
-        if !fresh {
-            let _ = ConversationSidecar::edit(&id, |o| o.wait = None);
-        }
-    })?;
+    let (sidecar, frozen) = files.inspect_err(|_| take_back())?;
     let a = reports::assess(&id, &wait, &sidecar, &reg, &frozen);
     let mut out: Vec<String> = a.out().iter().map(|c| c.place.clone()).collect();
 
@@ -474,7 +483,7 @@ pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bo
         } else {
             // It came true between asking and the turn's end. The window stays; the
             // pointer was held back for this moment.
-            println!("wait {}: already met — not freezing", short(&id));
+            println!("wait {}: already met — it stays awake", short(&id));
             let _ = reports::spawn_detached(&["deliver", &id]);
         }
         return Ok(());
@@ -506,7 +515,8 @@ pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bo
             return Err(e);
         }
         println!(
-            "Will freeze this window ('{}' window {}) when this turn ends, and wake it when {}.",
+            "Will put this conversation to sleep when this turn ends ('{}' window {}, which stays), \
+             and wake it when {}.",
             p.session_name,
             p.window_index,
             match mode {
@@ -516,37 +526,37 @@ pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bo
             }
         );
         println!("  waiting for: {}", out.join(", "));
-        println!("  A frozen child counts as still out. To wake by hand: thaw this conversation.");
+        println!("  A frozen child counts as still out. To wake by hand: Enter in its window.");
+        println!(
+            "  If something would be lost with it (work in the background, a draft), it stays"
+        );
+        println!("  awake, and what comes for it is typed as usual.");
         println!("  End your reply now; anything after it is cut off.");
         return Ok(());
     }
 
-    // Armed before the window goes: a waiter that sees the frozen entry must also see
-    // that it is ours to wake.
+    // Armed before Claude goes: a waiter that sees it asleep must also see that it waits.
     ConversationSidecar::edit(&id, |o| {
         o.wait = Some(Wait {
             armed: true,
             ..wait.clone()
-        });
+        })
+    })?;
+    if let Err(e) = crate::common::asleep::put_to_sleep_waiting(&id, &reg) {
+        ConversationSidecar::edit(&id, |o| o.wait = None)?;
+        // No error: a question sent with `--wait` is sent, and its answer still arrives.
+        println!("{e}\n  So it does not wait: what comes for it is typed as usual.");
+        let _ = reports::spawn_detached(&["deliver", &id]);
+        return Ok(());
+    }
+    // It sleeps by now, and the wait is on record: only the card's column is missing.
+    let _ = ConversationSidecar::edit(&id, |o| {
         o.stage = Some(Stage::Waiting);
         o.stage_at = Some(chrono::Utc::now().to_rfc3339());
         o.stage_note = Some(what.clone());
-    })?;
-    let target = FreezeTarget {
-        session_name: p.session_name.clone(),
-        window_index: p.window_index.clone(),
-        window_name: p.window_name.clone(),
-        pane_id: p.pane_id.clone(),
-        cwd: s.conv.cwd.clone(),
-        claude_session_id: Some(id.clone()),
-        host: None,
-    };
-    if let Err(e) = freeze_window(&target, &format!("Waiting: {what}")) {
-        let _ = ConversationSidecar::edit(&id, |o| o.wait = None);
-        return Err(e);
-    }
+    });
     println!(
-        "Froze {} — waiting ({}) for {}",
+        "{} sleeps — waiting ({}) for {}",
         short(&id),
         mode.flag(),
         out.join(", ")
@@ -676,6 +686,8 @@ mod tests {
         // Asleep with no view of it: there is something to end, and nothing to park.
         assert_eq!(window_action(Stage::Done, false, false, true), Close);
         assert_eq!(window_action(Stage::Later, false, false, true), Nothing);
+        assert_eq!(window_action(Stage::Now, false, false, true), Wake);
+        assert_eq!(window_action(Stage::Now, true, false, true), Wake);
         // Already closed.
         assert_eq!(window_action(Stage::Done, false, false, false), Nothing);
     }

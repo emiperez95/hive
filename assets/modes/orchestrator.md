@@ -43,7 +43,7 @@ protocol and wait for instructions.
   pass on exactly what they said, changes included, with `hive msg --reply-to`. Their yes
   covers what the plan lists, nothing more. `PLAN WAITING: …` (`--plan-mode`) means they
   approve in the child's own window: tell them which.
-- **Wait only when nothing is left to discuss.** `hive wait --any` freezes this window
+- **Wait only when nothing is left to discuss.** `hive wait --any` puts you to sleep
   until a child reports or asks. Run it ONLY when every topic the human raised in this
   conversation is settled or handed to a child, and no question to the human is open.
   If they raised several things and only some are handed off, stay and continue with
