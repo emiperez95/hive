@@ -81,6 +81,15 @@ impl Theme {
     }
 }
 
+/// The state mark of a row. A ring where no Claude is known to run, so that a gray dot only
+/// means asleep.
+pub(super) fn dot(c: &model::Conv) -> &'static str {
+    match c.status.is_some() || c.asleep {
+        true => "● ",
+        false => "○ ",
+    }
+}
+
 const TIERS: [&str; 4] = ["NEEDS YOU", "READY FOR REVIEW", "IDLE", "WORKING"];
 
 /// `⎇ branch ` ahead of a coupled FROZEN row's note, cut so the note keeps at
@@ -568,7 +577,7 @@ impl App {
                     Span::styled(" ", card),
                     mark,
                     Span::styled(format!("{:>3} ", c.age), card.fg(age_fg)),
-                    Span::styled("● ", card.fg(t.state(&c.status))),
+                    Span::styled(dot(c), card.fg(t.state(&c.status))),
                 ]);
                 out.push(Line::from(spans), whole(w));
                 // The attention view is ungrouped, so each row says where it lives.
