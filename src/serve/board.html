@@ -232,7 +232,7 @@ function cardHtml(c) {
   const stageAge = c.stage_at ? ago(since(c.stage_at)) : '';
   const tags = [];
   if (c.kind === 'frozen') tags.push('<span class="tag">💤 frozen</span>');
-  if (c.asleep != null) tags.push('<span class="tag" title="Its window shows a view of it, without a Claude">☾ asleep</span>');
+  if (c.asleep != null) tags.push('<span class="tag" title="Its window shows a view of it, without a Claude">asleep</span>');
   if (c.kind === 'skipped') tags.push('<span class="tag">skipped</span>');
   if (c.auth_profile) tags.push(`<span class="tag">${esc(c.auth_profile)}</span>`);
   // Lives on another machine: listed here, moved and opened there.

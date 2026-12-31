@@ -5986,7 +5986,7 @@ fn help_lines() -> Vec<Line<'static>> {
             Span::raw("   "),
             Span::styled("● busy", Style::default().fg(Color::Blue)),
             Span::styled(
-                "   ○ closed (resumable)   💤 frozen   ❯ window (no claude)   ",
+                "   ● asleep   ○ closed (resumable)   💤 frozen   ❯ window (no claude)   ",
                 Style::default().fg(Color::DarkGray),
             ),
             Span::styled("skipped/archived", Style::default().fg(Color::DarkGray)),
@@ -6350,9 +6350,7 @@ fn conv_line(
     };
     let marker = if c.is_frozen() {
         "💤"
-    } else if c.is_asleep() {
-        "☾"
-    } else if c.lifecycle.is_actionable_here() {
+    } else if c.is_asleep() || c.lifecycle.is_actionable_here() {
         "●"
     } else {
         "○"
@@ -6434,7 +6432,12 @@ fn conv_line(
     // Line 1 fragment: marker · [project] · id · title (classic name column). The
     // project column only exists in a cross-project list, and leads — it's the
     // first thing you want to know about a row you can't place.
-    let mut spans = vec![fav_span, lead, Span::styled(format!("{marker} "), base)];
+    // The dot of one that sleeps is gray; its name stays readable.
+    let mark = match c.is_asleep() && !selected {
+        true => Style::default().fg(Color::DarkGray),
+        false => base,
+    };
+    let mut spans = vec![fav_span, lead, Span::styled(format!("{marker} "), mark)];
     if let Some(p) = project {
         spans.push(Span::styled(
             fit_cells(p, 24),
@@ -6979,9 +6982,7 @@ pub fn render_conversations(reg: &ConversationRegistry) -> String {
         for s in sessions {
             let marker = if s.is_frozen() {
                 "💤"
-            } else if s.is_asleep() {
-                "☾"
-            } else if s.lifecycle.is_actionable_here() {
+            } else if s.is_asleep() || s.lifecycle.is_actionable_here() {
                 "●"
             } else {
                 "○"
@@ -8659,10 +8660,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_remote_row_is_tagged_with_its_machine() {
-        let reg = with_remote_rows();
-        let flags = Flags {
+    fn no_flags() -> Flags {
+        Flags {
             favorite: HashSet::new(),
             muted: HashSet::new(),
             auto_approve: HashSet::new(),
@@ -8670,7 +8669,29 @@ mod tests {
             muted_projects: HashSet::new(),
             archived_projects: HashSet::new(),
             todo_counts: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_sleeping_conversation_has_a_gray_dot_where_an_idle_one_has_a_green_one() {
+        let dot = |c: &Conversation| {
+            let line = conv_line(c, "", false, None, &no_flags(), false, None, None);
+            let mark = line.spans.iter().find(|s| s.content == "● ").unwrap();
+            mark.style.fg
         };
+        let mut c = mk("one", Lifecycle::Live, Some("hive"), None);
+        assert_eq!(dot(&c), Some(Color::Green));
+        c.asleep = Some("2026-12-30T10:00:00Z".into());
+        assert_eq!(dot(&c), Some(Color::DarkGray));
+        // Also without a window, where a closed one has a ring.
+        c.lifecycle = Lifecycle::Closed;
+        assert_eq!(dot(&c), Some(Color::DarkGray));
+    }
+
+    #[test]
+    fn a_remote_row_is_tagged_with_its_machine() {
+        let reg = with_remote_rows();
+        let flags = no_flags();
         let line =
             |c: &Conversation| text_of(&conv_line(c, "", false, None, &flags, false, None, None));
         assert!(line(&reg.conversations["r-closed"]).contains("@mini"));

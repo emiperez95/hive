@@ -60,8 +60,6 @@ pub struct Conv {
     pub tier: u8,
     pub rank: Option<u32>,
     pub status: Option<SessionStatus>,
-    /// It sleeps: its window shows a view of it, and no Claude runs there.
-    pub asleep: bool,
     pub age: String,
     /// Working or blocked: the cache never colours this row's age. From the status, since
     /// the server leaves a skipped session's tier at idle.
@@ -213,7 +211,6 @@ pub fn conv_rows(
                 tier: 2,
                 rank: None,
                 status: s.status.clone(),
-                asleep: false,
                 age: age_since(s.last_activity.as_deref()),
                 busy: false,
                 cache: None,
@@ -252,7 +249,6 @@ pub fn conv_rows(
                 tier: w.attention,
                 rank: w.attention_rank,
                 status: w.status.clone(),
-                asleep: w.asleep.is_some(),
                 age: if held {
                     w.state_secs.map(|s| dur(u64::from(s))).unwrap_or_default()
                 } else {

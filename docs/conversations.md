@@ -150,6 +150,12 @@ time: no pane id is recorded, since after a reboot it names another pane.
 - A worktree under a sleeping conversation is not deleted by itself, with or without a view (`asleep::sleeping_in`).
 - Without one (it crashed, a reboot), the row is `Closed` with `asleep` still set. It is listed as asleep, `R` offers it, and
   opening it brings the view back, not Claude.
+- Every list marks it with a gray dot and the word `asleep` where there is room for one. The dot of an idle Claude is green.
+- **Nothing else on the overlay changes**: mode, manager, children, notes and pins are the same after a sleep and a
+  wake, and so is the inbox, read marks included. A card parked meanwhile returns to Now, as on a thaw. Claude gets the protocol of its mode again, as on any resume.
+- **After a reboot a message wakes nothing until something is open again** (`asleep::held_after_reboot`). `open-windows.json`
+  is then the list of what to reopen, and one Claude started on its own would replace it. The message is delivered when
+  the view is back.
 - A Claude that runs the conversation wins over the record, and its next hook removes it (`asleep::seen_running`).
 - Closing, freezing, and killing its session end the sleep (`asleep::forget`). Closing its tmux window by hand does not: that
   looks like a reboot.

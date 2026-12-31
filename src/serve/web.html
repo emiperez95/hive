@@ -3076,15 +3076,15 @@ function renderResumeItem(c) {
   const rel = c.last_activity ? relativeTime(c.last_activity) : '';
   const profile = c.auth_profile ? `<span class="conv-profile">${esc(c.auth_profile)}</span>` : '';
   const there = inForeman(c);
-  const asleep = c.asleep != null ? '\u263E ' : '';
+  const asleep = c.asleep != null;
   return `<div class="session-item resume-item" ${there ? '' : `onclick="resumeConversation('${esc(c.id)}', this)"`}>
     <div class="emoji-box">${c.emoji || '\u{1F4AC}'}</div>
     <div class="info">
       <div class="name-row">
-        <div class="name">${asleep}${esc(title)}</div>
-        <span class="resume-time">${cacheAge(rel, c.cache, 'cache-age', c.last_activity)}</span>
+        <div class="name">${esc(title)}</div>
+        <span class="resume-time">${asleep ? '<span class="status-dot" style="display:inline-block;margin-right:6px;background:var(--outline)"></span>' : ''}${cacheAge(rel, c.cache, 'cache-age', c.last_activity)}</span>
       </div>
-      <div class="meta"><span class="mono">${esc(c.short_id)}</span>${profile}${there ? '<span class="conv-profile">in foreman</span>' : ''}</div>
+      <div class="meta"><span class="mono">${esc(c.short_id)}</span>${profile}${there ? '<span class="conv-profile">in foreman</span>' : ''}${asleep ? '<span class="conv-profile">asleep</span>' : ''}</div>
     </div>
     ${there ? '' : '<span class="material-symbols-outlined resume-icon">play_circle</span>'}
   </div>`;

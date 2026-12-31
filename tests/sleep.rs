@@ -45,11 +45,18 @@ impl World {
             format!(
                 r#"#!/bin/sh
 root='{root}'
+# With a file `hooks`, Claude's own hooks run, and what they hand it is kept in `told`.
+hook() {{
+  [ -e "$root/hooks" ] || return 0
+  printf '{{"session_id":"%s","cwd":"%s","source":"%s","reason":"%s"}}\n' "$id" "$PWD" "$2" "$2" |
+    CLAUDE_PID=$$ '{hive}' hook "$1" >> "$root/told"
+}}
 printf '%s|%s|%s\n' "${{CLAUDE_CONFIG_DIR:-default}}" "$PWD" "$*" >> "$root/started"
 cfg="${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
 if [ -e "$root/dies" ]; then sleep 1; echo "No conversation found"; exit 1; fi
+from=startup
 while [ $# -gt 0 ]; do
-  case "$1" in --session-id|--resume) id=$2; shift;; esac
+  case "$1" in --session-id) id=$2; shift;; --resume) id=$2; from=resume; shift;; esac
   shift
 done
 slug=$(printf %s "$PWD" | tr / -)
@@ -57,14 +64,17 @@ mkdir -p "$cfg/sessions" "$cfg/projects/$slug"
 t="$cfg/projects/$slug/$id.jsonl"
 [ -e "$t" ] || printf '{{"type":"user","cwd":"%s","sessionId":"%s","timestamp":"%s","message":{{"role":"user","content":"hi"}}}}\n{{"type":"assistant","effort":"max","timestamp":"%s","message":{{"role":"assistant","content":[{{"type":"text","text":"The answer is 42"}}]}}}}\n' "$PWD" "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$t"
 printf '{{"pid":%s,"sessionId":"%s","status":"idle","startedAt":%s000}}' $$ "$id" "$(date +%s)" > "$cfg/sessions/$$.json"
-trap 'trap "" HUP; rm -f "$cfg/sessions/$$.json"' EXIT
+trap 'trap "" HUP; rm -f "$cfg/sessions/$$.json"; hook SessionEnd other' EXIT
 trap 'exit 0' HUP TERM
+hook SessionStart $from
 printf '{RULE}\n❯ \n{RULE}\n'
 while read -r line; do
+  hook UserPromptSubmit
   printf '{{"type":"user","timestamp":"%s","message":{{"role":"user","content":"%s"}}}}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(printf %s "$line" | tr -d '"\\')" >> "$t"
 done
 "#,
-                root = root.display()
+                root = root.display(),
+                hive = env!("CARGO_BIN_EXE_hive"),
             ),
         )
         .unwrap();
@@ -127,7 +137,9 @@ done
 
     fn ok(&self, args: &[&str]) -> String {
         let (ok, out) = self.hive(args);
-        assert!(ok, "hive {args:?} failed: {out}");
+        // What hive reads off the screen differs between versions of tmux.
+        let screens = || self.tmux(&["capture-pane", "-e", "-p", "-t", "=P proj:"]);
+        assert!(ok, "hive {args:?} failed: {out}\n{:?}", screens());
         out
     }
 
@@ -282,6 +294,28 @@ done
         assert!(out.status.success(), "{out:?}");
     }
 
+    /// The dashboard in a window of its own, which also keeps the list of what is open.
+    fn open_tui(&self) {
+        let tui = format!("'{}' conversations; exec sh", env!("CARGO_BIN_EXE_hive"));
+        let size = ["-x", "120", "-y", "30"];
+        self.tmux(&[&["new-session", "-d", "-s", "tui"][..], &size, &[&tui]].concat());
+    }
+
+    /// `hive <args>` as conversation `id` runs it in its Bash tool.
+    fn as_conversation(&self, id: &str, args: &[&str]) -> String {
+        let mut c = self.cmd(env!("CARGO_BIN_EXE_hive"));
+        let out = c.args(args).env("CLAUDE_CODE_SESSION_ID", id).output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// How many pointers to a message `id` was given.
+    fn pointers(&self, id: &str) -> usize {
+        let t = std::fs::read_to_string(self.transcript(id)).unwrap_or_default();
+        t.matches("[hive msg]").count()
+    }
+
     fn sleep(&self, id: &str, pane: &str) {
         self.ok(&["sleep", id]);
         wait_for("the view", || {
@@ -356,7 +390,7 @@ fn enter_in_the_view_brings_the_same_conversation_back_with_its_flags() {
     // Still in the lists, and said to sleep.
     let list = w.ok(&["conversations", "--list"]);
     let row = list.lines().find(|l| l.contains("aaaaaaaa")).unwrap();
-    assert!(row.contains("☾") && row.contains("asleep"), "{list}");
+    assert!(row.contains("●") && row.contains("asleep"), "{list}");
     assert!(w.ok(&["overview"]).contains("asleep"));
 
     // Nothing but Enter does anything, and typed text starts nothing.
@@ -632,7 +666,7 @@ fn it_is_still_asleep_after_a_reboot_and_wakes_in_its_session() {
     support::kill_server(&w.root.join("tmux"));
     let list = w.ok(&["conversations", "--list"]);
     let row = list.lines().find(|l| l.contains("aaaaaaaa")).unwrap();
-    assert!(row.contains("☾") && row.contains("asleep"), "{list}");
+    assert!(row.contains("●") && row.contains("asleep"), "{list}");
     // Another conversation is started where it was: it is not taken for this one.
     w.open(B);
     assert!(w.asleep(A));
@@ -937,19 +971,7 @@ fn the_recovery_screen_brings_the_view_back() {
     let pane = w.open(A);
     w.sleep(A, &pane);
     support::kill_server(&w.root.join("tmux"));
-    let hive = env!("CARGO_BIN_EXE_hive");
-    let tui = format!("'{hive}' conversations; exec sh");
-    w.tmux(&[
-        "new-session",
-        "-d",
-        "-s",
-        "tui",
-        "-x",
-        "120",
-        "-y",
-        "30",
-        &tui,
-    ]);
+    w.open_tui();
     wait_for("the recovery screen", || {
         w.screen("=tui:").contains("Enter recover 1").then_some(())
     });
@@ -963,4 +985,110 @@ fn the_recovery_screen_brings_the_view_back() {
     w.tmux(&["send-keys", "-t", "=P proj:", "Enter"]);
     wait_for("the sleep to end", || (!w.asleep(A)).then_some(()));
     assert_eq!(w.resumed(A).len(), 1);
+}
+
+/// Everything hive keeps on a conversation is the same after a sleep, a reboot and a wake: a
+/// manager and its child, their modes, what is on their overlays, and their messages, read and
+/// not. One that was awake comes back beside it, as before there was sleep.
+#[test]
+fn what_hive_keeps_on_it_survives_a_sleep_a_reboot_and_a_wake() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("keeps");
+    std::fs::write(w.root.join("hooks"), "").unwrap();
+    let proj = w.root.join("proj");
+    let overlays = json!({"conversations": {
+        A: {"mode": "orchestrator", "parent": "proj", "pinned": true, "model": "opus"},
+        B: {
+            "mode": "ship", "reports_to": A, "spawned_at": "2026-01-01T00:00:00Z",
+            "spawn": {"cwd": proj, "base": "main"}, "parent": "proj", "forked_from": A,
+            "note": "a label", "notes": "line one\nline two", "pinned": true,
+            "notify_override": true, "model": "opus", "effort": "high",
+            "permission_mode": "plan", "stage": "now", "stage_at": "2026-01-01T00:00:00Z",
+            "of_a_later_build": {"x": 1}
+        }
+    }});
+    let file = w.root.join("home/.hive/cache/conversations.json");
+    std::fs::write(file, overlays.to_string()).unwrap();
+    w.open(A);
+    let pane = w.open(B);
+    w.msg(A, B, "the first");
+    wait_for("the first message", || (w.pointers(B) == 1).then_some(()));
+    // The pointer is in the transcript a moment before that is on record.
+    let inbox = || w.read(&format!("home/.hive/cache/inbox/{B}.state.json"));
+    wait_for("it to be on record", || {
+        inbox().contains("\"notified\":1").then_some(())
+    });
+    assert!(w.as_conversation(B, &["inbox"]).contains("the first"));
+    w.msg(A, B, "the second");
+    wait_for("the second message", || (w.pointers(B) == 2).then_some(()));
+    wait_for("it to be on record", || {
+        inbox().contains("\"notified\":2").then_some(())
+    });
+    w.open_tui();
+    wait_for("the list of what is open", || {
+        let open = w.read("home/.hive/cache/open-windows.json");
+        (open.contains(A) && open.contains(B)).then_some(())
+    });
+
+    let before = w.overlays()["conversations"].clone();
+    assert_eq!(before[B]["mode_injected"], "ship");
+    let (mail, told) = (inbox(), w.read("told").len());
+    // The same, `asleep` aside.
+    let same = |when: &str| {
+        let mut now = w.overlays()["conversations"].clone();
+        now[B].as_object_mut().unwrap().remove("asleep");
+        assert_eq!(now, before, "{when}");
+    };
+    w.sleep(B, &pane);
+    same("asleep");
+    assert_eq!(inbox(), mail);
+    let kids = w.ok(&["children", "--id", A]);
+    assert!(kids.contains("asleep"), "{kids}");
+
+    support::kill_server(&w.root.join("tmux"));
+    wait_for("both to end", || {
+        (w.records(A).is_empty() && w.records(B).is_empty()).then_some(())
+    });
+    same("after the reboot");
+    // One that comes now starts nothing: a Claude on its own would be all there is to reopen.
+    w.msg(A, B, "the third");
+    let held = w.ok(&["deliver", B]);
+    assert!(held.contains("until its window is back"), "{held}");
+    assert!(w.asleep(B) && w.resumed(B).is_empty());
+    let open = w.read("home/.hive/cache/open-windows.json");
+    assert!(open.contains(A) && open.contains(B), "{open}");
+
+    // Both come back: the manager with its Claude, the child asleep, until what waits for it
+    // wakes it.
+    w.open_tui();
+    wait_for("the recovery screen", || {
+        w.screen("=tui:").contains("Enter recover 2").then_some(())
+    });
+    w.tmux(&["send-keys", "-t", "=tui:", "Enter"]);
+    w.record(A);
+    wait_for("the third message", || (w.pointers(B) == 3).then_some(()));
+    assert_eq!((w.resumed(A).len(), w.resumed(B).len()), (1, 1));
+    assert!(!w.asleep(B));
+    same("awake again");
+    // It is told its mode again, and its manager too.
+    let told = w.read("told").split_off(told);
+    for mode in ["hive: ship mode is ON", "hive: orchestrator mode is ON"] {
+        assert_eq!(told.matches(mode).count(), 1, "{mode}: {told}");
+    }
+    // What it had read stays read, and the rest is there.
+    let news = w.as_conversation(B, &["inbox"]);
+    assert!(!news.contains("the first"), "{news}");
+    assert!(
+        news.contains("the second") && news.contains("the third"),
+        "{news}"
+    );
+    // Its report still reaches its manager, asleep by then.
+    w.ok(&["sleep", A]);
+    w.as_conversation(B, &["report", "--", "all done"]);
+    wait_for("the manager to wake", || (!w.asleep(A)).then_some(()));
+    let news = w.as_conversation(A, &["inbox"]);
+    assert!(news.contains("all done"), "{news}");
+    assert_eq!(w.overlays()["conversations"][A]["mode"], "orchestrator");
 }

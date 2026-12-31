@@ -99,10 +99,21 @@ fn cells(screen: &str) -> Vec<Vec<Cell>> {
                     out.push(Cell { c, dim, inverse });
                     continue;
                 }
-                // tmux writes only `ESC [ … m`, and `ESC ( 0` / SO for its line drawing.
-                if chars.next() != Some('[') {
-                    chars.next();
-                    continue;
+                // tmux writes `ESC [ … m`, `ESC ( 0` for its line drawing, and a link as
+                // `ESC ] … ESC \`.
+                match chars.next() {
+                    Some('[') => {}
+                    Some(']') => {
+                        chars.by_ref().find(|c| matches!(c, '\u{1b}' | '\u{7}'));
+                        if chars.as_str().starts_with('\\') {
+                            chars.next();
+                        }
+                        continue;
+                    }
+                    _ => {
+                        chars.next();
+                        continue;
+                    }
                 }
                 let mut args = String::new();
                 let end = chars.by_ref().find(|c| {
@@ -171,6 +182,9 @@ mod tests {
         let cursor = "❯\u{a0}\x1b[7mT\x1b[0;2mry it\x1b[0m";
         assert_eq!(check_empty(&screen("", cursor)), Ok(()));
         assert_eq!(check_empty(&screen("", "❯\u{a0}\x1b[7m \x1b[0m")), Ok(()));
+        // A link, as tmux writes it, says nothing by itself.
+        let link = "\x1b]8;;https://x.y/\x1b\\PR #45\x1b]8;;\x1b\\";
+        assert_eq!(check_empty(&screen(link, "\x1b]8;;\x07❯\u{a0}")), Ok(()));
         let paste = "\x1b[38;5;248mctrl+y to paste deleted text\x1b[39m";
         assert_eq!(check_empty(&screen(paste, "❯\u{a0}")), Ok(()));
     }

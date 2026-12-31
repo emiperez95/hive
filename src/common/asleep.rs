@@ -530,6 +530,15 @@ pub fn wake_locked(id: &str, reg: &ConversationRegistry) -> Result<Woken> {
     Ok(Woken::Started { session })
 }
 
+/// Must a message leave sleeping `id` alone for now? Yes while nothing is open here and it has
+/// no window, which is how a reboot leaves things: `open-windows.json` is then the list of what
+/// to reopen, and one Claude started on its own would replace that list by itself. The message
+/// is delivered when its view is back ([`open_view`]).
+pub fn held_after_reboot(id: &str, reg: &ConversationRegistry) -> bool {
+    let open = |c: &Conversation| c.placement.is_some() && !c.is_remote();
+    reg.conversations.contains_key(id) && !reg.conversations.values().any(open)
+}
+
 /// Refuse to start a Claude that can't run, or would be the second one on this transcript.
 fn can_start(id: &str, c: &Conversation) -> Result<()> {
     foreman::check_folder(&c.cwd)?;
@@ -628,6 +637,8 @@ pub fn open_view(c: &Conversation) -> Result<String> {
             a.session_name = there;
         }
     });
+    // One that came while it had no window wakes it now.
+    crate::common::reports::deliver_after_reopen(id);
     Ok(session)
 }
 

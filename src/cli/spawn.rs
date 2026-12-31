@@ -1245,6 +1245,14 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
                         short(manager)
                     );
                 }
+                if crate::common::asleep::held_after_reboot(manager, &reg) {
+                    println!(
+                        "deliver {}: no Claude runs here, as after a reboot — kept in its inbox \
+                         until its window is back",
+                        short(manager)
+                    );
+                    return Ok(());
+                }
                 let woken = crate::common::asleep::wake_locked(manager, &reg)?;
                 println!(
                     "deliver {}: woke it in '{}'",

@@ -382,7 +382,7 @@ impl View {
             state.push_str(&format!(" · {}", self.place));
         }
         let mut second = vec![
-            Span::styled("  ☾ ", Style::default().fg(Color::Blue)),
+            Span::styled("  ● ", Style::default().fg(Color::DarkGray)),
             Span::styled(state, dim),
         ];
         if self.waiting > 0 {

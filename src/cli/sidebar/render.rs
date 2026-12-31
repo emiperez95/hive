@@ -59,7 +59,7 @@ pub(crate) fn layout(height: u16, panes: &[(bool, u16)]) -> (u16, Vec<u16>) {
 
 impl Theme {
     /// The web's `statusInfo` colours: blocked orange, idle green, a workflow
-    /// blue, anything else busy red.
+    /// blue, anything else busy red. Gray without a Claude: a sleeping conversation has none.
     fn state(&self, st: &Option<SessionStatus>) -> Color {
         match st {
             Some(s) if s.blocks_human() => self.attention,
@@ -568,10 +568,7 @@ impl App {
                     Span::styled(" ", card),
                     mark,
                     Span::styled(format!("{:>3} ", c.age), card.fg(age_fg)),
-                    Span::styled(
-                        if c.asleep { "☾ " } else { "● " },
-                        card.fg(t.state(&c.status)),
-                    ),
+                    Span::styled("● ", card.fg(t.state(&c.status))),
                 ]);
                 out.push(Line::from(spans), whole(w));
                 // The attention view is ungrouped, so each row says where it lives.
