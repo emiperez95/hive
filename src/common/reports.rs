@@ -1386,6 +1386,14 @@ pub struct ConvMarks {
     pub waiting: Option<WaitMode>,
 }
 
+impl ConvMarks {
+    /// Something is open between it and someone else: a message it has not read, a question it
+    /// owes a reply to, or its own question that nobody answered yet.
+    pub fn has_open_messages(&self) -> bool {
+        self.owed > 0 || self.unread > 0 || self.waiting == Some(WaitMode::Reply)
+    }
+}
+
 fn lenient_wait<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<WaitMode>, D::Error> {
     let v = Option::<serde_json::Value>::deserialize(d)?;
     Ok(v.and_then(|v| serde_json::from_value(v).ok()))

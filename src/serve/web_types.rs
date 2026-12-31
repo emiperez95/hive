@@ -137,6 +137,14 @@ pub struct WindowView {
     /// order than the panel showing them is worse than either order alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_rank: Option<u32>,
+    /// This window's position among all conversations by when it was last used, 0 = the
+    /// latest (`rank_recent`). `None` in a skipped session, and from an older dashboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_rank: Option<u32>,
+    /// The day it was last used, for the Recent view's headings: 0 today · 1 yesterday ·
+    /// 2 the last 7 days · 3 older. By this machine's calendar, so every client agrees.
+    #[serde(default)]
+    pub recent_day: u8,
     /// This window pinged — its turn ended, or it started waiting on a decision —
     /// and nobody has looked at it since. Sticky until a tmux client lands on the
     /// window (clicking the row does that). See `UnseenPings`.
@@ -146,6 +154,10 @@ pub struct WindowView {
     /// window that is there shows a view of it, and nothing is to be typed there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asleep: Option<String>,
+    /// It sleeps and wants nothing of a person, so "hide sleeping" may leave it out
+    /// (`mark_hideable`). False from an older dashboard: then nothing is hidden.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hideable: bool,
     /// Mode, spawn tree and messages (`hive msg`, `hive mode`). `None` when there is
     /// nothing to mark — the common case. Computed in Rust; the sidebar only draws it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

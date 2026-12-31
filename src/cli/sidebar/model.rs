@@ -20,6 +20,10 @@ pub enum View {
     Live,
     Attention,
     Projects,
+    /// Never written to `sidebar.json` under this name: an older build refuses the whole file
+    /// for a view it can't name (`Prefs::to_json`).
+    #[serde(skip)]
+    Recent,
 }
 
 /// Where a session lives: its project, and the worktree branch when it is one.
@@ -59,10 +63,17 @@ pub struct Conv {
     pub place: Place,
     pub tier: u8,
     pub rank: Option<u32>,
+    /// Its place by last use, and the day that was (`WindowView::recent_rank`).
+    pub recent: Option<u32>,
+    pub recent_day: u8,
     pub status: Option<SessionStatus>,
     /// It sleeps: its window shows a view of it, and no Claude runs there.
     pub asleep: bool,
+    /// The dashboard says that "hide sleeping" may leave it out.
+    pub hideable: bool,
     pub age: String,
+    /// Since it was last used, what the Recent view is sorted by: "now" for one that works.
+    pub used: String,
     /// Working or blocked: the cache never colours this row's age. From the status, since
     /// the server leaves a skipped session's tier at idle.
     pub busy: bool,
@@ -212,9 +223,13 @@ pub fn conv_rows(
                 place,
                 tier: 2,
                 rank: None,
+                recent: None,
+                recent_day: 0,
                 status: s.status.clone(),
                 asleep: false,
+                hideable: false,
                 age: age_since(s.last_activity.as_deref()),
+                used: age_since(s.last_activity.as_deref()),
                 busy: false,
                 cache: None,
                 unseen: false,
@@ -251,10 +266,18 @@ pub fn conv_rows(
                 place: place.clone(),
                 tier: w.attention,
                 rank: w.attention_rank,
+                recent: w.recent_rank,
+                recent_day: w.recent_day,
                 status: w.status.clone(),
                 asleep: w.asleep.is_some(),
+                hideable: w.hideable,
                 age: if held {
                     w.state_secs.map(|s| dur(u64::from(s))).unwrap_or_default()
+                } else {
+                    age_since(w.last_activity.as_deref())
+                },
+                used: if w.attention == 3 {
+                    dur(0)
                 } else {
                     age_since(w.last_activity.as_deref())
                 },
@@ -351,6 +374,13 @@ pub enum Item {
     /// Dim one-line text (counts, "no conversations").
     Note(String),
     Blank,
+    /// How many rows "hide sleeping" left out of this list. Enter or a click shows them.
+    Asleep(usize),
+    /// Which of them it left out here: projects with nothing else to show, or an open
+    /// project's own. A click shows them too.
+    AsleepHere(String),
+    /// A day heading of the Recent view (`WindowView::recent_day`).
+    Day(u8),
     /// An attention tier heading.
     Tier {
         tier: u8,
@@ -374,7 +404,9 @@ pub enum Item {
         emoji: String,
         label: String,
         archived: bool,
+        /// The rows it holds, and how many more sleep and are hidden.
         count: usize,
+        asleep: usize,
         open: bool,
     },
     /// Index into the conv rows. `flat` = the two-line attention row.
@@ -405,6 +437,7 @@ impl Item {
                 | Item::Frozen { .. }
                 | Item::Section { .. }
                 | Item::ProjectHead { .. }
+                | Item::Asleep(_)
         )
     }
 
@@ -422,6 +455,7 @@ impl Item {
             Item::Frozen { idx, .. } => frozen.get(*idx).map(|f| format!("f:{}", f.key)),
             Item::Section { sect, .. } => Some(format!("s:{sect:?}")),
             Item::ProjectHead { key, .. } => Some(format!("p:{key}")),
+            Item::Asleep(_) => Some("asleep".into()),
             _ => None,
         }
     }
@@ -434,6 +468,27 @@ pub struct ListState<'a> {
     pub frozen_open: bool,
     pub show_archived: bool,
     pub expanded: &'a HashSet<String>,
+    /// The sleeping conversations left out of every view, by id ([`to_hide`]). Empty when
+    /// "hide sleeping" is off.
+    pub hidden: &'a HashSet<String>,
+}
+
+impl ListState<'_> {
+    fn hides(&self, c: &Conv) -> bool {
+        c.session_id
+            .as_ref()
+            .is_some_and(|id| self.hidden.contains(id))
+    }
+}
+
+/// What "hide sleeping" leaves out: what the dashboard says may go, but for the conversation
+/// that is on the person's screen.
+pub fn to_hide(convs: &[Conv], on_screen: impl Fn(&Conv) -> bool) -> HashSet<String> {
+    convs
+        .iter()
+        .filter(|c| c.hideable && !on_screen(c))
+        .filter_map(|c| c.session_id.clone())
+        .collect()
 }
 
 const TIERS: [u8; 4] = [0, 1, 2, 3];
@@ -460,20 +515,41 @@ pub fn build_items(
     projects: &Projects,
 ) -> Vec<Item> {
     let mut items = Vec::new();
+    // Skipped rows have their own fold, which hides them already. Only the Projects view
+    // lists them with the others.
+    let asleep = convs
+        .iter()
+        .filter(|c| st.hides(c) && (st.view == View::Projects || !c.skipped))
+        .count();
+    let nothing = if asleep > 0 {
+        "Nothing awake"
+    } else {
+        "No live conversations"
+    };
+    let flat = |idx: usize| Item::Conv {
+        idx,
+        flat: true,
+        indent: 0,
+        branch: None,
+        tree: 0,
+    };
     // Frozen rows the Live list draws itself, so the Frozen fold leaves them out.
     let mut pulled: HashSet<usize> = HashSet::new();
     match st.view {
         View::Projects => {
+            if asleep > 0 {
+                items.push(Item::Asleep(asleep));
+            }
             projects_view(&mut items, st, convs, frozen, projects);
             return items;
         }
         View::Attention => {
             let mut ranked: Vec<usize> = (0..convs.len())
-                .filter(|&i| !convs[i].skipped && convs[i].rank.is_some())
+                .filter(|&i| !convs[i].skipped && convs[i].rank.is_some() && !st.hides(&convs[i]))
                 .collect();
             ranked.sort_by_key(|&i| convs[i].rank);
             if ranked.is_empty() {
-                items.push(Item::Note("No live conversations".into()));
+                items.push(Item::Note(nothing.into()));
             }
             // Every tier renders open: idle is the list of windows free to take,
             // half of what this view is for.
@@ -491,13 +567,36 @@ pub fn build_items(
                     tier: t,
                     n: mine.len(),
                 });
-                items.extend(mine.into_iter().map(|idx| Item::Conv {
-                    idx,
-                    flat: true,
-                    indent: 0,
-                    branch: None,
-                    tree: 0,
-                }));
+                items.extend(mine.into_iter().map(flat));
+            }
+        }
+        View::Recent => {
+            let listed = |c: &Conv| !c.skipped && c.window_index.is_some();
+            let mut ranked: Vec<usize> = (0..convs.len())
+                .filter(|&i| listed(&convs[i]) && convs[i].recent.is_some())
+                .filter(|&i| !st.hides(&convs[i]))
+                .collect();
+            ranked.sort_by_key(|&i| convs[i].recent);
+            if ranked.is_empty() {
+                // This sidebar restarts itself after an install, the dashboard does not.
+                let old = convs.iter().any(|c| listed(c) && c.recent.is_none());
+                items.push(Item::Note(
+                    if old {
+                        "Restart hive web for this view"
+                    } else {
+                        nothing
+                    }
+                    .into(),
+                ));
+            }
+            let mut day = None;
+            for idx in ranked {
+                let of = convs[idx].recent_day;
+                if day.replace(of) != Some(of) {
+                    items.push(Item::Blank);
+                    items.push(Item::Day(of));
+                }
+                items.push(flat(idx));
             }
         }
         View::Live => {
@@ -539,7 +638,7 @@ pub fn build_items(
                 },
             };
             let mut live: Vec<Row> = (0..convs.len())
-                .filter(|&i| !convs[i].skipped)
+                .filter(|&i| !convs[i].skipped && !st.hides(&convs[i]))
                 .map(Row::Live)
                 .collect();
             live.extend((0..waiting.len()).map(Row::Waiting));
@@ -547,7 +646,7 @@ pub fn build_items(
             // Stable, so a session's windows (and sessions of one project) stay together.
             live.sort_by_cached_key(|&r| project_order(projects, place(r)));
             if live.is_empty() {
-                items.push(Item::Note("No live conversations".into()));
+                items.push(Item::Note(nothing.into()));
             }
             // A worktree session with ONE conversation joins its project's
             // group; one with several keeps a group of its own, as before.
@@ -636,7 +735,7 @@ pub fn build_items(
     if st.view == View::Live {
         let mut listed: HashSet<&str> = convs
             .iter()
-            .filter(|c| !c.skipped)
+            .filter(|c| !c.skipped && !st.hides(c))
             .filter_map(|c| c.session_id.as_deref())
             .collect();
         listed.extend(
@@ -658,6 +757,16 @@ pub fn build_items(
             }
         }
         nest_children(&mut items, convs, frozen);
+        if let Some(gone) = all_asleep(st, convs, &items, frozen, projects) {
+            items.push(Item::Blank);
+            items.push(Item::AsleepHere(gone));
+        }
+    }
+    if asleep > 0 {
+        items.insert(0, Item::Asleep(asleep));
+        if st.view == View::Live {
+            items.insert(1, Item::Blank);
+        }
     }
     let frozen_shown: Vec<usize> = (0..frozen.len()).filter(|i| !pulled.contains(i)).collect();
 
@@ -721,6 +830,41 @@ pub fn build_items(
         }
     }
     items
+}
+
+/// The projects with no row in the Live list because all of theirs sleep and are hidden, with
+/// how many: "All asleep: Avateen 4 · Brain 2". A project must not vanish without a trace.
+fn all_asleep(
+    st: &ListState,
+    convs: &[Conv],
+    items: &[Item],
+    frozen: &[FrozenItem],
+    projects: &Projects,
+) -> Option<String> {
+    let shown: HashSet<String> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Conv { idx, .. } => Some(convs[*idx].place.key.clone()),
+            Item::Frozen { idx, .. } => Some(place_of(&frozen[*idx].session_name, projects).key),
+            _ => None,
+        })
+        .collect();
+    let mut gone: Vec<(&Place, usize)> = Vec::new();
+    for c in convs.iter().filter(|c| st.hides(c) && !c.skipped) {
+        if shown.contains(&c.place.key) {
+            continue;
+        }
+        match gone.iter_mut().find(|(p, _)| p.key == c.place.key) {
+            Some((_, n)) => *n += 1,
+            None => gone.push((&c.place, 1)),
+        }
+    }
+    gone.sort_by_cached_key(|(p, _)| project_order(projects, p));
+    let names: Vec<String> = gone
+        .iter()
+        .map(|(p, n)| format!("{} {n}", p.label))
+        .collect();
+    (!names.is_empty()).then(|| format!("All asleep: {}", names.join(" · ")))
 }
 
 /// The conversation an item is (its id) and the one that spawned it.
@@ -871,6 +1015,17 @@ struct Bucket {
 }
 
 impl Bucket {
+    fn empty(place: &Place) -> Self {
+        Self {
+            place: Place {
+                branch: None,
+                ..place.clone()
+            },
+            own: Vec::new(),
+            worktrees: Vec::new(),
+        }
+    }
+
     fn count(&self) -> usize {
         self.own.len() + self.worktrees.iter().map(|(_, v)| v.len()).sum::<usize>()
     }
@@ -882,14 +1037,7 @@ fn bucket(entries: Vec<(Place, Item)>) -> Vec<Bucket> {
         let i = match out.iter().position(|b| b.place.key == place.key) {
             Some(i) => i,
             None => {
-                out.push(Bucket {
-                    place: Place {
-                        branch: None,
-                        ..place.clone()
-                    },
-                    own: Vec::new(),
-                    worktrees: Vec::new(),
-                });
+                out.push(Bucket::empty(&place));
                 out.len() - 1
             }
         };
@@ -950,9 +1098,15 @@ fn projects_view(
     frozen: &[FrozenItem],
     projects: &Projects,
 ) {
+    // Counted per project, and a project with only those stays among the busy ones.
+    let mut asleep: HashMap<&str, usize> = HashMap::new();
+    for c in convs.iter().filter(|c| st.hides(c)) {
+        *asleep.entry(&c.place.key).or_default() += 1;
+    }
     let mut entries: Vec<(Place, Item)> = convs
         .iter()
         .enumerate()
+        .filter(|(_, c)| !st.hides(c))
         .map(|(i, c)| {
             (
                 c.place.clone(),
@@ -978,6 +1132,11 @@ fn projects_view(
         )
     }));
     let mut buckets = bucket(entries);
+    for c in convs.iter().filter(|c| st.hides(c)) {
+        if !buckets.iter().any(|b| b.place.key == c.place.key) {
+            buckets.push(Bucket::empty(&c.place));
+        }
+    }
     // Env first (the project's auth profile), then name — the same key the
     // empty projects below use, so the whole list reads as one ordering.
     buckets.sort_by_cached_key(|b| project_order(projects, &b.place));
@@ -1020,10 +1179,14 @@ fn projects_view(
             label: b.place.label.clone(),
             archived: archived.contains(key.as_str()),
             count: b.count(),
+            asleep: asleep.get(key.as_str()).copied().unwrap_or(0),
             open,
         });
         if open {
             push_body(items, b);
+            if let Some(n) = asleep.get(key.as_str()) {
+                items.push(Item::AsleepHere(format!("{n} asleep")));
+            }
         }
     }
     for p in empties {
@@ -1034,6 +1197,7 @@ fn projects_view(
             label: p.display_name.clone(),
             archived: p.archived,
             count: 0,
+            asleep: 0,
             open,
         });
         if open {
@@ -1223,6 +1387,7 @@ mod tests {
             frozen_open: false,
             show_archived: false,
             expanded: &HashSet::new(),
+            hidden: &HashSet::new(),
         };
         let mut fz = frozen("🐝 [hive] old", "Waiting: reply to m_1");
         fz.key = "frozen-child".into();
@@ -1268,14 +1433,19 @@ mod tests {
         f
     }
 
-    fn live_state() -> ListState<'static> {
+    fn no_ids() -> &'static HashSet<String> {
         static NONE: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+        NONE.get_or_init(HashSet::new)
+    }
+
+    fn live_state() -> ListState<'static> {
         ListState {
             view: View::Live,
             skipped_open: false,
             frozen_open: true,
             show_archived: false,
-            expanded: NONE.get_or_init(HashSet::new),
+            expanded: no_ids(),
+            hidden: no_ids(),
         }
     }
 
@@ -1487,6 +1657,7 @@ mod tests {
             frozen_open: true,
             show_archived: false,
             expanded,
+            hidden: no_ids(),
         }
     }
 
@@ -1696,6 +1867,241 @@ mod tests {
         let items = build_items(&closed, &convs, &fz, &Projects::default());
         assert_eq!(titles(&items, &convs), ["live"]);
         assert!(!items.iter().any(|i| matches!(i, Item::Frozen { .. })));
+    }
+
+    /// Conversations by session: (id, last-used rank, asleep and hideable, spawned by).
+    type Row<'a> = (&'a str, u32, bool, Option<&'a str>);
+
+    fn hive() -> Projects {
+        Projects::new(vec![project("hive", "hive", false)])
+    }
+
+    fn rows(sessions: &[(&str, &[Row])]) -> Vec<Conv> {
+        let views: Vec<SessionView> = sessions
+            .iter()
+            .map(|(name, rows)| {
+                let windows = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (id, rank, sleeps, parent))| {
+                        let at = (i + 1).to_string();
+                        let mut w = win(&at, id, 2, Some(*rank), SessionStatus::Waiting);
+                        w.session_id = Some(id.to_string());
+                        w.recent_rank = Some(*rank);
+                        w.marks = parent.and_then(|p| marked(Some(p)));
+                        if *sleeps {
+                            w.status = None;
+                            w.asleep = Some(String::new());
+                            w.hideable = true;
+                        }
+                        w
+                    })
+                    .collect();
+                session(name, false, windows)
+            })
+            .collect();
+        conv_rows(&views, &hive(), now())
+    }
+
+    /// The list as text: one entry per item, blanks left out.
+    fn drawn(items: &[Item], convs: &[Conv]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|it| {
+                Some(match it {
+                    Item::Conv {
+                        idx, tree, branch, ..
+                    } => format!(
+                        "{}{}{}",
+                        "↳".repeat(*tree as usize),
+                        convs[*idx].title,
+                        branch
+                            .as_ref()
+                            .map(|b| format!(" ⎇{b}"))
+                            .unwrap_or_default()
+                    ),
+                    Item::Asleep(n) => format!("({n} asleep)"),
+                    Item::AsleepHere(s) => format!("({s})"),
+                    Item::Day(d) => format!("day {d}"),
+                    Item::Tier { tier, n } => format!("tier {tier} {n}"),
+                    Item::Group { label, .. } => format!("# {label}"),
+                    Item::ProjectHead {
+                        label,
+                        count,
+                        asleep,
+                        ..
+                    } => format!("# {label} {count}+{asleep}"),
+                    Item::Note(s) => s.clone(),
+                    Item::Worktree(b) => format!("## {b}"),
+                    _ => return None,
+                })
+            })
+            .collect()
+    }
+
+    fn view(view: View, convs: &[Conv], on_screen: &str) -> Vec<String> {
+        let hidden = to_hide(convs, |c| c.session_id.as_deref() == Some(on_screen));
+        let open: HashSet<String> = convs.iter().map(|c| c.place.key.clone()).collect();
+        let st = ListState {
+            hidden: &hidden,
+            ..state(view, &open)
+        };
+        drawn(&build_items(&st, convs, &[], &hive()), convs)
+    }
+
+    #[test]
+    fn recent_follows_the_servers_order_under_day_headings() {
+        let mut convs = rows(&[
+            ("📁 hive", &[("c", 2, false, None), ("a", 0, false, None)]),
+            ("🐝 [hive] wt", &[("b", 1, true, None)]),
+            ("📁 other", &[("d", 3, false, None), ("s", 9, false, None)]),
+        ]);
+        for (i, day) in [(0, 1), (3, 3)] {
+            convs[i].recent_day = day;
+        }
+        convs[4].skipped = true;
+        convs[4].recent = None;
+        let ex = HashSet::new();
+        let st = ListState {
+            skipped_open: false,
+            ..state(View::Recent, &ex)
+        };
+        let items = build_items(&st, &convs, &[], &hive());
+        // The sleeping one is in it. The skipped one stays in its fold.
+        assert_eq!(
+            drawn(&items, &convs),
+            ["day 0", "a", "b", "day 1", "c", "day 3", "d"]
+        );
+        // Each row says where it lives, so it takes the two-line form.
+        assert!(items
+            .iter()
+            .all(|it| !matches!(it, Item::Conv { flat: false, .. })));
+    }
+
+    #[test]
+    fn recent_says_so_when_the_dashboard_is_older_than_the_sidebar() {
+        let mut convs = rows(&[("📁 hive", &[("a", 0, false, None)])]);
+        convs[0].recent = None;
+        assert_eq!(
+            view(View::Recent, &convs, ""),
+            ["Restart hive web for this view"]
+        );
+        assert_eq!(view(View::Recent, &[], ""), ["No live conversations"]);
+    }
+
+    #[test]
+    fn one_that_works_reads_as_used_now_in_recent() {
+        let s = [session(
+            "s",
+            false,
+            vec![
+                win("1", "busy", 3, Some(0), SessionStatus::Working),
+                win("2", "asks", 0, Some(1), SessionStatus::QuestionAsked),
+            ],
+        )];
+        let convs = conv_rows(&s, &hive(), now());
+        assert_eq!((&*convs[0].used, &*convs[0].age), ("now", "2m"));
+        assert_eq!((&*convs[1].used, &*convs[1].age), ("30m", "2m"));
+    }
+
+    #[test]
+    fn hiding_leaves_a_count_in_every_view_and_no_project_without_a_trace() {
+        let convs = rows(&[
+            ("📁 hive", &[("a", 0, false, None), ("z1", 1, true, None)]),
+            ("📊 Ava", &[("z2", 2, true, None)]),
+            // Its branch is not the only conversation there, but the only one drawn.
+            (
+                "🐝 [hive] wt",
+                &[("b", 3, false, None), ("z3", 4, true, None)],
+            ),
+        ]);
+        assert_eq!(
+            view(View::Live, &convs, ""),
+            ["(3 asleep)", "# hive", "a", "b ⎇wt", "(All asleep: Ava 1)"]
+        );
+        assert_eq!(
+            view(View::Attention, &convs, ""),
+            ["(3 asleep)", "tier 2 2", "a", "b"]
+        );
+        assert_eq!(
+            view(View::Recent, &convs, ""),
+            ["(3 asleep)", "day 0", "a", "b"]
+        );
+        let projects = view(View::Projects, &convs, "");
+        assert_eq!(projects[..2], ["(3 asleep)", "2 projects"]);
+        assert!(projects.contains(&"# Ava 0+1".to_string()), "{projects:?}");
+        assert!(projects.contains(&"(1 asleep)".to_string()), "{projects:?}");
+        assert!(!projects.iter().any(|r| r == "No conversations"));
+    }
+
+    #[test]
+    fn what_is_on_the_screen_or_not_marked_hideable_stays() {
+        let mut convs = rows(&[(
+            "📁 hive",
+            &[
+                ("z1", 0, true, None),
+                ("z2", 1, true, None),
+                ("wants", 2, true, None),
+            ],
+        )]);
+        // It sleeps, and the dashboard says that something is open.
+        convs[2].hideable = false;
+        assert_eq!(
+            view(View::Recent, &convs, "z1"),
+            ["(1 asleep)", "day 0", "z1", "wants"]
+        );
+    }
+
+    #[test]
+    fn with_all_of_them_asleep_the_list_says_that_and_not_that_there_are_none() {
+        let convs = rows(&[("📁 hive", &[("z", 0, true, None)])]);
+        for v in [View::Live, View::Attention, View::Recent] {
+            let got = view(v, &convs, "");
+            assert_eq!(got[..2], ["(1 asleep)", "Nothing awake"], "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_child_whose_manager_is_hidden_stands_on_its_own_and_takes_its_own_along() {
+        let tree = |mgr: bool, kid: bool| {
+            rows(&[
+                ("📁 hive", &[("mgr", 0, mgr, None), ("x", 1, false, None)]),
+                ("🐝 [hive] kid", &[("kid", 2, kid, Some("mgr"))]),
+                ("🐝 [hive] leaf", &[("leaf", 3, false, Some("kid"))]),
+            ])
+        };
+        assert_eq!(
+            view(View::Live, &tree(false, false), ""),
+            ["# hive", "mgr", "↳kid", "↳↳leaf", "x"]
+        );
+        // Under its project, named by its branch, with its own child under it.
+        assert_eq!(
+            view(View::Live, &tree(true, false), ""),
+            ["(1 asleep)", "# hive", "x", "kid ⎇kid", "↳leaf"]
+        );
+        // The other way round only the child goes, and its own stands on its own.
+        assert_eq!(
+            view(View::Live, &tree(false, true), ""),
+            ["(1 asleep)", "# hive", "mgr", "x", "leaf ⎇leaf"]
+        );
+    }
+
+    #[test]
+    fn a_frozen_child_of_a_hidden_manager_is_back_in_the_frozen_fold() {
+        let convs = rows(&[("📁 hive", &[("mgr", 0, true, None), ("x", 1, false, None)])]);
+        let mut fz = frozen("🐝 [hive] old", "parked");
+        fz.marks = marked(Some("mgr"));
+        let folded = |hidden: &HashSet<String>| {
+            let ex = HashSet::new();
+            let st = ListState {
+                hidden,
+                ..state(View::Live, &ex)
+            };
+            let items = build_items(&st, &convs, &[fz.clone()], &hive());
+            items.iter().any(|it| matches!(it, Item::Section { .. }))
+        };
+        assert!(!folded(no_ids()), "nested under its manager");
+        assert!(folded(&to_hide(&convs, |_| false)));
     }
 
     #[test]

@@ -521,9 +521,12 @@ fn conv_to_window_view(c: &Conversation, is_auto_approve: bool) -> WindowView {
         unreviewed_work: false,
         state_secs: None,
         attention_rank: None,
+        recent_rank: None,
+        recent_day: 0,
         unseen: false,
         marks: None,
         asleep: c.asleep.clone(),
+        hideable: false,
         status_since_ms: c.status_since_ms,
     }
 }
@@ -934,6 +937,80 @@ fn rank_attention(views: &mut [SessionView]) {
     }
 }
 
+/// Give each window its place by when it was last used (`recent_rank`), the latest first, and
+/// the day that was (`recent_day`). One order for the sidebar and the phone page.
+///
+/// One that works right now counts as used now. Those share the top and are told apart by
+/// session and window alone: their `last_activity` moves with every tool call, and rows that
+/// trade places all the time can't be clicked. A machine that is not answering shows a state
+/// that may be over, so its rows go by their time. Unlike in the attention order they are
+/// listed: when a conversation was last used stays true.
+pub(crate) fn rank_recent<Tz: chrono::TimeZone>(
+    views: &mut [SessionView],
+    now: &chrono::DateTime<Tz>,
+) {
+    let today = now.date_naive();
+    let mut keys = Vec::new();
+    for (vi, view) in views.iter_mut().enumerate() {
+        if view.skipped {
+            continue;
+        }
+        for (wi, w) in view.windows.iter_mut().enumerate() {
+            let works =
+                !view.unreachable && tier_for(w.status.as_ref(), false) == AttentionTier::Working;
+            let used = w
+                .last_activity
+                .as_deref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+            w.recent_day = match used {
+                _ if works => 0,
+                None => 3,
+                Some(t) => {
+                    let day = t.with_timezone(&now.timezone()).date_naive();
+                    match (today - day).num_days() {
+                        ..=0 => 0,
+                        1 => 1,
+                        2..=6 => 2,
+                        _ => 3,
+                    }
+                }
+            };
+            let at = match used {
+                _ if works => i64::MAX,
+                None => i64::MIN,
+                Some(t) => t.timestamp_millis(),
+            };
+            // Session and window make the order total, as in `attention_key`.
+            let key = (
+                std::cmp::Reverse(at),
+                view.name.clone(),
+                w.window_index.clone(),
+            );
+            keys.push((key, vi, wi));
+        }
+    }
+    keys.sort();
+    for (rank, (_, vi, wi)) in keys.into_iter().enumerate() {
+        views[vi].windows[wi].recent_rank = Some(rank as u32);
+    }
+}
+
+/// Mark what "hide sleeping" may leave out: it sleeps, and nothing about it wants a person, that
+/// is no ping nobody looked at and no message still open. Runs after `annotate_marks` and
+/// `mark_pings`, which it reads. The window on a person's screen is each client's own to keep.
+///
+/// Another machine's row is never marked: its messages are not on the wire, so whether it owes
+/// someone a reply can't be told from here.
+pub(crate) fn mark_hideable(views: &mut [SessionView]) {
+    for w in views.iter_mut().flat_map(|s| s.windows.iter_mut()) {
+        w.hideable = w.asleep.is_some()
+            && w.status.is_none()
+            && w.host.is_none()
+            && !w.unseen
+            && !w.marks.as_ref().is_some_and(|m| m.has_open_messages());
+    }
+}
+
 /// The total order behind both the sidebar's attention view and `cycle-free`.
 ///
 /// Every component is load-bearing:
@@ -1070,8 +1147,11 @@ mod tests {
             unreviewed_work: false,
             state_secs: None,
             attention_rank: None,
+            recent_rank: None,
+            recent_day: 0,
             unseen: false,
             asleep: None,
+            hideable: false,
             marks: None,
             status_since_ms: None,
             cache: None,
@@ -1505,6 +1585,179 @@ mod tests {
         // what stops ties reshuffling between polls.
         assert_eq!(views[1].windows[0].attention_rank, Some(0)); // a-session
         assert_eq!(views[0].windows[0].attention_rank, Some(1)); // b-session
+    }
+
+    /// The ids by `recent_rank`, each with its day.
+    fn recent(views: &mut [SessionView]) -> Vec<(String, u8)> {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-31T01:00:00-03:00").unwrap();
+        rank_recent(views, &now);
+        let mut rows: Vec<&WindowView> = views
+            .iter()
+            .flat_map(|s| s.windows.iter())
+            .filter(|w| w.recent_rank.is_some())
+            .collect();
+        rows.sort_by_key(|w| w.recent_rank);
+        let ranks: Vec<_> = rows.iter().map(|w| w.recent_rank.unwrap()).collect();
+        assert_eq!(ranks, (0..rows.len() as u32).collect::<Vec<_>>());
+        rows.iter()
+            .map(|w| (w.session_id.clone().unwrap(), w.recent_day))
+            .collect()
+    }
+
+    fn used(id: &str, status: Option<SessionStatus>, at: &str) -> WindowView {
+        let mut w = win(id, status, "");
+        w.window_index = id.into();
+        w.last_activity = (!at.is_empty()).then(|| at.to_string());
+        w
+    }
+
+    #[test]
+    fn recent_puts_the_last_used_first_whatever_its_state() {
+        let idle = || Some(SessionStatus::Waiting);
+        let mut nap = used("nap", None, "2026-12-30T22:00:00-03:00");
+        nap.asleep = Some(String::new());
+        let mut views = vec![
+            session(
+                "a",
+                false,
+                vec![
+                    used("never", idle(), ""),
+                    used("week", idle(), "2026-12-25T12:00:00-03:00"),
+                    used("old", idle(), "2026-12-24T23:59:00-03:00"),
+                    // 00:30 here, still the 31st in UTC as well: the offset is this machine's.
+                    used("today", idle(), "2026-12-31T03:30:00Z"),
+                ],
+            ),
+            session(
+                "skipped",
+                true,
+                vec![used("s", idle(), "2026-12-31T03:59:00Z")],
+            ),
+            session(
+                "b",
+                false,
+                vec![
+                    nap,
+                    // 23:30 yesterday here, though UTC already says the 31st.
+                    used(
+                        "late",
+                        Some(SessionStatus::PlanReview),
+                        "2026-12-31T02:30:00Z",
+                    ),
+                    // Works, though its last entry is from days ago.
+                    used("busy", Some(SessionStatus::Working), "2026-12-20T00:00:00Z"),
+                ],
+            ),
+        ];
+        let want = [
+            ("busy", 0),
+            ("today", 0),
+            ("late", 1),
+            ("nap", 1),
+            ("week", 2),
+            ("old", 3),
+            ("never", 3),
+        ]
+        .map(|(id, day)| (id.to_string(), day));
+        assert_eq!(recent(&mut views), want);
+        // In whatever order the sessions come.
+        views.reverse();
+        assert_eq!(recent(&mut views), want);
+    }
+
+    #[test]
+    fn those_that_work_hold_their_place_while_they_do() {
+        let works = |id: &str, at: &str| used(id, Some(SessionStatus::Working), at);
+        let order = |a: &str, b: &str| {
+            let ids: Vec<String> = recent(&mut [
+                session("b", false, vec![works("2", b)]),
+                session("a", false, vec![works("1", a)]),
+            ])
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+            ids
+        };
+        // Each tool call stamps the time of one of them.
+        let (early, late) = ("2026-12-31T03:00:00Z", "2026-12-31T03:01:00Z");
+        assert_eq!(order(early, late), ["1", "2"]);
+        assert_eq!(order(late, early), ["1", "2"]);
+        // Two used in the same instant are told apart by session, then window.
+        let mut same = [
+            session("b", false, vec![used("1", None, early)]),
+            session(
+                "a",
+                false,
+                vec![used("3", None, early), used("2", None, early)],
+            ),
+        ];
+        let ids: Vec<String> = recent(&mut same).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["2", "3", "1"]);
+    }
+
+    #[test]
+    fn a_silent_machines_row_goes_by_its_time_even_if_it_last_worked() {
+        let mut away = session(
+            "x @mini",
+            false,
+            vec![used(
+                "away",
+                Some(SessionStatus::Working),
+                "2026-12-30T12:00:00Z",
+            )],
+        );
+        away.host = Some("mini".into());
+        let here = session("a", false, vec![used("here", None, "2026-12-31T03:00:00Z")]);
+        let mut views = [away, here];
+        assert_eq!(recent(&mut views)[0].0, "away", "answering: it works now");
+        views[0].unreachable = true;
+        assert_eq!(
+            recent(&mut views),
+            [("here".to_string(), 0), ("away".to_string(), 1)]
+        );
+    }
+
+    #[test]
+    fn only_a_sleeping_conversation_that_wants_nothing_may_be_hidden() {
+        use crate::common::reports::{ConvMarks, WaitMode};
+        let hideable = |change: &dyn Fn(&mut WindowView)| {
+            let mut w = win("a", None, "");
+            w.asleep = Some(String::new());
+            change(&mut w);
+            let mut views = [session("s", false, vec![w])];
+            mark_hideable(&mut views);
+            views[0].windows[0].hideable
+        };
+        let marks = |m: ConvMarks| move |w: &mut WindowView| w.marks = Some(m.clone());
+        assert!(hideable(&|_| {}));
+        assert!(!hideable(&|w| w.asleep = None), "awake");
+        assert!(!hideable(&|w| w.unseen = true), "a ping nobody saw");
+        assert!(!hideable(&marks(ConvMarks {
+            owed: 1,
+            ..Default::default()
+        })));
+        assert!(!hideable(&marks(ConvMarks {
+            unread: 1,
+            ..Default::default()
+        })));
+        assert!(
+            !hideable(&marks(ConvMarks {
+                waiting: Some(WaitMode::Reply),
+                ..Default::default()
+            })),
+            "its question has no answer yet"
+        );
+        // A Claude that runs wins over the record of the sleep.
+        assert!(!hideable(&|w| w.status = Some(SessionStatus::PlanReview)));
+        assert!(!hideable(&|w| w.host = Some("mini".into())), "can't tell");
+        // Neither a mode, nor a manager, nor waiting for its children is a wish.
+        assert!(hideable(&marks(ConvMarks {
+            mode: Some(crate::common::modes::Mode::Ship),
+            reports_to: Some("m".into()),
+            children: 2,
+            waiting: Some(WaitMode::All),
+            ..Default::default()
+        })));
     }
 
     #[test]

@@ -91,6 +91,8 @@ pub(super) fn dot(c: &model::Conv) -> &'static str {
 }
 
 const TIERS: [&str; 4] = ["NEEDS YOU", "READY FOR REVIEW", "IDLE", "WORKING"];
+/// By `WindowView::recent_day`. Not "this week": on a Monday that would hold nothing.
+const DAYS: [&str; 4] = ["TODAY", "YESTERDAY", "LAST 7 DAYS", "OLDER"];
 
 /// `⎇ branch ` ahead of a coupled FROZEN row's note, cut so the note keeps at
 /// least half the room: the branch says which worktree, the note says why it
@@ -239,21 +241,24 @@ impl App {
             .filter(|c| !c.skipped && c.window_index.is_some())
             .collect();
         let need = live.iter().filter(|c| c.blocks()).count();
-        let title = if self.prefs.view == View::Projects {
-            "PROJECTS".to_string()
-        } else if need > 0 {
-            format!("{} LIVE · {need} NEED YOU", live.len())
-        } else {
-            format!("{} LIVE", live.len())
-        };
         // `@pc ✗`: a machine listed here is not answering; its rows are as last seen.
-        let title = self
-            .focus
-            .remotes_down
-            .iter()
-            .fold(title, |t, name| format!("{t} · @{name} ✗"));
+        let down = |title: String| {
+            let down = self.focus.remotes_down.iter();
+            down.fold(title, |t, name| format!("{t} · @{name} ✗"))
+        };
+        // In the order they are tried: a narrow split has no room for both counts.
+        let titles = if self.prefs.view == View::Projects {
+            vec![down("PROJECTS".to_string())]
+        } else if need > 0 {
+            vec![
+                down(format!("{} LIVE · {need} NEED YOU", live.len())),
+                down(format!("{need} NEED YOU")),
+            ]
+        } else {
+            vec![down(format!("{} LIVE", live.len()))]
+        };
 
-        // Right to left: mute, projects, attention, archived. Archived is the
+        // Right to left: mute, the views, sleeping, archived. Archived is the
         // leftmost so it's the only one that moves when it appears — the view
         // toggles are the way back and must stay put (same rule as the web).
         let t = self.theme;
@@ -285,6 +290,8 @@ impl App {
             ),
             (" P ".into(), on(view == View::Projects), Ctl::Projects),
             (" ! ".into(), on(view == View::Attention), Ctl::Attention),
+            (" R ".into(), on(view == View::Recent), Ctl::Recent),
+            (" Z ".into(), on(self.prefs.hide_asleep), Ctl::HideAsleep),
         ];
         if view == View::Projects {
             ctls.push((" A ".into(), on(self.prefs.show_archived), Ctl::Archived));
@@ -300,8 +307,13 @@ impl App {
         }
         placed.reverse();
         // No bee here: it read as part of the first project when that one is hive.
-        let left = format!(" {title}");
-        let left = fit_cells(&left, (x as usize).saturating_sub(1));
+        let room = (x as usize).saturating_sub(1);
+        let title = titles
+            .iter()
+            .find(|t| width(t) < room)
+            .or(titles.last())
+            .map_or("", String::as_str);
+        let left = fit_cells(&format!(" {title}"), room);
         let mut spans = vec![Span::styled(
             left,
             Style::new().fg(t.text).add_modifier(Modifier::BOLD),
@@ -409,6 +421,31 @@ impl App {
         match item {
             Item::Note(s) => out.push(Line::styled(format!(" {s}"), t.dim()), vec![]),
             Item::Blank => out.push(Line::raw(""), vec![]),
+            Item::Asleep(n) => {
+                let text = fit_cells(&format!(" {n} asleep"), w.saturating_sub(5));
+                out.push(
+                    Line::from(vec![
+                        Span::styled(text, base.patch(t.dim())),
+                        Span::styled("show ", base.fg(if hovered { t.primary } else { t.faint })),
+                    ]),
+                    whole(w),
+                );
+            }
+            Item::AsleepHere(text) => {
+                // Inside an open project it lines up with the rows, else with the headings.
+                let gutter = if self.prefs.view == View::Projects {
+                    "    "
+                } else {
+                    " "
+                };
+                for line in wrap_words(text, w.saturating_sub(gutter.len() + 1)) {
+                    out.push(Line::styled(format!("{gutter}{line}"), t.dim()), whole(w));
+                }
+            }
+            Item::Day(d) => {
+                let label = DAYS.get(*d as usize).copied().unwrap_or("OLDER");
+                out.push(Line::styled(format!(" {label}"), t.label()), vec![]);
+            }
             Item::Tier { tier, n } => {
                 let label = TIERS.get(*tier as usize).copied().unwrap_or("OTHER");
                 let color = match tier {
@@ -465,6 +502,7 @@ impl App {
                 label,
                 archived,
                 count,
+                asleep,
                 open,
             } => {
                 let (b, hit) = bell(key);
@@ -474,6 +512,11 @@ impl App {
                     (true, n) => format!(" ARCH {n}"),
                     (false, 0) => String::new(),
                     (false, n) => format!(" {n}"),
+                };
+                let tail = match (asleep, count) {
+                    (0, _) => tail,
+                    (z, 0) => format!("{tail} {z} asleep"),
+                    (z, _) => format!("{tail} · {z} asleep"),
                 };
                 let head = format!(" {caret} {} {}", emoji_or(emoji), label.to_uppercase());
                 let head_w = w.saturating_sub(3 + width(&tail));
@@ -563,6 +606,11 @@ impl App {
                     (Some(b), _) if !*flat => format!("⎇ {b}"),
                     _ => c.title.clone(),
                 };
+                let age = if self.prefs.view == View::Recent {
+                    &c.used
+                } else {
+                    &c.age
+                };
                 let age_fg = t.age(c.cache.filter(|_| !c.busy), chrono::Utc::now());
                 let mark = msg_mark(marks, card, &t);
                 let place_fg = if current { t.on_current } else { t.faint };
@@ -576,7 +624,7 @@ impl App {
                     Span::styled(fit_cells(&label, title_w), title_style),
                     Span::styled(" ", card),
                     mark,
-                    Span::styled(format!("{:>3} ", c.age), card.fg(age_fg)),
+                    Span::styled(format!("{age:>3} "), card.fg(age_fg)),
                     Span::styled(dot(c), card.fg(t.state(&c.status))),
                 ]);
                 out.push(Line::from(spans), whole(w));

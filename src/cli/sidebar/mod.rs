@@ -8,8 +8,8 @@
 //! computed by the web data thread's one gather. That keeps the attention order
 //! identical to `Ctrl+g`, and N sidebars (one per tab) as cheap as N HTTP polls.
 //!
-//! Layout, top to bottom: header (counts + view / archived / mute toggles), the
-//! list (Live · Attention · Projects, with Skipped and Frozen folded below), then
+//! Layout, top to bottom: header (counts + view / sleeping / archived / mute toggles), the
+//! list (Live · Attention · Recent · Projects, with Skipped and Frozen folded below), then
 //! four panes — Details (board column, spend, git), Project (every conversation in
 //! this one's project, by column), Notes, Todos — each collapsible and resizable
 //! by dragging its header.
@@ -74,6 +74,9 @@ enum KeyFocus {
 #[serde(default)]
 struct Prefs {
     view: View,
+    /// `view` is [`View::Recent`]. In the file only, see [`Prefs::to_json`].
+    recent_view: bool,
+    hide_asleep: bool,
     skipped_open: bool,
     frozen_open: bool,
     show_archived: bool,
@@ -93,6 +96,8 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             view: View::Live,
+            recent_view: false,
+            hide_asleep: false,
             skipped_open: false,
             frozen_open: false,
             show_archived: false,
@@ -117,12 +122,36 @@ impl Prefs {
     fn load() -> Self {
         Self::path()
             .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| Self::from_json(&s).ok())
             .unwrap_or_default()
     }
 
+    fn from_json(s: &str) -> serde_json::Result<Self> {
+        let mut p: Self = serde_json::from_str(s)?;
+        if p.recent_view {
+            p.view = View::Recent;
+        }
+        Ok(p)
+    }
+
+    /// The Recent view is written beside `view`, which then says `live`. A build from before it
+    /// refuses the whole file for a view it can't name, and saves its defaults over the rest.
+    /// (Such a build drops the fields it doesn't know when it saves: only those are lost.)
+    fn to_json(&self) -> serde_json::Result<String> {
+        let mut out = self.clone();
+        out.recent_view = self.view == View::Recent;
+        if out.recent_view {
+            out.view = View::Live;
+        }
+        serde_json::to_string_pretty(&out)
+    }
+
     fn save(&self) {
-        if let (Some(p), Ok(s)) = (Self::path(), serde_json::to_string_pretty(self)) {
+        // The person's own file: a unit test runs with their $HOME.
+        if cfg!(test) {
+            return;
+        }
+        if let (Some(p), Ok(s)) = (Self::path(), self.to_json()) {
             let tmp = p.with_extension("json.tmp");
             if std::fs::write(&tmp, s).is_ok() {
                 let _ = std::fs::rename(tmp, p);
@@ -194,6 +223,8 @@ pub(crate) enum Ctl {
     Archived,
     Attention,
     Projects,
+    Recent,
+    HideAsleep,
     Mute,
 }
 
@@ -257,7 +288,9 @@ pub(crate) struct App {
     api: Api,
     prefs: Prefs,
     sessions: Vec<SessionView>,
-    /// Rows that arrived while the pointer hovered the attention list.
+    /// The sleeping conversations left out of the list, by id (`refresh_hidden`).
+    hidden: HashSet<String>,
+    /// Rows that arrived while the pointer hovered a list whose rows can move.
     pending: Option<Vec<SessionView>>,
     convs: Vec<Conv>,
     frozen: Vec<FrozenItem>,
@@ -505,6 +538,7 @@ impl App {
             api,
             prefs: Prefs::load(),
             sessions: Vec::new(),
+            hidden: HashSet::new(),
             pending: None,
             convs: Vec::new(),
             frozen: Vec::new(),
@@ -630,9 +664,11 @@ impl App {
             Msg::Active(Ok(v)) => {
                 self.error = None;
                 // Don't move a click target out from under the pointer: in the
-                // attention view a row can change tier and jump between deciding
-                // to click and clicking.
-                if self.prefs.view == View::Attention && self.hovering_recently() {
+                // attention and recent views a row can jump between deciding to
+                // click and clicking, and one that falls asleep can be hidden.
+                let moves = matches!(self.prefs.view, View::Attention | View::Recent)
+                    || self.prefs.hide_asleep;
+                if moves && self.hovering_recently() {
                     self.pending = Some(v);
                 } else {
                     self.apply_sessions(v);
@@ -745,6 +781,44 @@ impl App {
         }
     }
 
+    /// What moves rows, before each draw, but not while the pointer is over the list: rows that
+    /// were held back, and what "hide sleeping" leaves out. A click moves the focus, and the
+    /// sleeping row it leaves would go at once and pull the others up under the pointer.
+    fn settle_list(&mut self) -> bool {
+        if self.hovering_recently() {
+            return false;
+        }
+        let held = self.pending.is_some();
+        self.take_pending();
+        self.refresh_hidden() || held
+    }
+
+    /// Work out anew what "hide sleeping" leaves out. Returns whether that changed.
+    fn refresh_hidden(&mut self) -> bool {
+        let now = if self.prefs.hide_asleep {
+            model::to_hide(&self.convs, |c| self.is_current(c))
+        } else {
+            HashSet::new()
+        };
+        let changed = now != self.hidden;
+        self.hidden = now;
+        changed
+    }
+
+    fn toggle_hide_asleep(&mut self) {
+        self.prefs.hide_asleep ^= true;
+        self.prefs.save();
+        self.take_pending();
+        self.refresh_hidden();
+    }
+
+    /// The person changed the list: what was held back for the pointer goes in now.
+    fn take_pending(&mut self) {
+        if let Some(p) = self.pending.take() {
+            self.apply_sessions(p);
+        }
+    }
+
     fn apply_sessions(&mut self, v: Vec<SessionView>) {
         self.sessions = v;
         self.seen.clear();
@@ -764,11 +838,7 @@ impl App {
         let mut changed = false;
         let stale = |at: Option<Instant>, ttl: u64| at.is_none_or(|t| t.elapsed().as_secs() >= ttl);
 
-        if self.pending.is_some() && !self.hovering_recently() {
-            let v = self.pending.take().unwrap();
-            self.apply_sessions(v);
-            changed = true;
-        }
+        changed |= self.settle_list();
         if stale(self.frozen_at, 5) {
             self.frozen_at = Some(Instant::now());
             self.api.fetch_frozen();
@@ -908,6 +978,7 @@ impl App {
             frozen_open: self.prefs.frozen_open,
             show_archived: self.prefs.show_archived,
             expanded: &self.expanded,
+            hidden: &self.hidden,
         };
         model::build_items(&st, &self.convs, &self.frozen, &self.projects)
     }
@@ -920,7 +991,11 @@ impl App {
                 .iter()
                 .position(|i| i.key(&self.convs, &self.frozen).as_ref() == Some(k))
         });
-        found.or_else(|| items.iter().position(Item::selectable))
+        // The line that shows the hidden ones comes first, and Enter is for a row.
+        let row = |i: &Item| i.selectable() && !matches!(i, Item::Asleep(_));
+        found
+            .or_else(|| items.iter().position(row))
+            .or_else(|| items.iter().position(Item::selectable))
     }
 
     fn select(&mut self, items: &[Item], i: usize) {
@@ -969,6 +1044,7 @@ impl App {
                 }
                 self.prefs.save();
             }
+            Item::Asleep(_) | Item::AsleepHere(_) => self.toggle_hide_asleep(),
             // Toggle: the guard's `remove` collapses an open project; only a
             // closed one falls through to be opened.
             Item::ProjectHead { key, .. } if !self.expanded.remove(key) => {
@@ -1021,9 +1097,8 @@ impl App {
         self.prefs.view = if self.prefs.view == v { View::Live } else { v };
         self.prefs.save();
         self.list_scroll = 0;
-        if let Some(p) = self.pending.take() {
-            self.apply_sessions(p);
-        }
+        self.take_pending();
+        self.refresh_hidden();
     }
 
     fn selected_project(&self) -> Option<String> {
@@ -1356,6 +1431,8 @@ impl App {
             }
             Hit::Ctl(Ctl::Attention) => self.set_view(View::Attention),
             Hit::Ctl(Ctl::Projects) => self.set_view(View::Projects),
+            Hit::Ctl(Ctl::Recent) => self.set_view(View::Recent),
+            Hit::Ctl(Ctl::HideAsleep) => self.toggle_hide_asleep(),
             Hit::Ctl(Ctl::Mute) => self.api.toggle_mute(),
             Hit::Mute(key) => self.api.toggle_project_mute(key),
             Hit::Mode(id) => {
@@ -1502,6 +1579,8 @@ impl App {
             }
             KeyCode::Char('a') => self.set_view(View::Attention),
             KeyCode::Char('p') => self.set_view(View::Projects),
+            KeyCode::Char('r') => self.set_view(View::Recent),
+            KeyCode::Char('z') => self.toggle_hide_asleep(),
             KeyCode::Char('A') => {
                 self.prefs.show_archived ^= true;
                 self.prefs.save();
@@ -1697,6 +1776,7 @@ pub(crate) enum TodoLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::messages::SessionStatus;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use serde_json::Value;
@@ -1745,6 +1825,144 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The preferences as builds before the Recent view read and wrote them.
+    #[derive(Serialize, Deserialize)]
+    #[serde(default)]
+    struct OldPrefs {
+        view: OldView,
+        frozen_open: bool,
+        notes_h: u16,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum OldView {
+        Live,
+        Attention,
+        Projects,
+    }
+
+    impl Default for OldPrefs {
+        fn default() -> Self {
+            Self {
+                view: OldView::Live,
+                frozen_open: false,
+                notes_h: 5,
+            }
+        }
+    }
+
+    #[test]
+    fn the_preferences_survive_an_older_build_and_come_from_one() {
+        let mine = Prefs {
+            view: View::Recent,
+            hide_asleep: true,
+            frozen_open: true,
+            notes_h: 17,
+            ..Prefs::default()
+        };
+        let text = mine.to_json().unwrap();
+        let back = Prefs::from_json(&text).unwrap();
+        assert!(back.view == View::Recent && back.hide_asleep, "{text}");
+        // The older build reads the file, falls back to Live, and keeps the rest.
+        let old: OldPrefs = serde_json::from_str(&text).unwrap();
+        assert_eq!(old.view, OldView::Live);
+        assert!(old.frozen_open && old.notes_h == 17);
+        // Another view chosen there wins: it drops the field that said Recent.
+        let theirs = serde_json::to_string(&OldPrefs {
+            view: OldView::Projects,
+            ..old
+        });
+        let back = Prefs::from_json(&theirs.unwrap()).unwrap();
+        assert_eq!(back.view, View::Projects);
+        assert!(!back.hide_asleep, "off until it is asked for");
+        assert!(back.frozen_open && back.notes_h == 17);
+        // And one chosen here after Recent.
+        let left = Prefs {
+            view: View::Attention,
+            ..back
+        };
+        let back = Prefs::from_json(&left.to_json().unwrap()).unwrap();
+        assert_eq!(back.view, View::Attention);
+    }
+
+    /// `app()` with a second conversation beside the one on screen, both asleep.
+    fn sleepy() -> App {
+        let mut a = app();
+        let first = &mut a.sessions[0].windows[0];
+        first.status = None;
+        first.asleep = Some(String::new());
+        first.hideable = true;
+        first.recent_rank = Some(0);
+        let mut second = first.clone();
+        second.window_index = "2".into();
+        second.window_name = "the other one".into();
+        second.session_id = Some("def".into());
+        second.recent_rank = Some(1);
+        a.sessions[0].windows.push(second);
+        a.rebuild();
+        a.prefs.hide_asleep = true;
+        a.refresh_hidden();
+        a
+    }
+
+    #[test]
+    fn a_row_is_not_hidden_while_the_pointer_is_over_the_list() {
+        let mut a = sleepy();
+        assert_eq!(a.hidden, HashSet::from(["def".to_string()]));
+        let s = screen(&mut a, 40, 40);
+        assert!(s.contains("fix the bug") && s.contains("1 asleep"), "{s}");
+        assert!(!s.contains("the other one"), "{s}");
+        // The person moves on to the other one, with the pointer over the list.
+        a.hover = Some((5, 2, Instant::now()));
+        assert!(a.hovering_recently());
+        a.focus.window_index = Some("2".into());
+        assert!(!a.settle_list());
+        assert_eq!(a.hidden, HashSet::from(["def".to_string()]));
+        // A list that would hide it waits too, in every view.
+        a.on_msg(Msg::Active(Ok(Vec::new())));
+        assert_eq!(a.sessions.len(), 1);
+        a.pending = None;
+        a.hover = None;
+        assert!(a.settle_list());
+        assert_eq!(a.hidden, HashSet::from(["abc".to_string()]));
+    }
+
+    #[test]
+    fn the_quiet_line_shows_them_again_and_enter_never_lands_on_it_first() {
+        let mut a = sleepy();
+        let items = a.items();
+        assert!(matches!(items[0], Item::Asleep(1)));
+        let first = a.sel_index(&items).unwrap();
+        assert!(matches!(items[first], Item::Conv { .. }));
+        a.toggle_hide_asleep();
+        assert!(a.hidden.is_empty());
+        let s = screen(&mut a, 40, 40);
+        assert!(s.contains("the other one") && !s.contains("asleep"), "{s}");
+    }
+
+    #[test]
+    fn the_header_keeps_its_buttons_and_what_needs_you_in_a_narrow_split() {
+        let mut a = sleepy();
+        let mut asks = a.sessions[0].windows[0].clone();
+        asks.window_index = "3".into();
+        asks.status = Some(SessionStatus::PlanReview);
+        asks.asleep = None;
+        a.sessions[0].windows.extend(vec![asks; 8]);
+        a.rebuild();
+        let head = |a: &mut App, w| screen(a, w, 30).lines().next().unwrap().to_string();
+        let wide = head(&mut a, 60);
+        assert!(wide.contains("10 LIVE · 8 NEED YOU"), "{wide}");
+        let narrow = head(&mut a, SIDEBAR_COLS);
+        assert!(narrow.starts_with(" 8 NEED YOU "), "{narrow}");
+        for button in [" Z ", " R ", " ! ", " P "] {
+            assert!(narrow.contains(button), "{narrow}");
+        }
+        for w in [4, 12, 20] {
+            head(&mut a, w);
+        }
     }
 
     #[test]
