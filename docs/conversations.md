@@ -173,7 +173,7 @@ after_minutes = 60   # not used for at least this long
   on a screen in the last 10 minutes. Then the conditions below decide, as for one put to sleep by hand.
 - `log` only writes what it would do to `cache/auto-sleep.log`; `on` writes what it did. `hive sleep --dry-run` says it for every
   conversation now, with the reason why the others stay awake.
-- The config is read before each pass, once a minute. Five conversations a pass, the longest unused first.
+- A value that is not understood turns it off; `--dry-run` and the log say which. The config is read before each pass, once a minute. Five conversations a pass, the longest unused first.
 
 **It stays awake, with the reason**, unless all of this is certain (`asleep::ready`):
 

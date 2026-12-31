@@ -1167,28 +1167,32 @@ pub fn assess(
 /// one that has reported, or one already recorded as ended.
 pub fn file_ended(child: &str, how: &str) -> Option<String> {
     use crate::common::registry::ConversationSidecar;
-    let (manager, at) = file_unreported(child, how)?;
+    let filed = file_unreported(child, how).unwrap_or_else(|e| {
+        crate::common::debug::debug_log(&format!("ended {child}: not filed: {e}"));
+        None
+    });
+    let (manager, at) = filed?;
     let _ = ConversationSidecar::edit(child, |o| o.ended_at = Some(at));
     Some(manager)
 }
 
 /// Tell the manager of `child` that it sleeps without having reported. It is still out: its
-/// record stays as it is. `true` when that is in the inbox.
-pub fn file_quiet(child: &str) -> bool {
-    file_unreported(child, QUIET).is_some()
+/// record stays as it is. `false` when there is nothing to tell.
+pub fn file_quiet(child: &str) -> Result<bool> {
+    Ok(file_unreported(child, QUIET)?.is_some())
 }
 
-/// The entry of [`file_ended`] and [`file_quiet`]: the manager it went to, and when.
-fn file_unreported(child: &str, how: &str) -> Option<(String, String)> {
+/// The entry of [`file_ended`] and [`file_quiet`]: the manager it went to, and when. `None`
+/// when nothing is to be said.
+fn file_unreported(child: &str, how: &str) -> Result<Option<(String, String)>> {
     use crate::common::registry::ConversationSidecar;
     let overlay = ConversationSidecar::load()
         .conversations
-        .get(child)
-        .cloned()?;
-    let manager = overlay.reports_to.clone()?;
-    if overlay.reported_at.is_some() || overlay.ended_at.is_some() {
-        return None;
-    }
+        .remove(child)
+        .filter(|o| o.reported_at.is_none() && o.ended_at.is_none());
+    let Some((overlay, manager)) = overlay.and_then(|o| Some((o.clone(), o.reports_to?))) else {
+        return Ok(None);
+    };
     let cwd = overlay.spawn.as_ref().map(|s| s.cwd.clone());
     let shared = overlay.shared_checkout;
     let check = if shared {
@@ -1227,12 +1231,8 @@ fn file_unreported(child: &str, how: &str) -> Option<(String, String)> {
         ended: Some(how.to_string()),
         host: overlay.remote.clone(),
     };
-    let filed = Inbox::of(&manager).and_then(|i| i.append(&entry));
-    if let Err(e) = filed {
-        crate::common::debug::debug_log(&format!("ended {child}: not filed: {e}"));
-        return None;
-    }
-    Some((manager, entry.at))
+    Inbox::of(&manager).and_then(|i| i.append(&entry))?;
+    Ok(Some((manager, entry.at)))
 }
 
 /// A conversation's window was just closed, exited or discarded. When it is a spawned

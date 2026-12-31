@@ -380,6 +380,14 @@ pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bo
     let s = subject(id)?;
     let p = placement(&s.conv)?.clone();
     let id = s.conv.id.as_str().to_string();
+    // Before anything is written: the wait it may sleep for stays as it is.
+    if s.conv.is_asleep() {
+        bail!(
+            "{} is asleep already (`hive children --id {}` says what it waits for)",
+            short(&id),
+            short(&id)
+        );
+    }
     // A child on another machine reaches this inbox only through its relay.
     crate::common::relay::ensure(&id);
     let inbox = Inbox::of(&id)?;
@@ -543,9 +551,10 @@ pub fn run_wait(mode: WaitMode, msg: Option<String>, id: Option<String>, now: bo
         })
     })?;
     if let Err(e) = crate::common::asleep::put_to_sleep_waiting(&id, &reg) {
-        ConversationSidecar::edit(&id, |o| o.wait = None)?;
         // No error: a question sent with `--wait` is sent, and its answer still arrives.
         println!("{e}\n  So it does not wait: what comes for it is typed as usual.");
+        ConversationSidecar::edit(&id, |o| o.wait = None)
+            .map_err(|e| anyhow!("its wait is still on record, and holds messages back: {e}"))?;
         let _ = reports::spawn_detached(&["deliver", &id]);
         return Ok(());
     }

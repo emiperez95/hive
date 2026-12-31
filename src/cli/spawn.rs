@@ -1215,7 +1215,8 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
     // A waiting manager can be due with nothing new in its inbox: its last child was
     // killed, and nothing recorded that. Checked once, before the early return below.
     if inbox.unannounced() == 0 && waits(manager) {
-        let _wake = inbox.wake_lock();
+        // A wake without it could start a second Claude.
+        let _wake = crate::common::asleep::locked(manager)?;
         let reg = crate::common::conversations::gather_conversations();
         if reports::wake_if_due(manager, &reg)? {
             return Ok(());

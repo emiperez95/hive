@@ -314,7 +314,8 @@ pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
     let key = entry.key();
 
     FrozenState::edit(|s| Ok(s.frozen.insert(key.clone(), entry)))?;
-    // A sleeping one is set aside for good now, and its window goes like any other.
+    // A sleeping one is set aside for good now, with the wait it slept for, and its window goes
+    // like any other.
     if let Some(id) = &target.claude_session_id {
         // The entry above wins over the record, should this fail.
         let _ = crate::common::asleep::forget(id);

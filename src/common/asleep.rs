@@ -180,17 +180,26 @@ pub fn locked(id: &str) -> Result<InboxLock> {
 /// Put conversation `id` to sleep. An error says why it stays awake, and then nothing was
 /// done to it.
 pub fn put_to_sleep(id: &str) -> Result<()> {
+    put_to_sleep_if(id, |_| Ok(()))
+}
+
+/// [`put_to_sleep`], if `still` agrees with the conversation as it is now: asked under the lock,
+/// on a fresh look, after everything else.
+pub fn put_to_sleep_if(id: &str, still: impl FnOnce(&Conversation) -> Result<()>) -> Result<()> {
     let _lock = locked(id)?;
     let reg = gather_conversations();
     let ready = may_sleep(id, &reg)?;
-    end_claude(id, ready)
+    if let Some(c) = reg.conversations.get(id) {
+        still(c)?;
+    }
+    end_claude(id, ready, false)
 }
 
 /// [`put_to_sleep`] for a caller that holds [`locked`] and gathered under it: the end of a
 /// turn that ran `hive wait`, whose wait is on record. A message does not stop this one,
 /// since the wait says which of them wake it.
 pub fn put_to_sleep_waiting(id: &str, reg: &ConversationRegistry) -> Result<()> {
-    end_claude(id, ready(id, reg)?)
+    end_claude(id, ready(id, reg)?, true)
 }
 
 /// Could `id` be put to sleep now? An error says what is in the way. Does nothing to it.
@@ -206,10 +215,16 @@ fn may_sleep(id: &str, reg: &ConversationRegistry) -> Result<Ready> {
     Ok(ready)
 }
 
-fn end_claude(id: &str, ready: Ready) -> Result<()> {
+/// `waits`: the wait on record is what it sleeps for. Any other is left over from one before.
+fn end_claude(id: &str, ready: Ready, waits: bool) -> Result<()> {
     // Before Claude goes: whatever happens from here on, the conversation is on record.
     let record = ready.asleep.clone();
-    ConversationSidecar::edit(id, |o| o.asleep = Some(record))?;
+    ConversationSidecar::edit(id, |o| {
+        o.asleep = Some(record);
+        if !waits {
+            o.wait = None;
+        }
+    })?;
     // Again, as the last thing before: the gather above took a moment.
     let ended = still_quiet(&ready).and_then(|()| {
         name_window(&ready);
@@ -716,14 +731,19 @@ fn open_window(
 
 // ── The end of a sleep that is no wake ──────────────────────────────────────
 
-/// `id` does not sleep any more: it runs, or it was closed or frozen. A record left behind by
-/// an error lists a closed conversation as asleep, and loses nothing.
+/// `id` does not sleep any more: it runs, or it was closed or frozen. The wait it slept for
+/// ends with that: kept, it would hold messages back in a later sleep, or thaw what was frozen
+/// by hand. A record left behind by an error lists a closed conversation as asleep, and loses
+/// nothing.
 pub fn forget(id: &str) -> Result<()> {
     let s = ConversationSidecar::load_strict()?;
     let recorded = s.conversations.get(id).is_some_and(|o| o.asleep.is_some());
     // The common case costs one read.
     if recorded {
-        ConversationSidecar::edit(id, |o| o.asleep = None)?;
+        ConversationSidecar::edit(id, |o| {
+            o.asleep = None;
+            o.wait = o.wait.take().filter(|w| !w.armed);
+        })?;
     }
     Ok(())
 }

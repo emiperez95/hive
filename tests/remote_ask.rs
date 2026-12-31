@@ -540,6 +540,18 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
         "{children}"
     );
 
+    // ── Asleep there without a report: A is told since when, for a manager that waits ──
+    let quiet = || {
+        w.ok("a", &["children", "--id", &manager]);
+        let file = format!("a/.hive/cache/inbox/{manager}.relay-mini.json");
+        let state: serde_json::Value = serde_json::from_str(&w.read(&file)).unwrap_or_default();
+        state["quiet"][&child].is_string()
+    };
+    w.ok("b", &["sleep", &child]);
+    wait_for("A to hear that it sleeps", || quiet().then_some(()));
+    w.ok("b", &["wake", &child]);
+    wait_for("A to hear that it is awake", || (!quiet()).then_some(()));
+
     // ── The manager waits for it: asleep on A ──
     wait_for("the manager to be seen", || {
         w.hive("a", &["wait", "--all", "--id", &manager, "--now"]);

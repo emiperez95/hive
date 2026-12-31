@@ -55,6 +55,9 @@ pub fn run_dry_run() -> Result<()> {
             println!("  {line}\n            {why}");
         }
     }
+    if let Some(problem) = &sleep.problem {
+        println!("In ~/.hive/config.toml, `[sleep]`: {problem}.");
+    }
     println!(
         "{}",
         match sleep.auto {

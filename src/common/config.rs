@@ -194,28 +194,48 @@ pub enum AutoSleep {
     On,
 }
 
-/// The `[sleep]` block of `config.toml`.
+/// The `[sleep]` block of `config.toml`. A value that is not understood turns automatic sleep
+/// off, and is named in `problem`: it must not end a Claude, nor cost the rest of the file.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(from = "RawSleep")]
 pub struct SleepConfig {
-    /// `"on"`, `"log"` or `"off"` (the default). Anything else is off: a word that is not
-    /// understood must not end a Claude, nor cost the rest of the file.
-    #[serde(default, deserialize_with = "auto_sleep")]
+    /// `"on"`, `"log"` or `"off"` (the default).
     pub auto: AutoSleep,
     /// Unused for at least this long. A cache lives an hour, but some only five minutes.
-    #[serde(default = "default_after_minutes")]
     pub after_minutes: u32,
+    pub problem: Option<String>,
 }
 
-fn default_after_minutes() -> u32 {
-    60
+#[derive(Deserialize)]
+struct RawSleep {
+    #[serde(default)]
+    auto: Option<toml::Value>,
+    #[serde(default)]
+    after_minutes: Option<toml::Value>,
 }
 
-fn auto_sleep<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AutoSleep, D::Error> {
-    Ok(match toml::Value::deserialize(d)?.as_str() {
-        Some("on") => AutoSleep::On,
-        Some("log") => AutoSleep::Log,
-        _ => AutoSleep::Off,
-    })
+impl From<RawSleep> for SleepConfig {
+    fn from(raw: RawSleep) -> Self {
+        let mut c = SleepConfig::default();
+        match raw.auto.as_ref().map(|v| (v, v.as_str())) {
+            None | Some((_, Some("off"))) => {}
+            Some((_, Some("log"))) => c.auto = AutoSleep::Log,
+            Some((_, Some("on"))) => c.auto = AutoSleep::On,
+            Some((v, _)) => {
+                c.problem = Some(format!("auto = {v} is not \"on\", \"log\" or \"off\""))
+            }
+        }
+        if let Some(v) = raw.after_minutes {
+            match v.as_integer().and_then(|n| u32::try_from(n).ok()) {
+                Some(n) => c.after_minutes = n,
+                None => {
+                    c.auto = AutoSleep::Off;
+                    c.problem = Some(format!("after_minutes = {v} is not a number of minutes"));
+                }
+            }
+        }
+        c
+    }
 }
 
 impl SleepConfig {
@@ -228,7 +248,8 @@ impl Default for SleepConfig {
     fn default() -> Self {
         SleepConfig {
             auto: AutoSleep::Off,
-            after_minutes: default_after_minutes(),
+            after_minutes: 60,
+            problem: None,
         }
     }
 }
@@ -459,6 +480,13 @@ hive_path = "/Users/me/.local/bin/hive-boxes"
             let c: HiveConfig =
                 toml::from_str(&format!("[web]\nport = 9\n[sleep]\nauto = {odd}")).unwrap();
             assert_eq!((c.sleep.auto, c.web.port), (AutoSleep::Off, 9), "{odd}");
+            assert!(c.sleep.problem.unwrap().contains(odd), "{odd}");
+        }
+        for odd in ["-5", "\"60\"", "1.5"] {
+            let text = format!("[web]\nport = 9\n[sleep]\nauto = \"on\"\nafter_minutes = {odd}");
+            let c: HiveConfig = toml::from_str(&text).unwrap();
+            assert_eq!((c.sleep.auto, c.web.port), (AutoSleep::Off, 9), "{odd}");
+            assert!(c.sleep.problem.unwrap().contains(odd), "{odd}");
         }
     }
 

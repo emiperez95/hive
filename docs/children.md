@@ -134,7 +134,7 @@ its Claude again when the wait is met. (Until 0.1.186 it froze it. One frozen th
 - The second step checks the wait again: a report may have landed inside the turn.
 - **When something would be lost with its Claude it stays awake** (`asleep::ready`: background work, a draft), and the wait
   is taken back: reports are typed into it as usual. The reason is in `cache/after-turn.log`.
-- Any wake ends the wait. Enter in its window wakes it by hand.
+- Whatever ends the sleep ends the wait: a wake (Enter in its window), a close, a freeze by hand.
 
 | Child (`reports::standing`) | For `--all` |
 |---|---|
@@ -151,8 +151,9 @@ its Claude again when the wait is met. (Until 0.1.186 it froze it. One frozen th
   can't report before it has one, so both would sleep for ever. `hive wait` refuses to start while such a
   question is open.
 - **A child that sleeps without having reported** files nothing by itself. Automatic sleep tells a waiting manager of it,
-  once for each time it sleeps (`auto_sleep::quiet_children`), and `--all` wakes on that too. The entry reads like an ending to an
-  older hive, but the child is still out. Not told: a child that waits itself, asks something, or has children out.
+  once for each time it sleeps (`auto_sleep::gone_quiet`), and `--all` wakes on that too. The entry reads like an ending to an
+  older hive, but the child is still out. Not told: a child that waits itself, asks something, or has a child
+  that can still report. For a child on another machine the relay brings since when it sleeps (`Feed::quiet`).
 - `--any` counts inbox lines after the wait began, not the `read` counter, which the manager moves.
 
 ## Acting on yourself

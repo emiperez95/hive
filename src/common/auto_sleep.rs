@@ -10,24 +10,26 @@
 //! - **`hive web` runs it**, the one process that is always there: a look at who is on screen
 //!   every second, and a pass once a minute on a thread of its own, a few conversations each.
 //! - **`auto = "log"` does nothing but write** to `cache/auto-sleep.log` what it would do.
-//! - A manager that waits for a child which sleeps without a report is told, once: else both
-//!   would sleep for ever ([`quiet_children`]).
+//! - A manager that waits for a child which sleeps without a report is told, once for each time
+//!   it goes to sleep: else both would sleep for ever ([`gone_quiet`]). One whose wait is met is
+//!   woken here too, in case that failed.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
 
 use crate::common::asleep;
 use crate::common::cache_warmth::Warmth;
 use crate::common::claude_sessions;
-use crate::common::config::{AutoSleep, HiveConfig};
+use crate::common::config::{AutoSleep, HiveConfig, SleepConfig};
 use crate::common::conversations::gather_conversations;
 use crate::common::frozen::FrozenState;
 use crate::common::registry::{Conversation, ConversationRegistry, ConversationSidecar};
-use crate::common::reports::{self, short, Inbox, Standing};
+use crate::common::reports::{self, short, Inbox, Report, Standing};
 use crate::common::tmux::ClientInfo;
 use crate::ipc::messages::SessionStatus;
 
@@ -97,11 +99,21 @@ fn on_screen(c: &Conversation, clients: &[ClientInfo]) -> bool {
     })
 }
 
+/// When the Claude of each conversation started. A record stays when its process is killed, so
+/// there can be several: the latest is the one that runs, or was put there after it.
 fn started() -> HashMap<String, i64> {
-    let all = claude_sessions::load_all();
-    all.into_iter()
-        .filter_map(|r| Some((r.session_id?, r.started_at?)))
-        .collect()
+    latest(claude_sessions::load_all())
+}
+
+fn latest(records: Vec<claude_sessions::ClaudeSession>) -> HashMap<String, i64> {
+    let mut all = HashMap::new();
+    for r in records {
+        if let (Some(id), Some(at)) = (r.session_id, r.started_at) {
+            let known = all.entry(id).or_insert(at);
+            *known = at.max(*known);
+        }
+    }
+    all
 }
 
 /// `hive/feature "Title" · 201 MB · last used 3h ago`
@@ -154,56 +166,109 @@ struct Seen {
     said: String,
 }
 
+/// What the passes share with the refresh loop.
+#[derive(Default)]
+struct Memory {
+    /// When each conversation was last on a screen.
+    shown: HashMap<String, Instant>,
+    seen: HashMap<String, Seen>,
+    /// When a waiting manager was last tried to be woken.
+    woken: HashMap<String, Instant>,
+    /// What went wrong, each written down once.
+    problems: HashSet<String>,
+}
+
+impl Memory {
+    fn just_shown(&self, id: &str, now: Instant) -> bool {
+        self.shown
+            .get(id)
+            .is_some_and(|t| now.duration_since(*t) < SHOWN)
+    }
+}
+
 /// Held by the data thread of `hive web`.
 #[derive(Default)]
 pub struct Watch {
-    shown: HashMap<String, Instant>,
     last: Option<Instant>,
-    seen: Arc<Mutex<HashMap<String, Seen>>>,
+    memory: Arc<Mutex<Memory>>,
     running: Arc<AtomicBool>,
+}
+
+fn lock(memory: &Mutex<Memory>) -> std::sync::MutexGuard<'_, Memory> {
+    memory.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Watch {
     /// Called on every refresh. Costs nothing but the look at the screens, except once a minute.
     pub fn tick(&mut self, reg: &ConversationRegistry, clients: &[ClientInfo]) {
         let now = Instant::now();
-        for c in awake_here(reg).filter(|c| on_screen(c, clients)) {
-            self.shown.insert(c.id.as_str().to_string(), now);
-        }
-        if self.last.is_some_and(|t| now.duration_since(t) < EVERY) {
+        self.look(reg, clients, now);
+        if !self.minute_passed(now) || self.running.load(Ordering::Acquire) {
             return;
         }
-        self.last = Some(now);
         // Read each time, so that turning it off needs no restart. One caught in an edit: later.
         let Some(sleep) = HiveConfig::load_quiet().map(|c| c.sleep) else {
+            problem(
+                &self.memory,
+                "config.toml can't be read, so nothing is done",
+            );
             return;
         };
-        if sleep.auto == AutoSleep::Off || self.running.load(Ordering::Acquire) {
+        if let Some(p) = &sleep.problem {
+            problem(&self.memory, &format!("off: in config.toml, {p}"));
+        }
+        if sleep.auto == AutoSleep::Off {
             return;
         }
-        self.shown.retain(|_, t| now.duration_since(*t) < SHOWN);
-        let started = started();
-        let due: Vec<Conversation> = awake_here(reg)
-            .filter(|c| !self.shown.contains_key(c.id.as_str()))
-            .filter(|c| {
-                let started = started.get(c.id.as_str()).copied();
-                due(c, started, sleep.min_idle(), Utc::now()).is_ok()
-            })
-            .cloned()
-            .collect();
-        let act = sleep.auto == AutoSleep::On;
-        let due = {
-            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-            seen.retain(|id, _| reg.conversations.contains_key(id));
-            pick(due, &seen, act, now)
-        };
-        let (seen, running) = (Arc::clone(&self.seen), Arc::clone(&self.running));
+        let due = self.due_now(reg, &sleep, &started(), now, Utc::now());
+        let (memory, running) = (Arc::clone(&self.memory), Arc::clone(&self.running));
         running.store(true, Ordering::Release);
         std::thread::spawn(move || {
             // Also when a pass panics: the next one must not wait for it for ever.
             let _done = Done(running);
-            pass(due, act, &seen);
+            pass(due, &sleep, &memory);
         });
+    }
+
+    /// Note who is on a screen.
+    fn look(&mut self, reg: &ConversationRegistry, clients: &[ClientInfo], now: Instant) {
+        let mut memory = lock(&self.memory);
+        for c in awake_here(reg).filter(|c| on_screen(c, clients)) {
+            memory.shown.insert(c.id.as_str().to_string(), now);
+        }
+    }
+
+    fn minute_passed(&mut self, now: Instant) -> bool {
+        let passed = self.last.is_none_or(|t| now.duration_since(t) >= EVERY);
+        if passed {
+            self.last = Some(now);
+        }
+        passed
+    }
+
+    /// The conversations for a pass that starts now.
+    fn due_now(
+        &self,
+        reg: &ConversationRegistry,
+        sleep: &SleepConfig,
+        started: &HashMap<String, i64>,
+        now: Instant,
+        clock: DateTime<Utc>,
+    ) -> Vec<Conversation> {
+        let mut memory = lock(&self.memory);
+        memory.shown.retain(|_, t| now.duration_since(*t) < SHOWN);
+        memory
+            .seen
+            .retain(|id, _| reg.conversations.contains_key(id));
+        let due = awake_here(reg)
+            .filter(|c| !memory.just_shown(c.id.as_str(), now))
+            .filter(|c| {
+                let started = started.get(c.id.as_str()).copied();
+                due(c, started, sleep.min_idle(), clock).is_ok()
+            })
+            .cloned()
+            .collect();
+        pick(due, &memory.seen, sleep.auto == AutoSleep::On, now)
     }
 }
 
@@ -236,22 +301,21 @@ fn pick(
 
 const WOULD: &str = "would sleep";
 
-fn pass(due: Vec<Conversation>, act: bool, seen: &Mutex<HashMap<String, Seen>>) {
+fn pass(due: Vec<Conversation>, sleep: &SleepConfig, memory: &Mutex<Memory>) {
+    let act = sleep.auto == AutoSleep::On;
     let reg = (!act && !due.is_empty()).then(gather_conversations);
     for c in due {
         let id = c.id.as_str();
         let did = match &reg {
             Some(reg) => asleep::check(id, reg).map(|()| WOULD),
-            // Someone may have turned to it since.
-            None if on_screen(&c, &crate::common::tmux::list_clients()) => continue,
-            None => asleep::put_to_sleep(id).map(|()| "sleeps"),
+            // The list is a moment old, and the ones before it took their time.
+            None => asleep::put_to_sleep_if(id, |c| still_due(c, sleep, memory)).map(|()| "sleeps"),
         };
         let said = match did {
             Ok(did) => did.to_string(),
             Err(e) => format!("stays awake ({})", reason(id, &e)),
         };
-        let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-        let before = seen.insert(
+        let before = lock(memory).seen.insert(
             id.to_string(),
             Seen {
                 used: c.last_activity.clone(),
@@ -259,15 +323,27 @@ fn pass(due: Vec<Conversation>, act: bool, seen: &Mutex<HashMap<String, Seen>>) 
                 said: said.clone(),
             },
         );
-        let news = before.is_none_or(|b| b.said != said || b.used != c.last_activity);
-        drop(seen);
-        if news {
+        if before.is_none_or(|b| b.said != said || b.used != c.last_activity) {
             log(&format!("{} {said}: {}", short(id), describe(&c)));
         }
     }
     if act {
-        tell_waiting_managers();
+        if let Err(e) = tell_waiting_managers(memory) {
+            problem(memory, &format!("waiting managers can't be told: {e}"));
+        }
     }
+}
+
+/// Nobody used it, pinned it or looked at it since the pass began.
+fn still_due(c: &Conversation, sleep: &SleepConfig, memory: &Mutex<Memory>) -> Result<()> {
+    let id = c.id.as_str();
+    let started = started().get(id).copied();
+    due(c, started, sleep.min_idle(), Utc::now()).map_err(|why| anyhow!(why))?;
+    let clients = crate::common::tmux::list_clients_checked()?;
+    if on_screen(c, &clients) || lock(memory).just_shown(id, Instant::now()) {
+        bail!("it is on a screen");
+    }
+    Ok(())
 }
 
 /// One line in `cache/auto-sleep.log`. Best effort: it is there to be read, nothing reads it.
@@ -284,86 +360,155 @@ fn log(line: &str) {
     }
 }
 
+/// [`log`], once: what is wrong now is wrong in the next pass too.
+fn problem(memory: &Mutex<Memory>, what: &str) {
+    if lock(memory).problems.insert(what.to_string()) {
+        log(what);
+    }
+}
+
 // ── A child that sleeps without a report ────────────────────────────────────
 
-/// `(manager, child)`: the manager stopped until its children are done, and this one sleeps
-/// without having reported, asks nothing and waits for nothing. No report will come by itself.
-fn quiet_children(
+/// Since when conversation `id`, spawned by another, sleeps with no report to come: it has not
+/// reported, waits for nothing itself, and nothing it spawned will wake it.
+pub fn gone_quiet(
+    id: &str,
     sidecar: &ConversationSidecar,
     reg: &ConversationRegistry,
     frozen: &FrozenState,
-) -> Vec<(String, String)> {
+) -> Option<String> {
+    let o = sidecar.conversations.get(id)?;
+    let waits = o.wait.as_ref().is_some_and(|w| w.armed);
+    let over = o.reported_at.is_some() || o.ended_at.is_some();
+    if over || waits || hears_from_children(id, sidecar, reg, frozen, reports::MAX_DEPTH) {
+        return None;
+    }
+    Some(o.asleep.as_ref()?.at.clone())
+}
+
+/// Has `id` a child that can still report by itself? Not one that is quiet too.
+fn hears_from_children(
+    id: &str,
+    sidecar: &ConversationSidecar,
+    reg: &ConversationRegistry,
+    frozen: &FrozenState,
+    depth: usize,
+) -> bool {
+    let kids = reports::children_of(id, sidecar, reg, frozen);
+    kids.iter()
+        .filter(|k| k.standing == Standing::Out)
+        .any(|k| {
+            let Some(o) = sidecar.conversations.get(&k.id) else {
+                return false;
+            };
+            o.asleep.is_none()
+                || o.wait.as_ref().is_some_and(|w| w.armed)
+                || (depth > 0 && hears_from_children(&k.id, sidecar, reg, frozen, depth - 1))
+        })
+}
+
+/// What a pass does for managers that stopped for a `hive wait`.
+#[derive(Debug, Default, PartialEq)]
+struct Waiting {
+    /// `(manager, child)`: this child went quiet, and its manager was not told yet.
+    tell: Vec<(String, String)>,
+    /// Managers that sleep although their wait is met: whoever should have woken them failed.
+    wake: Vec<String>,
+}
+
+/// `entries`: the inbox of a manager. `there`: since when a child on another machine is quiet
+/// (manager, remote, child).
+fn waiting(
+    sidecar: &ConversationSidecar,
+    reg: &ConversationRegistry,
+    frozen: &FrozenState,
+    entries: &dyn Fn(&str) -> Vec<Report>,
+    there: &dyn Fn(&str, &str, &str) -> Option<String>,
+) -> Waiting {
     let all = &sidecar.conversations;
-    let mut out = Vec::new();
+    let mut out = Waiting::default();
     for (manager, o) in all {
         let Some(wait) = o.wait.as_ref().filter(|w| w.armed) else {
             continue;
         };
-        if wait.mode == reports::WaitMode::Reply {
-            continue;
-        }
         let a = reports::assess(manager, wait, sidecar, reg, frozen);
         if a.met {
+            if o.asleep.is_some() {
+                out.wake.push(manager.clone());
+            }
             continue;
         }
-        let told: HashSet<(String, String)> = Inbox::of(manager)
-            .map(|i| i.load())
-            .unwrap_or_default()
-            .into_iter()
-            .flatten()
-            .filter(|r| r.is_quiet())
-            .map(|r| (r.child, r.at))
-            .collect();
+        let told = entries(manager);
         for c in a.out() {
-            let Some(o) = all.get(&c.id) else { continue };
-            let Some(since) = o.asleep.as_ref().map(|s| s.at.as_str()) else {
+            let since = match all.get(&c.id).and_then(|o| o.remote.as_deref()) {
+                Some(remote) => there(manager, remote, &c.id),
+                None => gone_quiet(&c.id, sidecar, reg, frozen),
+            };
+            // Its question is in the inbox: the manager knows.
+            let Some(since) = since.filter(|_| !a.asks.contains_key(&c.id)) else {
                 continue;
             };
-            let has_children_out = || {
-                reports::children_of(&c.id, sidecar, reg, frozen)
-                    .iter()
-                    .any(|k| k.standing == Standing::Out)
-            };
             // Both times are RFC3339 in UTC, written by hive.
-            let known = told
-                .iter()
-                .any(|(id, at)| *id == c.id && at.as_str() >= since);
-            if !known && o.wait.is_none() && !a.asks.contains_key(&c.id) && !has_children_out() {
-                out.push((manager.clone(), c.id.clone()));
+            let known = |r: &Report| r.is_quiet() && r.child == c.id && r.at >= since;
+            if !told.iter().any(known) {
+                out.tell.push((manager.clone(), c.id.clone()));
             }
         }
     }
-    out.sort();
+    out.tell.sort();
+    out.wake.sort();
     out
 }
 
-fn tell_waiting_managers() {
-    // Any manager waiting? The gather is for them only.
-    let waits = |s: &ConversationSidecar| {
+fn tell_waiting_managers(memory: &Mutex<Memory>) -> Result<()> {
+    // The gather is for them only.
+    let any = |s: &ConversationSidecar| {
         let mut all = s.conversations.values();
         all.any(|o| o.wait.as_ref().is_some_and(|w| w.armed))
     };
-    if !ConversationSidecar::load_strict().is_ok_and(|s| waits(&s)) {
-        return;
+    if !any(&ConversationSidecar::load_strict()?) {
+        return Ok(());
     }
     let reg = gather_conversations();
     // After the gather, and strict: a child is only quiet when that was read.
-    let (Ok(sidecar), Ok(frozen)) = (
-        ConversationSidecar::load_strict(),
-        FrozenState::load_strict(),
-    ) else {
-        return;
+    let (sidecar, frozen) = (
+        ConversationSidecar::load_strict()?,
+        FrozenState::load_strict()?,
+    );
+    let entries = |id: &str| {
+        let lines = Inbox::of(id).map(|i| i.load()).unwrap_or_default();
+        lines.into_iter().flatten().collect()
     };
-    for (manager, child) in quiet_children(&sidecar, &reg, &frozen) {
-        if reports::file_quiet(&child) {
+    let mut todo = waiting(
+        &sidecar,
+        &reg,
+        &frozen,
+        &entries,
+        &crate::common::relay::quiet_there,
+    );
+    for (manager, child) in todo.tell {
+        if reports::file_quiet(&child)? {
             log(&format!(
                 "{} is told that {} sleeps without a report",
                 short(&manager),
                 short(&child)
             ));
-            let _ = reports::spawn_detached(&["deliver", &manager]);
+            todo.wake.push(manager);
         }
     }
+    todo.wake.sort();
+    todo.wake.dedup();
+    for manager in todo.wake {
+        // One that failed is tried again, but not every minute: its window says why.
+        let now = Instant::now();
+        let tried = lock(memory).woken.get(&manager).copied();
+        if tried.is_some_and(|t| now.duration_since(t) < AGAIN) {
+            continue;
+        }
+        reports::spawn_detached(&["deliver", &manager])?;
+        lock(memory).woken.insert(manager, now);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -490,5 +635,138 @@ mod tests {
         let mut used = all.clone();
         used[6].last_activity = Some("2026-12-31T03:30:00Z".into());
         assert_eq!(ids(pick(used, &draft, true, soon))[0], "c6");
+    }
+
+    #[test]
+    fn of_two_records_of_one_conversation_the_later_start_counts() {
+        let r = |at: i64| -> claude_sessions::ClaudeSession {
+            serde_json::from_value(json!({"pid": 1, "sessionId": "a", "startedAt": at})).unwrap()
+        };
+        assert_eq!(latest(vec![r(5), r(9)])["a"], 9);
+        assert_eq!(latest(vec![r(9), r(5)])["a"], 9);
+    }
+
+    #[test]
+    fn one_that_was_on_a_screen_is_left_alone_for_ten_minutes() {
+        let mut w = Watch::default();
+        let mut reg = ConversationRegistry::default();
+        reg.conversations.insert("a".into(), idle("a"));
+        let started = HashMap::from([("a".to_string(), ms("08:00"))]);
+        let on = SleepConfig {
+            auto: AutoSleep::On,
+            ..Default::default()
+        };
+        let due = |w: &Watch, at: Instant| w.due_now(&reg, &on, &started, at, now()).len();
+        let t = Instant::now();
+        assert_eq!(due(&w, t), 1);
+        let looks = ClientInfo {
+            tty: "t".into(),
+            session: "s".into(),
+            window_index: "1".into(),
+            activity: 0,
+            control: false,
+            pane_id: "%7".into(),
+        };
+        w.look(&reg, &[looks], t);
+        // It looked away at once.
+        w.look(&reg, &[], t + Duration::from_secs(1));
+        assert_eq!(due(&w, t + Duration::from_secs(9 * 60)), 0);
+        assert_eq!(due(&w, t + Duration::from_secs(11 * 60)), 1);
+        // A pass a minute.
+        assert!(w.minute_passed(t) && !w.minute_passed(t + Duration::from_secs(59)));
+        assert!(w.minute_passed(t + Duration::from_secs(60)));
+    }
+
+    /// `m` waits for `c`, which sleeps since 11:00; `f` changes that.
+    fn waits(f: &dyn Fn(&mut serde_json::Value)) -> Waiting {
+        let mut all = json!({
+            "m": {"wait": {"mode": "all", "at": "x", "armed": true},
+                  "asleep": {"at": "2026-12-31T10:00:00+00:00"}},
+            "c": {"reports_to": "m", "asleep": {"at": "2026-12-31T11:00:00+00:00"}},
+        });
+        f(&mut all);
+        let told = all.as_object_mut().unwrap().remove("told");
+        let told = told.map(|at| -> Report {
+            serde_json::from_value(json!({"from": "c", "at": at, "body": "", "ended": "asleep"}))
+                .unwrap()
+        });
+        let sidecar: ConversationSidecar =
+            serde_json::from_value(json!({"conversations": all})).unwrap();
+        waiting(
+            &sidecar,
+            &ConversationRegistry::default(),
+            &FrozenState::default(),
+            &|_| told.clone().into_iter().collect(),
+            &|_, remote, id| {
+                (remote == "mini" && id == "c").then(|| "2026-12-31T11:00:00+00:00".into())
+            },
+        )
+    }
+
+    #[test]
+    fn a_waiting_manager_is_told_of_a_child_that_no_report_will_come_from() {
+        let yes = Waiting {
+            tell: vec![("m".into(), "c".into())],
+            wake: vec![],
+        };
+        let no = Waiting::default();
+        assert_eq!(waits(&|_| {}), yes);
+        // Once for each time it goes to sleep.
+        assert_eq!(
+            waits(&|v| v["told"] = json!("2026-12-31T11:01:00+00:00")),
+            no
+        );
+        assert_eq!(
+            waits(&|v| v["told"] = json!("2026-12-31T09:00:00+00:00")),
+            yes
+        );
+        // On another machine, which says so through the relay.
+        let there = |remote: &'static str| {
+            waits(&move |v| v["c"] = json!({"reports_to": "m", "remote": remote}))
+        };
+        assert_eq!(there("mini"), yes);
+        assert_eq!(there("other"), no);
+
+        // Nobody waits, or not for children.
+        assert_eq!(waits(&|v| v["m"]["wait"]["armed"] = json!(false)), no);
+        assert_eq!(waits(&|v| v["m"]["wait"]["mode"] = json!("reply")), no);
+        // It runs, or waits itself.
+        assert_eq!(
+            waits(&|v| {
+                v["c"]["asleep"] = json!(null);
+                v["c"]["spawned_at"] = json!(Utc::now().to_rfc3339());
+            }),
+            no
+        );
+        let itself = json!({"mode": "reply", "at": "x", "armed": true, "msg": "m_12345678"});
+        assert_eq!(waits(&|v| v["c"]["wait"] = itself.clone()), no);
+    }
+
+    #[test]
+    fn a_child_with_a_child_that_still_works_is_not_quiet() {
+        let with = |g: serde_json::Value| {
+            waits(&move |v| {
+                v["g"] = g.clone();
+                v["g"]["reports_to"] = json!("c");
+            })
+        };
+        let now = Utc::now().to_rfc3339();
+        assert_eq!(with(json!({"spawned_at": now})), Waiting::default());
+        // One that is as quiet wakes nobody.
+        let quiet = with(json!({"asleep": {"at": "2026-12-31T11:00:00+00:00"}}));
+        assert_eq!(quiet.tell, [("m".to_string(), "c".to_string())]);
+        assert_eq!(with(json!({"reported_at": now})).tell.len(), 1);
+    }
+
+    #[test]
+    fn a_manager_that_still_sleeps_though_its_wait_is_met_is_woken() {
+        let met = waits(&|v| v["c"]["reported_at"] = json!("2026-12-31T11:30:00+00:00"));
+        assert_eq!((met.wake, met.tell), (vec!["m".to_string()], vec![]));
+        // Frozen for its wait by an older hive: not this one's to wake.
+        let frozen = waits(&|v| {
+            v["c"]["reported_at"] = json!("2026-12-31T11:30:00+00:00");
+            v["m"]["asleep"] = json!(null);
+        });
+        assert_eq!(frozen, Waiting::default());
     }
 }
