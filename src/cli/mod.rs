@@ -365,10 +365,10 @@ pub enum Command {
         #[arg(long)]
         id: Option<String>,
     },
-    /// Stop running until the conversations this one spawned are done: freeze this
-    /// window at the end of the turn, and wake it (thaw + a pointer to the inbox)
-    /// when they report. A child that ends without reporting counts as done; a
-    /// frozen child does not. Thawing by hand cancels the wait.
+    /// Stop running until the conversations this one spawned are done: put this one to
+    /// sleep at the end of the turn (its window stays), and wake it with a pointer to the
+    /// inbox when they report. A child that ends without reporting counts as done; a
+    /// frozen child does not. Waking it by hand cancels the wait.
     Wait {
         /// Wake when EVERY spawned conversation has reported or ended
         #[arg(long, conflicts_with_all = ["any", "reply"], required_unless_present_any = ["any", "reply"])]
@@ -382,7 +382,7 @@ pub enum Command {
         /// Manager conversation (default: the Claude conversation running this command)
         #[arg(long)]
         id: Option<String>,
-        /// Freeze right away instead of at the end of the turn
+        /// Go to sleep right away instead of at the end of the turn
         #[arg(long)]
         now: bool,
     },
@@ -462,6 +462,10 @@ pub enum Command {
         /// Try right away instead of at the end of the turn
         #[arg(long)]
         now: bool,
+        /// Put nothing to sleep: say which conversations automatic sleep would, and why the
+        /// others stay awake (`[sleep]` in ~/.hive/config.toml: auto = "off", "log" or "on")
+        #[arg(long, conflicts_with_all = ["id", "now"])]
+        dry_run: bool,
     },
     /// Load Claude for a sleeping conversation, in its window (nobody's screen moves)
     Wake { id: String },

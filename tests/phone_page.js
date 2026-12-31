@@ -775,6 +775,34 @@ tests['a mode Claude was not told of is dimmed and named, the same on both pages
   assert.deepEqual(picked(null, { mode: 'ship' }), { icon: '⇡', dimmed: true, says: 'Ship off · not told yet' });
 };
 
+// What a card's move does to its window. `asleep` with a view of it is live, without one closed.
+tests['a card that is moved on the board takes its window along'] = async () => {
+  const from = board.indexOf('async function moveCard'), to = board.indexOf('async function resumeCard');
+  assert.ok(from >= 0 && to > from);
+  const did = async (card, stage) => {
+    const calls = [];
+    const call = name => async () => { calls.push(name); };
+    const c = vm.createContext({
+      elsewhere: () => false, isBusy: () => false, toast() {}, askReason: call('reason'),
+      setStage: async () => true, resumeCard: call('resume'), wakeCard: call('wake'),
+      thawCard: call('thaw'), freezeCard: call('freeze'), closeCard: call('close'),
+    });
+    vm.runInContext(board.slice(from, to), c);
+    await vm.runInContext(`moveCard(${JSON.stringify({ stage: 'waiting', ...card })}, '${stage}')`, c);
+    return calls.join();
+  };
+  const placement = { session: 's' };
+  const napping = { kind: 'live', placement, asleep: 'x' }, unseen = { kind: 'closed', asleep: 'x' };
+  assert.equal(await did(napping, 'now'), 'wake');
+  assert.equal(await did(unseen, 'now'), 'wake');
+  assert.equal(await did(napping, 'later'), 'freeze');
+  assert.equal(await did(unseen, 'later'), '');
+  assert.equal(await did(unseen, 'done'), 'close');
+  assert.equal(await did({ kind: 'live', placement }, 'now'), '');
+  assert.equal(await did({ kind: 'frozen' }, 'now'), 'thaw');
+  assert.equal(await did({ kind: 'closed' }, 'now'), 'resume');
+};
+
 (async () => {
   let failed = 0;
   for (const [name, test] of Object.entries(tests)) {

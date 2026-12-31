@@ -59,7 +59,8 @@ else
   t="$cfg/projects/$slug/$id.jsonl"
 fi
 [ -e "$t" ] || printf '{{"type":"user","cwd":"%s","sessionId":"%s","timestamp":"%s","message":{{"role":"user","content":"hi"}}}}\n' "$PWD" "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$t"
-printf '{{"pid":%s,"sessionId":"%s","status":"busy"}}' $$ "$id" > "$cfg/sessions/$$.json"
+printf '{{"pid":%s,"sessionId":"%s","status":"busy","startedAt":%s000}}' $$ "$id" "$(date +%s)" > "$cfg/sessions/$$.json"
+printf '\n────────────────\n❯ \n────────────────\n'
 sleep 600
 "#,
                 log = root.join("started").display()
@@ -565,6 +566,7 @@ fn a_plan_goes_to_the_manager_and_its_answer_comes_back() {
     let pwned = w.root.join("pwned");
     let plan = nasty_plan(&pwned);
     let send = ["msg", "parent", "--id", &id, "--wait", "-"];
+    w.set_status(&id, "idle");
     let first = sent_id(&w.piped(&send, &plan));
     let inbox = w.read(&format!("home/.hive/cache/inbox/{manager}.jsonl"));
     let line: serde_json::Value = serde_json::from_str(inbox.lines().last().unwrap()).unwrap();
@@ -588,8 +590,8 @@ fn a_plan_goes_to_the_manager_and_its_answer_comes_back() {
         "{typed}"
     );
 
-    // ── It waits, frozen, and both listings say for what ──
-    let waits = format!("frozen, waiting for the human's answer to its plan ({first})");
+    // ── It waits, asleep, and both listings say for what ──
+    let waits = format!("asleep, waiting for the human's answer to its plan ({first})");
     assert!(children().contains(&waits), "{}", children());
     let overview = w.ok(&["overview", "--project", "wild"]);
     assert!(overview.contains(&waits), "{overview}");
@@ -608,6 +610,7 @@ fn a_plan_goes_to_the_manager_and_its_answer_comes_back() {
     assert!(!children().contains("waiting"), "{}", children());
 
     // ── Answered in the child's own window: it closes the question itself ──
+    w.set_status(&id, "idle");
     let second = sent_id(&w.piped(&send, "**Plan:** the revised one"));
     w.ok(&["stage", "now", "--id", &id]);
     w.started(&id, 3);
@@ -643,7 +646,9 @@ fn a_plan_goes_to_the_manager_and_its_answer_comes_back() {
 
     // ── A manager asleep until every child is done wakes for a plan ──
     let wait = ["wait", "--all", "--id", &manager, "--now"];
-    w.ok(&wait);
+    w.set_status(&manager, "idle");
+    let out = w.ok(&wait);
+    assert!(out.contains("sleeps — waiting (--all)"), "{out}");
     let third = sent_id(&w.piped(&send, "PLAN: one more"));
     assert!(w.started(&manager, 2)[1].contains("--resume"));
     w.ok(&["inbox", "--id", &manager]);

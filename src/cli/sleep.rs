@@ -33,6 +33,43 @@ pub fn run_sleep(id: Option<String>, now: bool) -> Result<()> {
     Ok(())
 }
 
+/// `hive sleep --dry-run`: what automatic sleep would do now, whatever the config says.
+pub fn run_dry_run() -> Result<()> {
+    use crate::common::config::{AutoSleep, HiveConfig};
+    let sleep = HiveConfig::load().sleep;
+    let all = crate::common::auto_sleep::dry_run(sleep.min_idle());
+    let sleepers = all.iter().filter(|(_, why)| why.is_none()).count();
+    println!(
+        "{sleepers} of {} would sleep: their cache has expired and they were not used for {}m.",
+        all.len(),
+        sleep.after_minutes
+    );
+    for (line, _) in all.iter().filter(|(_, why)| why.is_none()) {
+        println!("  {line}");
+    }
+    if sleepers < all.len() {
+        println!("The others stay awake:");
+    }
+    for (line, why) in &all {
+        if let Some(why) = why {
+            println!("  {line}\n            {why}");
+        }
+    }
+    if let Some(problem) = &sleep.problem {
+        println!("In ~/.hive/config.toml, `[sleep]`: {problem}.");
+    }
+    println!(
+        "{}",
+        match sleep.auto {
+            AutoSleep::Off => "Automatic sleep is off (`[sleep]` in ~/.hive/config.toml).",
+            AutoSleep::Log =>
+                "Automatic sleep only writes what it would do, to ~/.hive/cache/auto-sleep.log.",
+            AutoSleep::On => "Automatic sleep is on, while `hive web` runs.",
+        }
+    );
+    Ok(())
+}
+
 pub fn run_wake(id: &str) -> Result<()> {
     // The view gives the whole id: nothing to look up, and it waits for this.
     let id = if crate::common::process::is_uuidish(id) {

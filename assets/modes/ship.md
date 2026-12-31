@@ -17,7 +17,7 @@ ship`, and injects this text again after a compact or resume. If you are told
    hive msg parent --wait -- '<the question, with the options you see and your pick>'
    ```
 
-   Your window is frozen when the turn ends and woken when the answer arrives; read
+   You are put to sleep when the turn ends and woken when the answer arrives; read
    it with `hive inbox`.
 3. **Test it** with the project's own checks (for hive: `cargo fmt`, `cargo clippy
    --all-targets -- -D warnings`, `cargo test`). Fix what fails.

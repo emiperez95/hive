@@ -28,7 +28,7 @@ use crate::common::asleep::hive_program;
 use crate::common::frozen::relative_time;
 use crate::common::jsonl::{self, ConversationMessage};
 use crate::common::registry::ConversationSidecar;
-use crate::common::reports::{short, Inbox};
+use crate::common::reports::{short, Inbox, WaitMode};
 
 /// What is read of a transcript first, and at most. The first is more than a screen of
 /// messages nearly always.
@@ -72,7 +72,7 @@ fn say_ended(id: &str) -> Result<()> {
     let _ = Command::new("stty").arg("sane").status();
     // The alternate screen, the mouse, pasting, the cursor and the colours.
     print!("\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m\r");
-    if !matches!(asleep_since(id), Ok(None)) {
+    if !matches!(asleep_since(id), Ok((None, _))) {
         let title = jsonl::latest_transcript(id).and_then(|(_, c)| c.title);
         println!(
             "The view of \"{}\" ended. The conversation still sleeps, nothing is lost:\n\n  \
@@ -84,10 +84,18 @@ fn say_ended(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Since when it sleeps; `None` = it doesn't.
-fn asleep_since(id: &str) -> Result<Option<String>> {
+/// Since when it sleeps (`None` = it doesn't), and what it waits for with `hive wait`.
+fn asleep_since(id: &str) -> Result<(Option<String>, Option<&'static str>)> {
     let mut all = ConversationSidecar::load_strict()?.conversations;
-    Ok(all.remove(id).and_then(|o| o.asleep).map(|a| a.at))
+    let Some(o) = all.remove(id) else {
+        return Ok((None, None));
+    };
+    let waits = o.wait.filter(|w| w.armed).map(|w| match w.mode {
+        WaitMode::All => "wakes when all it spawned are done",
+        WaitMode::Any => "wakes when one it spawned is done",
+        WaitMode::Reply => "wakes when its question is answered",
+    });
+    Ok((o.asleep.map(|a| a.at), waits))
 }
 
 // ── State ───────────────────────────────────────────────────────────────────
@@ -110,6 +118,7 @@ struct View {
     /// The first line on the screen. `None`: not scrolled yet, so where it opens.
     top: Option<usize>,
     since: Option<String>,
+    waits: Option<&'static str>,
     waiting: usize,
     notice: Option<String>,
     waking: Option<(Child, Instant)>,
@@ -136,6 +145,7 @@ impl View {
             height: 0,
             top: None,
             since: None,
+            waits: None,
             waiting: 0,
             notice: None,
             waking: None,
@@ -192,7 +202,7 @@ impl View {
         if changed.is_none() || changed != self.overlay_seen {
             self.overlay_seen = changed;
             match asleep_since(&self.id) {
-                Ok(since) => self.since = since,
+                Ok((since, waits)) => (self.since, self.waits) = (since, waits),
                 // Not "awake": what was known stays.
                 Err(e) => self.notice = Some(one_line(&e.to_string(), 300)),
             }
@@ -378,6 +388,9 @@ impl View {
             },
             None => "not asleep any more: it was woken, closed or frozen elsewhere".into(),
         };
+        if let Some(waits) = self.waits {
+            state.push_str(&format!(" · {waits}"));
+        }
         if !self.place.is_empty() {
             state.push_str(&format!(" · {}", self.place));
         }
@@ -651,6 +664,7 @@ mod tests {
             height: 0,
             top: None,
             since: Some(String::new()),
+            waits: None,
             waiting: 0,
             notice: None,
             waking: None,

@@ -114,6 +114,12 @@ impl Report {
         }
     }
 
+    /// Filed by hive about a child that sleeps without having reported. Written as an ending,
+    /// which an older hive can read, but it has not ended: a message wakes it.
+    pub fn is_quiet(&self) -> bool {
+        self.ended.as_deref() == Some(QUIET)
+    }
+
     pub fn is_msg(&self) -> bool {
         self.kind() == Kind::Msg
     }
@@ -148,6 +154,9 @@ impl Report {
         plain.trim().to_uppercase().starts_with(mark)
     }
 }
+
+/// [`Report::ended`] of a child that only sleeps.
+const QUIET: &str = "asleep";
 
 /// How a plan sent to the manager starts.
 pub const PLAN_MARK: &str = "PLAN:";
@@ -631,19 +640,24 @@ pub fn pointer(new: &[&Report]) -> String {
         );
     }
     let ended = new.iter().filter(|r| r.ended.is_some()).count();
+    let how = match new.iter().any(|r| r.is_quiet()) {
+        true if new.len() == 1 => "went quiet",
+        true => "ended or went quiet",
+        false => "ended",
+    };
     let what = match new {
         [one] => format!(
             "a spawned conversation ({}) {}",
             one.parent.as_deref().unwrap_or(short(&one.child)),
             if ended == 1 {
-                "ended WITHOUT reporting"
+                format!("{how} WITHOUT reporting")
             } else {
-                "reported back"
+                "reported back".to_string()
             }
         ),
         many if ended == 0 => format!("{} spawned conversations reported back", many.len()),
         many => format!(
-            "{} spawned conversations: {} reported back, {ended} ended WITHOUT reporting",
+            "{} spawned conversations: {} reported back, {ended} {how} WITHOUT reporting",
             many.len(),
             many.len() - ended
         ),
@@ -883,9 +897,9 @@ pub struct Wait {
     /// turn it asked to wait in.
     #[serde(default)]
     pub baseline: usize,
-    /// The window was frozen FOR this wait. Until then the wait is only a request (the
-    /// freeze is deferred to the turn's end and may never happen); a manager frozen
-    /// by hand with an unarmed wait left over is not woken.
+    /// Claude was ended FOR this wait. Until then the wait is only a request (that is
+    /// deferred to the turn's end and may never happen); a manager frozen by hand with
+    /// an unarmed wait left over is not woken.
     #[serde(default)]
     pub armed: bool,
     /// `Reply`: the message whose reply it waits for.
@@ -1133,11 +1147,16 @@ pub fn assess(
         let out = |c: &Child| c.id == *id && c.standing == Standing::Out;
         children.iter().any(out)
     });
+    // Told since then that a child which is still out sleeps without a report.
+    let quiet = entries.iter().skip(wait.baseline).flatten().any(|r| {
+        let out = |c: &Child| c.id == r.child && c.standing == Standing::Out;
+        r.is_quiet() && children.iter().any(out)
+    });
     Assessment {
-        // A child that waits for an answer can't report before it has one: with `--all` both
-        // would sleep for ever.
+        // A child that waits for an answer can't report before it has one, and one that sleeps
+        // without a report files none by itself: with `--all` both would sleep for ever.
         met: should_wake(wait.mode, new, &standings)
-            || (wait.mode == WaitMode::All && !asks.is_empty()),
+            || (wait.mode == WaitMode::All && (!asks.is_empty() || quiet)),
         children,
         asks,
     }
@@ -1148,14 +1167,32 @@ pub fn assess(
 /// one that has reported, or one already recorded as ended.
 pub fn file_ended(child: &str, how: &str) -> Option<String> {
     use crate::common::registry::ConversationSidecar;
+    let filed = file_unreported(child, how).unwrap_or_else(|e| {
+        crate::common::debug::debug_log(&format!("ended {child}: not filed: {e}"));
+        None
+    });
+    let (manager, at) = filed?;
+    let _ = ConversationSidecar::edit(child, |o| o.ended_at = Some(at));
+    Some(manager)
+}
+
+/// Tell the manager of `child` that it sleeps without having reported. It is still out: its
+/// record stays as it is. `false` when there is nothing to tell.
+pub fn file_quiet(child: &str) -> Result<bool> {
+    Ok(file_unreported(child, QUIET)?.is_some())
+}
+
+/// The entry of [`file_ended`] and [`file_quiet`]: the manager it went to, and when. `None`
+/// when nothing is to be said.
+fn file_unreported(child: &str, how: &str) -> Result<Option<(String, String)>> {
+    use crate::common::registry::ConversationSidecar;
     let overlay = ConversationSidecar::load()
         .conversations
-        .get(child)
-        .cloned()?;
-    let manager = overlay.reports_to.clone()?;
-    if overlay.reported_at.is_some() || overlay.ended_at.is_some() {
-        return None;
-    }
+        .remove(child)
+        .filter(|o| o.reported_at.is_none() && o.ended_at.is_none());
+    let Some((overlay, manager)) = overlay.and_then(|o| Some((o.clone(), o.reports_to?))) else {
+        return Ok(None);
+    };
     let cwd = overlay.spawn.as_ref().map(|s| s.cwd.clone());
     let shared = overlay.shared_checkout;
     let check = if shared {
@@ -1172,10 +1209,18 @@ pub fn file_ended(child: &str, how: &str) -> Option<String> {
         reply_needed: false,
         child: child.to_string(),
         at: chrono::Utc::now().to_rfc3339(),
-        summary: format!(
-            "Ended WITHOUT reporting ({how}). Nothing here came from the child: {check} \
-             before relying on the work. Resume it to carry on."
-        ),
+        summary: match how {
+            QUIET => format!(
+                "It went quiet WITHOUT reporting, and sleeps now. It has not ended: ask it \
+                 where it stands (`hive msg {} -- '<question>'`), which wakes it. Nothing here \
+                 came from the child: {check} before relying on the work.",
+                short(child)
+            ),
+            _ => format!(
+                "Ended WITHOUT reporting ({how}). Nothing here came from the child: {check} \
+                 before relying on the work. Resume it to carry on."
+            ),
+        },
         parent: overlay.parent.clone(),
         git: cwd
             .as_deref()
@@ -1186,14 +1231,8 @@ pub fn file_ended(child: &str, how: &str) -> Option<String> {
         ended: Some(how.to_string()),
         host: overlay.remote.clone(),
     };
-    let filed = Inbox::of(&manager).and_then(|i| i.append(&entry));
-    if let Err(e) = filed {
-        crate::common::debug::debug_log(&format!("ended {child}: not filed: {e}"));
-        return None;
-    }
-    let at = entry.at;
-    let _ = ConversationSidecar::edit(child, |o| o.ended_at = Some(at));
-    Some(manager)
+    Inbox::of(&manager).and_then(|i| i.append(&entry))?;
+    Ok(Some((manager, entry.at)))
 }
 
 /// A conversation's window was just closed, exited or discarded. When it is a spawned
@@ -1207,11 +1246,11 @@ pub fn note_ended(child: &str, how: &str) {
     }
 }
 
-/// Wake `manager` when it froze itself with `hive wait` and the wait is met: thaw it
-/// in the background (no client is moved) through the usual path, which starts the
-/// delivery of the pointer. `true` when it was woken. THE CALLER HOLDS
-/// [`Inbox::wake_lock`]: the wait is cleared by the thaw, under that lock, so a second
-/// caller finds nothing to do.
+/// Wake `manager` when it stopped with `hive wait` and the wait is met: load its Claude again
+/// in its window (one frozen for its wait by an older hive is thawed), in the background: no
+/// client is moved. Both start the delivery of the pointer. `true` when it was woken. THE
+/// CALLER HOLDS [`Inbox::wake_lock`]: the wait is cleared by the wake, under that lock, so a
+/// second caller finds nothing to do.
 pub fn wake_if_due(
     manager: &str,
     reg: &crate::common::registry::ConversationRegistry,
@@ -1225,10 +1264,9 @@ pub fn wake_if_due(
     else {
         return Ok(false);
     };
-    let live = reg
-        .conversations
-        .get(manager)
-        .is_some_and(|c| c.placement.is_some());
+    let conv = reg.conversations.get(manager);
+    let asleep = conv.is_some_and(|c| c.is_asleep());
+    let live = conv.is_some_and(|c| c.placement.is_some()) && !asleep;
     if live || !wait.armed {
         return Ok(false);
     }
@@ -1237,7 +1275,7 @@ pub fn wake_if_due(
         return Ok(false);
     }
     let frozen = FrozenState::load_strict()?;
-    if frozen.get(manager).is_none() {
+    if !asleep && frozen.get(manager).is_none() {
         // Its frozen entry was discarded by hand: it was set aside for good.
         ConversationSidecar::edit(manager, |o| o.wait = None)?;
         return Ok(false);
@@ -1253,11 +1291,19 @@ pub fn wake_if_due(
         );
         return Ok(false);
     }
+    if asleep && crate::common::asleep::held_after_reboot(manager, reg) {
+        return Ok(false);
+    }
     for c in a.children.iter().filter(|c| c.standing == Standing::Lost) {
         file_ended(&c.id, "no window");
     }
-    let session = crate::common::frozen::thaw_window_in(manager, true)?;
-    println!("wake {}: thawed into '{session}'", short(manager));
+    let session = if asleep {
+        let woken = crate::common::asleep::wake_locked(manager, reg)?;
+        woken.session().to_string()
+    } else {
+        crate::common::frozen::thaw_window_in(manager, true)?
+    };
+    println!("wake {}: it runs in '{session}'", short(manager));
     Ok(true)
 }
 
@@ -1329,8 +1375,8 @@ pub struct ConvMarks {
     /// Children frozen until a reply reaches them.
     #[serde(default)]
     pub children_waiting: u32,
-    /// It froze itself with `hive wait` / `hive msg --wait` and hive wakes it (an
-    /// ARMED wait): which kind. The sidebar keeps such a row in its place instead of
+    /// It stopped with `hive wait` / `hive msg --wait` and hive wakes it (an ARMED wait):
+    /// which kind. The sidebar keeps such a row in its place instead of
     /// the Frozen fold. A wait this build cannot name reads as none.
     #[serde(
         default,
@@ -1629,6 +1675,13 @@ mod tests {
         let one = pointer(&[&ended]);
         assert!(one.contains("ended WITHOUT reporting"), "{one}");
         assert!(one.starts_with("[hive report]") && !one.contains('\n'));
+        let quiet = Report {
+            ended: Some(QUIET.into()),
+            ..report("c")
+        };
+        assert!(quiet.is_quiet() && !ended.is_quiet());
+        assert!(pointer(&[&quiet]).contains("went quiet WITHOUT reporting"));
+        assert!(pointer(&[&ended, &quiet]).contains("2 ended or went quiet WITHOUT"));
         let a = report("a");
         let mixed = pointer(&[&a, &ended]);
         assert!(

@@ -184,12 +184,84 @@ pub struct ModelPrice {
     pub cache_read: f64,
 }
 
+/// What hive does by itself with a conversation nobody uses (`common::auto_sleep`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AutoSleep {
+    #[default]
+    Off,
+    /// Write down what it would do, and do nothing.
+    Log,
+    On,
+}
+
+/// The `[sleep]` block of `config.toml`. A value that is not understood turns automatic sleep
+/// off, and is named in `problem`: it must not end a Claude, nor cost the rest of the file.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "RawSleep")]
+pub struct SleepConfig {
+    /// `"on"`, `"log"` or `"off"` (the default).
+    pub auto: AutoSleep,
+    /// Unused for at least this long. A cache lives an hour, but some only five minutes.
+    pub after_minutes: u32,
+    pub problem: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawSleep {
+    #[serde(default)]
+    auto: Option<toml::Value>,
+    #[serde(default)]
+    after_minutes: Option<toml::Value>,
+}
+
+impl From<RawSleep> for SleepConfig {
+    fn from(raw: RawSleep) -> Self {
+        let mut c = SleepConfig::default();
+        match raw.auto.as_ref().map(|v| (v, v.as_str())) {
+            None | Some((_, Some("off"))) => {}
+            Some((_, Some("log"))) => c.auto = AutoSleep::Log,
+            Some((_, Some("on"))) => c.auto = AutoSleep::On,
+            Some((v, _)) => {
+                c.problem = Some(format!("auto = {v} is not \"on\", \"log\" or \"off\""))
+            }
+        }
+        if let Some(v) = raw.after_minutes {
+            match v.as_integer().and_then(|n| u32::try_from(n).ok()) {
+                Some(n) => c.after_minutes = n,
+                None => {
+                    c.auto = AutoSleep::Off;
+                    c.problem = Some(format!("after_minutes = {v} is not a number of minutes"));
+                }
+            }
+        }
+        c
+    }
+}
+
+impl SleepConfig {
+    pub fn min_idle(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.after_minutes) * 60)
+    }
+}
+
+impl Default for SleepConfig {
+    fn default() -> Self {
+        SleepConfig {
+            auto: AutoSleep::Off,
+            after_minutes: 60,
+            problem: None,
+        }
+    }
+}
+
 /// The parsed `config.toml`. Unknown tables (e.g. a legacy `[defaults]`) are
 /// ignored, so this can grow without disturbing what's already on disk.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HiveConfig {
     #[serde(default)]
     pub web: WebConfig,
+    #[serde(default)]
+    pub sleep: SleepConfig,
     /// `[[remotes]]` — the other machines whose conversations are listed here.
     #[serde(default)]
     pub remotes: Vec<RemoteConfig>,
@@ -394,6 +466,29 @@ ssh = "me@10.0.0.9"
 api = "http://10.0.0.9:8375"
 hive_path = "/Users/me/.local/bin/hive-boxes"
 "#;
+
+    #[test]
+    fn automatic_sleep_is_off_unless_a_known_word_turns_it_on() {
+        let auto = |text: &str| toml::from_str::<HiveConfig>(text).unwrap().sleep;
+        assert_eq!(auto("").auto, AutoSleep::Off);
+        assert_eq!(auto("").after_minutes, 60);
+        assert_eq!(auto("[sleep]\nafter_minutes = 90").auto, AutoSleep::Off);
+        assert_eq!(auto("[sleep]\nauto = \"log\"").auto, AutoSleep::Log);
+        assert_eq!(auto("[sleep]\nauto = \"on\"").auto, AutoSleep::On);
+        // And the rest of the file is still read.
+        for odd in ["true", "\"always\"", "3"] {
+            let c: HiveConfig =
+                toml::from_str(&format!("[web]\nport = 9\n[sleep]\nauto = {odd}")).unwrap();
+            assert_eq!((c.sleep.auto, c.web.port), (AutoSleep::Off, 9), "{odd}");
+            assert!(c.sleep.problem.unwrap().contains(odd), "{odd}");
+        }
+        for odd in ["-5", "\"60\"", "1.5"] {
+            let text = format!("[web]\nport = 9\n[sleep]\nauto = \"on\"\nafter_minutes = {odd}");
+            let c: HiveConfig = toml::from_str(&text).unwrap();
+            assert_eq!((c.sleep.auto, c.web.port), (AutoSleep::Off, 9), "{odd}");
+            assert!(c.sleep.problem.unwrap().contains(odd), "{odd}");
+        }
+    }
 
     #[test]
     fn a_config_written_by_the_earlier_build_loads_whole() {

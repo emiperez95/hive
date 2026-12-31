@@ -248,6 +248,52 @@ done
         std::fs::write(p, all.to_string()).unwrap();
     }
 
+    /// `A` as a manager that spawned `kids`, on the overlay.
+    fn spawned(&self, kids: &[&str]) {
+        let mut all = self.overlays();
+        for k in kids {
+            all["conversations"][*k]["reports_to"] = json!(A);
+            all["conversations"][*k]["spawned_at"] = json!("2026-01-01T00:00:00Z");
+        }
+        let p = self.root.join("home/.hive/cache/conversations.json");
+        std::fs::write(p, all.to_string()).unwrap();
+    }
+
+    /// The prompt cache of `id` expired: its last turn was two hours ago.
+    fn cold(&self, id: &str) {
+        let at = |m: i64| (chrono::Utc::now() - chrono::Duration::minutes(m)).to_rfc3339();
+        let reply = |n: &str, m: i64| {
+            json!({"type": "assistant", "timestamp": at(m), "message": {"id": n,
+                "role": "assistant", "content": [{"type": "text", "text": "The answer is 42"}],
+                "usage": {"input_tokens": 1, "cache_creation_input_tokens": 9,
+                    "cache_creation": {"ephemeral_1h_input_tokens": 9}}}})
+        };
+        let ask = |m: i64| json!({"type": "user", "timestamp": at(m), "message": {"role": "user", "content": "?"}});
+        self.add(id, &[ask(130), reply("a", 129), ask(121), reply("b", 120)]);
+    }
+
+    /// Text in the input box of the fake in `pane`, which draws none itself.
+    fn draft(&self, pane: &str) {
+        self.tmux(&["send-keys", "-t", pane, "-R"]);
+        let tty = self.tmux(&["display-message", "-p", "-t", pane, "#{pane_tty}"]);
+        std::fs::write(tty, format!("{RULE}\r\n❯ half a thought\r\n{RULE}\r\n")).unwrap();
+        wait_for("the draft", || {
+            self.screen(pane).contains("half a thought").then_some(())
+        });
+    }
+
+    fn restart_web(&mut self) {
+        let (mut web, _) = self.web.take().unwrap();
+        web.kill().unwrap();
+        web.wait().unwrap();
+        self.start_web();
+    }
+
+    fn auto_sleep(&self, auto: &str) {
+        let text = format!("[sleep]\nauto = \"{auto}\"\nafter_minutes = 0\n");
+        std::fs::write(self.root.join("home/.hive/config.toml"), text).unwrap();
+    }
+
     fn start_web(&mut self) {
         let any = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = any.local_addr().unwrap().port();
@@ -1092,4 +1138,228 @@ fn what_hive_keeps_on_it_survives_a_sleep_a_reboot_and_a_wake() {
     let news = w.as_conversation(A, &["inbox"]);
     assert!(news.contains("all done"), "{news}");
     assert_eq!(w.overlays()["conversations"][A]["mode"], "orchestrator");
+}
+
+/// `hive wait` keeps the tab: its Claude ends, and comes back when what it waits for is there,
+/// not with the first message.
+#[test]
+fn a_manager_that_waits_sleeps_in_its_tab_until_all_are_done() {
+    if no_tmux() {
+        return;
+    }
+    const C: &str = "cccccccc-0000-4000-8000-000000000003";
+    let w = World::new("wait");
+    let pane = w.open(A);
+    w.open(B);
+    w.open(C);
+    w.spawned(&[B, C]);
+    // Its Claude can't go now: it stays awake, and does not wait.
+    let wait = ["wait", "--all", "--id", A, "--now"];
+    w.set(A, "status", json!("busy"));
+    let out = w.ok(&wait);
+    assert!(
+        out.contains("it is working") && out.contains("does not wait"),
+        "{out}"
+    );
+    assert!(w.overlays()["conversations"][A]["wait"].is_null() && !w.asleep(A));
+    w.set(A, "status", json!("idle"));
+
+    let out = w.ok(&wait);
+    assert!(out.contains("sleeps — waiting (--all)"), "{out}");
+    wait_for("the view", || {
+        w.screen(&pane)
+            .contains("wakes when all it spawned are done")
+            .then_some(())
+    });
+    assert!(w.asleep(A) && w.records(A).is_empty());
+    assert!(!w.read("home/.hive/cache/frozen.json").contains(A));
+    let kids = w.ok(&["children", "--id", A]);
+    assert!(kids.contains("stopped, waiting (--all) for"), "{kids}");
+
+    // One of two, and word from the other: both are kept.
+    w.as_conversation(B, &["report", "--", "the first is done"]);
+    w.msg(C, A, "half way");
+    let held = w.ok(&["deliver", A]);
+    assert!(held.contains("kept for when its wait is met"), "{held}");
+    assert!(w.asleep(A) && w.resumed(A).is_empty());
+    w.as_conversation(C, &["report", "--", "the second is done"]);
+    wait_for("it to wake", || (!w.asleep(A)).then_some(()));
+    wait_for("the pointer", || (w.pointers(A) == 1).then_some(()));
+    assert_eq!(w.resumed(A).len(), 1);
+    assert_eq!(
+        w.tmux(&["list-panes", "-t", &pane, "-F", "#{pane_id}"]),
+        pane
+    );
+    assert!(w.overlays()["conversations"][A]["wait"].is_null());
+    let news = w.as_conversation(A, &["inbox"]);
+    for said in ["the first is done", "half way", "the second is done"] {
+        assert!(news.contains(said), "{news}");
+    }
+}
+
+/// What ends a sleep also ends the wait it was for, and asking twice changes nothing.
+#[test]
+fn the_wait_of_a_sleeping_manager_ends_with_its_sleep() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("ends2");
+    w.open(A);
+    w.open(B);
+    w.spawned(&[B]);
+    let wait = ["wait", "--all", "--id", A, "--now"];
+    let on_record = || w.overlays()["conversations"][A]["wait"].clone();
+    w.ok(&wait);
+    let before = on_record();
+    assert_eq!(before["armed"], true);
+    assert!(w.fails(&wait).contains("asleep already"));
+    assert_eq!(on_record(), before);
+    // Frozen by hand it is set aside: the report does not bring it back.
+    w.ok(&["freeze", "--id", A, "--", "later"]);
+    assert!(on_record().is_null() && !w.asleep(A));
+    w.as_conversation(B, &["report", "--", "done"]);
+    w.ok(&["deliver", A]);
+    assert!(w.resumed(A).is_empty());
+    assert!(w.read("home/.hive/cache/frozen.json").contains(A));
+
+    // One that an older hive froze for its wait is still thawed when that is met.
+    w.edit_overlay(A, |o| o["wait"] = before.clone());
+    assert!(w.ok(&["deliver", A]).contains("it runs in"));
+    w.record(A);
+    assert_eq!(w.resumed(A).len(), 1);
+    assert!(on_record().is_null());
+    assert!(!w.read("home/.hive/cache/frozen.json").contains(A));
+}
+
+/// After a reboot its wait is met, and it still leaves the list of what to reopen alone.
+#[test]
+fn a_waiting_manager_is_not_woken_before_anything_is_open_after_a_reboot() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("wboot");
+    w.open(A);
+    w.open(B);
+    w.spawned(&[B]);
+    w.ok(&["wait", "--all", "--id", A, "--now"]);
+    support::kill_server(&w.root.join("tmux"));
+    // With nothing new in its inbox: its child is lost.
+    w.ok(&["deliver", A]);
+    assert!(w.asleep(A) && w.resumed(A).is_empty());
+    w.open(B);
+    w.as_conversation(B, &["report", "--", "done"]);
+    wait_for("it to wake", || (!w.asleep(A)).then_some(()));
+    assert_eq!(w.resumed(A).len(), 1);
+}
+
+/// The dashboard puts one to sleep whose cache is cold, and leaves alone what is warm, pinned,
+/// in front of a person, or would lose something. In log mode it only writes that down.
+#[test]
+fn a_conversation_nobody_uses_is_put_to_sleep_when_the_config_says_so() {
+    if no_tmux() {
+        return;
+    }
+    const C: &str = "cccccccc-0000-4000-8000-000000000003";
+    const D: &str = "dddddddd-0000-4000-8000-000000000004";
+    const E: &str = "eeeeeeee-0000-4000-8000-000000000005";
+    let mut w = World::new("auto");
+    let panes: Vec<String> = [A, B, C, D, E].iter().map(|id| w.open(id)).collect();
+    for id in [A, C, D, E] {
+        w.cold(id);
+    }
+    w.draft(&panes[3]);
+    let all = json!({"conversations": {C: {"pinned": true}}});
+    let file = w.root.join("home/.hive/cache/conversations.json");
+    std::fs::write(file, all.to_string()).unwrap();
+    // Someone looks at E.
+    w.tmux(&["select-window", "-t", &panes[4]]);
+    let client = "env -u TMUX tmux attach -t '=P proj'";
+    w.tmux(&["new-session", "-d", "-s", "person", client]);
+    wait_for("the client", || {
+        w.tmux(&["list-clients", "-F", "#{session_name}"])
+            .contains("P proj")
+            .then_some(())
+    });
+    let log = |w: &World| w.read("home/.hive/cache/auto-sleep.log");
+    let draft = format!("{} stays awake (its input box holds a draft)", &D[..8]);
+
+    w.auto_sleep("log");
+    let dry = w.ok(&["sleep", "--dry-run"]);
+    assert!(dry.starts_with("1 of 5 would sleep"), "{dry}");
+    let (sleepers, awake) = dry.split_once("The others").unwrap();
+    assert!(sleepers.contains(&A[..8]), "{dry}");
+    for why in [
+        "it is pinned",
+        "not known",
+        "holds a draft",
+        "on your screen",
+    ] {
+        assert!(awake.contains(why), "{why}: {dry}");
+    }
+    w.start_web();
+    let would = format!("{} would sleep", &A[..8]);
+    wait_for("the log", || {
+        (log(&w).contains(&would) && log(&w).contains(&draft)).then_some(())
+    });
+    assert!(!w.asleep(A));
+    assert_eq!(w.records(A).len(), 1);
+
+    // Turned on. A pass comes once a minute, so the dashboard is started again.
+    w.auto_sleep("on");
+    w.restart_web();
+    wait_for("it to sleep", || w.asleep(A).then_some(()));
+    wait_for("the log", || {
+        let l = log(&w);
+        (l.contains("sleeps: ") && l.matches(&draft).count() == 2).then_some(())
+    });
+    for id in [B, C, D, E] {
+        assert!(!w.asleep(id), "{id}: {}", log(&w));
+        assert_eq!(w.records(id).len(), 1);
+    }
+}
+
+/// Its manager waits for all it spawned, and the child went quiet: nothing would wake either.
+#[test]
+fn a_waiting_manager_is_told_once_of_a_child_that_sleeps_without_a_report() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("quiet");
+    w.open(A);
+    let pane = w.open(B);
+    w.cold(B);
+    w.spawned(&[B]);
+    let wait = ["wait", "--all", "--id", A, "--now"];
+    assert!(w.ok(&wait).contains("sleeps — waiting"));
+    w.auto_sleep("on");
+    w.start_web();
+    wait_for("the child to sleep", || w.asleep(B).then_some(()));
+    wait_for("the manager to wake", || (!w.asleep(A)).then_some(()));
+    let news = w.as_conversation(A, &["inbox"]);
+    assert!(news.contains("went quiet WITHOUT reporting"), "{news}");
+    // It has not ended: it is still out, and a message wakes it.
+    assert!(w.overlays()["conversations"][B]["ended_at"].is_null());
+    let told = |w: &World| {
+        let inbox = w.read(&format!("home/.hive/cache/inbox/{A}.jsonl"));
+        inbox.matches("went quiet").count()
+    };
+    assert_eq!(told(&w), 1);
+
+    // It waits again, and another pass runs: C is there to see that it did.
+    const C: &str = "cccccccc-0000-4000-8000-000000000003";
+    assert!(w.ok(&wait).contains("sleeps — waiting"));
+    w.open(C);
+    w.cold(C);
+    w.restart_web();
+    wait_for("the next pass", || w.asleep(C).then_some(()));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(w.asleep(A) && w.asleep(B));
+    assert_eq!(told(&w), 1);
+
+    // Awake and asleep once more: that is news.
+    w.ok(&["wake", B]);
+    w.sleep(B, &pane);
+    w.restart_web();
+    wait_for("the manager to wake", || (!w.asleep(A)).then_some(()));
+    assert_eq!(told(&w), 2);
 }

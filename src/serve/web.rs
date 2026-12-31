@@ -344,6 +344,7 @@ pub fn run_web_server(
         let mut remote_notifier = crate::serve::server::RemoteNotifier::default();
         let mut attach_idle = crate::common::remote::AttachIdle::default();
         let mut last_relay_sweep = std::time::Instant::now();
+        let mut auto_sleep = crate::common::auto_sleep::Watch::default();
 
         loop {
             // Gather the conversation registry ONCE, then project it into the Active view
@@ -387,6 +388,7 @@ pub fn run_web_server(
                 .map(|c| c.window_index.clone())
                 .collect();
             crate::common::remote::close_idle_windows(&mut attach_idle, &shown, attach_idle_limit);
+            auto_sleep.tick(&reg, &clients);
             // A relay that died with nobody to notice (a frozen, waiting manager runs
             // nothing) is restarted from here, the one process always running.
             if last_relay_sweep.elapsed() >= std::time::Duration::from_secs(60) {

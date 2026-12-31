@@ -51,6 +51,8 @@ pub mod reports;
 pub mod terminal;
 // What hive wants from a Ghostty config (read, never written): the sidebar launch setup.
 pub mod ghostty;
+// Puts conversations nobody uses to sleep, when the config says so.
+pub mod auto_sleep;
 // What only this run of Claude holds: Monitors, wakeups, session crons.
 pub mod run_work;
 // Every session's todos regrouped by the project that owns the session.

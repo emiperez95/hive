@@ -31,6 +31,7 @@
 //! that lacks them answers clap's "unrecognized subcommand": that is how a remote too old to
 //! take part is told apart from one that is unreachable.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -152,6 +153,10 @@ pub struct Feed {
     /// not, so the relay keeps fetching while any is.
     #[serde(default)]
     pub alive: Vec<String>,
+    /// Those of them that sleep without a report (`auto_sleep::gone_quiet`), and since when.
+    /// Whether the manager waits for them is known on its own machine only.
+    #[serde(default)]
+    pub quiet: BTreeMap<String, String>,
 }
 
 pub fn feed(manager: &str, after: usize) -> Result<Feed> {
@@ -166,6 +171,7 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
         .map(|(id, _)| id.clone())
         .collect();
     let mut alive = Vec::new();
+    let mut quiet = BTreeMap::new();
     if !children.is_empty() {
         let reg = crate::common::conversations::gather_conversations();
         let frozen = crate::common::frozen::FrozenState::load_strict()?;
@@ -187,6 +193,13 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
             })
             .cloned()
             .collect();
+        quiet = children
+            .iter()
+            .filter_map(|id| {
+                let since = crate::common::auto_sleep::gone_quiet(id, &sidecar, &reg, &frozen)?;
+                Some((id.clone(), since))
+            })
+            .collect();
     }
     let all = inbox.load();
     let start = if after <= all.len() { after } else { 0 };
@@ -197,6 +210,7 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
         lines: all[start..].to_vec(),
         children,
         alive,
+        quiet,
     })
 }
 
@@ -553,6 +567,14 @@ struct RelayState {
     /// The manager's children that were still alive there at the last pass ([`Feed::alive`]).
     #[serde(default)]
     alive: Vec<String>,
+    /// The ones that slept there without a report ([`Feed::quiet`]).
+    #[serde(default)]
+    quiet: BTreeMap<String, String>,
+}
+
+/// Since when child `id` of `manager` sleeps on `remote` without a report, as of the last pass.
+pub fn quiet_there(manager: &str, remote: &str, id: &str) -> Option<String> {
+    load_state(manager, remote).quiet.remove(id)
 }
 
 fn relay_file(manager: &str, remote: &str, ext: &str) -> Result<PathBuf> {
@@ -784,7 +806,8 @@ fn settle(manager: &str, remote: &str, r: &Report) -> Result<()> {
             child_on(o, manager, remote)
                 && match r.kind() {
                     Kind::Report => o.reported_at.is_none(),
-                    Kind::Ended => unsettled(o),
+                    // One that only sleeps there can still report.
+                    Kind::Ended => !r.is_quiet() && unsettled(o),
                     Kind::Msg => false,
                 }
         });
@@ -840,6 +863,7 @@ pub fn pass(r: &RemoteConfig, manager: &str) -> Result<usize> {
     let mut n = import(manager, &r.name, &feed)?;
     state.pulled = feed.total;
     state.alive = feed.alive.clone();
+    state.quiet = feed.quiet.clone();
     save_state(manager, &r.name, &state)?;
     n += never_started(manager, &r.name, &feed.children);
     // Said, not returned: the lines brought in must still be announced (the caller starts

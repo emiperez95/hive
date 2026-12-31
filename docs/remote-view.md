@@ -115,7 +115,7 @@ a fake ssh). Over the ssh the remote already has: no web endpoint, no API auth.
 - **The relay runs while there is something to fetch**: a child out, a child still open there (it may
   write again), a message not posted, a question sent there with no answer. It polls every 10 s, then
   30 s, backing off on failures; `hive inbox` fetches at once; `hive children`, `wait` and `msg` restart
-  one that died, and so does `hive web` every minute (`relay::sweep`): a manager frozen by `hive wait`
+  one that died, and so does `hive web` every minute (`relay::sweep`): a manager that sleeps for `hive wait`
   runs nothing itself, and its remote child counts as out until a report arrives.
 - The remote answers each posted message on its own: **posted**; **refused** for good (not a child of
   the sender there), which leaves the queue, and `hive` files a notice in the manager's inbox that

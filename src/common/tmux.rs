@@ -332,6 +332,8 @@ pub struct ClientInfo {
     pub window_index: String,
     pub activity: i64,
     pub control: bool,
+    /// The active pane of that window.
+    pub pane_id: String,
 }
 
 /// Parse `list-clients` output. Split out from the command for unit testing.
@@ -346,6 +348,7 @@ pub(crate) fn parse_clients(output: &str) -> Vec<ClientInfo> {
             let window_index = f.next()?.trim().to_string();
             let activity = f.next().unwrap_or("0").trim().parse().unwrap_or(0);
             let control = f.next().unwrap_or("0").trim() == "1";
+            let pane_id = f.next().unwrap_or_default().trim().to_string();
             if tty.is_empty() {
                 return None;
             }
@@ -355,6 +358,7 @@ pub(crate) fn parse_clients(output: &str) -> Vec<ClientInfo> {
                 window_index,
                 activity,
                 control,
+                pane_id,
             })
         })
         .collect()
@@ -493,17 +497,24 @@ pub fn sh_quote(s: &str) -> String {
 /// CALLER's `$TMUX` (or the server's guess) and silently reports the wrong
 /// window. `list-clients` evaluates each format in its own client's context.
 pub fn list_clients() -> Vec<ClientInfo> {
+    list_clients_checked().unwrap_or_default()
+}
+
+/// [`list_clients`] for what acts on nobody looking: a list that failed is not an empty one.
+pub fn list_clients_checked() -> Result<Vec<ClientInfo>> {
     let out = command()
         .args([
             "list-clients",
             "-F",
-            "#{client_tty}\t#{client_session}\t#{window_index}\t#{client_activity}\t#{client_control_mode}",
+            "#{client_tty}\t#{client_session}\t#{window_index}\t#{client_activity}\t#{client_control_mode}\t#{pane_id}",
         ])
         .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-    parse_clients(&out)
+        .context("tmux can't be asked who is looking")?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("tmux list-clients failed: {}", why.trim());
+    }
+    Ok(parse_clients(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// The client a remote surface (sidebar, web dashboard) should drive.
@@ -1035,9 +1046,11 @@ mod tests {
 
     #[test]
     fn parse_clients_reads_tab_separated_fields() {
-        let out = "/dev/ttys000\t📁 00-main\t2\t1789908696\t0\n";
+        let out = "/dev/ttys000\t📁 00-main\t2\t1789908696\t0\t%7\n";
         let c = parse_clients(out);
         assert_eq!(c.len(), 1);
+        assert_eq!(c[0].pane_id, "%7");
+        assert_eq!(parse_clients("/dev/ttys1\ta\t1\t5\t0\n")[0].pane_id, "");
         assert_eq!(c[0].tty, "/dev/ttys000");
         assert_eq!(c[0].session, "📁 00-main");
         assert_eq!(c[0].window_index, "2");

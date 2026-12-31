@@ -409,7 +409,8 @@ async function moveCard(c, stage) {
   const wasClosed = c.kind === 'closed';
   // Not moved: its window is left alone too.
   if (!await setStage(c.id, stage)) return;
-  if (asleep && wasClosed && stage !== 'done') { if (stage === 'now') await wakeCard(c); }
+  if (asleep && stage === 'now') await wakeCard(c);
+  else if (asleep && wasClosed && stage !== 'done') { /* no window to park */ }
   else if (wasClosed && !asleep) await resumeCard(c);
   else if (c.kind === 'frozen' && stage === 'now') await thawCard(c);
   else if (stage === 'later' && hasWindow) await freezeCard(c, '');
