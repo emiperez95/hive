@@ -31,14 +31,39 @@ rule computed in the client would drift from `Ctrl+g` and the pages. It needs `h
 - **A ping** marks a conversation that finished a turn or began waiting on a decision, until a client
   lands on its window. Never for the window you are on, nor on a first sighting.
 
+## Recent, and hiding what sleeps
+
+Both answer from the server's data, so the sidebar and the phone page agree (`rank_recent`, `mark_hideable`).
+
+- **Recent** (`R` in the header, `r`) lists one row per conversation, the last used first, under day headings.
+  `recent_rank` is the place and `recent_day` the day, by the dashboard machine's calendar.
+- One that works counts as used now. Those share the top, ordered by session and window alone: their `last_activity`
+  moves with every tool call, and they would trade places all the time. Their age reads `now` in this view.
+- Sleeping ones are in it by their own last use. Skipped ones are not, they keep their fold. A silent machine's
+  rows go by their time, also one that was working when it was last seen.
+- **Hide sleeping** (`Z`, `z`) works in every view and is off by default. A line at the top says how many that view
+  leaves out, and a click there shows them. The Live view names the projects that are gone from it altogether, and the
+  Projects view counts the hidden ones per project.
+- **`hideable` is the server's word**: asleep, no ping nobody saw, no message unread or owed a reply, and not asleep
+  for one (`hive msg --wait`; a question sent without waiting shows as `?` on the one that was asked). The client only keeps the conversation that is on its screen. A sleeping row of another machine is never
+  hidden: its messages are not on the wire, so whether it owes a reply can't be told here.
+- The rows are left out before the list is built, so the rest reads as if they were not there: a child whose manager is
+  hidden stands under its own project with its branch, and takes its own children along. A frozen child of a hidden
+  manager is in the Frozen fold.
+- `sidebar.json` keeps Recent beside `view` (`recent_view`), which then says `live`: an older build refuses the whole
+  file for a view it can't name, and would save its defaults over the rest.
+- A sidebar newer than the running dashboard gets no `recent_rank` and says to restart `hive web`; until then
+  nothing is hidden either.
+
 ## The list
 
 - Counts of "one conversation in this worktree" are per list, by what that list draws: such a row sits
   under its project as `⎇ branch`, without a heading of its own.
 - A manager that waits (`hive wait`) sleeps in its place, with `⧗`. So does one frozen by an older hive for its wait. One frozen by hand goes to the
   Frozen fold. Children nest under their parent in the Live view, frozen ones included.
-- In the Attention view, a refresh within 2 s of the pointer being over the list is held, so rows don't
-  move under it.
+- In the Attention and Recent views, and in all of them while sleeping ones are hidden, a refresh within 2 s of the
+  pointer being over the list is held, so rows don't move under it. What is hidden is not worked out anew then either:
+  a click moves the focus, and the sleeping row it leaves would go at once.
 - A sleeping conversation keeps its row, place and rank; its dot is gray. A row without a Claude has a gray ring, `○`. A click goes to its window, which shows the view.
 - A mode's icon is dimmed while Claude has not been told of it, or that it is off (`mode_untold` in the marks).
 - The mode selector keeps the **id** it was opened on, and the todo dialog its session and pane: a switch

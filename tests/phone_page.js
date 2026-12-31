@@ -190,7 +190,9 @@ function openPolls() {
 }
 
 const listCode = section('// --- Attention order ---', 'async function fetchProjects()')
-  + section('// --- The list tabs ---', 'function esc(s)');
+  + section('// --- The list tabs ---', 'function esc(s)')
+  + section('function projectInfo()', 'function toggleProject(k)')
+  + section('function renderList()', '// A frozen Claude window');
 
 // The session list of a page that just loaded, over `stored` (its localStorage). Rows are drawn as
 // their titles, headings as `# Name · n`.
@@ -200,7 +202,8 @@ function openList(sessions, stored = new Map(), { loaded = true, storage = true 
     setAttribute(name, value) { this.attributes[name] = value; },
     classList: { toggle() {} },
   });
-  const elements = { sessionList: element(), attentionTab: element(), attentionArrow: element() };
+  const elements = Object.fromEntries(['sessionList', 'attentionTab', 'attentionArrow', 'asleepBtn', 'asleepLine']
+    .map(id => [id, element()]));
   const context = vm.createContext({
     document: { getElementById: id => elements[id], querySelectorAll: () => [] },
     localStorage: {
@@ -220,8 +223,11 @@ function openList(sessions, stored = new Map(), { loaded = true, storage = true 
     const extractEmoji = name => ({ emoji: '', rest: name });
     const renderConvRow = (s, w) => w.title + ';';
     const renderFolds = () => '';
-    const fetchConversations = () => {}, fetchProjects = () => {};
-    const renderList = () => { if (listTab === 'attention') renderAttentionList(); };
+    const fetchConversations = () => {}, fetchProjects = () => {}, renderResumeList = () => {};
+    const renderFrozenItem = f => f.key + ';', esc = s => s;
+    const renderSessionItem = s => 'session ' + s.name + ': ' + awake(s).map(w => w.title).join(', ') + ';';
+    var selectedSession = null, selectedWindow = null, frozenList = [], ambient = {}, showArchived = false;
+    var projectsData = null, expandedProjects = new Set();
   ` + listCode + (loaded ? 'renderList();' : ''), context);
   const run = js => vm.runInContext(js, context);
   return {
@@ -233,6 +239,8 @@ function openList(sessions, stored = new Map(), { loaded = true, storage = true 
     label: () => elements.attentionTab.attributes['aria-label'],
     arrow: () => elements.attentionArrow.textContent,
     list: elements.sessionList,
+    quiet: () => elements.asleepLine.hidden ? null : elements.asleepLine.innerHTML.replace(/<.*?>/g, ' ').trim(),
+    pressed: () => elements.asleepBtn.attributes['aria-pressed'],
   };
 }
 
@@ -257,7 +265,112 @@ const newestFirstRows = [
   '# Working · 1', 'working',
 ];
 
+// `nap`: asleep, and the server says that it may be hidden.
+const used = (title, recent_rank, recent_day, nap) => ({
+  title, recent_rank, recent_day, pane_id: '%' + recent_rank, attention: 2, attention_rank: recent_rank,
+  ...(nap ? { asleep: '', hideable: true } : {}),
+});
+const mixed = () => [
+  { name: 'a', windows: [used('fourth', 3, 3), used('first', 0, 0)] },
+  { name: 'b', windows: [used('third nap', 2, 1, true), used('second', 1, 0)] },
+  { name: 'c', windows: [used('last nap', 4, 3, true)] },
+  { name: 'muted', skipped: true, windows: [{ ...used('skipped', null, 0, true) }] },
+];
+
 const tests = {
+  async 'Recent follows the server, day by day, with the sleeping ones in it'() {
+    const p = openList(mixed());
+    p.tap('recent');
+    const want = ['# Today', 'first', 'second', '# Yesterday', 'third nap', '# Older', 'fourth', 'last nap'];
+    assert.deepEqual(p.rows(), want);
+    p.run(`sessions = ${JSON.stringify(mixed().reverse())}; renderList()`);
+    assert.deepEqual(p.rows(), want);
+    assert.equal(p.quiet(), null);
+  },
+
+  async 'the switch hides what sleeps in every list, says how many, and a second tap brings them back'() {
+    const p = openList(mixed());
+    assert.equal(p.pressed(), false);
+    p.run('toggleHideAsleep()');
+    assert.equal(p.pressed(), true);
+    assert.deepEqual(p.rows(), ['# Idle · 3', 'first', 'second', 'fourth']);
+    assert.equal(p.quiet(), '2 asleep Show');
+    p.tap('recent');
+    assert.deepEqual(p.rows(), ['# Today', 'first', 'second', '# Older', 'fourth']);
+    assert.equal(p.quiet(), '2 asleep Show');
+    p.tap('active');
+    assert.match(p.list.innerHTML, /session a: fourth, first;session b: second;<div class="proj-empty">All asleep: c</);
+    // Closed conversations are another list: nothing is hidden there.
+    p.tap('resume');
+    assert.equal(p.quiet(), null);
+    p.tap('recent');
+    p.run('toggleHideAsleep()');
+    assert.equal(p.quiet(), null);
+    assert.equal(p.rows().length, 8);
+  },
+
+  // The page's own accordion: `openList` draws a session with a stand-in.
+  async 'an open session lists only its awake windows and counts the others'() {
+    const p = openList(mixed());
+    p.run('var expandedSessions = new Set(), windowLabel = w => w.title, modeMark = () => "", statusInfo = () => ({});'
+      + 'var renderWindowRow = (s, w) => "[" + w.title + "]";'
+      + section('function renderSessionItem(', '// One row inside an expanded accordion').replace('function renderSessionItem', 'var drawSession = function'));
+    const drawn = () => {
+      const html = p.run('drawSession(sessions[1], false)');
+      return [html.match(/\[.*?\]/g).join(''), /grid_view<\/span>(.*?)</.exec(html)[1]];
+    };
+    assert.deepEqual(drawn(), ['[third nap][second]', '2 windows']);
+    p.run('toggleHideAsleep()');
+    assert.deepEqual(drawn(), ['[second]', '1 of 2 asleep']);
+  },
+
+  async 'one the server does not mark, or that is open here, is never hidden'() {
+    const list = mixed();
+    delete list[1].windows[0].hideable; // it sleeps, and something is open
+    const p = openList(list, new Map([['hive.hideAsleep', '1']]));
+    p.run("selectedSession = 'c'; selectedWindow = '%4'");
+    p.tap('recent');
+    assert.equal(p.rows().length, 8);
+    p.run("selectedWindow = '%9'; renderList()");
+    assert.equal(p.rows().length, 7);
+    // A session opened as a whole has no window named.
+    p.run('selectedWindow = null; renderList()');
+    assert.equal(p.rows().length, 8);
+  },
+
+  async 'a project with all of its conversations asleep keeps its place and says so'() {
+    const p = openList(mixed(), new Map([['hive.hideAsleep', '1']]));
+    const project = (key, name, archived) => ({ key, display_name: name, session_name: name, archived });
+    p.run(`projectsData = ${JSON.stringify([
+      project('e', 'empty'), project('c', 'c', true), project('b', 'b'), project('m', 'muted')])};
+      expandedProjects.add('c'); expandedProjects.add('e')`);
+    p.tap('projects');
+    const html = p.list.innerHTML;
+    assert.deepEqual([...html.matchAll(/proj-name.*?>(.*?)<.*?\n.*?proj-count">(.*?)</g)].map(m => [m[1], m[2]]),
+      [['b', '1 · 1 asleep'], ['c', '1 asleep'], ['muted', '1 asleep'], ['empty', '']]);
+    assert.deepEqual([...html.matchAll(/proj-empty">(.*?)</g)].map(m => m[1]), ['1 asleep', 'No conversations']);
+    // Projects lists the skipped ones with the others, so it hides one more.
+    assert.equal(p.quiet(), '3 asleep Show');
+    // And only what belongs to a project.
+    p.run('projectsData = projectsData.slice(0, 2); renderList()');
+    assert.equal(p.quiet(), '1 asleep Show');
+  },
+
+  async 'with all of them asleep the list says that, and the choice survives a reload'() {
+    const stored = new Map(), naps = [{ name: 'c', windows: [used('nap', 0, 0, true)] }];
+    openList(naps, stored).run('toggleHideAsleep()');
+    assert.equal(stored.get('hive.hideAsleep'), '1');
+    const p = openList(naps, stored);
+    for (const tab of ['attention', 'recent']) {
+      if (tab !== 'attention') p.tap(tab);
+      assert.match(p.list.innerHTML, /Nothing awake/);
+    }
+    assert.match(openList([]).list.innerHTML, /No live conversations/);
+    const off = openList(naps, new Map(), { storage: false });
+    off.run('toggleHideAsleep()');
+    assert.match(off.list.innerHTML, /Nothing awake/);
+  },
+
   async 'a tap on the open Attention tab mirrors each tier, and a second one goes back'() {
     const p = openList(live());
     assert.deepEqual(p.rows(), oldestFirst);

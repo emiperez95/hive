@@ -376,6 +376,7 @@ pub fn run_web_server(
                 },
                 std::time::Instant::now(),
             );
+            crate::serve::server::rank_recent(&mut active, &chrono::Local::now());
             crate::serve::server::annotate_marks(&mut active);
             // Where every person-driven client is right now: landing on a window is
             // what "looked at it" means, however you got there.
@@ -412,6 +413,7 @@ pub fn run_web_server(
                 })
                 .collect();
             crate::serve::server::mark_pings(&mut active, &mut pings, &focused);
+            crate::serve::server::mark_hideable(&mut active);
             for alert in remote_notifier.observe(&active) {
                 crate::serve::server::deliver_remote_alert(&alert, &reg);
             }
