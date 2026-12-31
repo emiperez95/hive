@@ -1017,6 +1017,14 @@ fn prune_keeps_a_worktree_with_a_claude_in_it() {
     assert!(out.contains("a Claude is running in it"), "{out}");
     assert!(agent.is_dir());
     w.tmux(&["kill-pane", "-t", &pane]);
+    // One that sleeps there is in no window after a reboot.
+    let overlays = w.root.join("home/.hive/cache/conversations.json");
+    let asleep = serde_json::json!({ "at": "2026-12-30T10:00:00Z", "cwd": agent });
+    let one = serde_json::json!({ "conversations": { A: { "asleep": asleep } } });
+    std::fs::write(&overlays, one.to_string()).unwrap();
+    prune();
+    assert!(agent.is_dir());
+    std::fs::write(&overlays, r#"{"conversations": {}}"#).unwrap();
     let out = prune();
     assert!(!agent.exists(), "{out}");
 }

@@ -181,7 +181,9 @@ impl HookState {
             fs::create_dir_all(parent)?;
         }
         let content = serde_json::to_string_pretty(&self)?;
-        let tmp_path = path.with_extension("json.tmp");
+        // Hooks of several windows save at the same moment. With one name for all, the first
+        // rename takes the file from under the second, whose hook then fails.
+        let tmp_path = path.with_extension(format!("json.{}.tmp", std::process::id()));
         fs::write(&tmp_path, &content)?;
         fs::rename(&tmp_path, &path)?;
         Ok(())

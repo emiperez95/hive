@@ -186,6 +186,9 @@ fn main() -> Result<()> {
             now,
             delete_worktree,
         }) => cli::stage::run_close(id, now, delete_worktree),
+        Some(Command::Sleep { id, now }) => cli::sleep::run_sleep(id, now),
+        Some(Command::Wake { id }) => cli::sleep::run_wake(&id),
+        Some(Command::SleepView { id, ended }) => cli::sleep_view::run_sleep_view(&id, ended),
         Some(Command::WaitTurn { pid, timeout }) => cli::stage::run_wait_turn(pid, timeout),
         Some(Command::Project { command }) => match *command {
             cmd @ ProjectCommand::Add { .. } => cli::project::run_project_add(cmd),

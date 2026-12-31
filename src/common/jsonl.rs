@@ -1491,6 +1491,47 @@ pub fn read_conversation_messages(path: &Path) -> std::io::Result<Vec<Conversati
     Ok(extract_conversation_messages(&lines, usize::MAX))
 }
 
+/// The messages in the last `max_bytes` of a transcript, and whether that is all of it.
+///
+/// One line is held at a time, and of a tool call only its summary is kept: for a view that
+/// stays open, where most of a transcript's bytes are tool results and Claude's own records.
+/// (So a published Artifact's link and version, which stand in another line, are not filled in.)
+pub fn read_tail_messages(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<(Vec<ConversationMessage>, bool)> {
+    let mut file = fs::File::open(path)?;
+    let from = file.metadata()?.len().saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(from))?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut out = Vec::new();
+    if from > 0 {
+        reader.read_until(b'\n', &mut line)?; // began before `from`
+    }
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok((out, from == 0));
+        }
+        let text = String::from_utf8_lossy(&line);
+        if !text.contains("\"type\":\"user\"") && !text.contains("\"type\":\"assistant\"") {
+            continue;
+        }
+        let messages = extract_conversation_messages(&[text.into_owned()], usize::MAX);
+        out.extend(messages.into_iter().map(|mut m| {
+            for t in &mut m.tools {
+                t.detail = String::new();
+                t.workflow = None;
+            }
+            if let Some(t) = &mut m.task {
+                t.result = String::new();
+            }
+            m
+        }));
+    }
+}
+
 /// The transcript file of `id` with what a scan reads off it. The same id can be in two
 /// auth profiles (a fork across profiles copies it): the one used last is the conversation.
 pub fn latest_transcript(id: &str) -> Option<(PathBuf, DiskConversation)> {
@@ -2058,6 +2099,49 @@ mod tests {
 
     fn parse_entry(json: &str) -> JsonlEntry {
         serde_json::from_str(json).expect("Failed to parse test JSON")
+    }
+
+    /// Lines that are cut, not text, or no message cost only themselves, and what is kept of
+    /// a tool call is what a list shows.
+    #[test]
+    fn the_tail_of_a_transcript_as_messages() {
+        let path = std::env::temp_dir().join(format!("hive-tail-{}.jsonl", std::process::id()));
+        let say = |t: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{t}"}}]}}}}"#
+            )
+        };
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"ls -la","description":"List"}}]}}"#;
+        let mut bytes = [say("first"), say("second"), call.into()]
+            .join("\n")
+            .into_bytes();
+        bytes.extend(b"\n\xff\xfe\n");
+        bytes.extend((say("third") + "\n").bytes());
+        fs::write(&path, &bytes).unwrap();
+        let texts = |max: u64| {
+            let (m, whole) = read_tail_messages(&path, max).unwrap();
+            (m.iter().map(|m| m.text.clone()).collect::<Vec<_>>(), whole)
+        };
+        assert_eq!(
+            texts(u64::MAX),
+            (
+                vec![
+                    "first".into(),
+                    "second".into(),
+                    String::new(),
+                    "third".into()
+                ],
+                true
+            )
+        );
+        let cut = bytes.len() as u64 - 10;
+        assert_eq!(
+            texts(cut),
+            (vec!["second".into(), String::new(), "third".into()], false)
+        );
+        let (m, _) = read_tail_messages(&path, u64::MAX).unwrap();
+        assert!(m[2].tools[0].detail.is_empty() && !m[2].tools[0].summary.is_empty());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

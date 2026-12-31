@@ -13,6 +13,7 @@ The base entity is the **conversation**, not the tmux session — so a conversat
 ## Features
 
 - **Conversation overview** — every Claude conversation, live or resumable, with CPU/memory and real-time status
+- **Sleep / wake** — `hive sleep` ends an idle Claude to free its memory and keeps its window, with a quick view of the conversation; Enter there, or a message, loads Claude again
 - **Freeze / thaw** — park one Claude window (killing its process, freeing the RAM) and resume it later from its transcript
 - **Detail views** — per-project todos, worktrees and conversations; per-conversation ports, Chrome tab matching, process tree, transcript tail
 - **Search** — search across registered projects, their worktrees, and conversations
@@ -219,6 +220,7 @@ Two views: **Active** (live conversations grouped by their tmux session) and **B
 | `→` / `l` | Drill into detail · `←` / `h` back |
 | `/` | Browse + search — projects, worktrees, conversations |
 | `Tab` | Browse: expand / collapse the project under the cursor |
+| `S` | Put a conversation to sleep: Claude ends, its window stays and shows a quick view; or wake it |
 | `z` | Freeze a Claude window (prompts for a note) |
 | `v` `m` `s` `!` | Favorite · mute · skip from cycling · auto-approve (session-level) |
 | `G` | Toggle global mute (silence all notifications) |

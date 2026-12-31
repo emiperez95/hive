@@ -759,6 +759,7 @@ pub fn kill_tmux_session(name: &str) -> bool {
         // log the kill.
         crate::common::activity::remove_windows_for_session(name);
         crate::common::activity::log_session_kill(name);
+        crate::common::asleep::forget_session(name);
     }
     killed
 }

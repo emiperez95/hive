@@ -138,7 +138,8 @@ pub(crate) fn build_board(
                 }
             } else if c.frozen {
                 "frozen"
-            } else if overlay.and_then(|o| o.stage) == Some(Stage::Done) {
+            } else if c.asleep.is_some() || overlay.and_then(|o| o.stage) == Some(Stage::Done) {
+                // One that sleeps with no view of it (a reboot) is still being worked on.
                 "closed"
             } else {
                 return None;
@@ -170,6 +171,7 @@ pub(crate) fn build_board(
                 auth_profile: c.auth_profile.clone(),
                 note: c.note.clone(),
                 frozen_note: c.frozen_note.clone(),
+                asleep: c.asleep.clone(),
                 // Another machine's mode is in ITS overlay, not on the wire; a local
                 // closed copy of the same id must not lend it an old one.
                 mode: overlay.filter(|_| c.host.is_none()).and_then(|o| o.mode),
@@ -521,6 +523,7 @@ fn conv_to_window_view(c: &Conversation, is_auto_approve: bool) -> WindowView {
         attention_rank: None,
         unseen: false,
         marks: None,
+        asleep: c.asleep.clone(),
         status_since_ms: c.status_since_ms,
     }
 }
@@ -1030,6 +1033,7 @@ fn build_conversation_view(c: &Conversation, projects: &ProjectRegistry) -> Conv
         parent: c.parent.clone(),
         project_key,
         emoji,
+        asleep: c.asleep.clone(),
         frozen,
         frozen_note,
         note: c.note.clone(),
@@ -1067,6 +1071,7 @@ mod tests {
             state_secs: None,
             attention_rank: None,
             unseen: false,
+            asleep: None,
             marks: None,
             status_since_ms: None,
             cache: None,
@@ -1112,6 +1117,7 @@ mod tests {
             parent: None,
             project_key: None,
             emoji: String::new(),
+            asleep: None,
             frozen,
             frozen_note: None,
             note: String::new(),
@@ -1153,6 +1159,11 @@ mod tests {
             conv("skip", "live", false),
             conv("ice", "closed", true),
             conv("gone", "closed", false),
+            // Asleep after a reboot: no window, and still on the board.
+            ConversationView {
+                asleep: Some("2026-12-30T10:00:00Z".into()),
+                ..conv("nap", "closed", false)
+            },
         ];
         let active = vec![
             session("a", false, vec![win("live", None, "")]),
@@ -1164,7 +1175,8 @@ mod tests {
             .map(|c| (c.id.as_str(), c.kind.as_str()))
             .collect();
         // A plain closed conversation is not on the board; frozen sorts last.
-        assert_eq!(kinds.len(), 3);
+        assert_eq!(kinds.len(), 4);
+        assert!(kinds.contains(&("nap", "closed")));
         assert!(kinds.contains(&("live", "live")));
         assert!(kinds.contains(&("skip", "skipped")));
         assert_eq!(kinds.last(), Some(&("ice", "frozen")));

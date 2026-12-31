@@ -10,7 +10,8 @@ use anyhow::Result;
 use crate::common::activity::{
     compute_stats, ActivityEntry, EVENT_BLUR, EVENT_COLLAPSE, EVENT_FOCUS, EVENT_SESSION_KILL,
     EVENT_SKIP, EVENT_SPREAD, EVENT_UNSKIP, EVENT_WEB_BLUR, EVENT_WEB_VIEW, EVENT_WINDOW_CLOSE,
-    EVENT_WINDOW_FREEZE, EVENT_WINDOW_OPEN, EVENT_WINDOW_THAW,
+    EVENT_WINDOW_FREEZE, EVENT_WINDOW_OPEN, EVENT_WINDOW_SLEEP, EVENT_WINDOW_THAW,
+    EVENT_WINDOW_WAKE,
 };
 
 /// Format a duration in seconds as "1h 23m" / "45m" / "12s".
@@ -139,6 +140,8 @@ fn short_event(event: &str) -> &str {
         EVENT_WINDOW_CLOSE => "close",
         EVENT_WINDOW_FREEZE => "freeze",
         EVENT_WINDOW_THAW => "thaw",
+        EVENT_WINDOW_SLEEP => "sleep",
+        EVENT_WINDOW_WAKE => "wake",
         EVENT_SESSION_KILL => "kill",
         EVENT_FOCUS => "focus",
         EVENT_BLUR => "blur",

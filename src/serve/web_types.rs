@@ -142,6 +142,10 @@ pub struct WindowView {
     /// window (clicking the row does that). See `UnseenPings`.
     #[serde(default)]
     pub unseen: bool,
+    /// Since when it sleeps (`common/asleep.rs`; empty = asleep, and not recorded since when). A
+    /// window that is there shows a view of it, and nothing is to be typed there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asleep: Option<String>,
     /// Mode, spawn tree and messages (`hive msg`, `hive mode`). `None` when there is
     /// nothing to mark — the common case. Computed in Rust; the sidebar only draws it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -207,6 +211,10 @@ pub struct ConversationView {
     /// Project emoji for display (empty when no registered project).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub emoji: String,
+    /// Since when it sleeps (`common/asleep.rs`; empty = asleep, and not recorded since when). A
+    /// window that is there shows a view of it, and nothing is to be typed there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asleep: Option<String>,
     /// Frozen facet: this is a hibernated (pinned+noted Closed) conversation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub frozen: bool,
@@ -302,6 +310,10 @@ pub struct BoardCard {
     pub note: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_note: Option<String>,
+    /// Since when it sleeps (`common/asleep.rs`; empty = asleep, and not recorded since when). A
+    /// window that is there shows a view of it, and nothing is to be typed there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asleep: Option<String>,
     /// The conversation's hive mode (its icon: `Mode::icon`), from its overlay.
     /// Lenient, as in the marks: a newer dashboard's mode must not cost the whole board.
     #[serde(

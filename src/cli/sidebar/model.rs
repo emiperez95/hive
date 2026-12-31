@@ -60,6 +60,8 @@ pub struct Conv {
     pub tier: u8,
     pub rank: Option<u32>,
     pub status: Option<SessionStatus>,
+    /// It sleeps: its window shows a view of it, and no Claude runs there.
+    pub asleep: bool,
     pub age: String,
     /// Working or blocked: the cache never colours this row's age. From the status, since
     /// the server leaves a skipped session's tier at idle.
@@ -211,6 +213,7 @@ pub fn conv_rows(
                 tier: 2,
                 rank: None,
                 status: s.status.clone(),
+                asleep: false,
                 age: age_since(s.last_activity.as_deref()),
                 busy: false,
                 cache: None,
@@ -249,6 +252,7 @@ pub fn conv_rows(
                 tier: w.attention,
                 rank: w.attention_rank,
                 status: w.status.clone(),
+                asleep: w.asleep.is_some(),
                 age: if held {
                     w.state_secs.map(|s| dur(u64::from(s))).unwrap_or_default()
                 } else {
@@ -297,8 +301,10 @@ pub fn state_word(st: &Option<SessionStatus>) -> &'static str {
 /// showed says nothing about it.
 pub fn card_state(c: &BoardCard) -> (&str, Option<SessionStatus>) {
     match c.kind.as_str() {
+        "closed" if c.asleep.is_some() => ("asleep", None),
         k @ ("frozen" | "closed") => (k, None),
         "foreman" => ("in foreman", None),
+        _ if c.asleep.is_some() => ("asleep", None),
         _ => (state_word(&c.status), c.status.clone()),
     }
 }
@@ -1108,6 +1114,11 @@ mod tests {
     fn a_parked_card_ignores_its_last_known_status() {
         let frozen = card("f", "later", "frozen", None, "x");
         assert_eq!(card_state(&frozen), ("frozen", None));
+        for kind in ["live", "closed"] {
+            let mut nap = card("n", "now", kind, None, "x");
+            nap.asleep = Some(String::new());
+            assert_eq!(card_state(&nap), ("asleep", None), "{kind}");
+        }
         let live = card("l", "now", "live", None, "x");
         assert_eq!(card_state(&live), ("work", Some(SessionStatus::Working)));
     }
@@ -1137,6 +1148,25 @@ mod tests {
         .unwrap();
         v.windows = windows;
         v
+    }
+
+    #[test]
+    fn a_ring_marks_a_row_without_a_claude_and_a_dot_one_that_sleeps() {
+        let idle = win("1", "idle", 2, None, SessionStatus::Waiting);
+        let mut nap = win("2", "nap", 2, None, SessionStatus::Waiting);
+        nap.status = None;
+        nap.asleep = Some("2026-12-30T10:00:00Z".into());
+        let s = [
+            session("work", false, vec![idle, nap]),
+            session("shell", false, vec![]),
+        ];
+        let rows = conv_rows(&s, &Projects::default(), now());
+        let mut marks: Vec<_> = rows
+            .iter()
+            .map(|c| (c.title.as_str(), super::super::render::dot(c).trim()))
+            .collect();
+        marks.sort_unstable();
+        assert_eq!(marks, [("idle", "●"), ("nap", "●"), ("shell", "○")]);
     }
 
     fn project(key: &str, name: &str, archived: bool) -> ProjectItem {

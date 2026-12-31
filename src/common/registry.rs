@@ -175,6 +175,12 @@ pub struct Conversation {
     /// Such a row is `Live`, usually with no placement: no window of ours runs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreman: Option<String>,
+    /// It was put to sleep (`hive sleep`), then (RFC3339; empty = not recorded): Claude ended
+    /// and its window shows a small view of it (`common::asleep`). Such a row is `Live` with a
+    /// placement, that of the view, and has no status. With no view (it crashed, or this
+    /// machine restarted) it is `Closed`, still with this set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asleep: Option<String>,
     /// Runtime-only: `host` did not answer its last poll, so this row is the last state
     /// that was seen of it. Never set on a local row.
     #[serde(skip)]
@@ -216,7 +222,8 @@ impl Conversation {
         Some(format!("{short} runs on {host}, not here: {what} it there"))
     }
 
-    /// A process runs it on this machine: in a window, or in foreman.
+    /// A process runs it on this machine: in a window, or in foreman. Also true of one
+    /// that sleeps with its view in a window (`is_asleep`).
     pub fn runs_here(&self) -> bool {
         !self.is_remote() && (self.placement.is_some() || self.foreman.is_some())
     }
@@ -238,6 +245,10 @@ impl Conversation {
 
     pub fn is_frozen(&self) -> bool {
         self.frozen.is_some()
+    }
+    /// Put to sleep, with or without its view in a window.
+    pub fn is_asleep(&self) -> bool {
+        self.asleep.is_some()
     }
     /// True for closed/remote/frozen — "known but not running here".
     pub fn is_known_not_here(&self) -> bool {
@@ -403,6 +414,11 @@ pub struct ConversationOverlay {
     /// any other move so a stale reason never follows the card around.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_note: Option<String>,
+    /// It was put to sleep, and what brings it back (`common::asleep`). Written before its
+    /// Claude is ended, removed once Claude runs again. Top-level, so that an older running
+    /// hive carries it through `extra`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asleep: Option<crate::common::asleep::Asleep>,
     /// Fields this build doesn't know, carried through a load-modify-save untouched.
     /// A long-running OLDER hive (the autostarted web server rewrites this file to
     /// cache parents) otherwise erases whatever a newer one wrote: measured, a
@@ -856,6 +872,7 @@ impl ConversationRegistry {
                     pids: Vec::new(),
                     status_since_ms: None,
                     foreman: None,
+                    asleep: None,
                     cache: None,
                     host: None,
                     host_unreachable: false,
@@ -921,6 +938,7 @@ impl ConversationRegistry {
                             pids: Vec::new(),
                             status_since_ms: None,
                             foreman: None,
+                            asleep: None,
                             cache: None,
                             host: None,
                             host_unreachable: false,
@@ -1152,6 +1170,7 @@ pub fn should_surface_closed(
     recent
         || session.parent.is_some()
         || session.pinned
+        || session.asleep.is_some()
         || session.frozen.as_ref().is_some_and(|f| f.pinned)
 }
 
@@ -1287,6 +1306,7 @@ mod tests {
             pids: Vec::new(),
             status_since_ms: None,
             foreman: None,
+            asleep: None,
             cache: None,
             host: None,
             host_unreachable: false,
@@ -1744,6 +1764,7 @@ mod tests {
             pids: Vec::new(),
             status_since_ms: None,
             foreman: None,
+            asleep: None,
             cache: None,
             host: None,
             host_unreachable: false,

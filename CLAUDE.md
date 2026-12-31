@@ -46,6 +46,7 @@ the gather (common/conversations.rs; every 1 s in `hive web`, 2 s in the TUI)
 | `src/common/instances.rs`, `claude_sessions.rs`, `jsonl.rs` | which windows run Claude; Claude's own records; transcripts |
 | `src/common/tmux.rs`, `gitcmd.rs`, `process.rs` | the helpers the rules below are about |
 | `src/common/foreman.rs` | the conversations another program, foreman, holds |
+| `src/common/asleep.rs`, `run_work.rs`, `input_box.rs`, `cli/sleep_view.rs` | `hive sleep`: Claude ends, its window shows a view |
 | `src/common/frozen.rs`, `activity.rs` | freeze / thaw; the activity log and the recovery frame |
 | `src/common/fork.rs`, `reports.rs`, `modes.rs` | fork; spawn, messages and waits; modes |
 | `src/common/worktree.rs`, `prune.rs`, `worktree_health.rs` | worktree lifecycle, cleanup, git state |

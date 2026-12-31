@@ -52,6 +52,7 @@ detached `hive deliver` types one pointer line. Losing the pointer loses nothing
 | on an open prompt | **held**: the Enter would approve the prompt |
 | no session record yet | held: it is still starting |
 | frozen or closed | not typed; announced on thaw or resume |
+| [asleep](conversations.md#asleep) | woken in its window, then typed. When it can't be woken, the message stays in the inbox and the view says that one waits |
 | [in foreman](conversations.md#in-foreman) | not typed, and a waiting one is not woken; announced in its window once foreman has let it go |
 
 - **Typed is not submitted.** Only the pointer showing up in the manager's transcript counts as
@@ -138,6 +139,7 @@ tmux session (`PLAN WAITING: …`, no reply needed). Measured with a real Claude
 | reported, or seen ending | done |
 | running, or spawned under 3 minutes ago | still out |
 | **frozen** | **still out**: set aside, not finished |
+| asleep, with or without its view | **still out** |
 | no window, nothing recorded | lost, counts as ended |
 | on another machine (`remote`), no report or ended entry yet | **still out** (its machine files the ending) |
 
@@ -150,7 +152,7 @@ tmux session (`PLAN WAITING: …`, no reply needed). Measured with a real Claude
 
 ## Acting on yourself
 
-`hive freeze`, `close`, `stage` and `wait` run inside the conversation they end. They queue
+`hive freeze`, `close`, `sleep`, `stage` and `wait` run inside the conversation they end. They queue
 `hive wait-turn <pid> && hive … --now` with `tmux run-shell -b`, which outlives the window; the output is
 in `cache/after-turn.log`. A turn has ended at `idle` or `shell`, **never at `waiting`**: an open prompt is
 mid-turn. If the end can't be seen, nothing is killed.

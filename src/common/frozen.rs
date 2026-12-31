@@ -187,7 +187,7 @@ fn env_config_dir(scope: &[&str]) -> Option<String> {
 }
 
 /// Read `CLAUDE_CONFIG_DIR` from a live tmux session's environment, if set.
-fn capture_config_dir(session_name: &str) -> Option<String> {
+pub(crate) fn capture_config_dir(session_name: &str) -> Option<String> {
     env_config_dir(&["-t", &crate::common::tmux::exact(session_name)])
 }
 
@@ -208,7 +208,7 @@ pub(crate) fn default_profile_prefix(session: &str) -> &'static str {
 /// The profile (`None` = the default) a conversation runs under, from where its
 /// transcript is. A cross-profile fork leaves a copy under the same id, so with several
 /// the session's own profile wins when it holds one, else the newest copy.
-fn transcript_profile(id: &str, session: Option<String>) -> Option<Option<String>> {
+pub(crate) fn transcript_profile(id: &str, session: Option<String>) -> Option<Option<String>> {
     let mut copies = crate::common::jsonl::transcripts_of(id);
     copies.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
     let profiles: Vec<Option<String>> = copies
@@ -314,6 +314,11 @@ pub fn freeze_window(target: &FreezeTarget, note: &str) -> Result<String> {
     let key = entry.key();
 
     FrozenState::edit(|s| Ok(s.frozen.insert(key.clone(), entry)))?;
+    // A sleeping one is set aside for good now, and its window goes like any other.
+    if let Some(id) = &target.claude_session_id {
+        // The entry above wins over the record, should this fail.
+        let _ = crate::common::asleep::forget(id);
+    }
 
     // `session_name` here is where the window is RUNNING (the live tmux placement), recorded
     // as observed; the kill below goes by pane id. When it

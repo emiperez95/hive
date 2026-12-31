@@ -95,7 +95,9 @@ Measured for one minute of the real page (18 sessions): an idle chat of 270 mess
 - `/api/freeze` refuses when the named window no longer holds the named conversation; with no id it means
   the one the window holds. `/api/close-window` takes the id alone. Both look again right before the kill,
   which takes a gather, so they answer from their own thread.
-- `/api/send` types whatever it gets, open prompt or not, because the phone answers prompts with it. Don't
+- `/api/send` refuses a conversation that [sleeps](conversations.md#asleep): its window has no Claude to type to. The pages
+  offer Wake, which is `/api/resume`: for a sleeping one that loads Claude, not the view.
+- Otherwise `/api/send` types whatever it gets, open prompt or not, because the phone answers prompts with it. Don't
   use it for text hive writes.
 - Todo indices are 0-based.
 - `/api/switch` moves the attached client, and so does starting a todo unless `switch: false` is sent. The

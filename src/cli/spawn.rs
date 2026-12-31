@@ -1235,6 +1235,32 @@ pub fn run_deliver(manager: &str, appear_secs: u64, timeout_secs: Option<u64>) -
             let _wake = inbox.wake_lock();
             let reg = crate::common::conversations::gather_conversations();
             let conv = reg.conversations.get(manager);
+            // Loaded again first, in its window, where nobody's screen moves. It starts a
+            // waiter of its own for the pointer. When it can't be, the message stays in the
+            // inbox, and the view says that one waits.
+            if conv.is_some_and(|c| c.is_asleep()) {
+                if _wake.is_none() {
+                    bail!(
+                        "deliver {}: its lock can't be taken, so it still sleeps",
+                        short(manager)
+                    );
+                }
+                if crate::common::asleep::held_after_reboot(manager, &reg) {
+                    println!(
+                        "deliver {}: no Claude runs here, as after a reboot — kept in its inbox \
+                         until its window is back",
+                        short(manager)
+                    );
+                    return Ok(());
+                }
+                let woken = crate::common::asleep::wake_locked(manager, &reg)?;
+                println!(
+                    "deliver {}: woke it in '{}'",
+                    short(manager),
+                    woken.session()
+                );
+                return Ok(());
+            }
             let placed = conv.and_then(|c| c.placement.as_ref());
             // Claude's own record must exist: a window whose Claude is still loading
             // reads as idle from the transcript, and its startup dialogs eat keys.
@@ -1590,6 +1616,8 @@ enum ChildRun {
     /// No transcript hive can see.
     Gone,
     Frozen,
+    /// Put to sleep, whether or not a window shows its view.
+    Asleep,
     Closed,
     /// In a window, waiting on a human decision.
     Blocked,
@@ -1606,6 +1634,9 @@ fn child_run(conv: Option<&Conversation>) -> ChildRun {
     let Some(c) = conv else {
         return ChildRun::Gone;
     };
+    if c.is_asleep() {
+        return ChildRun::Asleep;
+    }
     if c.placement.is_none() {
         return if c.is_frozen() {
             ChildRun::Frozen
@@ -1645,6 +1676,7 @@ fn child_state(run: ChildRun, reported: Option<&str>, ask: Option<&OpenAsk>) -> 
         }
         ChildRun::Idle => "idle",
         ChildRun::Frozen => "frozen",
+        ChildRun::Asleep => "asleep (a message wakes it)",
         ChildRun::Closed => "closed",
     };
     // A closed one waits for nothing.

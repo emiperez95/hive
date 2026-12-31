@@ -1,6 +1,8 @@
 //! Common types and utilities shared between TUI and hook command.
 
 pub mod activity;
+// Put to sleep: Claude's window shows a small view of the conversation instead.
+pub mod asleep;
 // Is a conversation's prompt cache still warm? Read from the transcript's usage fields.
 pub mod cache_warmth;
 pub mod chrome;
@@ -22,6 +24,8 @@ pub mod fork;
 pub mod frozen;
 // How hive runs git against trees it didn't make: no fsmonitor/hooks, no locks, capped network.
 pub mod gitcmd;
+// Is Claude's input box empty? Read off the screen.
+pub mod input_box;
 // Shared multi-Claude-per-session detection (consumed by the web server; TUI next).
 pub mod instances;
 #[allow(dead_code)]
@@ -47,6 +51,8 @@ pub mod reports;
 pub mod terminal;
 // What hive wants from a Ghostty config (read, never written): the sidebar launch setup.
 pub mod ghostty;
+// What only this run of Claude holds: Monitors, wakeups, session crons.
+pub mod run_work;
 // Every session's todos regrouped by the project that owns the session.
 pub mod task_schema;
 pub mod tasks;

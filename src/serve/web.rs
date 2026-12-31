@@ -832,13 +832,16 @@ pub fn run_web_server(
                     let json = (|| -> Option<String> {
                         let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                         let id = req.get("id")?.as_str()?;
-                        let placement = shared_conversations
-                            .lock()
-                            .ok()?
-                            .iter()
-                            .find(|c| c.id == id && c.lifecycle == "live")?
-                            .placement
-                            .clone()?;
+                        let listed = shared_conversations.lock().ok()?;
+                        let c = listed.iter().find(|c| {
+                            c.id == id && (c.lifecycle == "live" || c.asleep.is_some())
+                        })?;
+                        let placement = c.placement.clone();
+                        drop(listed);
+                        let Some(placement) = placement else {
+                            // Asleep, and its view is gone: only that ends.
+                            return Some(saved_json(crate::common::asleep::close_unseen(id)));
+                        };
                         let pane = placement.pane_id.as_deref();
                         if let Err(e) = crate::common::conversations::close_window(id, pane) {
                             return Some(serde_json::json!({ "error": e.to_string() }).to_string());
@@ -1107,6 +1110,13 @@ pub fn run_web_server(
                         .ok_or_else(|| "Session not found or has no Claude pane".to_string())?;
                     if let Some(why) = id.as_deref().and_then(foreman::where_held) {
                         return Err(why);
+                    }
+                    // Asked now: the list may be from before it went to sleep, or woke.
+                    if id
+                        .as_deref()
+                        .is_some_and(crate::common::asleep::has_no_claude)
+                    {
+                        return Err(ASLEEP.to_string());
                     }
 
                     send_text_to_pane(&pane.0, &pane.1, &pane.2, &req.text);
@@ -1740,6 +1750,12 @@ pub fn run_web_server(
                             if let Some(why) = id.as_deref().and_then(foreman::where_held) {
                                 return Err(why);
                             }
+                            if id
+                                .as_deref()
+                                .is_some_and(crate::common::asleep::has_no_claude)
+                            {
+                                return Err(ASLEEP.into());
+                            }
                             send_text_to_pane(&pane.0, &pane.1, &pane.2, &text);
                             Ok(r#"{"ok":true}"#.into())
                         }
@@ -1979,26 +1995,45 @@ pub fn run_web_server(
                 // Reopen a closed (resumable) conversation by id: resume it in its
                 // project/worktree session under its auth profile, creating the session
                 // if needed. Frozen conversations go through /api/thaw instead.
+                // One that sleeps gets its Claude back in its window: a page has no use for the
+                // view of it.
                 let body = read_body(&mut request, &mut prebody);
-                let json = (|| -> Option<String> {
-                    let req: serde_json::Value = serde_json::from_str(&body).ok()?;
-                    let id = req.get("id")?.as_str()?;
-                    // Look the conversation up from the source of truth (correct
-                    // cwd/auth/parent), never trusting client-supplied fields.
-                    let reg = crate::common::conversations::gather_conversations();
-                    let conv = reg.conversations.get(id)?;
-                    let result = crate::common::conversations::reopen_conversation(conv, None);
-                    Some(
-                        match result {
-                            Ok(session) => serde_json::json!({"ok": true, "session": session}),
-                            Err(e) => serde_json::json!({"error": e.to_string()}),
-                        }
-                        .to_string(),
-                    )
-                })()
-                .unwrap_or_else(|| r#"{"error":"conversation not found"}"#.to_string());
-                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                let _ = request.respond(Response::from_string(json).with_header(header));
+                // On its own thread: it gathers, and a wake waits for Claude to be up.
+                std::thread::spawn(move || {
+                    let json = (|| -> Option<String> {
+                        let req: serde_json::Value = serde_json::from_str(&body).ok()?;
+                        let id = req.get("id")?.as_str()?;
+                        // Look the conversation up from the source of truth (correct
+                        // cwd/auth/parent), never trusting client-supplied fields.
+                        let gather = crate::common::conversations::gather_conversations;
+                        let result = if gather().conversations.get(id)?.is_asleep() {
+                            crate::common::asleep::wake(id).map(|w| w.session().to_string())
+                        } else {
+                            // One after another, each looking again: a second tap, or an old
+                            // page, must not start another Claude on the same transcript.
+                            static ONE: Mutex<()> = Mutex::new(());
+                            let _one = ONE.lock();
+                            let reg = gather();
+                            let conv = reg.conversations.get(id)?;
+                            match conv.placement.as_ref().filter(|_| conv.runs_here()) {
+                                Some(p) => Ok(p.session_name.clone()),
+                                None => {
+                                    crate::common::conversations::reopen_conversation(conv, None)
+                                }
+                            }
+                        };
+                        Some(
+                            match result {
+                                Ok(session) => serde_json::json!({"ok": true, "session": session}),
+                                Err(e) => serde_json::json!({"error": e.to_string()}),
+                            }
+                            .to_string(),
+                        )
+                    })()
+                    .unwrap_or_else(|| r#"{"error":"conversation not found"}"#.to_string());
+                    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                    let _ = request.respond(Response::from_string(json).with_header(header));
+                });
             }
 
             (Method::Post, "/api/thaw") => {
@@ -2099,6 +2134,9 @@ pub fn run_web_server(
 
     Ok(())
 }
+
+/// Why nothing is typed into a sleeping conversation.
+const ASLEEP: &str = "it is asleep, so nothing was sent: wake it first";
 
 /// Percent-decoding for URL query parameters (handles multi-byte UTF-8).
 /// Extract and URL-decode a query-string parameter from a request URL.

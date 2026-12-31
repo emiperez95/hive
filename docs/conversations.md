@@ -2,10 +2,11 @@
 
 Code: `common/registry.rs` (model, overlay), `common/conversations.rs` (the gather),
 `common/instances.rs`, `common/claude_sessions.rs`, `common/jsonl.rs`, `common/frozen.rs`,
-`common/activity.rs`, `common/foreman.rs`, `cli/conversations.rs` (the TUI).
+`common/activity.rs`, `common/foreman.rs`, `common/asleep.rs`, `common/run_work.rs`, `common/input_box.rs`,
+`cli/sleep_view.rs`, `cli/conversations.rs` (the TUI).
 
-A conversation is `Live` only when a tmux window runs it now, or [foreman](#in-foreman) does, else `Closed`. Frozen and archived are
-facets, not states.
+A conversation is `Live` only when a tmux window runs it now, or [foreman](#in-foreman) does, or a window shows its
+view while it [sleeps](#asleep); else `Closed`. Frozen, asleep and archived are facets, not states.
 
 ## Which conversation a window runs
 
@@ -133,6 +134,62 @@ session and kills nothing.
   error that says the conversation runs again, and where. With `frozen.json` already broken it opens
   nothing: the entry could not be taken out, and the next thaw would open a second window.
 - Thawing moves the board card back to Now, ends any `hive wait`, and announces held messages.
+
+## Asleep
+
+`hive sleep [id]` (`S` in the TUI) ends an idle Claude to free its memory and keeps its window, which then shows
+a quick view of the conversation. Enter there, a message, `hive wake <id>`, `S` again, or Wake on the pages loads
+Claude in the same window. Freezing is for work set aside; sleeping changes nothing about where work stands.
+
+**The state** is `asleep` on the overlay (top level, so an older build carries it through), written before Claude is
+ended. Where it is shown is the pane whose process tree runs `hive sleep-view <id>` (`asleep::view_id`), looked up each
+time: no pane id is recorded, since after a reboot it names another pane.
+
+- With a view, the row is `Live` with a placement and **no status**: `reports::gate` then holds, and nothing is typed.
+  `instances` lists the view like a Claude (`ClaudeInstance::asleep`).
+- A worktree under a sleeping conversation is not deleted by itself, with or without a view (`asleep::sleeping_in`).
+- Without one (it crashed, a reboot), the row is `Closed` with `asleep` still set. It is listed as asleep, `R` offers it, and
+  opening it brings the view back, not Claude.
+- Every list marks it with a gray dot and the word `asleep` where there is room for one. The dot of an idle Claude is green.
+- **Nothing else on the overlay changes**: mode, manager, children, notes and pins are the same after a sleep and a
+  wake, and so is the inbox, read marks included. A card parked meanwhile returns to Now, as on a thaw. Claude gets the protocol of its mode again, as on any resume.
+- **After a reboot a message wakes nothing until something is open again** (`asleep::held_after_reboot`). `open-windows.json`
+  is then the list of what to reopen, and one Claude started on its own would replace it. The message is delivered when
+  the view is back.
+- A Claude that runs the conversation wins over the record, and its next hook removes it (`asleep::seen_running`).
+- Closing, freezing, and killing its session end the sleep (`asleep::forget`). Closing its tmux window by hand does not: that
+  looks like a reboot.
+
+**It stays awake, with the reason**, unless all of this is certain (`asleep::ready`):
+
+- Claude's own record says `idle`, and is the only record in the window. `shell` is background work.
+- Nothing of this run would end with it: a Monitor, a scheduled wakeup, a session cron or `/loop`. Read from the transcript
+  since the process started (`startedAt`), with what its subagents started. **A cron survives `/clear`** (measured with
+  2.1.358), so the conversations that were cleared in this run are read too: a transcript names the one before
+  it in a `derived-from` entry.
+- The input box is empty on the screen: the last two rules with a `❯` line between them. Dim text is Claude's
+  suggestion. A draft stashed with Ctrl+S leaves an empty box and only the words "draft stashed" above it.
+- foreman does not hold it, it is on this machine, and no message for it is on its way.
+
+"Allow for this session" answers end with the process. hive can't see them, so the command says it.
+
+**Waking** replaces the view by the user's shell and types `claude … --resume` in one tmux command, so that keys pressed
+meanwhile can't get in between. The flags are those of a thaw, and `--effort` of the last turn when none is recorded:
+Claude brings the model and the permission mode back by itself, not the effort. A flag only given by hand
+(`--dangerously-skip-permissions`, `--add-dir`) is lost, as with a thaw.
+
+- **One Claude, never two**: going to sleep and waking hold `<id>.wake.lock`. A wake keeps it until its Claude has a record, or
+  its process stays for 3 s (at most 30 s), and going to sleep until the old one has ended (0.45 s; it is told to after 5 s), so the next in line sees it.
+  Without the lock neither is done. `/api/resume` starts nothing for a conversation that runs: an old page asks twice.
+- The view runs `hive wake` in a session of its own, since the wake ends the view. A wake that fails leaves the view, which
+  says why. When the view is gone by then, the reason is in the window, or in `cache/after-turn.log`.
+
+**The view** reads only the end of the transcript, line by line, and more when someone scrolls up. It opens at the start of
+Claude's last answer. Text goes through `sleep_view::clean`: no escape or control sequence of a transcript is drawn. Its
+command ends in a shell, so a crash leaves a usable tab and the words on how to go on.
+
+Measured on an M-series Mac with Claude 2.1.358: view on screen 0.35 s after `hive sleep`, Claude's input box 0.94 s after
+Enter; the view takes 4 MB (8 MB on a 59 MB transcript) and its shell 1.5 MB.
 
 ## Recovery (`R`)
 

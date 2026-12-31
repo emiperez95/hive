@@ -586,6 +586,7 @@ mod tests {
             pids: Vec::new(),
             status_since_ms: None,
             foreman: None,
+            asleep: None,
             cache: None,
             host: None,
             host_unreachable: false,

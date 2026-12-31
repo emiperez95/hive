@@ -1,0 +1,71 @@
+//! `hive sleep` and `hive wake`: end an idle Claude and keep its window, and load it again.
+//! What they do is in `common/asleep.rs`.
+
+use anyhow::Result;
+
+use crate::cli::stage::{defer, subject};
+use crate::common::asleep::{self, Woken};
+use crate::common::reports::short;
+
+/// What going to sleep loses that hive can't see, so can't refuse for.
+pub const LOST: &str = "\"Allow for this session\" answers end with it: Claude asks again.";
+
+pub fn run_sleep(id: Option<String>, now: bool) -> Result<()> {
+    let s = subject(id)?;
+    let id = s.conv.id.as_str();
+    if s.mid_turn && !now {
+        defer(&["sleep", "--now", id])?;
+        println!("Will put this conversation to sleep when this turn ends.");
+        println!("  Its window then shows a quick view of it; Enter there loads Claude again.");
+        println!("  {LOST}");
+        println!("  If something stops it (work in the background, a draft), it stays awake; the");
+        println!("  reason goes to ~/.hive/cache/after-turn.log.");
+        println!("  End your reply now; anything after it is cut off.");
+        return Ok(());
+    }
+    asleep::put_to_sleep(id)?;
+    println!(
+        "{} sleeps — Enter in its window loads Claude again (or `hive wake {}`)",
+        short(id),
+        short(id)
+    );
+    println!("  {LOST}");
+    Ok(())
+}
+
+pub fn run_wake(id: &str) -> Result<()> {
+    // The view gives the whole id: nothing to look up, and it waits for this.
+    let id = if crate::common::process::is_uuidish(id) {
+        id.to_string()
+    } else {
+        subject(Some(id.to_string()))?.conv.id.as_str().to_string()
+    };
+    let id = id.as_str();
+    let woken = asleep::wake(id).inspect_err(|e| {
+        // The view that runs this may be gone by now, and nobody reads the pipe.
+        use std::io::Write;
+        let log = crate::common::persistence::cache_dir().map(|d| d.join("after-turn.log"));
+        let file = log.and_then(|p| {
+            let mut o = std::fs::OpenOptions::new();
+            o.append(true).create(true).open(p).ok()
+        });
+        if let Some(mut f) = file {
+            let now = chrono::Local::now().format("%F %T");
+            let _ = f.write_all(format!("{now} wake {}: {e}\n", short(id)).as_bytes());
+        }
+    })?;
+    // Not `println!`: the view that runs this ends in the middle of it, and its end of the
+    // pipe with it.
+    use std::io::Write;
+    let _ = match woken {
+        Woken::Started { session } => {
+            writeln!(std::io::stdout(), "Woke {} in '{session}'", short(id))
+        }
+        Woken::WasAwake { session, window } => writeln!(
+            std::io::stdout(),
+            "{} is awake already: it runs in window {window} of '{session}'",
+            short(id)
+        ),
+    };
+    Ok(())
+}
