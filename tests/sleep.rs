@@ -67,7 +67,8 @@ printf '{{"pid":%s,"sessionId":"%s","status":"idle","startedAt":%s000}}' $$ "$id
 trap 'trap "" HUP; rm -f "$cfg/sessions/$$.json"; hook SessionEnd other' EXIT
 trap 'exit 0' HUP TERM
 hook SessionStart $from
-printf '{RULE}\n❯ \n{RULE}\n'
+# On a line of its own: a shell that is slow to start prints its prompt after the typed command.
+printf '\n{RULE}\n❯ \n{RULE}\n'
 while read -r line; do
   hook UserPromptSubmit
   printf '{{"type":"user","timestamp":"%s","message":{{"role":"user","content":"%s"}}}}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(printf %s "$line" | tr -d '"\\')" >> "$t"
