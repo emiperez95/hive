@@ -212,7 +212,9 @@ pub struct PanePlace {
     pub window_id: String,
 }
 
-/// Every pane of every session, hive's hidden ones included, by its id.
+/// Every pane by its id, also those of hive's attach windows. Sessions in a group list the same
+/// panes each: the views that other machines open of a session here
+/// ([`crate::common::remote`]) are left out, so a pane is in the session it belongs to.
 pub fn pane_places() -> std::collections::HashMap<String, PanePlace> {
     let out = command()
         .args([
@@ -222,23 +224,28 @@ pub fn pane_places() -> std::collections::HashMap<String, PanePlace> {
             "#{pane_id}\t#{window_id}\t#{window_index}\t#{session_name}",
         ])
         .output();
-    let Ok(out) = out else {
-        return Default::default();
+    out.map(|o| parse_places(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn parse_places(listing: &str) -> std::collections::HashMap<String, PanePlace> {
+    let place = |line: &str| {
+        let mut f = line.splitn(4, '\t').map(str::to_string);
+        let pane = f.next()?;
+        let (window_id, window_index, session) = (f.next()?, f.next()?, f.next()?);
+        let place = PanePlace {
+            session,
+            window_index,
+            window_id,
+        };
+        Some((pane, place))
     };
-    String::from_utf8_lossy(&out.stdout)
+    listing
         .lines()
-        .filter_map(|l| {
-            let mut f = l.splitn(4, '\t').map(str::to_string);
-            let pane = f.next()?;
-            let (window_id, window_index, session) = (f.next()?, f.next()?, f.next()?);
-            Some((
-                pane,
-                PanePlace {
-                    session,
-                    window_index,
-                    window_id,
-                },
-            ))
+        .filter_map(place)
+        .filter(|(_, p)| {
+            !p.session
+                .starts_with(crate::common::config::VIEW_SESSION_PREFIX)
         })
         .collect()
 }
@@ -967,9 +974,21 @@ pub fn clean_claude_title(title: &str) -> String {
 mod tests {
     use super::{
         cat_arg, clean_claude_title, exact, exact_active_pane, exact_pane, exact_window,
-        is_automatic_window_name, parse_clients, parse_sessions, pick_client, private_socket,
-        prompt_arg_in, sh_quote, window_name_arg, write_prompt_file, INLINE_PROMPT_MAX,
+        is_automatic_window_name, parse_clients, parse_places, parse_sessions, pick_client,
+        private_socket, prompt_arg_in, sh_quote, window_name_arg, write_prompt_file,
+        INLINE_PROMPT_MAX,
     };
+
+    #[test]
+    fn a_pane_is_in_its_own_session_and_not_in_a_view_of_it() {
+        let listing = "%1\t@1\t0\tWork [x] a b\n%9\t@9\t3\t__hive_remote\n\
+                       %1\t@1\t0\t__hive_view_0_77\nnonsense\n";
+        let places = parse_places(listing);
+        let place = |p: &str| (places[p].session.as_str(), places[p].window_id.as_str());
+        assert_eq!(place("%1"), ("Work [x] a b", "@1"));
+        assert_eq!(place("%9"), ("__hive_remote", "@9"));
+        assert_eq!(places.len(), 2);
+    }
 
     #[test]
     fn a_private_server_is_named_by_its_socket_also_once_it_is_gone() {

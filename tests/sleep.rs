@@ -973,8 +973,6 @@ fn it_wakes_under_the_profile_it_ran_under() {
     assert!(w.resumed(B)[0].starts_with(work), "{:?}", w.resumed(B));
 }
 
-/// The pages: nothing is typed into the view, Wake loads Claude, and an old page's second Wake
-/// starts no other.
 /// `Ctrl+n` and `Ctrl+p` as a person presses them, over the list that the sidebar shows.
 #[test]
 fn the_cycle_keys_follow_the_sidebar_and_wake_nothing() {
@@ -1001,8 +999,10 @@ fn the_cycle_keys_follow_the_sidebar_and_wake_nothing() {
         std::fs::write(w.root.join(t), format!("{said}\n")).unwrap();
     }
     w.start_web();
-    w.auto_sleep("off"); // also says where the dashboard is
-                         // The panes, by last use.
+    // Also says where the dashboard is.
+    w.auto_sleep("off");
+
+    // The panes, by last use.
     let recent = || {
         let list: Value =
             serde_json::from_str(&w.http("GET", "/api/active", "")).unwrap_or_default();
@@ -1081,11 +1081,73 @@ fn the_cycle_keys_follow_the_sidebar_and_wake_nothing() {
     press(&["C-n"], &b, "projects");
     press(&["C-n"], &a, "projects, over the closed one");
 
+    sidebar(r#"{"view": "projects", "expanded": []}"#);
+    w.tmux(&["send-keys", "-t", "=__hive_view_person:", "C-n"]);
+    wait_for("why nothing moved", || {
+        let s = w.screen("=__hive_view_person:");
+        s.contains("no other conversation to go to").then_some(())
+    });
+    assert_eq!(looks(), a, "every project is closed");
+
+    // B, C, A again, without C.
+    sidebar(r#"{"view": "live", "recent_view": true}"#);
+    let skipped = w.root.join("home/.hive/cache/skipped.txt");
+    std::fs::write(&skipped, "L lab\n").unwrap();
+    press(&["C-p"], &b, "recent, over a skipped one");
+    std::fs::remove_file(&skipped).unwrap();
+
     assert!(w.asleep(B) && w.resumed(B).is_empty(), "a visit woke it");
     std::fs::write(w.root.join("home/.hive/config.toml"), "[web]\nport = 1\n").unwrap();
     press(&["C-n"], &c, "no dashboard");
 }
 
+/// What is on the sidebar's screen is in the file that the cycle keys read: when it opens, and
+/// after each change of the view or of what is open there.
+#[test]
+fn an_open_sidebar_saves_what_the_cycle_keys_go_by() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("bar");
+    w.open(A);
+    w.start_web();
+    w.auto_sleep("off");
+    let bar = format!("'{}' sidebar", env!("CARGO_BIN_EXE_hive"));
+    let size = ["-x", "44", "-y", "40"];
+    w.tmux(
+        &[
+            &["new-session", "-d", "-s", "__hive_view_bar"][..],
+            &size,
+            &[&bar],
+        ]
+        .concat(),
+    );
+    let saved = |view: &str, open: Value| {
+        wait_for(&format!("{view} with {open} open"), || {
+            let p: Value = serde_json::from_str(&w.read("home/.hive/cache/sidebar.json")).ok()?;
+            (p["view"] == view && p["expanded"] == open).then_some(())
+        });
+    };
+    let screen = |what: &str| {
+        wait_for(what, || {
+            let s = w.screen("=__hive_view_bar:");
+            s.contains(what).then_some(())
+        });
+    };
+    let press = |key: &str| w.tmux(&["send-keys", "-t", "=__hive_view_bar:", key]);
+    saved("live", json!([]));
+    screen("PROJ");
+    press("p");
+    saved("projects", json!([]));
+    screen("1 project");
+    press("Enter");
+    saved("projects", json!(["proj"]));
+    press("Enter");
+    saved("projects", json!([]));
+}
+
+/// The pages: nothing is typed into the view, Wake loads Claude, and an old page's second Wake
+/// starts no other.
 #[test]
 fn the_dashboard_wakes_it_once_and_types_nothing_into_the_view() {
     if no_tmux() {

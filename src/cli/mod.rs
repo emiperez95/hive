@@ -89,13 +89,13 @@ pub enum Command {
     },
     /// Go to the conversation below the current one, as the sidebar lists them
     CycleNext {
-        /// Triggering pane id (#{pane_id}) used to locate the current session
+        /// Triggering pane id (#{pane_id}) used to locate the current conversation
         #[arg(long)]
         pane: Option<String>,
     },
     /// Go to the conversation above the current one, as the sidebar lists them
     CyclePrev {
-        /// Triggering pane id (#{pane_id}) used to locate the current session
+        /// Triggering pane id (#{pane_id}) used to locate the current conversation
         #[arg(long)]
         pane: Option<String>,
     },

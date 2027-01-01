@@ -128,7 +128,7 @@ hive conversations --list  # static listing, no TUI (also what you get when pipe
 
 ```bash
 hive cycle-next         # go to the conversation below the current one, as the sidebar lists them
-hive cycle-prev         # go to the one above (without a sidebar or dashboard: next / previous session)
+hive cycle-prev         # go to the one above (never used the sidebar, or no dashboard: next / previous session)
 hive connect <key>      # create/attach tmux session for a registered project
 hive new <key> [text]   # new conversation there, with text as its first message (also from Alfred: docs/alfred.md)
 ```

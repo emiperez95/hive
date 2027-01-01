@@ -45,6 +45,13 @@ fn shown(session: Option<String>, window: Option<String>) -> (Option<String>, Op
     }
 }
 
+/// Say why nothing moved. A key binding has no other place for it than the status line.
+fn say(what: &str) {
+    let _ = crate::common::tmux::command()
+        .args(["display-message", &format!("hive: {what}")])
+        .status();
+}
+
 /// Go to a window: a local one by switching, a remote one by opening (or finding) the
 /// window attached to it and switching to that.
 fn go_to(session: &str, window: Option<&str>, host: Option<&str>) {
@@ -52,11 +59,7 @@ fn go_to(session: &str, window: Option<&str>, host: Option<&str>) {
         Some(h) => match crate::common::remote::open_window(h, session, window.unwrap_or("0")) {
             Ok((s, w)) => (s, Some(w)),
             Err(e) => {
-                // Run from a key binding: the status line is the only place to say why
-                // nothing moved.
-                let _ = crate::common::tmux::command()
-                    .args(["display-message", &format!("hive: {e}")])
-                    .status();
+                say(&e.to_string());
                 return;
             }
         },
@@ -115,60 +118,63 @@ fn project_sort_key(session: &str, projects: &ProjectRegistry) -> (String, Strin
     }
 }
 
-/// Sessions in the order the sidebar's Live view lists them, so `cycle-next` /
-/// `cycle-prev` walk what's on screen. Stable: sessions of one project keep tmux order.
+/// Sessions by project, about as the Live view has them. Only for [`cycle_sessions`]: where the
+/// sidebar's list is known, its order is [`step`]'s. Stable: sessions of one project keep tmux order.
 fn sidebar_order(mut sessions: Vec<String>, projects: &ProjectRegistry) -> Vec<String> {
     sessions.sort_by_cached_key(|s| project_sort_key(s, projects));
     sessions
 }
 
 /// Go to the row below (or above) the current conversation, in the list that the sidebar
-/// shows. Without a sidebar or a dashboard, to the next session ([`cycle_sessions`]).
+/// shows, or showed last. Where no sidebar was ever used, or no dashboard answers, to the next
+/// session ([`cycle_sessions`]).
 /// `pane` is the triggering pane (`#{pane_id}`) used to locate the current one.
 pub fn run_cycle(forward: bool, pane: Option<&str>) -> Result<()> {
+    let off_limits = || {
+        let mut all = load_skipped_sessions();
+        all.extend(get_other_client_sessions());
+        all
+    };
+    let Some(prefs) = Prefs::saved() else {
+        return cycle_sessions(forward, pane, dashboard_active(), &off_limits());
+    };
     let port = crate::common::config::HiveConfig::load().web.port;
-    let prefs = Prefs::saved();
     // All at once: a person waits for this.
-    let (active, rest, other_clients, panes) = std::thread::scope(|s| {
+    let (active, frozen, projects, panes, off_limits) = std::thread::scope(|s| {
         let active = s.spawn(|| dashboard(port, "/api/active"));
-        let rest = prefs.is_some().then(|| {
-            let frozen = s.spawn(|| dashboard(port, "/api/frozen"));
-            let projects = s.spawn(|| dashboard(port, "/api/projects"));
-            (frozen, projects, s.spawn(pane_places))
-        });
-        let others = get_other_client_sessions();
-        let (rest, panes) = match rest {
-            Some((f, p, panes)) => (
-                f.join().ok().flatten().zip(p.join().ok().flatten()),
-                panes.join().unwrap_or_default(),
-            ),
-            None => Default::default(),
-        };
-        (active.join().ok().flatten(), rest, others, panes)
+        let frozen = s.spawn(|| dashboard(port, "/api/frozen"));
+        let projects = s.spawn(|| dashboard(port, "/api/projects"));
+        let panes = s.spawn(pane_places);
+        let off_limits = off_limits();
+        (
+            active.join().ok().flatten(),
+            frozen.join().ok().flatten(),
+            projects.join().ok().flatten(),
+            panes.join().unwrap_or_default(),
+            off_limits,
+        )
     });
-    let mut off_limits = load_skipped_sessions();
-    off_limits.extend(other_clients);
-    let pane_id = match pane {
-        Some(p) => Some(p.to_string()),
-        None => get_current_tmux_pane(),
+    // A dashboard that has just started answers with an empty list until its first look.
+    let active = active.filter(|a: &Vec<SessionView>| !a.is_empty());
+    let pane_id = pane.map(str::to_string).or_else(get_current_tmux_pane);
+    let at = pane_id.as_ref().and_then(|p| Some((p, panes.get(p)?)));
+    let (active, projects, (pane_id, at)) = match (active, projects, at) {
+        (Some(active), Some(projects), Some(at)) => (active, projects, at),
+        (active, ..) => return cycle_sessions(forward, pane, active, &off_limits),
     };
-    let at = pane_id.and_then(|p| panes.get(&p).map(|at| (p, at)));
-    let (prefs, active, (frozen, projects), (pane_id, at)) = match (prefs, active, rest, at) {
-        (Some(prefs), Some(active), Some(rest), Some(at)) => (prefs, active, rest, at),
-        (_, active, ..) => return cycle_sessions(forward, pane, active, &off_limits),
-    };
-    let remote = (at.session == crate::common::config::REMOTE_SESSION).then(|| {
-        let windows = crate::common::remote::attach_windows();
-        crate::common::remote::shown_position(&at.session, &at.window_index, &windows)
-    });
     let lists = Lists {
         active,
-        frozen,
+        // Never a stop. Without them a child of a frozen one stands elsewhere, no more.
+        frozen: frozen.unwrap_or_default(),
         projects,
     };
     let here = Here {
-        pane: &pane_id,
-        remote,
+        pane: pane_id,
+        at,
+        remote: (at.session == crate::common::config::REMOTE_SESSION).then(|| {
+            let windows = crate::common::remote::attach_windows();
+            crate::common::remote::shown_position(&at.session, &at.window_index, &windows)
+        }),
         panes: &panes,
     };
     match step(&prefs, &lists, &here, &off_limits, forward) {
@@ -179,14 +185,7 @@ pub fn run_cycle(forward: bool, pane: Option<&str>) -> Result<()> {
             window,
         }) => go_to(&session, Some(&window), Some(&host)),
         // All closed in the Projects view, for one. A key that does nothing looks broken.
-        None => {
-            let _ = crate::common::tmux::command()
-                .args([
-                    "display-message",
-                    "hive: no other conversation to go to in the sidebar's list",
-                ])
-                .status();
-        }
+        None => say("no other conversation to go to in the sidebar's list"),
     }
     Ok(())
 }

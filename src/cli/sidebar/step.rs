@@ -24,18 +24,17 @@ pub struct Lists {
 /// second old, and a window closed since then is no place to go.
 pub struct Here<'a> {
     pub pane: &'a str,
-    /// The row of another machine that this pane shows: its listed session and window index.
+    /// Where that pane is.
+    pub at: &'a PanePlace,
+    /// The row of another machine that it shows: its listed session and window index.
     pub remote: Option<(String, String)>,
     pub panes: &'a HashMap<String, PanePlace>,
 }
 
 impl Here<'_> {
-    fn place(&self) -> Option<&PanePlace> {
-        self.panes.get(self.pane)
-    }
-
-    fn of<'c>(&'c self, c: &Conv) -> Option<&'c PanePlace> {
-        self.panes.get(c.pane_id.as_deref()?)
+    fn window_of(&self, c: &Conv) -> Option<&str> {
+        let local = c.pane_id.as_deref().filter(|_| c.host.is_none())?;
+        self.panes.get(local).map(|p| p.window_id.as_str())
     }
 
     /// Is `c` what this pane's window shows? A row without a Claude stands for its session.
@@ -45,12 +44,9 @@ impl Here<'_> {
                 *session == c.session && c.window_index.as_ref() == Some(window)
             });
         }
-        let Some(here) = self.place() else {
-            return false;
-        };
         match &c.window_index {
-            Some(_) => self.of(c).is_some_and(|p| p.window_id == here.window_id),
-            None => c.session == here.session,
+            Some(_) => self.window_of(c) == Some(&self.at.window_id),
+            None => c.session == self.at.session,
         }
     }
 }
@@ -71,8 +67,8 @@ pub enum Stop {
 /// list. `None` when there is no other. `off_limits`: sessions that are never a stop.
 ///
 /// From a place that has no row, the step starts just above the first row of the same session,
-/// else at the heading of its project, else at the top. A skipped conversation starts from
-/// where it would stand in the Live view.
+/// else at the heading of its project, else at the top. In the Live view a skipped conversation
+/// starts from where it would stand; Attention and Recent have no place for one.
 pub fn step(
     prefs: &Prefs,
     lists: &Lists,
@@ -82,6 +78,7 @@ pub fn step(
 ) -> Option<Stop> {
     let projects = Projects::new(lists.projects.clone());
     let mut convs = model::conv_rows(&lists.active, &projects, chrono::Utc::now());
+    // Listed for its place only: `no_go` has its session.
     for c in convs.iter_mut().filter(|c| here.is_on(c)) {
         c.skipped = false;
     }
@@ -104,61 +101,59 @@ pub fn step(
         .map(|s| s.name.as_str())
         .chain(off_limits.iter().map(String::as_str))
         .collect();
-    let stop = |c: &Conv| -> Option<Stop> {
-        if no_go.contains(c.session.as_str()) {
-            return None;
-        }
+    let stop = |i: usize| -> Option<Stop> {
+        let c = row(i).filter(|c| !no_go.contains(c.session.as_str()))?;
         if let Some(host) = &c.host {
-            return Some(Stop::Remote {
+            let window = c.window_index.clone()?;
+            // Only the window can be opened from here, so two Claudes in one are one stop.
+            let first = find(&|o| {
+                o.host == c.host && o.session == c.session && o.window_index == c.window_index
+            });
+            return (first == Some(i)).then(|| Stop::Remote {
                 host: host.clone(),
                 session: c.session.clone(),
-                window: c.window_index.clone()?,
+                window,
             });
         }
         if c.window_index.is_none() {
             let runs = here.panes.values().any(|p| p.session == c.session);
             return runs.then(|| Stop::Local(tmux::exact(&c.session)));
         }
-        let p = here.of(c).filter(|p| !no_go.contains(p.session.as_str()))?;
-        let same_window = |o: &&Conv| here.of(o).is_some_and(|o| o.window_id == p.window_id);
+        let window = here.window_of(c)?;
+        let in_it = convs.iter().filter(|o| here.window_of(o) == Some(window));
         // The window alone leaves the pane that was used last in front. Only where that can't
         // tell two rows apart does the pane have to be named.
-        Some(Stop::Local(
-            if convs.iter().filter(same_window).count() > 1 {
-                c.pane_id.clone()?
-            } else {
-                tmux::exact_window(&p.session, &p.window_id)
-            },
-        ))
+        Some(Stop::Local(if in_it.count() > 1 {
+            c.pane_id.clone()?
+        } else {
+            tmux::exact_window(&c.session, window)
+        }))
     };
 
-    let n = items.len();
-    // The first item to look at going down, and the one just below the first going up.
-    let (below, above) = match current {
-        Some(i) => (i + 1, i),
-        None => {
-            let gap = here.place().and_then(|p| {
-                let key = model::place_of(&p.session, &projects).key;
-                find(&|c| c.host.is_none() && c.session == p.session).or_else(|| {
-                    items.iter().position(|it| {
-                        matches!(it, Item::Group { key: k, .. } | Item::ProjectHead { key: k, .. }
-                            if *k == key)
-                    })
-                })
-            });
-            (gap.unwrap_or(0), gap.unwrap_or(0))
-        }
-    };
+    let start = current.or_else(|| {
+        let session = here.remote.as_ref().map_or(&here.at.session, |(s, _)| s);
+        // A row that the list leaves out knows its project, also on another machine.
+        let key = match convs.iter().find(|c| c.session == *session) {
+            Some(c) => c.place.key.clone(),
+            None => model::place_of(session, &projects).key,
+        };
+        find(&|c| c.session == *session).or_else(|| {
+            items.iter().position(|it| {
+                matches!(it, Item::Group { key: k, .. } | Item::ProjectHead { key: k, .. } if *k == key)
+            })
+        })
+    });
+    let (start, n) = (start.unwrap_or(0), items.len());
     (0..n)
         .map(|k| {
             if forward {
-                (below + k) % n
+                (start + k) % n
             } else {
-                (above + 2 * n - 1 - k) % n
+                (start + n - 1 - k) % n
             }
         })
         .filter(|&i| Some(i) != current)
-        .find_map(|i| stop(row(i)?))
+        .find_map(stop)
 }
 
 #[cfg(test)]
@@ -167,8 +162,8 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
 
-    /// A window by its pane, whose number is also the place in the Attention and the Recent
-    /// view that `ranks` gives: `(attention, recent)`.
+    /// A window with pane `pane` at `index`. `ranks`: its place in the Attention and in the
+    /// Recent view.
     fn win(pane: &str, index: &str, ranks: (u32, u32)) -> Value {
         json!({
             "pane_id": pane, "window_index": index, "window_name": format!("talk {pane}"),
@@ -253,6 +248,7 @@ mod tests {
         fn go(&self, pane: &str, forward: bool) -> Option<Stop> {
             let here = Here {
                 pane,
+                at: &self.panes[pane],
                 remote: self.remote.clone(),
                 panes: &self.panes,
             };
@@ -452,6 +448,44 @@ mod tests {
         );
         w.remote = Some(("bee @pc".into(), "2".into()));
         assert_eq!(w.next("%8"), "%3");
+        // Not listed, since its project is closed: from there, not from the top.
+        w.prefs.view = View::Projects;
+        w.prefs.expanded = ["ant", "bee"].map(String::from).into();
+        assert_eq!((w.next("%8"), w.prev("%8")), ("%3".into(), "%1".into()));
+    }
+
+    #[test]
+    fn two_rows_of_one_window_elsewhere_are_one_stop() {
+        let mut far = session("far @pc", &[win("%1", "1", (9, 1)), win("%2", "1", (9, 3))]);
+        far["host"] = json!("pc");
+        let near = session("ant", &[win("%3", "1", (9, 0)), win("%4", "2", (9, 2))]);
+        let mut w = world(View::Recent, &[far, near]);
+        assert_eq!(w.next("%3"), "pc|far @pc|1");
+        let attach = PanePlace {
+            session: crate::common::config::REMOTE_SESSION.into(),
+            window_index: "5".into(),
+            window_id: "@8".into(),
+        };
+        w.panes.insert("%8".into(), attach);
+        w.remote = Some(("far @pc".into(), "1".into()));
+        assert_eq!((w.next("%8"), w.prev("%8")), ("%4".into(), "%3".into()));
+        assert_eq!(w.next("%4"), "%3", "not back to that window");
+    }
+
+    #[test]
+    fn a_frozen_row_is_no_stop_and_its_child_is_visited_where_it_is_drawn() {
+        let mut all = three();
+        all[0]["windows"][0]["marks"] = json!({ "reports_to": "waits" });
+        let mut w = world(View::Live, &all);
+        w.prefs.frozen_open = true;
+        w.lists.frozen = serde_json::from_value(json!([
+            { "key": "waits", "session_name": "ant", "marks": { "waiting": "all" } },
+            { "key": "later", "session_name": "ant" },
+        ]))
+        .unwrap();
+        assert!(w.lists.frozen[0].waiting());
+        assert_eq!(w.round("%3", true), "%3 %4 %1 %2");
+        assert_eq!(w.round("%3", false), "%3 %2 %1 %4");
     }
 
     #[test]
