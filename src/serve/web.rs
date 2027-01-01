@@ -212,6 +212,12 @@ fn get_html(dev_path: &Option<PathBuf>) -> String {
     get_page(dev_path, WEB_HTML)
 }
 
+/// `/c/<full id>`, the path of a link to a conversation (`common/links.rs`).
+fn is_link_path(path: &str) -> bool {
+    path.strip_prefix("/c/")
+        .is_some_and(crate::common::process::is_uuidish)
+}
+
 /// `get_html` for any embedded page: in dev mode `dev_path` names it on disk.
 fn get_page(dev_path: &Option<PathBuf>, embedded: &str) -> String {
     if let Some(path) = dev_path {
@@ -594,6 +600,12 @@ pub fn run_web_server(
 
         match (method, url.as_str()) {
             (Method::Get, _) if path == "/" => {
+                wire::page(request, HTML, get_html(&dev_path));
+            }
+
+            // A link to a conversation (docs/links.md): the same page, which then shows it.
+            // Nothing is looked up or opened here.
+            (Method::Get, _) if is_link_path(path) => {
                 wire::page(request, HTML, get_html(&dev_path));
             }
 

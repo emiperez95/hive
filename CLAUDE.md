@@ -211,6 +211,7 @@ Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. Those with 
 | the gather, window → conversation, status, "last used", parents, foreman, freeze / thaw, recovery, the TUI lists, `hive overview` / `read` | `docs/conversations.md` |
 | `hive fork`, `spawn`, `ask`, `report`, `wait`, `children`, `freeze`, `close`, `stage` | `docs/children.md` |
 | `hive msg`, `hive inbox`, `hive mode`, `assets/modes/` | `docs/messages.md` |
+| `hive link`, a click on a link to a conversation, `/c/<id>`, `prefix+b` | `docs/links.md` |
 | `cli/sidebar/`, attention order, pings, Ghostty | `docs/sidebar.md` |
 | `serve/`, the pages, the board, token usage, `/metrics`, Chrome tabs | `docs/web.md` |
 | `hive task`, task boards | `docs/tasks.md`, then `docs/task-schemas.md` for the fields |

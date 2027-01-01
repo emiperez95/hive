@@ -2479,6 +2479,8 @@ function linkOpenTag(url) {
   try { u = new URL(raw, location.href); } catch (e) { return ''; }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
   if (!/^(https?:\/\/|\/|#)/i.test(raw)) return '';
+  const conv = CONV_LINK.exec(raw);
+  if (conv) return `<a href="/c/${conv[1]}" onclick="return followLink(event, '${conv[1]}')">`;
   // Claude prints `localhost:3000` for a server on the Mac. Read from a phone that
   // is the phone itself, so point it at the host this page was loaded from.
   if (LOOPBACK.includes(u.hostname) && !LOOPBACK.includes(location.hostname)) u.hostname = location.hostname;
@@ -3966,6 +3968,7 @@ async function fetchSessions() {
     else tickAges();
     if (changed) refreshInfoMode();
     checkPendingOpen();
+    checkPendingLink();
     if (auxTick++ % 3 === 0) fetchAux();
 
     // The resumable set changes slowly and is only visible on the Resume tab, so
@@ -5825,6 +5828,75 @@ document.getElementById('msgInput').addEventListener('keydown', e => {
   if (e.key === 'Enter') { e.preventDefault(); sendMessage(); }
 });
 
+// --- Links to conversations ---
+// `http://localhost:<port>/c/<id>`, as `hive link` makes them (docs/links.md), whatever host this
+// page came from. Following one shows the conversation here and starts nothing: one that is in no
+// window gets a sheet, with the button that reopens it.
+const CONV_ID = '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}';
+const CONV_LINK = new RegExp(`^http://localhost:\\d+/c/(${CONV_ID})$`);
+const CONV_PATH = new RegExp(`^/c/(${CONV_ID})$`); // this page, opened at one
+let pendingLink = null; // {id, until}: reopened from here, shown once it has a window
+
+// What an `onclick` gives back: false keeps the browser from loading the address.
+function followLink(event, id) {
+  if (event.metaKey || event.ctrlKey || event.shiftKey) return true; // in a new tab
+  openLinked(id);
+  return false;
+}
+
+// An entry of its own in the history, so that Back returns to where the link was.
+function showLinked(id) {
+  for (const s of sessions) {
+    const w = (s.windows || []).find(w => w.session_id === id);
+    if (!w) continue;
+    if (selectedSession === s.name && selectedWindow === w.pane_id) { closeAllOverlays(); return true; }
+    history.pushState({ view: 'detail', session: s.name, window: w.pane_id }, '');
+    syncOverlays([]);
+    enterConversation(s.name, w.pane_id);
+    return true;
+  }
+  return false;
+}
+
+async function openLinked(id) {
+  if (showLinked(id)) return;
+  await fetchConversations();
+  if (showLinked(id)) return;
+  const c = conversations.find(c => c.id === id);
+  const again = c && !inForeman(c) && (c.frozen ? 'Thaw' : c.asleep != null ? 'Wake' : 'Resume');
+  const state = !c ? 'This dashboard knows no conversation with this id.'
+    : inForeman(c) ? 'In foreman: go on with it there.'
+    : (c.frozen ? 'Frozen' : c.asleep != null ? 'Asleep' : 'Closed')
+      + (c.last_activity ? ' · last used ' + relativeTime(c.last_activity) : '') + (c.host ? ' · on ' + c.host : '');
+  document.getElementById('sheetContent').innerHTML =
+    `<div class="nc-pname">${esc((c && c.title) || id.slice(0, 8))}</div><div class="nc-psub">${esc(state)}</div>
+    <div class="form-msg" id="sheetMsg" hidden></div>`
+    + (again ? `<button class="primary-btn" id="sheetGo" onclick="resumeLinked('${esc(id)}')">${again}</button>` : '');
+  openSheet('Conversation');
+}
+
+async function resumeLinked(id) {
+  const button = document.getElementById('sheetGo');
+  button.disabled = true;
+  formMsg('Loading Claude…', false);
+  try {
+    const r = await postJson('/api/resume', { id });
+    if (r.error) throw new Error(r.error);
+    pendingLink = { id, until: Date.now() + 45000 };
+    closeAllOverlays();
+    lastSessionsJson = ''; lastFrozenJson = '';
+    fetchSessions();
+  } catch (e) {
+    formMsg(e.message || 'It was not reopened.', true);
+    button.disabled = false;
+  }
+}
+
+function checkPendingLink() {
+  if (!pendingLink || navState().view === 'overlay') return; // still closing the sheet
+  if (Date.now() > pendingLink.until || showLinked(pendingLink.id)) pendingLink = null;
+}
+
 // --- Jump to bottom button ---
 function jumpToBottom() {
   const chatArea = document.getElementById('chatArea');
@@ -5863,7 +5935,9 @@ updateAppHeight();
 
 // Start polling
 fetchAux();
-fetchSessions();
+const openedAt = CONV_PATH.exec(location.pathname);
+if (openedAt) history.replaceState({ view: 'list' }, '', '/');
+fetchSessions().then(() => { if (openedAt) openLinked(openedAt[1]); });
 pollTimer = setInterval(() => { if (!waitingForList('/api/active')) fetchSessions(); }, 1500);
 // Warm the resumable set once at startup so the Resume tab paints on first tap
 // instead of opening on a spinner. It's only refetched while that tab is showing.

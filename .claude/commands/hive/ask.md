@@ -1,7 +1,7 @@
 ---
 description: Ask a project (another one, or this one) to do something — a fresh conversation in its own checkout (no branch, no worktree) does it, reports the answer back here and closes
 argument-hint: "<project> [--plan | --plan-mode] [--model <m>] [--effort <e>] [--switch] <what you want>"
-allowed-tools: Bash(hive ask:*), Bash(hive children:*), Bash(hive inbox:*), Bash(hive msg:*), Bash(hive project list:*)
+allowed-tools: Bash(hive ask:*), Bash(hive children:*), Bash(hive inbox:*), Bash(hive msg:*), Bash(hive link:*), Bash(hive project list:*)
 ---
 
 Hand work to a project with `hive ask`: another one, or the one you are in. It opens a
@@ -52,4 +52,5 @@ what needs the human's yes; don't write that yourself.
   short version that leaves out no action and offers the full text, and ask. Never approve
   it yourself: answer with exactly what they said, changes included. `PLAN WAITING:` means
   that they approve in the child's window: tell them which.
+- When you name a conversation to the human, write it as a link: `hive link <id>` prints one.
 - `hive children` shows where each one stands.

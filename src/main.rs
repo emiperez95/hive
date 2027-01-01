@@ -197,7 +197,15 @@ fn main() -> Result<()> {
         Some(Command::Sleep { dry_run: true, .. }) => cli::sleep::run_dry_run(),
         Some(Command::Sleep { id, now, .. }) => cli::sleep::run_sleep(id, now),
         Some(Command::Wake { id }) => cli::sleep::run_wake(&id),
-        Some(Command::SleepView { id, ended }) => cli::sleep_view::run_sleep_view(&id, ended),
+        Some(Command::SleepView { id, ended, peek }) => {
+            cli::sleep_view::run_sleep_view(&id, ended, peek)
+        }
+        Some(Command::Link { ids }) => cli::link::run_link(ids),
+        Some(Command::LinkClick { client, address }) => {
+            cli::link::run_link_click(&client, &address)
+        }
+        Some(Command::LinkOpen { client, id }) => cli::link::run_link_open(&client, &id),
+        Some(Command::LinkBack { client }) => cli::link::run_link_back(&client),
         Some(Command::WaitTurn { pid, timeout }) => cli::stage::run_wait_turn(pid, timeout),
         Some(Command::Project { command }) => match *command {
             cmd @ ProjectCommand::Add { .. } => cli::project::run_project_add(cmd),

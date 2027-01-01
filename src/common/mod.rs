@@ -32,6 +32,8 @@ pub mod input_box;
 pub mod instances;
 #[allow(dead_code)]
 pub mod jsonl;
+
+pub mod links;
 pub mod machine;
 // Conversation modes (orchestrator / coordinator / discuss / ship / task) and the hook that injects their protocol.
 pub mod modes;

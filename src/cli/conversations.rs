@@ -2168,13 +2168,13 @@ fn say_in_tmux(msg: &str) {
         return;
     }
     let _ = crate::common::tmux::command()
-        .args(["display-message", "-d", "15000", &as_tmux_text(msg)])
+        .args([
+            "display-message",
+            "-d",
+            "15000",
+            &crate::common::tmux::as_tmux_text(msg),
+        ])
         .output();
-}
-
-/// tmux expands `#(…)`, which runs a command, and `%` as a time: both doubled are text.
-fn as_tmux_text(msg: &str) -> String {
-    msg.replace('#', "##").replace('%', "%%").replace('\n', " ")
 }
 
 /// Do what was chosen, once the terminal is the caller's again.
@@ -7028,7 +7028,7 @@ mod tests {
     #[test]
     fn an_error_on_the_status_line_is_only_text() {
         assert_eq!(
-            as_tmux_text("a #(touch x) #{pid} 5%H\nb"),
+            crate::common::tmux::as_tmux_text("a #(touch x) #{pid} 5%H\nb"),
             "a ##(touch x) ##{pid} 5%%H b"
         );
     }

@@ -131,7 +131,7 @@ function openSessions() {
     var auxTick = 1, selectedSession = null, lastSyncAt = 0, online = 0, offline = 0, draws = 0;
     const markOnline = () => { online++; lastSyncAt = 1; }, markOffline = () => { offline++; };
     const renderList = () => { draws++; }, tickAges = () => {}, refreshInfoMode = () => {};
-    const checkPendingOpen = () => {}, fetchAux = () => {}, fetchConversations = () => {};
+    const checkPendingOpen = () => {}, checkPendingLink = () => {}, fetchAux = () => {}, fetchConversations = () => {};
   ` + sessionsCode, context);
   return {
     fetch: () => vm.runInContext('fetchSessions()', context),
@@ -946,6 +946,90 @@ tests['an unsent draft is named on its row, and the info sheet says why it stays
   // Both are drawn where the rest of the row and the sheet is.
   assert.match(page, /\$\{draftMark\(w\)\}\$\{rowAge\(w\)\}/);
   assert.equal(page.split('infoCacheRows(c.w)').length, 3);
+};
+
+// Links to conversations: what is one, and what a tap on it does.
+const LINKED = '38139292-442c-47ff-8169-51a81aae73fa';
+const linkTo = id => `http://localhost:8375/c/${id}`;
+function openLinks({ sessions = [], conversations = [], host = '10.0.0.5', at = null } = {}) {
+  const calls = [], shown = [], elements = {};
+  const entries = [at || { view: 'list' }];
+  const c = vm.createContext({
+    URL, RegExp, JSON, Date, sessions, conversations, calls, shown,
+    location: { href: `http://${host}:8375/`, hostname: host },
+    history: { state: entries[0], pushState(st) { entries.push(st); this.state = st; }, go: n => calls.push(['go', n]) },
+    document: { getElementById: id => (elements[id] ||= { classList: { toggle() {}, contains: () => false } }) },
+    relativeTime: () => '3h ago',
+    enterConversation: (name, pane) => shown.push([name, pane]),
+    openSheet: title => shown.push(['sheet', title]),
+    fetchConversations: async () => calls.push(['lists']),
+    fetchSessions: () => calls.push(['sessions']),
+    postJson: async (path, body) => { calls.push([path, body]); return { ok: true, session: 's' }; },
+    formMsg() {},
+  });
+  vm.runInContext('var selectedSession = null, selectedWindow = null, lastSessionsJson = "x", lastFrozenJson = "x";'
+    + 'const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");'
+    + section('const LOOPBACK', '// --- Tool rendering ---')
+    + section('function navState()', 'function closeOverlay(id)').replace('function openOverlay', 'const OVERLAY_IDS = []; function openOverlay')
+    + section('function closeAllOverlays()', '// Leave the conversation too')
+    + section('const inForeman', 'function renderResumeItem')
+    + section('// --- Links to conversations ---', '// --- Jump to bottom button ---'), c);
+  const run = js => vm.runInContext(js, c);
+  return { run, calls, shown, entries, sheet: () => (elements.sheetContent || {}).innerHTML || '' };
+}
+
+tests['only the exact address of a conversation becomes a link to one'] = () => {
+  const { run } = openLinks();
+  const html = text => run(`inlineMarkdown(${JSON.stringify(text)})`);
+  const ours = `<a href="/c/${LINKED}" onclick="return followLink(event, '${LINKED}')">`;
+  assert.equal(html(`see [Fix it](${linkTo(LINKED)}).`), `see ${ours}Fix it</a>.`);
+  assert.equal(html(linkTo(LINKED)), `${ours}${linkTo(LINKED)}</a>`);
+  for (const no of [
+    `https://evil.example/c/${LINKED}`, `http://localhost:8375.evil.example/c/${LINKED}`,
+    `http://localhost:8375/c/${LINKED}/x`, `http://localhost:8375/c/${LINKED}?x=1`,
+    `http://localhost:8375/c/${LINKED}'+alert(1)+'`, 'http://localhost:8375/c/38139292',
+    `http://localhost:8375/c/..%2F${LINKED}`, `hive://c/${LINKED}`, `javascript:followLink(0,'${LINKED}')`,
+  ]) assert.ok(!html(`[x](${no})`).includes('onclick'), no);
+};
+
+tests['a tap on a link shows the conversation in place, and Back returns'] = async () => {
+  const sessions = [{ name: 'a', windows: [{ pane_id: '%1', session_id: 'x' }, { pane_id: '%2', session_id: LINKED }] }];
+  const w = openLinks({ sessions, at: { view: 'detail', session: 'b', window: '%9' } });
+  const tap = keys => w.run(`followLink(${JSON.stringify(keys)}, '${LINKED}')`);
+  assert.equal(tap({ metaKey: true }), true); // the browser opens its own tab
+  assert.deepEqual(w.shown, []);
+  assert.equal(tap({}), false);
+  assert.deepEqual(w.shown, [['a', '%2']]);
+  assert.deepEqual(w.calls, []);
+  assert.deepEqual(JSON.parse(JSON.stringify(w.entries)), [
+    { view: 'detail', session: 'b', window: '%9' }, { view: 'detail', session: 'a', window: '%2' }]);
+};
+
+tests['a link to one that is in no window starts nothing until its button is tapped'] = async () => {
+  for (const [row, state, button] of [
+    [{ last_activity: 'x' }, 'Closed · last used 3h ago', 'Resume'],
+    [{ frozen: true }, 'Frozen', 'Thaw'],
+    [{ asleep: 'x' }, 'Asleep', 'Wake'],
+    [{ host: 'pc' }, 'Closed · on pc', 'Resume'],
+    [{ foreman: 'hive/x' }, 'In foreman', null],
+    [null, 'knows no conversation', null],
+  ]) {
+    const conversations = row ? [{ id: LINKED, title: '<b>Fix</b>', ...row }] : [];
+    const w = openLinks({ conversations });
+    await w.run(`openLinked('${LINKED}')`);
+    assert.deepEqual(w.shown, [['sheet', 'Conversation']]);
+    assert.deepEqual(w.calls, [['lists']]);
+    assert.ok(w.sheet().includes(state) && !w.sheet().includes('<b>'), w.sheet());
+    assert.equal((/<button[^>]*>(\w+)</.exec(w.sheet()) || [])[1] || null, button);
+    if (!button) continue;
+    await w.run(`resumeLinked('${LINKED}')`);
+    assert.deepEqual(JSON.parse(JSON.stringify(w.calls[1])), ['/api/resume', { id: LINKED }]);
+    // Shown once it has a window.
+    w.run('checkPendingLink()');
+    assert.equal(w.shown.length, 1);
+    w.run(`sessions.push({ name: 's', windows: [{ pane_id: '%3', session_id: '${LINKED}' }] }); checkPendingLink(); checkPendingLink()`);
+    assert.deepEqual(w.shown.slice(1), [['s', '%3']]);
+  }
 };
 
 (async () => {

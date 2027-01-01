@@ -556,6 +556,19 @@ pub fn switch_client_to_pane(client_tty: &str, pane: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// tmux expands `#(…)`, which runs a command, and `%` as a time: both doubled are text.
+pub fn as_tmux_text(msg: &str) -> String {
+    msg.replace('#', "##").replace('%', "%%").replace('\n', " ")
+}
+
+/// Show `msg` for a few seconds on the status line of the client at `client_tty`.
+pub fn tell_client(client_tty: &str, msg: &str) {
+    let _ = command()
+        .args(["display-message", "-c", client_tty, "-d", "5000"])
+        .arg(as_tmux_text(msg))
+        .output();
+}
+
 /// Get session names attached to tmux clients other than the caller's.
 pub fn get_other_client_sessions() -> HashSet<String> {
     let my_tty = command()

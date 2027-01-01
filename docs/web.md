@@ -136,6 +136,7 @@ into some other program. Starting a todo never completes it.
   paste or dictation can put there, are turned to spaces on send.
 - The logic of these, and of the polling, is run in node by `tests/phone_page.rs`, which takes the page's script from the
   section comments: keep them (`// --- … ---`). The test names one that is gone.
+- A link to a conversation (`/c/<id>`) opens it in place: see [links.md](links.md).
 - Links: only `http(s)` becomes an anchor. A `localhost` link is pointed at the host the page came from.
 - The mode list (`MODES`) and the cache colours (`cacheState`) are copies of Rust tables, held equal by
   tests.

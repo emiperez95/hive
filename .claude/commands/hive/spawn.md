@@ -1,7 +1,7 @@
 ---
 description: Hand a piece of work to a fresh conversation in a new worktree — it reports back here when done, so you can review and merge
 argument-hint: "<project> <branch> [--base <branch>] [--switch] <what the work is>"
-allowed-tools: Bash(hive spawn:*), Bash(hive children:*), Bash(hive inbox:*), Bash(hive msg:*)
+allowed-tools: Bash(hive spawn:*), Bash(hive children:*), Bash(hive inbox:*), Bash(hive msg:*), Bash(hive link:*)
 ---
 
 Delegate work with `hive spawn`. It creates a worktree, starts a NEW conversation there
@@ -55,6 +55,7 @@ hive appends the instruction to run `hive report` when finished; don't write tha
 - A child may ASK you something: a line starting `[hive msg]` arrives. Run `hive inbox`,
   then answer with `hive msg --reply-to <id> -- '<answer>'` (ask the human first if you
   don't know).
+- When you name a conversation to the human, write it as a link: `hive link <id>` prints one.
 - `hive children` lists what you spawned and where each stands — including a child that
   went idle without reporting. If the inbox says NOT CLEAN, the work isn't all committed.
 - Nothing left to do until the children finish? `hive wait --all` (or `--any`) puts

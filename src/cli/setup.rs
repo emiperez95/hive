@@ -194,6 +194,76 @@ fn save_settings(path: &std::path::Path, settings: &serde_json::Value) -> Result
     Ok(())
 }
 
+/// The tmux keys of links to conversations: `(table, key, command, what it does)`.
+///
+/// **The click is the release of the button**, not the press: a drag ends in another event,
+/// so text that starts on a link is still selected, and the release never lands in the
+/// window that the click opens. The press keeps what it does (it selects the pane and goes to
+/// the program), and so does the release, for every click: Claude gets both as before.
+///
+/// Only an address that matches [`TMUX_PATTERN`](crate::common::links::TMUX_PATTERN), which
+/// has no character a shell acts on, gets into the command.
+fn link_bindings(binary: &str) -> [(&'static str, &'static str, String, &'static str); 2] {
+    let pattern = crate::common::links::TMUX_PATTERN;
+    let click = format!(
+        "if-shell -F '#{{m|r:{pattern},#{{mouse_hyperlink}}}}' \
+         {{ send-keys -M ; run-shell -b \"'{binary}' link-click --client '#{{client_tty}}' \
+         '#{{mouse_hyperlink}}'\" }} {{ send-keys -M }}"
+    );
+    let back = format!("run-shell -b \"'{binary}' link-back --client '#{{client_tty}}'\"");
+    [
+        (
+            "root",
+            "MouseUp1Pane",
+            click,
+            "click on a link to a conversation",
+        ),
+        ("prefix", "b", back, "back to where a link was followed"),
+    ]
+}
+
+/// One of [`link_bindings`], and what this tmux does with its key now.
+struct LinkKey {
+    table: &'static str,
+    key: &'static str,
+    command: String,
+    what: &'static str,
+    state: KeyState,
+}
+
+impl LinkKey {
+    fn label(&self) -> String {
+        match self.table {
+            "prefix" => format!("prefix+{}", self.key),
+            _ => self.key.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyState {
+    Free,
+    Ours,
+    Taken,
+}
+
+/// What `keys` (`tmux list-keys`) has on `key`. Ours is told by the hive command in it,
+/// whatever the path of the binary.
+fn key_state(keys: &str, table: &str, key: &str, command: &str) -> KeyState {
+    let bound = keys.lines().find(|line| {
+        let mut words = line.split_whitespace().skip_while(|w| *w != "-T").skip(1);
+        words.next() == Some(table) && words.next() == Some(key)
+    });
+    let verb = ["link-click", "link-back"]
+        .into_iter()
+        .find(|v| command.contains(v));
+    match bound {
+        None => KeyState::Free,
+        Some(line) if verb.is_some_and(|v| line.contains(v)) => KeyState::Ours,
+        Some(_) => KeyState::Taken,
+    }
+}
+
 /// The tmux focus/blur hooks that feed the activity log. Sourced from a generated file so the
 /// nested `run-shell` quoting (single-quoted `#{format}` args) survives `~/.tmux.conf`; the
 /// brace form `{ … }` avoids escaping the double-quoted shell command. Fires `hive event`.
@@ -414,6 +484,18 @@ pub fn run_setup(yes: bool) -> Result<()> {
             && line.contains("--pane")
     });
 
+    // Links to conversations (docs/links.md). A key that something else uses is left alone.
+    let link_keys: Vec<LinkKey> = link_bindings(&binary_str)
+        .into_iter()
+        .map(|(table, key, command, what)| LinkKey {
+            state: key_state(&tmux_keys, table, key, &command),
+            table,
+            key,
+            command,
+            what,
+        })
+        .collect();
+
     // Report status
     println!("hive setup status:");
     println!();
@@ -472,6 +554,14 @@ pub fn run_setup(yes: bool) -> Result<()> {
         println!("  [ok]      tmux Ctrl+g keybinding (cycle free)");
     } else {
         println!("  [missing] tmux Ctrl+g keybinding (cycle free)");
+    }
+    for k in &link_keys {
+        let (mark, more) = match k.state {
+            KeyState::Ours => ("[ok]     ", ""),
+            KeyState::Free => ("[missing]", ""),
+            KeyState::Taken => ("[skipped]", ": it does something else here"),
+        };
+        println!("  {mark} tmux {} ({}){more}", k.label(), k.what);
     }
 
     // Ghostty: read, never written (see common::ghostty). The sidebar workflow is optional, so
@@ -570,7 +660,8 @@ pub fn run_setup(yes: bool) -> Result<()> {
         && tmux_cn_bound
         && tmux_cp_bound
         && tmux_wn_bound
-        && tmux_cf_bound;
+        && tmux_cf_bound
+        && link_keys.iter().all(|k| k.state != KeyState::Free);
     let agent_needs_install = agent_status != "ok";
     let cmd_needs_install = !cmds_to_install.is_empty();
 
@@ -719,7 +810,7 @@ pub fn run_setup(yes: bool) -> Result<()> {
             binary_str
         );
 
-        let bindings: Vec<(&str, &str, &str, bool)> = vec![
+        let mut bindings: Vec<(&str, &str, &str, bool)> = vec![
             ("prefix", "s", &tmux_s_cmd, tmux_s_bound),
             ("prefix", "d", &tmux_d_cmd, tmux_d_bound),
             ("prefix", "a", &tmux_a_cmd, tmux_a_bound),
@@ -728,6 +819,9 @@ pub fn run_setup(yes: bool) -> Result<()> {
             ("root", "C-\\", &tmux_wn_cmd, tmux_wn_bound),
             ("root", "C-g", &tmux_cf_cmd, tmux_cf_bound),
         ];
+        for k in &link_keys {
+            bindings.push((k.table, k.key, &k.command, k.state != KeyState::Free));
+        }
 
         let missing: Vec<_> = bindings.iter().filter(|(_, _, _, bound)| !bound).collect();
 
@@ -940,7 +1034,8 @@ pub fn run_uninstall(yes: bool) -> Result<()> {
     // --- Tmux keybindings -------------------------------------------
     println!();
     print!(
-        "Unbind tmux keybindings (prefix+s, prefix+d, prefix+a, Ctrl+n, Ctrl+p, Ctrl+\\, Ctrl+g)? [Y/n] "
+        "Unbind tmux keybindings (prefix+s, prefix+d, prefix+a, Ctrl+n, Ctrl+p, Ctrl+\\, Ctrl+g, \
+         links: click and prefix+b)? [Y/n] "
     );
     std::io::Write::flush(&mut std::io::stdout()).ok();
 
@@ -956,6 +1051,19 @@ pub fn run_uninstall(yes: bool) -> Result<()> {
                 .args(["unbind-key", "-n", key])
                 .stderr(std::process::Stdio::null())
                 .status();
+        }
+        let keys = crate::common::tmux::command()
+            .arg("list-keys")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        for (table, key, command, _) in link_bindings("hive") {
+            if key_state(&keys, table, key, &command) == KeyState::Ours {
+                let _ = crate::common::tmux::command()
+                    .args(["unbind-key", "-T", table, key])
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
         }
         println!("Tmux keybindings unbound (current session only).");
         println!("Remove from ~/.tmux.conf manually if present.");
@@ -1097,6 +1205,20 @@ mod tests {
             .join("iTerm2")
             .join("Scripts")
             .join("AutoLaunch")
+    }
+
+    #[test]
+    fn a_key_that_does_something_else_is_left_alone() {
+        let keys = "bind-key    -T prefix       b       send-prefix\n\
+                    bind-key -r -T root         C-g     run-shell \"hive cycle-free\"\n\
+                    bind-key    -T copy-mode    MouseUp1Pane  select-pane\n";
+        let [(t, k, click, _), (bt, bk, back, _)] = link_bindings("/x/hive");
+        assert_eq!(key_state(keys, t, k, &click), KeyState::Free);
+        assert_eq!(key_state(keys, bt, bk, &back), KeyState::Taken);
+        let ours = format!("bind-key    -T root    MouseUp1Pane   {click}\n");
+        assert_eq!(key_state(&ours, t, k, &click), KeyState::Ours);
+        let installed = ours.replace("/x/hive", "hive");
+        assert_eq!(key_state(&installed, t, k, &click), KeyState::Ours);
     }
 
     #[test]
