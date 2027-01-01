@@ -838,6 +838,28 @@ mod tests {
         assert!(w.minute_passed(t + Duration::from_secs(60)));
     }
 
+    /// Its view is read too, and what closes the window of a greeting asks for it.
+    #[test]
+    fn one_that_sleeps_is_remembered_when_it_was_on_a_screen() {
+        let mut w = Watch::default();
+        let mut reg = ConversationRegistry::default();
+        let mut c = idle("a");
+        c.asleep = Some(String::new());
+        reg.conversations.insert("a".into(), c);
+        let looks = ClientInfo {
+            tty: "t".into(),
+            session: "s".into(),
+            window_index: "1".into(),
+            activity: 0,
+            control: false,
+            pane_id: "%7".into(),
+        };
+        w.look(&reg, &[looks], Instant::now());
+        w.look(&reg, &[], Instant::now());
+        assert!(w.screens().ago().contains_key("a"));
+        assert!(w.kept_awake(&reg).is_empty());
+    }
+
     fn refused(because: Because, why: &str) -> anyhow::Error {
         asleep::Stays::new("a", because, why).into()
     }
