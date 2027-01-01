@@ -529,6 +529,8 @@ fn conv_to_window_view(c: &Conversation, is_auto_approve: bool) -> WindowView {
         asleep: c.asleep.clone(),
         hideable: false,
         kept_awake: None,
+        active_why: Vec::new(),
+        timers: Vec::new(),
         status_since_ms: c.status_since_ms,
     }
 }
@@ -939,38 +941,52 @@ fn rank_attention(views: &mut [SessionView]) {
     }
 }
 
-/// Does `w` go on without a person, though no turn runs in it? `has_busy_child`: a conversation
-/// that it spawned works. One that waits for an answer doesn't, whatever else it has running.
-///
-/// A wakeup, a cron or a Monitor is only known from `kept_awake`, so only when automatic sleep has
-/// looked at the conversation (`auto_sleep::due`): finding them takes its whole transcript.
-fn waits_for_work(w: &WindowView, has_busy_child: bool) -> bool {
-    !w.status.as_ref().is_some_and(|s| s.blocks_human())
-        && (has_busy_child
-            || w.kept_awake.as_ref().is_some_and(|k| k.work)
-            || w.marks.as_ref().is_some_and(|m| m.waiting.is_some()))
+/// Why `w` goes on without a person though no turn runs in it, the most concrete first; empty when
+/// it doesn't. `busy_children`: how many conversations that it spawned work. One that waits for an
+/// answer doesn't go on, whatever else it has running.
+fn waits_for_work(w: &WindowView, busy_children: usize) -> Vec<String> {
+    use crate::common::reports::WaitMode;
+    if w.status.as_ref().is_some_and(|s| s.blocks_human()) {
+        return Vec::new();
+    }
+    let children = match busy_children {
+        0 => None,
+        1 => Some("1 child working".to_string()),
+        n => Some(format!("{n} children working")),
+    };
+    let wait = w.marks.as_ref().and_then(|m| m.waiting).map(|m| match m {
+        WaitMode::Any | WaitMode::All => "waiting for a report".to_string(),
+        WaitMode::Reply => "waiting for a reply".to_string(),
+    });
+    let mut why: Vec<String> = children.into_iter().chain(wait).collect();
+    why.extend(w.timers.iter().cloned());
+    why
 }
 
 /// Give each window its place in the Recent view (`recent_rank`) and its heading there
-/// (`recent_group`): what is active first, then the last used first. One order for the sidebar and
-/// the phone page. Runs after `annotate_marks` and after `kept_awake` is set, which it reads.
+/// (`recent_group`): what is active first, then the last used first. One that is active without
+/// working also gets the reason (`active_why`). One order for the sidebar and the phone page. Runs
+/// after `annotate_marks` and after `timers` is set, which it reads.
 ///
 /// Active is what works, or waits for something that is not a person ([`waits_for_work`]). Those
-/// are told apart by session and window alone: the `last_activity` of one that works moves with every
-/// tool call, and rows that trade places all the time can't be clicked. A machine that is not answering shows
-/// a state that may be over, so its rows go by their time. Unlike in the attention order they are
-/// listed: when a conversation was last used stays true.
+/// are told apart by session and window alone: the `last_activity` of one that works moves with
+/// every tool call, and rows that trade places all the time can't be clicked. A machine that is not
+/// answering shows a state that may be over, so its rows go by their time. Unlike in the attention
+/// order they are listed: when a conversation was last used stays true.
 pub(crate) fn rank_recent<Tz: chrono::TimeZone>(
     views: &mut [SessionView],
     now: &chrono::DateTime<Tz>,
 ) {
     let works = |w: &WindowView| tier_for(w.status.as_ref(), false) == AttentionTier::Working;
-    let busy_children_of: HashSet<String> = views
+    let mut busy_children: HashMap<String, usize> = HashMap::new();
+    for parent in views
         .iter()
         .filter(|v| !v.unreachable)
         .flat_map(|v| v.windows.iter().filter(|w| works(w)))
         .filter_map(|w| w.marks.as_ref()?.reports_to.clone())
-        .collect();
+    {
+        *busy_children.entry(parent).or_default() += 1;
+    }
     let today = now.date_naive();
     let mut keys = Vec::new();
     for (vi, view) in views.iter_mut().enumerate() {
@@ -979,8 +995,12 @@ pub(crate) fn rank_recent<Tz: chrono::TimeZone>(
         }
         for (wi, w) in view.windows.iter_mut().enumerate() {
             let id = w.session_id.as_deref();
-            let has_busy_child = id.is_some_and(|id| busy_children_of.contains(id));
-            let active = !view.unreachable && (works(w) || waits_for_work(w, has_busy_child));
+            let busy = id.and_then(|id| busy_children.get(id)).copied();
+            let works = works(w);
+            if !view.unreachable && !works {
+                w.active_why = waits_for_work(w, busy.unwrap_or(0));
+            }
+            let active = !view.unreachable && (works || !w.active_why.is_empty());
             let used = w
                 .last_activity
                 .as_deref()
@@ -1180,6 +1200,8 @@ mod tests {
             asleep: None,
             hideable: false,
             kept_awake: None,
+            active_why: Vec::new(),
+            timers: Vec::new(),
             marks: None,
             status_since_ms: None,
             cache: None,
@@ -1835,14 +1857,12 @@ mod tests {
                 ..Default::default()
             })
         };
-        let kept = |draft, work| {
-            move |s: &mut SessionView| {
-                s.windows[0].kept_awake = Some(KeptAwake {
-                    draft,
-                    work,
-                    ..Default::default()
-                })
-            }
+        let timer = |s: &mut SessionView| s.windows[0].timers = vec!["wakes at 15:40".into()];
+        let drafted = |s: &mut SessionView| {
+            s.windows[0].kept_awake = Some(KeptAwake {
+                draft: true,
+                ..Default::default()
+            })
         };
         let silent = |s: &mut SessionView| s.unreachable = true;
         let flow = SessionStatus::RunningWorkflow {
@@ -1853,13 +1873,8 @@ mod tests {
         assert!(!is_active(Some(SessionStatus::Working), &silent));
         assert!(!is_active(idle(), &|_| {}));
         assert!(!is_active(None, &|_| {}));
-        assert!(is_active(idle(), &kept(false, true)), "a wakeup");
-        assert!(
-            is_active(idle(), &kept(true, true)),
-            "a wakeup, and a draft"
-        );
-        assert!(!is_active(idle(), &kept(true, false)), "only a draft");
-        assert!(!is_active(idle(), &kept(false, false)), "can't be told");
+        assert!(is_active(idle(), &timer));
+        assert!(!is_active(idle(), &drafted), "only a draft");
         for mode in [WaitMode::Any, WaitMode::All, WaitMode::Reply] {
             assert!(is_active(None, &waits(mode)), "asleep in hive wait");
         }
@@ -1885,7 +1900,62 @@ mod tests {
         ] {
             assert!(!is_active(Some(asks.clone()), &|_| {}), "{asks:?}");
             assert!(!is_active(Some(asks.clone()), &waits(WaitMode::All)));
-            assert!(!is_active(Some(asks), &kept(false, true)));
+            assert!(!is_active(Some(asks), &timer));
+        }
+    }
+
+    #[test]
+    fn an_active_row_that_does_not_work_says_why_the_most_concrete_first() {
+        use crate::common::reports::{ConvMarks, WaitMode};
+        let idle = Some(SessionStatus::Waiting);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-31T12:00:00Z").unwrap();
+        let why = |kids: usize, wait: Option<WaitMode>, timers: &[&str], status, silent: bool| {
+            let mut boss = win("boss", status, "");
+            boss.marks = Some(ConvMarks {
+                waiting: wait,
+                ..Default::default()
+            });
+            boss.timers = timers.iter().map(|t| t.to_string()).collect();
+            let mut kid = win("kid", Some(SessionStatus::Working), "");
+            kid.marks = Some(ConvMarks {
+                reports_to: Some("boss".into()),
+                ..Default::default()
+            });
+            let mut views = [
+                session("a", false, vec![boss]),
+                session("b", false, vec![kid; kids]),
+            ];
+            views[0].unreachable = silent;
+            rank_recent(&mut views, &now);
+            let kids = views[1].windows.iter();
+            assert!(kids.into_iter().all(|k| k.active_why.is_empty()));
+            let boss = views[0].windows.remove(0);
+            let works = boss.status == Some(SessionStatus::Working);
+            let active = boss.recent_group == Some(0);
+            assert_eq!(active, works || !boss.active_why.is_empty());
+            boss.active_why
+        };
+        let both = ["wakes at 15:40", "Monitor on: CI"];
+        let all = why(2, Some(WaitMode::All), &both, idle.clone(), false);
+        let want = ["2 children working", "waiting for a report"];
+        assert_eq!(all, [want, both].concat());
+        assert_eq!(why(1, None, &[], idle.clone(), false), ["1 child working"]);
+        for (mode, said) in [
+            (WaitMode::Any, "waiting for a report"),
+            (WaitMode::All, "waiting for a report"),
+            (WaitMode::Reply, "waiting for a reply"),
+        ] {
+            assert_eq!(why(0, Some(mode), &both[..1], None, false), [said, both[0]]);
+        }
+        assert_eq!(why(0, None, &both, idle.clone(), false), both);
+        // Its dot says that it works, its mark that it asks, and a silent machine's state may be over.
+        for (status, silent) in [
+            (Some(SessionStatus::Working), false),
+            (Some(SessionStatus::PlanReview), false),
+            (idle, true),
+        ] {
+            let got = why(2, Some(WaitMode::All), &both, status, silent);
+            assert!(got.is_empty(), "{got:?}");
         }
     }
 

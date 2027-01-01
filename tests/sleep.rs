@@ -1350,12 +1350,18 @@ fn a_conversation_nobody_uses_is_put_to_sleep_when_the_config_says_so() {
     for id in [A, B, C, E] {
         assert!(kept(&w, id).is_null(), "{id}");
     }
-    // Recent: the wakeup and the wait make theirs active, a draft doesn't.
+    // Recent: the wakeup and the wait make theirs active, a draft doesn't. Another thread finds it.
+    wait_for("the wakeup", || {
+        (row(&w, F)["recent_group"] == 0).then_some(())
+    });
     for (id, active) in [(F, true), (C, true), (D, false), (A, false)] {
         let row = row(&w, id);
         assert_eq!(row["recent_group"] == 0, active, "{row}");
     }
-    assert_eq!(kept(&w, F)["work"], true);
+    let why = |w: &World, id: &str| row(w, id)["active_why"][0].as_str().map(str::to_string);
+    assert!(why(&w, F).unwrap().starts_with("wakes "));
+    assert_eq!(why(&w, C).as_deref(), Some("waiting for a report"));
+    assert_eq!(why(&w, D), None);
     // Someone looks at D instead: the mark goes, the reason stays. E was on the screen.
     w.auto_sleep("log");
     w.tmux(&["select-window", "-t", &panes[3]]);
@@ -1392,6 +1398,50 @@ fn a_conversation_nobody_uses_is_put_to_sleep_when_the_config_says_so() {
         &[json!({"type": "user", "timestamp": now, "message": {"role": "user", "content": "go"}})],
     );
     wait_for("it to go", || kept(&w, D).is_null().then_some(()));
+}
+
+/// The Recent view says when it wakes as soon as its turn ended: without automatic sleep, and for
+/// one that was used a moment ago.
+#[test]
+fn a_pending_wakeup_makes_its_row_active_until_it_is_called_off() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("timer");
+    w.open(A);
+    w.start_web();
+    let row = |w: &World| -> Value {
+        let list: Value = serde_json::from_str(&w.http("GET", "/api/active", "")).unwrap();
+        list[0]["windows"][0].clone()
+    };
+    wait_for("the row", || (row(&w)["recent_group"] == 1).then_some(()));
+    let call = |id: &str, result: Value| {
+        let now = chrono::Utc::now().to_rfc3339();
+        w.add(
+            A,
+            &[
+                json!({"type": "assistant", "timestamp": now, "message": {"content": [
+                    {"type": "tool_use", "id": id, "name": "ScheduleWakeup", "input": {}}]}}),
+                json!({"type": "user", "timestamp": now, "toolUseResult": result, "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}}),
+            ],
+        );
+    };
+    let at = chrono::Local::now() + chrono::Duration::minutes(20);
+    call("t1", json!({"scheduledFor": at.timestamp_millis()}));
+    wait_for("the wakeup", || {
+        (row(&w)["recent_group"] == 0).then_some(())
+    });
+    let said = row(&w)["active_why"][0].as_str().unwrap().to_string();
+    let time = at.format("%H:%M").to_string();
+    assert!(
+        said.starts_with("wakes ") && said.ends_with(&time),
+        "{said}"
+    );
+    assert!(row(&w)["kept_awake"].is_null());
+    call("t2", json!({"scheduledFor": 0, "stopped": true}));
+    wait_for("it to go", || (row(&w)["recent_group"] == 1).then_some(()));
+    assert!(row(&w)["active_why"].is_null());
 }
 
 /// Its manager waits for all it spawned, and the child went quiet: nothing would wake either.

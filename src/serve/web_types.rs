@@ -180,6 +180,15 @@ pub struct WindowView {
     /// look. Absent for one in use, and when automatic sleep is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_awake: Option<crate::common::auto_sleep::KeptAwake>,
+    /// Why it is active though it doesn't work itself, the most concrete first: "1 child working",
+    /// "waiting for a report", "wakes at 15:40". Empty for any other, and from an older dashboard.
+    /// The Recent view draws the first on its row, the details all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_why: Vec<String>,
+    /// It is idle, and these timers are certainly on (`common/timers.rs`), in words. Becomes a part
+    /// of `active_why`, so it is not sent.
+    #[serde(skip)]
+    pub timers: Vec<String>,
     /// Mode, spawn tree and messages (`hive msg`, `hive mode`). `None` when there is
     /// nothing to mark — the common case. Computed in Rust; the sidebar only draws it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

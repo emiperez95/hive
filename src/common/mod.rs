@@ -60,6 +60,7 @@ pub mod run_work;
 // Every session's todos regrouped by the project that owns the session.
 pub mod task_schema;
 pub mod tasks;
+pub mod timers;
 pub mod tmux;
 pub mod todos;
 pub mod trust;

@@ -120,7 +120,8 @@ into some other program. Starting a todo never completes it.
 - **The Recent tab and the moon in the header** draw what the server says (`recent_rank`, `recent_group`, `hideable`):
   the rules are in [sidebar.md](sidebar.md#recent-and-hiding-what-sleeps). Lists take their rows through `awake(s)`,
   which also keeps the conversation that is open here. A working row reads "for 40m" here in Recent too,
-  where the sidebar, which has no room for the word, reads `now`. The quiet line with the count sits above the list, outside of it.
+  where the sidebar, which has no room for the word, reads `now`. Why a row is active (`active_why`) stands on the line where a
+  busy one says what it runs: beside the place there is no room for it. The quiet line with the count sits above the list, outside of it.
   The choice stays on the device (`hive.hideAsleep`). Resume hides nothing: it lists closed conversations.
 - "Unsent draft" on a row, and "Stays awake" in the info sheet, are `kept_awake` ([conversations.md](conversations.md#asleep)).
 - The mic button and the gear in the header show only inside the iPhone app, which fills the message

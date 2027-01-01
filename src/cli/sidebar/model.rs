@@ -89,6 +89,8 @@ pub struct Conv {
     pub marks: Option<crate::common::reports::ConvMarks>,
     /// Why automatic sleep leaves it alone, when something is in the way.
     pub kept: Option<crate::common::auto_sleep::KeptAwake>,
+    /// Why it is active though it doesn't work, in the dashboard's words (`WindowView::active_why`).
+    pub why: Vec<String>,
 }
 
 impl Conv {
@@ -240,6 +242,7 @@ pub fn conv_rows(
                 host: s.host.clone(),
                 marks: None,
                 kept: None,
+                why: Vec::new(),
             });
             continue;
         }
@@ -293,6 +296,7 @@ pub fn conv_rows(
                 host: s.host.clone(),
                 marks: w.marks.clone(),
                 kept: w.kept_awake.clone(),
+                why: w.active_why.clone(),
             });
         }
     }

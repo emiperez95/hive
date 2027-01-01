@@ -845,7 +845,7 @@ mod tests {
     #[test]
     fn the_lists_tag_covers_what_a_person_reads() {
         type Change = fn(&mut SessionView);
-        let changes: [(&str, Change); 14] = [
+        let changes: [(&str, Change); 15] = [
             ("status", |s| {
                 s.windows[0].status = Some(SessionStatus::NeedsPermission {
                     tool_name: "Bash".into(),
@@ -863,6 +863,9 @@ mod tests {
             }),
             ("why it stays awake", |s| {
                 s.windows[0].kept_awake = Some(Default::default())
+            }),
+            ("why it is active", |s| {
+                s.windows[0].active_why = vec!["wakes at 15:40".into()]
             }),
             ("may be hidden", |s| s.windows[0].hideable = true),
             ("ping", |s| s.windows[0].unseen = true),
