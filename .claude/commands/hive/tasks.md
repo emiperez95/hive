@@ -64,6 +64,22 @@ hive task link <id>            # records this conversation as working on it
   free text, optional, allowed on any board. Anything else undeclared is refused. If you keep
   reaching for the same one, tell the user — it belongs in the schema.
 - Titles are plain; the board numbers its own ids (`[OPS-007]`) when it has them.
+- **A task must stand by itself**: any conversation, or the user on their phone, can go on with it when the
+  one that made it is gone. Its body says what it is and who is involved, the last thing that
+  happened with its date, what it waits for, and the next step: both if it arrives and if it doesn't.
+  Keep it short. Reminders is not encrypted: no account, card, ID or invoice numbers; longer or
+  private facts go in a project file that `files` names. Append a dated line when something changes.
+- **Link it (`hive task link <id>`) only when finishing it needs what this conversation knows**: an open
+  exchange, a half-finished job, a decision under way. What anyone could do stays unlinked.
+- **Waiting for an answer that a lookup can find? Say what to look for**, in one line:
+  `--field x-check='email in <mailbox>, since 2026-12-30 17:25: from <domain>, subject "<words>"; ignore <what>'`.
+  A daily check reads it, and tells the user only when something changed.
+  - Only for a clear yes or no. Name the place, the sender's domain, the start date and time, the
+    subject words and what to ignore. What it can't see (WhatsApp, the bank) goes in the body.
+  - `due` is then the day when silence becomes a problem.
+  - Once it is met, replace it by the next one or remove it (`x-check=`).
+- **A task that needs the user's judgment gets a `due` date and no `x-check`.** Without a date it never
+  comes up by itself. Don't invent one they would not expect: ask, or say which you chose.
 - Move a task when its real state changed: `doing` when you start it (and `hive task link`),
   `blocked --by …` when you hit a wall, `done` when finished and verified. Add a task for
   follow-up you discover but aren't doing now.
