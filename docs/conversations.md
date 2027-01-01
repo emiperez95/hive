@@ -171,7 +171,7 @@ after_minutes = 60   # not used for at least this long
 - A conversation is due when it is idle, **its prompt cache has expired** (the next message reads it whole again either
   way, so sleeping costs no tokens), and neither it was used nor its Claude loaded for `after_minutes`. Not when it is pinned, or was
   on a screen in the last 10 minutes. Then the conditions below decide, as for one put to sleep by hand.
-- `log` only writes what it would do to `cache/auto-sleep.log`; `on` writes what it did. `hive sleep --dry-run` says it for every
+- `log` only writes what it would do to `cache/auto-sleep.log`, and looks again at one that would sleep only after someone was there; `on` writes what it did. `hive sleep --dry-run` says it for every
   conversation now, with the reason why the others stay awake. Who was on a screen in the last 10 minutes is only in the
   memory of `hive web`, so it asks that (`GET /api/auto-sleep`), and says that it is not known when none answers.
 - **The lists say why one that is due stays awake** (`WindowView::kept_awake`): what the last look found in the way, such as

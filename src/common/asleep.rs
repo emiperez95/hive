@@ -881,8 +881,14 @@ mod tests {
     fn only_claudes_own_idle_lets_it_sleep() {
         use ClaudeSessionStatus::*;
         assert!(quiet(Some(Idle)).is_ok());
-        for s in [Some(Busy), Some(Waiting), Some(Shell), None] {
-            assert!(quiet(s).is_err(), "{s:?}");
+        // In use is nothing to tell of in the lists.
+        for (s, because) in [
+            (Some(Busy), Because::InUse),
+            (Some(Waiting), Because::InUse),
+            (Some(Shell), Because::Held),
+            (None, Because::Held),
+        ] {
+            assert_eq!(quiet(s).unwrap_err().0, because, "{s:?}");
         }
     }
 

@@ -175,6 +175,8 @@ struct Seen {
     used: Option<String>,
     at: Instant,
     said: String,
+    /// It was on a screen since that look: something may have been typed.
+    shown: bool,
     /// What the lists say of it, when something holds it back.
     kept: Option<Kept>,
 }
@@ -183,8 +185,6 @@ struct Kept {
     why: String,
     draft: bool,
     at_ms: i64,
-    /// It was on a screen since that look.
-    shown: bool,
 }
 
 /// Why a conversation that is due stays awake, for the dashboard's clients (`WindowView`).
@@ -289,8 +289,7 @@ impl Watch {
         if let Some(p) = &sleep.problem {
             problem(&self.memory, &format!("off: in config.toml, {p}"));
         }
-        if sleep.auto == AutoSleep::Off {
-            lock(&self.memory).seen.clear();
+        if self.turned_off(&sleep) {
             return;
         }
         let due = self.due_now(reg, &sleep, &started(), now, Utc::now());
@@ -303,6 +302,15 @@ impl Watch {
         });
     }
 
+    /// Is it off? Then what was seen is over too: nothing holds back what nobody would end.
+    fn turned_off(&self, sleep: &SleepConfig) -> bool {
+        let off = sleep.auto == AutoSleep::Off;
+        if off {
+            lock(&self.memory).seen.clear();
+        }
+        off
+    }
+
     /// Note who is on a screen.
     fn look(&mut self, reg: &ConversationRegistry, clients: &[ClientInfo], now: Instant) {
         let mut memory = lock(&self.memory);
@@ -312,9 +320,8 @@ impl Watch {
             here.insert(id);
             if on_screen(c, clients) {
                 memory.shown.insert(id.to_string(), now);
-                let kept = memory.seen.get_mut(id).and_then(|s| s.kept.as_mut());
-                if let Some(k) = kept {
-                    k.shown = true;
+                if let Some(s) = memory.seen.get_mut(id) {
+                    s.shown = true;
                 }
             }
         }
@@ -347,7 +354,7 @@ impl Watch {
                 let kept = KeptAwake {
                     why: k.why.clone(),
                     seen_ms: k.at_ms,
-                    draft: k.draft && !k.shown,
+                    draft: k.draft && !s.shown,
                 };
                 Some((id.to_string(), kept))
             })
@@ -397,7 +404,8 @@ impl Drop for Done {
 }
 
 /// The ones to look at in this pass: the longest unused first, and none again that was looked at
-/// a moment ago. One that the log says would sleep is not written there again until it is used.
+/// a moment ago. One that only the log says would sleep is not looked at again until it is used or
+/// was on a screen: a message may have been typed there, and that changes nothing else.
 fn pick(
     mut due: Vec<Conversation>,
     seen: &HashMap<String, Seen>,
@@ -407,7 +415,7 @@ fn pick(
     due.retain(|c| {
         seen.get(c.id.as_str()).is_none_or(|s| {
             let same = s.used == c.last_activity;
-            !same || (now.duration_since(s.at) >= AGAIN && (act || s.said != WOULD))
+            !same || (now.duration_since(s.at) >= AGAIN && (act || s.shown || s.said != WOULD))
         })
     });
     due.sort_by(|a, b| a.last_activity.cmp(&b.last_activity));
@@ -442,12 +450,8 @@ fn pass(due: Vec<Conversation>, sleep: &SleepConfig, memory: &Mutex<Memory>) {
                 used: c.last_activity.clone(),
                 at: Instant::now(),
                 said: said.clone(),
-                kept: held.map(|(why, draft)| Kept {
-                    why,
-                    draft,
-                    at_ms,
-                    shown,
-                }),
+                kept: held.map(|(why, draft)| Kept { why, draft, at_ms }),
+                shown,
             };
             memory.seen.insert(id.to_string(), seen)
         };
@@ -746,6 +750,7 @@ mod tests {
                     used,
                     at,
                     said,
+                    shown: false,
                     kept: None,
                 },
             )])
@@ -760,13 +765,20 @@ mod tests {
         let soon = at + Duration::from_secs(60);
         assert_eq!(ids(pick(all.clone(), &draft, true, soon))[0], "c5");
         assert_eq!(ids(pick(all.clone(), &draft, true, at + AGAIN))[0], "c6");
-        // The log says it once.
+        // The log says it once, and looks again where someone was since.
         let said = seen(6, WOULD);
         assert_eq!(ids(pick(all.clone(), &said, false, at + AGAIN))[0], "c5");
         assert_eq!(
             ids(pick(all.clone(), &said, true, at + AGAIN))[0],
             "c6",
             "turned on"
+        );
+        let mut looked_at = said;
+        looked_at.get_mut("c6").unwrap().shown = true;
+        assert_eq!(ids(pick(all.clone(), &looked_at, false, soon))[0], "c5");
+        assert_eq!(
+            ids(pick(all.clone(), &looked_at, false, at + AGAIN))[0],
+            "c6"
         );
         let mut used = all.clone();
         used[6].last_activity = Some("2026-12-31T03:30:00Z".into());
@@ -856,12 +868,12 @@ mod tests {
             why: "unsent draft".into(),
             draft: true,
             at_ms: 7,
-            shown: false,
         };
         let seen = Seen {
             used: idle("a").last_activity,
             at: t,
             said: String::new(),
+            shown: false,
             kept: Some(kept),
         };
         lock(&w.memory).seen.insert("a".into(), seen);
@@ -905,6 +917,15 @@ mod tests {
             c.status.as_mut().unwrap().status = SessionStatus::Working;
         };
         assert_eq!(change(&works), 0);
+
+        // Turned off, while the dashboard runs.
+        let set = |auto| SleepConfig {
+            auto,
+            ..Default::default()
+        };
+        let (on, _) = found_a_draft(t);
+        assert!(!on.turned_off(&set(AutoSleep::Log)) && !on.kept_awake(&reg).is_empty());
+        assert!(on.turned_off(&set(AutoSleep::Off)) && on.kept_awake(&reg).is_empty());
 
         // It slept or was closed, and is back with another Claude: what was seen is over.
         reg.conversations.get_mut("a").unwrap().asleep = Some(String::new());
