@@ -70,6 +70,17 @@ pub struct SessionView {
     pub windows: Vec<WindowView>,
 }
 
+/// The headings of the Recent view, by `WindowView::recent_group`. Not "this week": on a Monday
+/// that would hold nothing. `web.html` has the same list.
+pub const RECENT_GROUPS: [&str; 6] = [
+    "ACTIVE",
+    "LAST HOUR",
+    "EARLIER TODAY",
+    "YESTERDAY",
+    "LAST 7 DAYS",
+    "OLDER",
+];
+
 /// One Claude instance (tmux window/pane) within a session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowView {
@@ -143,8 +154,13 @@ pub struct WindowView {
     pub recent_rank: Option<u32>,
     /// The day it was last used, for the Recent view's headings: 0 today · 1 yesterday ·
     /// 2 the last 7 days · 3 older. By this machine's calendar, so every client agrees.
+    /// Only for a sidebar older than `recent_group`: it has no heading for a new value here.
     #[serde(default)]
     pub recent_day: u8,
+    /// Its heading in the Recent view, an index into `RECENT_GROUPS`. The rows of one group stand
+    /// together in `recent_rank`. `None` from an older dashboard: then `recent_day` gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_group: Option<u8>,
     /// This window pinged — its turn ended, or it started waiting on a decision —
     /// and nobody has looked at it since. Sticky until a tmux client lands on the
     /// window (clicking the row does that). See `UnseenPings`.

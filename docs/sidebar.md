@@ -35,12 +35,23 @@ rule computed in the client would drift from `Ctrl+g` and the pages. It needs `h
 
 Both answer from the server's data, so the sidebar and the phone page agree (`rank_recent`, `mark_hideable`).
 
-- **Recent** (`R` in the header, `r`) lists one row per conversation, the last used first, under day headings.
-  `recent_rank` is the place and `recent_day` the day, by the dashboard machine's calendar.
-- One that works counts as used now. Those share the top, ordered by session and window alone: their `last_activity`
-  moves with every tool call, and they would trade places all the time. Their age reads `now` in this view.
+- **Recent** (`R` in the header, `r`) lists one row per conversation under ACTIVE, LAST HOUR (used under 60 minutes ago,
+  also when that was before midnight), EARLIER TODAY, YESTERDAY, LAST 7 DAYS and OLDER, the last used first.
+  `recent_rank` is the place and `recent_group` the heading (`RECENT_GROUPS`), by the dashboard machine's calendar.
+- **Active is what works, or waits for something that is not a person** (`waits_for_work`): it sleeps in a `hive wait`
+  or `hive msg --wait` (`⧗`), a conversation it spawned works right now, or a wakeup, a cron or a Monitor is on. One that
+  waits for an answer goes by its time, whatever else it has going, and so does one with only an unsent draft.
+  - **A wakeup, a cron or a Monitor is known late**: only from `kept_awake`, which is there once automatic sleep is on (or in
+    `log`) and has looked at the conversation, after an hour or so without use. Until then the row goes by its time.
+  - Another machine's row is active only while it works: its waits are not on the wire. A child there doesn't count for an
+    idle manager here either.
+- Active rows are ordered by session and window alone: the `last_activity` of one that works moves with every tool call, and
+  they would trade places all the time. One that works reads `now` in this view, one that waits keeps its age.
 - Sleeping ones are in it by their own last use. Skipped ones are not, they keep their fold. A silent machine's
   rows go by their time, also one that was working when it was last seen.
+- `recent_day` stays for sidebars from before the groups, which index a fixed list with it: **never a new value there**. It is
+  0 for an active row, so that their day headings stay in one piece. The other way round, a sidebar or a page that gets no
+  `recent_group` draws the day headings.
 - **Hide sleeping** (`Z`, `z`) works in every view and is off by default. A line at the top says how many that view
   leaves out, and a click there shows them. The Live view names the projects that are gone from it altogether, and the
   Projects view counts the hidden ones per project.

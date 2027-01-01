@@ -378,7 +378,6 @@ pub fn run_web_server(
                 },
                 std::time::Instant::now(),
             );
-            crate::serve::server::rank_recent(&mut active, &chrono::Local::now());
             crate::serve::server::annotate_marks(&mut active);
             // Where every person-driven client is right now: landing on a window is
             // what "looked at it" means, however you got there.
@@ -397,6 +396,7 @@ pub fn run_web_server(
             for w in local.flat_map(|s| s.windows.iter_mut()) {
                 w.kept_awake = w.session_id.as_ref().and_then(|id| kept.remove(id));
             }
+            crate::serve::server::rank_recent(&mut active, &chrono::Local::now());
             // A relay that died with nobody to notice (a frozen, waiting manager runs
             // nothing) is restarted from here, the one process always running.
             if last_relay_sweep.elapsed() >= std::time::Duration::from_secs(60) {

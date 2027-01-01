@@ -270,6 +270,8 @@ const used = (title, recent_rank, recent_day, nap) => ({
   title, recent_rank, recent_day, pane_id: '%' + recent_rank, attention: 2, attention_rank: recent_rank,
   ...(nap ? { asleep: '', hideable: true } : {}),
 });
+// As one from a dashboard that tells the groups of today apart.
+const grouped = (title, recent_rank, recent_group) => ({ ...used(title, recent_rank, 0), recent_group });
 const mixed = () => [
   { name: 'a', windows: [used('fourth', 3, 3), used('first', 0, 0)] },
   { name: 'b', windows: [used('third nap', 2, 1, true), used('second', 1, 0)] },
@@ -278,7 +280,20 @@ const mixed = () => [
 ];
 
 const tests = {
-  async 'Recent follows the server, day by day, with the sleeping ones in it'() {
+  async 'Recent stands under the headings the server gives, in its order'() {
+    const p = openList([
+      { name: 'a', windows: [grouped('works', 0, 0), grouped('at noon', 3, 2), grouped('long ago', 6, 5)] },
+      { name: 'b', windows: [grouped('just now', 2, 1), grouped('waits', 1, 0), grouped('last night', 4, 3)] },
+      { name: 'c', windows: [grouped('on monday', 5, 4), grouped('from a newer one', 7, 9)] },
+    ]);
+    p.tap('recent');
+    assert.deepEqual(p.rows(), [
+      '# Active', 'works', 'waits', '# Last hour', 'just now', '# Earlier today', 'at noon',
+      '# Yesterday', 'last night', '# Last 7 days', 'on monday', '# Older', 'long ago', 'from a newer one',
+    ]);
+  },
+
+  async 'Recent follows an older server day by day, with the sleeping ones in it'() {
     const p = openList(mixed());
     p.tap('recent');
     const want = ['# Today', 'first', 'second', '# Yesterday', 'third nap', '# Older', 'fourth', 'last nap'];

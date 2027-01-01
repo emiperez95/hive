@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use super::api::{FrozenItem, ProjectItem};
 use crate::common::registry::Stage;
 use crate::ipc::messages::SessionStatus;
-use crate::serve::web_types::{BoardCard, SessionView};
+use crate::serve::web_types::{BoardCard, SessionView, WindowView, RECENT_GROUPS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -63,9 +63,9 @@ pub struct Conv {
     pub place: Place,
     pub tier: u8,
     pub rank: Option<u32>,
-    /// Its place by last use, and the day that was (`WindowView::recent_rank`).
+    /// Its place in the Recent view (`WindowView::recent_rank`) and its heading there.
     pub recent: Option<u32>,
-    pub recent_day: u8,
+    pub recent_heading: &'static str,
     pub status: Option<SessionStatus>,
     /// It sleeps: its window shows a view of it, and no Claude runs there.
     pub asleep: bool,
@@ -226,7 +226,7 @@ pub fn conv_rows(
                 tier: 2,
                 rank: None,
                 recent: None,
-                recent_day: 0,
+                recent_heading: "",
                 status: s.status.clone(),
                 asleep: false,
                 hideable: false,
@@ -270,7 +270,7 @@ pub fn conv_rows(
                 tier: w.attention,
                 rank: w.attention_rank,
                 recent: w.recent_rank,
-                recent_day: w.recent_day,
+                recent_heading: recent_heading(w),
                 status: w.status.clone(),
                 asleep: w.asleep.is_some(),
                 hideable: w.hideable,
@@ -296,6 +296,17 @@ pub fn conv_rows(
         }
     }
     out
+}
+
+/// The heading `w` stands under in the Recent view. A dashboard older than this sidebar only names
+/// the day.
+fn recent_heading(w: &WindowView) -> &'static str {
+    const DAYS: [&str; 4] = ["TODAY", "YESTERDAY", "LAST 7 DAYS", "OLDER"];
+    let heading = match w.recent_group {
+        Some(g) => RECENT_GROUPS.get(usize::from(g)),
+        None => DAYS.get(usize::from(w.recent_day)),
+    };
+    heading.copied().unwrap_or("OLDER")
 }
 
 pub fn dur(s: u64) -> String {
@@ -384,8 +395,8 @@ pub enum Item {
     /// Which of them it left out here: projects with nothing else to show, or an open
     /// project's own. A click shows them too.
     AsleepHere(String),
-    /// A day heading of the Recent view (`WindowView::recent_day`).
-    Day(u8),
+    /// A heading of the Recent view.
+    When(&'static str),
     /// An attention tier heading.
     Tier {
         tier: u8,
@@ -594,12 +605,12 @@ pub fn build_items(
                     .into(),
                 ));
             }
-            let mut day = None;
+            let mut heading = None;
             for idx in ranked {
-                let of = convs[idx].recent_day;
-                if day.replace(of) != Some(of) {
+                let of = convs[idx].recent_heading;
+                if heading.replace(of) != Some(of) {
                     items.push(Item::Blank);
-                    items.push(Item::Day(of));
+                    items.push(Item::When(of));
                 }
                 items.push(flat(idx));
             }
@@ -1927,7 +1938,7 @@ mod tests {
                     ),
                     Item::Asleep(n) => format!("({n} asleep)"),
                     Item::AsleepHere(s) => format!("({s})"),
-                    Item::Day(d) => format!("day {d}"),
+                    Item::When(s) => format!("[{s}]"),
                     Item::Tier { tier, n } => format!("tier {tier} {n}"),
                     Item::Group { label, .. } => format!("# {label}"),
                     Item::ProjectHead {
@@ -1955,15 +1966,14 @@ mod tests {
     }
 
     #[test]
-    fn recent_follows_the_servers_order_under_day_headings() {
+    fn recent_follows_the_servers_order_under_its_headings() {
         let mut convs = rows(&[
             ("📁 hive", &[("c", 2, false, None), ("a", 0, false, None)]),
             ("🐝 [hive] wt", &[("b", 1, true, None)]),
             ("📁 other", &[("d", 3, false, None), ("s", 9, false, None)]),
         ]);
-        for (i, day) in [(0, 1), (3, 3)] {
-            convs[i].recent_day = day;
-        }
+        convs[0].recent_heading = "YESTERDAY";
+        convs[3].recent_heading = "OLDER";
         convs[4].skipped = true;
         convs[4].recent = None;
         let ex = HashSet::new();
@@ -1975,7 +1985,7 @@ mod tests {
         // The sleeping one is in it. The skipped one stays in its fold.
         assert_eq!(
             drawn(&items, &convs),
-            ["day 0", "a", "b", "day 1", "c", "day 3", "d"]
+            ["[TODAY]", "a", "b", "[YESTERDAY]", "c", "[OLDER]", "d"]
         );
         // Each row says where it lives, so it takes the two-line form.
         assert!(items
@@ -1995,6 +2005,24 @@ mod tests {
     }
 
     #[test]
+    fn a_heading_is_the_dashboards_group_or_the_day_from_an_older_one() {
+        let heading = |group, day| {
+            let mut w = win("1", "a", 2, None, SessionStatus::Waiting);
+            (w.recent_group, w.recent_day) = (group, day);
+            recent_heading(&w)
+        };
+        let all: Vec<_> = (0..6).map(|g| heading(Some(g), 0)).collect();
+        assert_eq!(all, RECENT_GROUPS);
+        let days: Vec<_> = (0..4).map(|d| heading(None, d)).collect();
+        assert_eq!(days, ["TODAY", "YESTERDAY", "LAST 7 DAYS", "OLDER"]);
+        // From a newer one.
+        assert_eq!((heading(Some(9), 0), heading(None, 9)), ("OLDER", "OLDER"));
+        // What an older dashboard sends has no such field.
+        let sent = serde_json::to_value(win("1", "a", 2, None, SessionStatus::Waiting)).unwrap();
+        assert!(sent.get("recent_group").is_none());
+    }
+
+    #[test]
     fn one_that_works_reads_as_used_now_in_recent() {
         let s = [session(
             "s",
@@ -2002,11 +2030,17 @@ mod tests {
             vec![
                 win("1", "busy", 3, Some(0), SessionStatus::Working),
                 win("2", "asks", 0, Some(1), SessionStatus::QuestionAsked),
+                // Active for its child, a wakeup or a wait: the time is still its own.
+                WindowView {
+                    recent_group: Some(0),
+                    ..win("3", "waits", 2, Some(2), SessionStatus::Waiting)
+                },
             ],
         )];
         let convs = conv_rows(&s, &hive(), now());
         assert_eq!((&*convs[0].used, &*convs[0].age), ("now", "2m"));
         assert_eq!((&*convs[1].used, &*convs[1].age), ("30m", "2m"));
+        assert_eq!(&*convs[2].used, "30m");
         let [mut away] = s;
         away.host = Some("mini".into());
         away.unreachable = true;
@@ -2035,7 +2069,7 @@ mod tests {
         );
         assert_eq!(
             view(View::Recent, &convs, ""),
-            ["(3 asleep)", "day 0", "a", "b"]
+            ["(3 asleep)", "[TODAY]", "a", "b"]
         );
         let projects = view(View::Projects, &convs, "");
         assert_eq!(projects[..2], ["(3 asleep)", "2 projects"]);
@@ -2058,7 +2092,7 @@ mod tests {
         convs[2].hideable = false;
         assert_eq!(
             view(View::Recent, &convs, "z1"),
-            ["(1 asleep)", "day 0", "z1", "wants"]
+            ["(1 asleep)", "[TODAY]", "z1", "wants"]
         );
     }
 
