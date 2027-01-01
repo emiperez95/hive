@@ -204,6 +204,51 @@ pub fn select_window(session: &str, window_index: &str) {
     let _ = command().args(["select-window", "-t", &target]).output();
 }
 
+/// Where a pane is right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanePlace {
+    pub session: String,
+    pub window_index: String,
+    pub window_id: String,
+}
+
+/// Every pane of every session, hive's hidden ones included, by its id.
+pub fn pane_places() -> std::collections::HashMap<String, PanePlace> {
+    let out = command()
+        .args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_id}\t#{window_id}\t#{window_index}\t#{session_name}",
+        ])
+        .output();
+    let Ok(out) = out else {
+        return Default::default();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(4, '\t').map(str::to_string);
+            let pane = f.next()?;
+            let (window_id, window_index, session) = (f.next()?, f.next()?, f.next()?);
+            Some((
+                pane,
+                PanePlace {
+                    session,
+                    window_index,
+                    window_id,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Move the client to `target`: a session ([`exact`]), a window by its id
+/// (`exact_window(session, "@34")`) or a pane by its id.
+pub fn switch_to(target: &str) {
+    let _ = command().args(["switch-client", "-t", target]).output();
+}
+
 /// Get list of currently running tmux session names
 pub fn get_current_tmux_session_names() -> Vec<String> {
     command()
@@ -265,6 +310,16 @@ pub fn get_current_tmux_session() -> Option<String> {
                 Some(name)
             }
         })
+}
+
+/// The id of the current pane, for a command run by hand. A key binding passes its own.
+pub fn get_current_tmux_pane() -> Option<String> {
+    let out = command()
+        .args(["display-message", "-p", "#{pane_id}"])
+        .output()
+        .ok()?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!id.is_empty()).then_some(id)
 }
 
 /// Get the current active tmux pane's working directory. Read from tmux rather

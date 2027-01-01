@@ -2,22 +2,30 @@
 
 use anyhow::Result;
 
+use crate::cli::sidebar::{step, Here, Lists, Prefs, Stop};
 use crate::common::persistence::{load_skipped_sessions, save_skipped_sessions};
 use crate::common::projects::{activate_project, connect_project, ProjectRegistry};
 use crate::common::tmux::{
-    display_message_for_pane, get_current_tmux_session, get_current_tmux_session_names,
-    get_current_tmux_window, get_other_client_sessions, select_window, switch_to_session,
+    display_message_for_pane, get_current_tmux_pane, get_current_tmux_session,
+    get_current_tmux_session_names, get_current_tmux_window, get_other_client_sessions,
+    pane_places, select_window, switch_to, switch_to_session,
 };
+use crate::serve::web_types::SessionView;
 
 /// The dashboard's own list (`/api/active`), when one is running on this machine: one
 /// localhost request, no other machine contacted on a keypress. It is what the sidebar
 /// draws, remote rows included, already ranked — so a key that reads it visits what is on
 /// screen. `None` when the dashboard is down; the keys then fall back to what tmux has.
-fn dashboard_active() -> Option<Vec<crate::serve::web_types::SessionView>> {
-    let port = crate::common::config::HiveConfig::load().web.port;
-    let body =
-        crate::common::federation::http_get_quick(&format!("127.0.0.1:{port}"), "/api/active")
-            .ok()?;
+fn dashboard_active() -> Option<Vec<SessionView>> {
+    dashboard(
+        crate::common::config::HiveConfig::load().web.port,
+        "/api/active",
+    )
+}
+
+fn dashboard<T: serde::de::DeserializeOwned>(port: u16, path: &str) -> Option<T> {
+    let api = format!("127.0.0.1:{port}");
+    let body = crate::common::federation::http_get_quick(&api, path).ok()?;
     serde_json::from_str(&body).ok()
 }
 
@@ -114,14 +122,86 @@ fn sidebar_order(mut sessions: Vec<String>, projects: &ProjectRegistry) -> Vec<S
     sessions
 }
 
-/// Cycle to next/prev tmux session, skipping skipped sessions.
-/// `pane` is the triggering pane (`#{pane_id}`) used to locate the current session.
+/// Go to the row below (or above) the current conversation, in the list that the sidebar
+/// shows. Without a sidebar or a dashboard, to the next session ([`cycle_sessions`]).
+/// `pane` is the triggering pane (`#{pane_id}`) used to locate the current one.
 pub fn run_cycle(forward: bool, pane: Option<&str>) -> Result<()> {
-    let skipped = load_skipped_sessions();
-    let other_clients = get_other_client_sessions();
+    let port = crate::common::config::HiveConfig::load().web.port;
+    let prefs = Prefs::saved();
+    // All at once: a person waits for this.
+    let (active, rest, other_clients, panes) = std::thread::scope(|s| {
+        let active = s.spawn(|| dashboard(port, "/api/active"));
+        let rest = prefs.is_some().then(|| {
+            let frozen = s.spawn(|| dashboard(port, "/api/frozen"));
+            let projects = s.spawn(|| dashboard(port, "/api/projects"));
+            (frozen, projects, s.spawn(pane_places))
+        });
+        let others = get_other_client_sessions();
+        let (rest, panes) = match rest {
+            Some((f, p, panes)) => (
+                f.join().ok().flatten().zip(p.join().ok().flatten()),
+                panes.join().unwrap_or_default(),
+            ),
+            None => Default::default(),
+        };
+        (active.join().ok().flatten(), rest, others, panes)
+    });
+    let mut off_limits = load_skipped_sessions();
+    off_limits.extend(other_clients);
+    let pane_id = match pane {
+        Some(p) => Some(p.to_string()),
+        None => get_current_tmux_pane(),
+    };
+    let at = pane_id.and_then(|p| panes.get(&p).map(|at| (p, at)));
+    let (prefs, active, (frozen, projects), (pane_id, at)) = match (prefs, active, rest, at) {
+        (Some(prefs), Some(active), Some(rest), Some(at)) => (prefs, active, rest, at),
+        (_, active, ..) => return cycle_sessions(forward, pane, active, &off_limits),
+    };
+    let remote = (at.session == crate::common::config::REMOTE_SESSION).then(|| {
+        let windows = crate::common::remote::attach_windows();
+        crate::common::remote::shown_position(&at.session, &at.window_index, &windows)
+    });
+    let lists = Lists {
+        active,
+        frozen,
+        projects,
+    };
+    let here = Here {
+        pane: &pane_id,
+        remote,
+        panes: &panes,
+    };
+    match step(&prefs, &lists, &here, &off_limits, forward) {
+        Some(Stop::Local(target)) => switch_to(&target),
+        Some(Stop::Remote {
+            host,
+            session,
+            window,
+        }) => go_to(&session, Some(&window), Some(&host)),
+        // All closed in the Projects view, for one. A key that does nothing looks broken.
+        None => {
+            let _ = crate::common::tmux::command()
+                .args([
+                    "display-message",
+                    "hive: no other conversation to go to in the sidebar's list",
+                ])
+                .status();
+        }
+    }
+    Ok(())
+}
+
+/// Cycle to next/prev tmux session, one stop each, in the order of the Live view's projects.
+/// `active`: the dashboard's list, for the sessions on other machines.
+fn cycle_sessions(
+    forward: bool,
+    pane: Option<&str>,
+    active: Option<Vec<SessionView>>,
+    off_limits: &std::collections::HashSet<String>,
+) -> Result<()> {
     let (current, _) = shown(current_session(pane), current_window(pane));
     // Sessions on other machines, from the dashboard: listed name → (host, first window).
-    let remote: std::collections::HashMap<String, (String, String)> = dashboard_active()
+    let remote: std::collections::HashMap<String, (String, String)> = active
         .unwrap_or_default()
         .into_iter()
         .filter(|s| !s.unreachable)
@@ -132,7 +212,7 @@ pub fn run_cycle(forward: bool, pane: Option<&str>) -> Result<()> {
         })
         .collect();
     let target = cycle_among(forward, current, remote.keys().cloned().collect(), |name| {
-        !skipped.contains(name) && !other_clients.contains(name)
+        !off_limits.contains(name)
     });
     if let Some(name) = target {
         match remote.get(&name) {

@@ -1,7 +1,7 @@
 # Sidebar, attention order, Ghostty
 
 Code: `cli/sidebar/` (`api` HTTP client, `model` rows, `render` drawing and click map, `editor` notes,
-`theme`), `common/terminal.rs`, `common/ghostty.rs`. The ranking is in `serve/server.rs`.
+`theme`, `step` for `Ctrl+n` / `Ctrl+p`), `common/terminal.rs`, `common/ghostty.rs`. The ranking is in `serve/server.rs`.
 
 `hive sidebar` runs in a Ghostty split **outside tmux**, so it stays put when the client changes session.
 
@@ -84,6 +84,27 @@ Both answer from the server's data, so the sidebar and the phone page agree (`ra
   behind them must not change the target.
 - Notes are saved as you type and flushed when the focused conversation changes, so text never lands on
   the wrong one. `notes` (multi-line) is not `note` (one line, drawn on rows).
+
+## `Ctrl+n` / `Ctrl+p`: the row below, the row above
+
+`hive cycle-next` / `cycle-prev` go through the list that the sidebar shows, in its current view (`sidebar/step.rs`).
+
+- **The order is `build_items`'s, never one of its own.** The key reads what the sidebar reads (`/api/active`, `/api/frozen`,
+  `/api/projects`) and what the sidebar saved in `sidebar.json`: the view, "hide sleeping", the folds, the open projects.
+  So whatever changes the list and is only in the sidebar's memory must be saved there too, or the key goes another way
+  than the screen. What is not: a refresh held back while the pointer is over the list (2 s), and lists that are a poll old.
+- **Several sidebars share that file**: the one that changed something last counts. Each writes it when it opens.
+- **Stops**: each conversation with a window, also two in one session and one that sleeps (its view is shown, nothing wakes),
+  a session without a Claude where the view lists it, and rows of other machines that answer. Never one in a skipped session, in a session that another client
+  shows, frozen, or in a closed project. With no other stop it says so in the status line.
+- **From a place that has no row**, the step starts just above the first row of the same session, else at the heading of its
+  project, else at the top. A skipped conversation starts where it would stand in the Live view.
+- The place of the current one is looked up by its pane at each press, and going somewhere moves no row: both orders are made of states
+  and times of use, and a visit is neither. So pressing quickly goes on and never back. (A sleeping one that is only listed because it is on screen leaves the list behind you.)
+- It goes by window id, and by pane id only where two Claudes share a window.
+- **No `sidebar.json`, one that can't be read, or no dashboard**: from session to session, by project (`cycle_sessions`). Also in the Projects
+  view when an older build wrote the file, which doesn't say what is open.
+- `Ctrl+g` goes by the attention order whatever the view, and `Ctrl+\` by the windows of the session.
 
 ## Switching the tmux client
 
