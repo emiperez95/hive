@@ -91,8 +91,6 @@ pub(super) fn dot(c: &model::Conv) -> &'static str {
 }
 
 const TIERS: [&str; 4] = ["NEEDS YOU", "READY FOR REVIEW", "IDLE", "WORKING"];
-/// By `WindowView::recent_day`. Not "this week": on a Monday that would hold nothing.
-const DAYS: [&str; 4] = ["TODAY", "YESTERDAY", "LAST 7 DAYS", "OLDER"];
 
 /// `⎇ branch ` ahead of a coupled FROZEN row's note, cut so the note keeps at
 /// least half the room: the branch says which worktree, the note says why it
@@ -443,8 +441,7 @@ impl App {
                     out.push(Line::styled(format!("{gutter}{line}"), t.dim()), whole(w));
                 }
             }
-            Item::Day(d) => {
-                let label = DAYS.get(*d as usize).copied().unwrap_or("OLDER");
+            Item::When(label) => {
                 out.push(Line::styled(format!(" {label}"), t.label()), vec![]);
             }
             Item::Tier { tier, n } => {

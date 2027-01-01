@@ -1965,15 +1965,16 @@ mod tests {
         first.hideable = false;
         first.attention = 3;
         first.state_secs = Some(2400);
-        a.sessions[0].windows[1].recent_day = 1;
+        first.recent_group = Some(0);
+        a.sessions[0].windows[1].recent_group = Some(2);
         a.rebuild();
         a.on_key(KeyEvent::from(KeyCode::Char('r')));
         let s = screen(&mut a, 40, 40);
         let line = |s: &str, what: &str| s.lines().position(|l| l.contains(what));
         let at = |what| line(&s, what).unwrap_or_else(|| panic!("no {what}: {s}"));
-        assert!(at("TODAY") < at("fix the bug"), "{s}");
-        assert!(at("fix the bug") < at("YESTERDAY"), "{s}");
-        assert!(at("YESTERDAY") < at("the other one"), "{s}");
+        assert!(at(" ACTIVE") < at("fix the bug"), "{s}");
+        assert!(at("fix the bug") < at("EARLIER TODAY"), "{s}");
+        assert!(at("EARLIER TODAY") < at("the other one"), "{s}");
         let row = s.lines().nth(at("fix the bug")).unwrap();
         assert!(row.contains("now") && !row.contains("40m"), "{s}");
         a.on_key(KeyEvent::from(KeyCode::Char('z')));
@@ -2013,6 +2014,7 @@ mod tests {
             why: "unsent draft".into(),
             seen_ms: chrono::Utc::now().timestamp_millis() - 12 * 60_000,
             draft: true,
+            ..Default::default()
         });
         a.rebuild();
         let s = screen(&mut a, 40, 40);
