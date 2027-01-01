@@ -251,6 +251,9 @@ while read -r line; do :; done"#,
             .find(|(_, l)| l.contains(text))
             .unwrap();
         let x = line.find(text).unwrap() + 2;
+        // Two presses within 300 ms are a double click to tmux, also on two links. It sends that
+        // as a key of its own a moment later, and any key takes a message off the status line.
+        std::thread::sleep(Duration::from_millis(350));
         let y = y + 1;
         self.raw(&format!("\x1b[<0;{x};{y}M"));
         if right > 0 {
