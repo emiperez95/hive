@@ -140,7 +140,7 @@ pub fn run_link_click(client: &str, address: &str) -> Result<()> {
             tmux::tell_client(client, "hive: that link is to this conversation");
         }
         Shows::Window(pane) => {
-            if !go(&here, |tty| tmux::switch_client_to_pane(tty, &pane)) {
+            if !go(&here, &pane) {
                 tmux::tell_client(client, "hive: its window is gone");
             }
         }
@@ -182,9 +182,9 @@ pub fn run_link_open(client: &str, id: &str) -> Result<()> {
     let at = bring_back(id, Some(here.session.clone()))?;
     let session = &at.session_name;
     let moved = match &at.pane_id {
-        Some(pane) => go(&here, |tty| tmux::switch_client_to_pane(tty, pane)),
+        Some(pane) => go(&here, pane),
         // Its Claude was not seen yet: the window that was made last is the current one.
-        None => go(&here, |tty| tmux::switch_client_to(tty, session, None)),
+        None => go(&here, &tmux::exact(session)),
     };
     if !moved {
         bail!("it runs in '{session}', but this terminal could not be moved there");
@@ -210,15 +210,14 @@ fn back_option(tty: &str) -> String {
     format!("@hive_back{name}")
 }
 
-/// Move the client, and remember the pane it was on.
-fn go(here: &ClientInfo, switch: impl FnOnce(&str) -> bool) -> bool {
-    let moved = switch(&here.tty);
-    if moved {
-        let _ = tmux::command()
-            .args(["set-option", "-s", &back_option(&here.tty), &here.pane_id])
-            .output();
-    }
-    moved
+/// Move the client to `target`, and remember the pane it was on. In one call: a key pressed right
+/// after the move must find the new way back. When the move fails tmux leaves the rest undone.
+fn go(here: &ClientInfo, target: &str) -> bool {
+    tmux::command()
+        .args(["switch-client", "-c", &here.tty, "-t", target, ";"])
+        .args(["set-option", "-s", &back_option(&here.tty), &here.pane_id])
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 /// `hive link-back`: to where the last link was followed, and from there forth again.
@@ -235,7 +234,7 @@ pub fn run_link_back(client: &str) -> Result<()> {
         tmux::tell_client(client, "hive: no link was followed here yet");
     } else if pane == here.pane_id {
         tmux::tell_client(client, "hive: you are where the link was");
-    } else if !go(&here, |tty| tmux::switch_client_to_pane(tty, &pane)) {
+    } else if !go(&here, &pane) {
         tmux::tell_client(client, "hive: the window you came from is closed");
     }
     Ok(())
