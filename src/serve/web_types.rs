@@ -148,12 +148,14 @@ pub struct WindowView {
     /// order than the panel showing them is worse than either order alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_rank: Option<u32>,
-    /// This window's position among all conversations by when it was last used, 0 = the
-    /// latest (`rank_recent`). `None` in a skipped session, and from an older dashboard.
+    /// This window's place in the Recent view (`rank_recent`): by `recent_group`, then the last
+    /// used first, and active ones by session and window. `None` in a skipped session, and from an
+    /// older dashboard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_rank: Option<u32>,
     /// The day it was last used, for the Recent view's headings: 0 today · 1 yesterday ·
-    /// 2 the last 7 days · 3 older. By this machine's calendar, so every client agrees.
+    /// 2 the last 7 days · 3 older. By this machine's calendar, so every client agrees. Always 0
+    /// for an active one, which stands on top.
     /// Only for a sidebar older than `recent_group`: it has no heading for a new value here.
     #[serde(default)]
     pub recent_day: u8,

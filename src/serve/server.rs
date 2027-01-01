@@ -942,8 +942,8 @@ fn rank_attention(views: &mut [SessionView]) {
 /// Does `w` go on without a person, though no turn runs in it? `has_busy_child`: a conversation
 /// that it spawned works. One that waits for an answer doesn't, whatever else it has running.
 ///
-/// A wakeup, a cron or a Monitor is only known from `kept_awake`, so not before automatic sleep has
-/// looked at the conversation: finding them takes its whole transcript.
+/// A wakeup, a cron or a Monitor is only known from `kept_awake`, so only when automatic sleep has
+/// looked at the conversation (`auto_sleep::due`): finding them takes its whole transcript.
 fn waits_for_work(w: &WindowView, has_busy_child: bool) -> bool {
     !w.status.as_ref().is_some_and(|s| s.blocks_human())
         && (has_busy_child
@@ -956,20 +956,19 @@ fn waits_for_work(w: &WindowView, has_busy_child: bool) -> bool {
 /// the phone page. Runs after `annotate_marks` and after `kept_awake` is set, which it reads.
 ///
 /// Active is what works, or waits for something that is not a person ([`waits_for_work`]). Those
-/// are told apart by session and window alone: their `last_activity` moves with every tool call,
-/// and rows that trade places all the time can't be clicked. A machine that is not answering shows
+/// are told apart by session and window alone: the `last_activity` of one that works moves with every
+/// tool call, and rows that trade places all the time can't be clicked. A machine that is not answering shows
 /// a state that may be over, so its rows go by their time. Unlike in the attention order they are
 /// listed: when a conversation was last used stays true.
 pub(crate) fn rank_recent<Tz: chrono::TimeZone>(
     views: &mut [SessionView],
     now: &chrono::DateTime<Tz>,
 ) {
-    let works = |view: &SessionView, w: &WindowView| {
-        !view.unreachable && tier_for(w.status.as_ref(), false) == AttentionTier::Working
-    };
+    let works = |w: &WindowView| tier_for(w.status.as_ref(), false) == AttentionTier::Working;
     let busy_children_of: HashSet<String> = views
         .iter()
-        .flat_map(|v| v.windows.iter().filter(move |w| works(v, w)))
+        .filter(|v| !v.unreachable)
+        .flat_map(|v| v.windows.iter().filter(|w| works(w)))
         .filter_map(|w| w.marks.as_ref()?.reports_to.clone())
         .collect();
     let today = now.date_naive();
@@ -978,39 +977,32 @@ pub(crate) fn rank_recent<Tz: chrono::TimeZone>(
         if view.skipped {
             continue;
         }
-        for wi in 0..view.windows.len() {
-            let w = &view.windows[wi];
+        for (wi, w) in view.windows.iter_mut().enumerate() {
             let id = w.session_id.as_deref();
             let has_busy_child = id.is_some_and(|id| busy_children_of.contains(id));
-            let active = works(view, w) || (!view.unreachable && waits_for_work(w, has_busy_child));
+            let active = !view.unreachable && (works(w) || waits_for_work(w, has_busy_child));
             let used = w
                 .last_activity
                 .as_deref()
                 .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
-            let days = used.map(|t| {
-                let day = t.with_timezone(&now.timezone()).date_naive();
-                (today - day).num_days()
-            });
-            let this_hour = used.is_some_and(|t| {
-                now.clone().signed_duration_since(t) < chrono::TimeDelta::hours(1)
-            });
-            let day = match days {
-                _ if active => 0,
-                Some(..=0) => 0,
-                Some(1) => 1,
-                Some(2..=6) => 2,
-                _ => 3,
-            };
-            // By `RECENT_GROUPS`. The last hour may have begun before midnight.
-            let group = match day {
-                _ if active => 0,
-                _ if this_hour => 1,
-                day => day + 2,
-            };
-            let at = match used {
-                _ if active => i64::MAX,
-                None => i64::MIN,
-                Some(t) => t.timestamp_millis(),
+            // `group`: by `RECENT_GROUPS`.
+            let (day, group, at) = match used {
+                _ if active => (0, 0, i64::MAX),
+                None => (3, 5, i64::MIN),
+                Some(t) => {
+                    let date = t.with_timezone(&now.timezone()).date_naive();
+                    let day = match (today - date).num_days() {
+                        ..=0 => 0,
+                        1 => 1,
+                        2..=6 => 2,
+                        _ => 3,
+                    };
+                    // The last hour may have begun before midnight.
+                    let ago = now.clone().signed_duration_since(t);
+                    let this_hour = ago < chrono::TimeDelta::hours(1);
+                    let group = if this_hour { 1 } else { day + 2 };
+                    (day, group, t.timestamp_millis())
+                }
             };
             // Session and window make the order total, as in `attention_key`.
             let key = (
@@ -1020,7 +1012,6 @@ pub(crate) fn rank_recent<Tz: chrono::TimeZone>(
                 w.window_index.clone(),
             );
             keys.push((key, vi, wi));
-            let w = &mut view.windows[wi];
             (w.recent_day, w.recent_group) = (day, Some(group));
         }
     }
@@ -1813,6 +1804,15 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_page_has_the_same_headings() {
+        let page = include_str!("web.html");
+        let list = page.split_once("const RECENT_GROUPS = [").unwrap().1;
+        let list = list.split_once(']').unwrap().0.to_uppercase();
+        let theirs: Vec<&str> = list.split(", ").map(|h| h.trim_matches('\'')).collect();
+        assert_eq!(theirs, crate::serve::web_types::RECENT_GROUPS);
+    }
+
+    #[test]
     fn active_is_what_works_or_waits_for_something_that_is_no_person() {
         use crate::common::auto_sleep::KeptAwake;
         use crate::common::reports::{ConvMarks, WaitMode};
@@ -1821,8 +1821,11 @@ mod tests {
         let is_active = |status: Option<SessionStatus>, change: &dyn Fn(&mut SessionView)| {
             let mut s = session("s", false, vec![used("a", status, "2026-12-28T12:00:00Z")]);
             change(&mut s);
-            let got = headings(&mut [s], "2026-12-31T12:00:00Z")[0].0;
-            assert!(got == "ACTIVE" || got == "LAST 7 DAYS", "{got}");
+            let mut views = [s];
+            let got = headings(&mut views, "2026-12-31T12:00:00Z")[0].0;
+            // On top, so an older sidebar has to read it as today's.
+            let day = views[0].windows[0].recent_day;
+            assert!([("ACTIVE", 0), ("LAST 7 DAYS", 2)].contains(&(got, day)));
             got == "ACTIVE"
         };
         let marks = |m: ConvMarks| move |s: &mut SessionView| s.windows[0].marks = Some(m.clone());
@@ -1860,6 +1863,10 @@ mod tests {
         for mode in [WaitMode::Any, WaitMode::All, WaitMode::Reply] {
             assert!(is_active(None, &waits(mode)), "asleep in hive wait");
         }
+        assert!(!is_active(None, &|s| {
+            waits(WaitMode::All)(s);
+            silent(s);
+        }));
         // A manager is not active for having children.
         let children = marks(ConvMarks {
             children: 2,

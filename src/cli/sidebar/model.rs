@@ -72,7 +72,8 @@ pub struct Conv {
     /// The dashboard says that "hide sleeping" may leave it out.
     pub hideable: bool,
     pub age: String,
-    /// Since it was last used, what the Recent view is sorted by: "now" for one that works.
+    /// Since it was last used, the age in the Recent view: "now" for one that works. One that is
+    /// active because it waits keeps its own, though it stands on top.
     pub used: String,
     /// Working or blocked: the cache never colours this row's age. From the status, since
     /// the server leaves a skipped session's tier at idle.

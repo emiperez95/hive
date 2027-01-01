@@ -1284,7 +1284,9 @@ fn a_conversation_nobody_uses_is_put_to_sleep_when_the_config_says_so() {
                 "content": [{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]}}),
         ],
     );
-    let all = json!({"conversations": {C: {"pinned": true}}});
+    // C also stopped for a `hive wait`.
+    let wait = json!({"mode": "all", "at": "2026-01-01T00:00:00Z", "baseline": 0, "armed": true});
+    let all = json!({"conversations": {C: {"pinned": true, "wait": wait}}});
     let file = w.root.join("home/.hive/cache/conversations.json");
     std::fs::write(file, all.to_string()).unwrap();
     // Someone looks at E.
@@ -1324,12 +1326,13 @@ fn a_conversation_nobody_uses_is_put_to_sleep_when_the_config_says_so() {
 
     // The lists say what holds D back, and nothing of the others: warm, pinned, on a screen,
     // or about to sleep.
-    let kept = |w: &World, id: &str| -> Value {
+    let row = |w: &World, id: &str| -> Value {
         let list: Value = serde_json::from_str(&w.http("GET", "/api/active", "")).unwrap();
         let sessions = list.as_array().unwrap().iter();
         let mut windows = sessions.flat_map(|s| s["windows"].as_array().unwrap().clone());
-        windows.find(|x| x["session_id"] == id).unwrap()["kept_awake"].clone()
+        windows.find(|x| x["session_id"] == id).unwrap()
     };
+    let kept = |w: &World, id: &str| row(w, id)["kept_awake"].clone();
     wait_for("the mark", || (kept(&w, D)["draft"] == true).then_some(()));
     assert_eq!(kept(&w, D)["why"], "unsent draft");
     // The wakeup is found first, and does not hide the draft.
@@ -1342,6 +1345,12 @@ fn a_conversation_nobody_uses_is_put_to_sleep_when_the_config_says_so() {
     for id in [A, B, C, E] {
         assert!(kept(&w, id).is_null(), "{id}");
     }
+    // Recent: the wakeup and the wait make theirs active, a draft doesn't.
+    for (id, active) in [(F, true), (C, true), (D, false), (A, false)] {
+        let row = row(&w, id);
+        assert_eq!(row["recent_group"] == 0, active, "{row}");
+    }
+    assert_eq!(kept(&w, F)["work"], true);
     // Someone looks at D instead: the mark goes, the reason stays. E was on the screen.
     w.auto_sleep("log");
     w.tmux(&["select-window", "-t", &panes[3]]);

@@ -41,8 +41,9 @@ Both answer from the server's data, so the sidebar and the phone page agree (`ra
 - **Active is what works, or waits for something that is not a person** (`waits_for_work`): it sleeps in a `hive wait`
   or `hive msg --wait` (`⧗`), a conversation it spawned works right now, or a wakeup, a cron or a Monitor is on. One that
   waits for an answer goes by its time, whatever else it has going, and so does one with only an unsent draft.
-  - **A wakeup, a cron or a Monitor is known late**: only from `kept_awake`, which is there once automatic sleep is on (or in
-    `log`) and has looked at the conversation, after an hour or so without use. Until then the row goes by its time.
+  - **A wakeup, a cron or a Monitor counts only once automatic sleep found it** (`kept_awake.work`): it is on or in `log`, and the
+    conversation was not used for `after_minutes`, has a cold cache, is not pinned and not on a screen. So one that fires sooner
+    than that, like most wakeups, is never seen: the row goes by its time.
   - Another machine's row is active only while it works: its waits are not on the wire. A child there doesn't count for an
     idle manager here either.
 - Active rows are ordered by session and window alone: the `last_activity` of one that works moves with every tool call, and

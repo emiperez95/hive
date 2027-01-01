@@ -854,7 +854,9 @@ mod tests {
             }),
             ("tier", |s| s.windows[0].attention = 1),
             ("rank", |s| s.windows[0].attention_rank = Some(4)),
-            ("place by last use", |s| s.windows[0].recent_rank = Some(4)),
+            ("place in the Recent view", |s| {
+                s.windows[0].recent_rank = Some(4)
+            }),
             ("its day, at midnight", |s| s.windows[0].recent_day = 1),
             ("its heading, after an hour", |s| {
                 s.windows[0].recent_group = Some(2)

@@ -191,7 +191,7 @@ pub enum Because {
     InUse,
     /// A message was typed and not sent.
     Draft,
-    /// Something it has running would end: background work, a wakeup, a Monitor.
+    /// Something it is known to have running would end: background work, a wakeup, a Monitor.
     Work,
     /// Something else would be lost, or can't be told for certain.
     Held,
@@ -360,9 +360,14 @@ fn ready(id: &str, reg: &ConversationRegistry) -> Result<Ready> {
     let now = chrono::Utc::now();
     match crate::common::run_work::alive(&transcript, started, now.timestamp_millis()) {
         Ok(None) => {}
-        Ok(Some(what)) => {
-            let why = format!("{what}, and it would end");
-            return Err(Stays::new(id, Because::Work, why).into());
+        Ok(Some(found)) => {
+            let why = format!("{}, and it would end", found.what);
+            let because = if found.sure {
+                Because::Work
+            } else {
+                Because::Held
+            };
+            return Err(Stays::new(id, because, why).into());
         }
         Err(e) => return Err(stays(&format!("what it has running can't be read: {e}"))),
     }
