@@ -1,7 +1,7 @@
 # Links to conversations
 
 Code: `common/links.rs` (the address), `cli/link.rs` (the click, the way back), `cli/setup.rs`
-(`link_bindings`), `cli/sleep_view.rs` (`--peek`), `serve/web.html` ("Links to conversations").
+(`link_keys`, `LinkSetup`), `cli/sleep_view.rs` (`--peek`), `serve/web.html` ("Links to conversations").
 Tests: `tests/links.rs`, with a real tmux client and clicks; `tests/phone_page.js`.
 
 `hive link <id>…` prints `[title](http://localhost:<port>/c/<full id>)`, one a line; without an id, for the
@@ -16,7 +16,8 @@ else can open that one: Claude itself never does. This one also works in a brows
 **It is untrusted**: any page or file that Claude quotes can hold one, under any text.
 
 - `links::parse` takes the exact form with a full id, and nothing else of an address is used. The id is looked up before anything happens.
-- tmux asks `TMUX_PATTERN` before it puts an address into a command, so no character a shell acts on gets there.
+- tmux asks `links::tmux_pattern` before it puts an address into a command, so no character a shell acts on gets there. It is the
+  same exact form, port included: **run `hive setup` again after changing `[web] port`**.
 - **A click only shows.** It starts, wakes, types and answers nothing. Nor does the page `/c/<id>`: it is the phone page,
   which then shows the conversation.
 
