@@ -220,13 +220,22 @@ while read -r line; do :; done"#,
         self.screen(TERM)
     }
 
+    /// The last that tmux did and said, by its own log, without what the tests ask all the time.
+    fn log(&self) -> String {
+        let log = self.tmux(&["show-messages", "-t", &self.client()]);
+        let polls = ["capture-pane", "list-clients", "event focus"];
+        let lines = log.lines().filter(|l| !polls.iter().any(|p| l.contains(p)));
+        lines.take(30).collect::<Vec<_>>().join("\n") // the newest comes first
+    }
+
     fn sees(&self, text: &str) {
         let t = Instant::now();
         while !self.seen().contains(text) {
             let s = self.seen();
             assert!(
                 t.elapsed() < Duration::from_secs(20),
-                "no {text:?} in:\n{s}"
+                "no {text:?} in:\n{s}\n{}",
+                self.log()
             );
             std::thread::sleep(Duration::from_millis(50));
         }
