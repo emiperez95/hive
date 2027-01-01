@@ -122,10 +122,7 @@ pub fn valid_branch(name: &str) -> bool {
 /// own hook included, which would otherwise record this throwaway session and ping
 /// when it stops.
 fn namer_dir() -> Option<std::path::PathBuf> {
-    let dir = dirs::home_dir()?
-        .join(".hive")
-        .join("cache")
-        .join("branch-namer");
+    let dir = crate::common::persistence::cache_dir()?.join("branch-namer");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }

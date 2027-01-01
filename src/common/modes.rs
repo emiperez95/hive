@@ -181,7 +181,7 @@ pub fn about(m: Option<Mode>) -> &'static str {
 pub const UNTOLD: &str = "not told yet";
 
 pub fn modes_dir() -> Option<std::path::PathBuf> {
-    dirs::home_dir().map(|h| h.join(".hive").join("modes"))
+    crate::common::persistence::hive_home().map(|h| h.join("modes"))
 }
 
 /// What a hook should put in front of the model this time.
