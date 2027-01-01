@@ -5,6 +5,7 @@
 
 pub mod conversations;
 pub mod fork;
+pub mod greeting;
 pub mod hook;
 pub mod mode_picker;
 pub mod msg;
@@ -130,6 +131,18 @@ pub enum Command {
         /// (`-` alone reads stdin). None: an empty conversation
         #[arg(trailing_var_arg = true)]
         prompt: Vec<String>,
+    },
+    /// Go to today's greeting, or open it now: the conversation that hive opens once a day
+    /// where `[greeting]` in ~/.hive/config.toml says so (docs/greeting.md)
+    Greeting {
+        /// Its project (needed when several greetings are set up)
+        project: Option<String>,
+        /// Don't move the tmux client or raise Ghostty
+        #[arg(long)]
+        no_switch: bool,
+        /// Open nothing: say when the next one is due, and why there is none yet
+        #[arg(long, conflicts_with = "no_switch")]
+        dry_run: bool,
     },
     /// Create/attach to a tmux session for a registered project
     Connect {

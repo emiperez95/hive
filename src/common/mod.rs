@@ -22,6 +22,8 @@ pub mod foreman;
 #[allow(dead_code)]
 pub mod fork;
 pub mod frozen;
+// When the daily greeting is due, and what is on record about it.
+pub mod greeting;
 // How hive runs git against trees it didn't make: no fsmonitor/hooks, no locks, capped network.
 pub mod gitcmd;
 // Is Claude's input box empty? Read off the screen.

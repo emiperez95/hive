@@ -80,11 +80,15 @@ pub fn run_dry_run() -> Result<()> {
 
 /// Who was on a screen a moment ago, and how many seconds ago, from the running `hive web`.
 /// `None`: none answers, or an older one that can't say.
-fn shown_lately(port: u16) -> Option<std::collections::HashMap<String, u64>> {
+pub(crate) fn shown_lately(port: u16) -> Option<std::collections::HashMap<String, u64>> {
+    serde_json::from_value(ask_web(port)?.get("shown")?.clone()).ok()
+}
+
+/// What the running `hive web` says of what it does by itself.
+pub(crate) fn ask_web(port: u16) -> Option<serde_json::Value> {
     let api = format!("127.0.0.1:{port}");
     let answer = crate::common::federation::http_get_quick(&api, "/api/auto-sleep").ok()?;
-    let answer: serde_json::Value = serde_json::from_str(&answer).ok()?;
-    serde_json::from_value(answer.get("shown")?.clone()).ok()
+    serde_json::from_str(&answer).ok()
 }
 
 pub fn run_wake(id: &str) -> Result<()> {

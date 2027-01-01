@@ -20,8 +20,9 @@ use serde_json::Value;
 
 /// Past its time by less than this, a timer may still have to fire: this machine slept.
 const SLACK_MS: i64 = 10 * 60 * 1000;
-/// Claude drops a recurring session cron after a week.
-const CRON_DAYS: i64 = 7;
+/// Claude drops a recurring session cron after this long (2.1.358 says so in the text of its
+/// CronCreate tool: "auto-expire after 30 days"; it was 7).
+const CRON_DAYS: i64 = 30;
 /// `/clear` after `/clear`: how many conversations back are followed.
 const MAX_CLEARED: usize = 200;
 
@@ -213,9 +214,9 @@ impl Work {
             "ScheduleWakeup" if r["stopped"] == true => self.wakeups.clear(),
             "ScheduleWakeup" => self.wakeups.push(r["scheduledFor"].as_i64()),
             "CronCreate" => {
-                let week = CRON_DAYS * 24 * 3_600_000;
+                let lives = CRON_DAYS * 24 * 3_600_000;
                 let until = match r["recurring"].as_bool() {
-                    Some(true) => at.map(|t| t + week),
+                    Some(true) => at.map(|t| t + lives),
                     Some(false) => r["nextFireAt"].as_i64(),
                     None => None,
                 };
@@ -358,7 +359,8 @@ mod tests {
         let set = call(1, "CronCreate", json!({}), made);
         let p = d.write("a.jsonl", std::slice::from_ref(&set));
         assert!(at(&p, 60 * 24).unwrap().contains("Every hour at :23") && sure(&p, 5));
-        assert_eq!(at(&p, 60 * 24 * 8), None);
+        assert!(at(&p, 60 * 24 * 8).is_some(), "it runs for 30 days, not 7");
+        assert_eq!(at(&p, 60 * 24 * 31), None);
         let gone = call(9, "CronDelete", json!({}), json!({"id": "dc5c4397"}));
         assert_eq!(at(&d.write("b.jsonl", &[set, gone]), 10), None);
         let once = json!({"id": "x", "recurring": false, "nextFireAt": START + 30 * MIN});

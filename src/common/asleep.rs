@@ -120,7 +120,7 @@ pub fn has_no_claude(id: &str) -> bool {
 }
 
 /// The process that runs `id`, by Claude's own record of it.
-fn running_claude(id: &str) -> Option<u32> {
+pub fn running_claude(id: &str) -> Option<u32> {
     let mut records = claude_sessions::load_all();
     records.retain(|r| r.session_id.as_deref() == Some(id));
     if records.is_empty() {
@@ -610,10 +610,13 @@ pub fn wake_locked(id: &str, reg: &ConversationRegistry) -> Result<Woken> {
             (session, pane)
         }
     };
-    if let Err(e) = wait_for_claude(id, &pane) {
+    if let Err(e) = wait_for_claude(id, &pane, STAYS) {
         // A shell slower than that may still start it: then what waits is announced.
         crate::common::reports::deliver_after_reopen(id);
-        return Err(e);
+        bail!(
+            "{e}, so {} still counts as asleep: its window says why",
+            short(id)
+        );
     }
 
     let recorded = ConversationSidecar::edit(id, |o| {
@@ -636,8 +639,13 @@ pub fn wake_locked(id: &str, reg: &ConversationRegistry) -> Result<Woken> {
 /// to reopen, and one Claude started on its own would replace that list by itself. The message
 /// is delivered when its view is back ([`open_view`]).
 pub fn held_after_reboot(id: &str, reg: &ConversationRegistry) -> bool {
+    reg.conversations.contains_key(id) && !any_open(reg)
+}
+
+/// Has some conversation a window on this machine?
+pub fn any_open(reg: &ConversationRegistry) -> bool {
     let open = |c: &Conversation| c.placement.is_some() && !c.is_remote();
-    reg.conversations.contains_key(id) && !reg.conversations.values().any(open)
+    reg.conversations.values().any(open)
 }
 
 /// Refuse to start a Claude that can't run, or would be the second one on this transcript.
@@ -660,7 +668,7 @@ fn config_dir_of(asleep: &Asleep, c: &Conversation) -> Option<String> {
 }
 
 /// `startup`, made to run under the default profile where the session has another one.
-fn with_profile(startup: &str, config_dir: Option<&str>, session: &str) -> String {
+pub fn with_profile(startup: &str, config_dir: Option<&str>, session: &str) -> String {
     match config_dir {
         Some(_) => startup.to_string(),
         None => format!("{}{startup}", frozen::default_profile_prefix(session)),
@@ -668,8 +676,8 @@ fn with_profile(startup: &str, config_dir: Option<&str>, session: &str) -> Strin
 }
 
 /// Block until the Claude just typed into `pane` runs `id`: its record says so, or its process
-/// stays. From then on a gather sees it. One that ends at once has said why in its window.
-fn wait_for_claude(id: &str, pane: &str) -> Result<()> {
+/// `stays` for that long without one. From then on a gather sees it. One that ends at once has said why in its window.
+pub fn wait_for_claude(id: &str, pane: &str, stays: Duration) -> Result<()> {
     let start = Instant::now();
     let mut seen: Option<Instant> = None;
     loop {
@@ -680,24 +688,18 @@ fn wait_for_claude(id: &str, pane: &str) -> Result<()> {
             .filter_map(|pid| cmdlines.get(pid))
             .any(|cmd| parse_resume_id(cmd).as_deref() == Some(id));
         match seen {
-            Some(_) if !there => bail!(
-                "Claude ended as soon as it started, so {} still counts as asleep: its window \
-                 says why",
-                short(id)
-            ),
-            Some(since) if since.elapsed() >= STAYS => return Ok(()),
+            Some(_) if !there => bail!("Claude ended as soon as it started"),
+            Some(since) if since.elapsed() >= stays => return Ok(()),
             _ if there && running_claude(id).is_some_and(|pid| pids.contains(&pid)) => {
                 return Ok(())
             }
             None if there => seen = Some(Instant::now()),
             _ => {}
         }
-        if start.elapsed() >= START_WAIT {
+        if seen.is_none() && start.elapsed() >= START_WAIT {
             bail!(
-                "Claude did not start in its window within {}s, so {} still counts as asleep: \
-                 look there",
-                START_WAIT.as_secs(),
-                short(id)
+                "Claude did not start in its window within {}s",
+                START_WAIT.as_secs()
             );
         }
         std::thread::sleep(Duration::from_millis(100));

@@ -191,7 +191,7 @@ after_minutes = 60   # not used for at least this long
 - Nothing of this run would end with it: a Monitor, a scheduled wakeup, a session cron or `/loop`. Read from the transcript
   since the process started (`startedAt`), with what its subagents started. **A cron survives `/clear`** (measured with
   2.1.358), so the conversations that were cleared in this run are read too: a transcript names the one before
-  it in a `derived-from` entry.
+  it in a `derived-from` entry. A recurring cron counts for 30 days, after which Claude drops it.
 - The input box is empty on the screen: the last two rules with a `❯` line between them. Dim text is Claude's
   suggestion. A draft stashed with Ctrl+S leaves an empty box and only the words "draft stashed" above it.
 - foreman does not hold it, it is on this machine, and no message for it is on its way (unless it goes to sleep for a
@@ -205,7 +205,7 @@ Claude brings the model and the permission mode back by itself, not the effort. 
 (`--dangerously-skip-permissions`, `--add-dir`) is lost, as with a thaw.
 
 - **One Claude, never two**: going to sleep and waking hold `<id>.wake.lock`. A wake keeps it until its Claude has a record, or
-  its process stays for 3 s (at most 30 s), and going to sleep until the old one has ended (0.45 s; it is told to after 5 s), so the next in line sees it.
+  its process stays for 3 s (at most about 33 s), and going to sleep until the old one has ended (0.45 s; it is told to after 5 s), so the next in line sees it.
   Without the lock neither is done. `/api/resume` starts nothing for a conversation that runs: an old page asks twice.
 - The view runs `hive wake` in a session of its own, since the wake ends the view. A wake that fails leaves the view, which
   says why. When the view is gone by then, the reason is in the window, or in `cache/after-turn.log`.
@@ -243,6 +243,7 @@ fixes the file, or moves it away to start empty.
 | `projects.toml`, `conversations.json`, `frozen.json`, `worktrees.json` | nothing is saved: `edit` fails |
 | `todos.txt`, `todos-done.txt` | the same, also for a line without a tab: `edit_todos` |
 | `open-windows.json` | nothing is recorded, silently: its writers are hooks and refreshes |
+| `greetings.json` | no [greeting](greeting.md) opens, by itself or by hand |
 | `state.json` | written anew: every hook writes it and its entries live ten minutes, so refusing would stop every status until someone noticed |
 | `favorites.txt`, `muted*.txt`, `skipped.txt`, `auto-approve.txt` | any text is a list of names; a line that is not text ends it, and the next change drops the rest |
 | scan and usage caches, `inbox/*.json` (counters and relay cursors; messages are told apart by id), `sidebar.json` (pane sizes) | start again from nothing |

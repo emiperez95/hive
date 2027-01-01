@@ -331,6 +331,7 @@ pub fn run_web_server(
 
     let mut auto_sleep = crate::common::auto_sleep::Watch::default();
     let screens = auto_sleep.screens();
+    let mut greeting = crate::cli::greeting::Watch::new(auto_sleep.screens());
 
     // Background data refresh thread (1s interval, same as TUI)
     std::thread::spawn(move || {
@@ -391,6 +392,7 @@ pub fn run_web_server(
                 .collect();
             crate::common::remote::close_idle_windows(&mut attach_idle, &shown, attach_idle_limit);
             auto_sleep.tick(&reg, &clients);
+            greeting.tick(&reg);
             let mut kept = auto_sleep.kept_awake(&reg);
             let local = active.iter_mut().filter(|s| s.host.is_none());
             for w in local.flat_map(|s| s.windows.iter_mut()) {
@@ -1246,11 +1248,12 @@ pub fn run_web_server(
             }
 
             // Who was on a screen in the last ten minutes: automatic sleep leaves those alone,
-            // and `hive sleep --dry-run` asks.
+            // and `hive sleep --dry-run` asks. `greetings`: this build opens those, which
+            // `hive greeting --dry-run` wants to know.
             (Method::Get, "/api/auto-sleep") => {
                 wire::json(
                     request,
-                    serde_json::json!({ "shown": screens.ago() }).to_string(),
+                    serde_json::json!({ "shown": screens.ago(), "greetings": true }).to_string(),
                 );
             }
 

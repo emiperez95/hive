@@ -1207,7 +1207,7 @@ fn the_wait_of_a_sleeping_manager_ends_with_its_sleep() {
         return;
     }
     let w = World::new("ends2");
-    w.open(A);
+    let pane = w.open(A);
     w.open(B);
     w.spawned(&[B]);
     let wait = ["wait", "--all", "--id", A, "--now"];
@@ -1215,7 +1215,12 @@ fn the_wait_of_a_sleeping_manager_ends_with_its_sleep() {
     w.ok(&wait);
     let before = on_record();
     assert_eq!(before["armed"], true);
-    assert!(w.fails(&wait).contains("asleep already"));
+    // Until the view's process is there, its window runs nothing that hive knows.
+    wait_for("the view", || {
+        w.screen(&pane).contains("Enter loads Claude").then_some(())
+    });
+    let said = w.fails(&wait);
+    assert!(said.contains("asleep already"), "{said}");
     assert_eq!(on_record(), before);
     // Frozen by hand it is set aside: the report does not bring it back.
     w.ok(&["freeze", "--id", A, "--", "later"]);

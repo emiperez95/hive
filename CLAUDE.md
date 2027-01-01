@@ -219,4 +219,5 @@ Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. Those with 
 | `ios/`, the mic button of the phone page | `docs/ios-app.md` |
 | auth profiles (`CLAUDE_CONFIG_DIR`) | `docs/claude-auth-profiles.md` |
 | `hive new`, `assets/alfred/` | `docs/alfred.md` |
+| `hive greeting`, the conversation that hive opens once a day | `docs/greeting.md` |
 | moving a project to another machine | `docs/moving-a-project.md` |

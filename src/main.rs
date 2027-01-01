@@ -50,6 +50,14 @@ fn main() -> Result<()> {
             (!prompt.is_empty()).then(|| prompt.join(" ")),
             no_switch,
         ),
+        Some(Command::Greeting {
+            project,
+            no_switch,
+            dry_run,
+        }) => match dry_run {
+            true => cli::greeting::run_dry_run(project),
+            false => cli::greeting::run_greeting(project, no_switch),
+        },
         Some(Command::Connect { key }) => cli::session::run_connect(&key),
         Some(Command::Fork {
             wt,
