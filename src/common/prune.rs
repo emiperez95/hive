@@ -280,6 +280,93 @@ pub fn head_unpushed(dir: &str) -> Option<usize> {
     unpushed(dir, "HEAD")
 }
 
+/// The local branches that were made in the worktree at `dir`, newest first, whatever is checked
+/// out now. Asked before it is removed: what tells them is its own record of checkouts.
+///
+/// Made there = its first checkout there is the moment it was created (`git checkout -b`). One
+/// that was only checked out there is someone else's, and so is one that can't be told. The
+/// worktree's own branch, made with it, can be among them.
+pub fn branches_made_in(dir: &str) -> Vec<String> {
+    // (when, what), newest first.
+    let log = |of: &str| -> Vec<(i64, String)> {
+        let args = [
+            "reflog",
+            "show",
+            "--date=unix",
+            "--format=%gd%x09%gs",
+            of,
+            "--",
+        ];
+        let out = git(dir, &args).unwrap_or_default();
+        let entry = |l: &str| {
+            let (at, what) = l.split_once('\t')?;
+            let at = at.rsplit_once("@{")?.1.strip_suffix('}')?;
+            Some((at.parse().ok()?, what.to_string()))
+        };
+        out.lines().filter_map(entry).collect()
+    };
+    // Each with its first checkout there, the last one met.
+    let mut used: Vec<(String, i64)> = Vec::new();
+    for (at, what) in log("HEAD") {
+        let moved = what.strip_prefix("checkout: moving from ");
+        let Some((_, name)) = moved.and_then(|m| m.split_once(" to ")) else {
+            continue;
+        };
+        match used.iter_mut().find(|(n, _)| n == name) {
+            Some((_, first)) => *first = at,
+            None => used.push((name.to_string(), at)),
+        }
+    }
+    used.retain(|(name, at)| {
+        // Empty for a commit, and for a branch that is gone.
+        let first = log(&format!("refs/heads/{name}")).pop();
+        first.is_some_and(|(created, how)| {
+            how.starts_with("branch: Created from") && (at - created).abs() <= 2
+        })
+    });
+    used.into_iter().map(|(name, _)| name).collect()
+}
+
+/// May local `branch` go because its work is merged? Nothing has it checked out, every commit is
+/// on a remote, and the main branch of a remote, or `base` there, holds them all. What was merged
+/// a moment ago on the server is fetched once to see that.
+pub fn merged_verdict(repo: &str, branch: &str, base: Option<&str>) -> Verdict {
+    let all = list_worktrees(repo);
+    // The main checkout is always listed.
+    if all.is_empty() {
+        return Verdict::Keep("can't list the worktrees".into());
+    }
+    let out = all.iter().any(|w| w.branch.as_deref() == Some(branch));
+    if let keep @ Verdict::Keep(_) = branch_verdict(out, branch_unpushed(repo, branch)) {
+        return keep;
+    }
+    let remotes = git(repo, &["remote"]).unwrap_or_default();
+    let held = || {
+        remotes.lines().any(|r| {
+            let of = |b: &str| format!("refs/remotes/{r}/{b}");
+            // A base can be given as `origin/main` too.
+            let base = base.map(|b| of(b.strip_prefix(&format!("{r}/")).unwrap_or(b)));
+            base.into_iter().chain([of("HEAD")]).any(|into| {
+                let tip = format!("refs/heads/{branch}");
+                git(repo, &["merge-base", "--is-ancestor", &tip, &into]).is_some()
+            })
+        })
+    };
+    if held() {
+        return Verdict::Remove;
+    }
+    if std::env::var_os(crate::common::worktree::NO_FETCH_ENV).is_none() {
+        for r in remotes.lines() {
+            let fetch = crate::common::gitcmd::read_only(repo, &["fetch", "--quiet", r]);
+            crate::common::gitcmd::run_capped(fetch, Duration::from_secs(20));
+        }
+        if held() {
+            return Verdict::Remove;
+        }
+    }
+    Verdict::Keep("its work is not merged".into())
+}
+
 /// Why the commits checked out in `w` would be lost with its record: no branch, tag or remote
 /// names them (made on a detached `HEAD`), or git couldn't say. Works with the folder gone.
 fn sole_commits(repo: &str, w: &GitWorktree) -> Option<String> {
@@ -368,6 +455,95 @@ prunable gitdir file points to non-existent location
         assert!(w[2].locked, "a valued `locked <reason>` still locks");
         assert!(w[3].prunable && !w[3].locked);
         assert_eq!(w[3].branch.as_deref(), Some("feat/x"), "slashes survive");
+    }
+
+    /// A repo with a remote, and worktree `w` on its branch `feat`.
+    fn with_worktree(tag: &str) -> (PathBuf, impl Fn(&str, &[&str]) -> String) {
+        let root = std::env::temp_dir().join(format!("hive-made-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let at = root.clone();
+        let git = move |dir: &str, args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .arg(at.join(dir))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(".", &["init", "-q", "--bare", "-b", "main", "remote"]);
+        git(".", &["clone", "-q", "remote", "repo"]);
+        git("repo", &["checkout", "-q", "-B", "main"]);
+        git("repo", &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git("repo", &["push", "-q", "-u", "origin", "main"]);
+        git("repo", &["branch", "older"]);
+        git("repo", &["worktree", "add", "-q", "-b", "feat", "../w"]);
+        (root, git)
+    }
+
+    #[test]
+    fn a_branch_made_in_a_worktree_is_told_from_one_that_was_only_used_there() {
+        let (root, git) = with_worktree("told");
+        // Created long before it is checked out here.
+        let log = root.join("repo/.git/logs/refs/heads/older");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let (who, rest) = text.split_once("> ").unwrap();
+        let (_, rest) = rest.split_once(' ').unwrap();
+        std::fs::write(&log, format!("{who}> 1700000000 {rest}")).unwrap();
+        git("w", &["checkout", "-q", "older"]);
+        git("w", &["checkout", "-q", "-b", "second"]);
+        git("w", &["commit", "-q", "--allow-empty", "-m", "two"]);
+        git("w", &["switch", "-q", "-c", "fix/third", "main"]);
+        git("w", &["checkout", "-q", "-b", "gone"]);
+        // Used again long after it was made.
+        let log = root.join("repo/.git/worktrees/w/logs/HEAD");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let (line, zero) = (text.lines().last().unwrap(), "0".repeat(40));
+        let (who, _) = line.split_once("> ").unwrap();
+        let who = who.split_once(" <").unwrap().1;
+        let again = format!(
+            "{zero} {zero} t <{who}> 4000000000 +0000\tcheckout: moving from gone to second\n"
+        );
+        std::fs::write(&log, text.clone() + &again).unwrap();
+        git("w", &["checkout", "-q", "feat"]);
+        git("w", &["branch", "-q", "-D", "gone"]);
+        git("repo", &["checkout", "-q", "-b", "elsewhere"]);
+        let w = root.join("w");
+        let mut made = branches_made_in(w.to_str().unwrap());
+        made.retain(|b| b != "feat");
+        std::fs::remove_dir_all(&root).unwrap();
+        made.sort();
+        assert_eq!(made, ["fix/third", "second"]);
+    }
+
+    #[test]
+    fn a_branch_goes_when_it_is_on_the_remote_and_merged_there() {
+        let (root, git) = with_worktree("merged");
+        let repo = root.join("repo");
+        let verdict = |b: &str| merged_verdict(repo.to_str().unwrap(), b, Some("main"));
+        let kept = |b: &str, why: &str| match verdict(b) {
+            Verdict::Keep(said) => assert!(said.contains(why), "{b}: {said}"),
+            Verdict::Remove => panic!("{b} would go"),
+        };
+        git("w", &["checkout", "-q", "-b", "second"]);
+        kept("second", "checked out");
+        git("w", &["commit", "-q", "--allow-empty", "-m", "two"]);
+        git("w", &["checkout", "-q", "feat"]);
+        kept("second", "not on any remote");
+        git("w", &["push", "-q", "origin", "second"]);
+        kept("second", "not merged");
+        // Merged on the server: this clone hears of it from the fetch.
+        git(".", &["clone", "-q", "remote", "other"]);
+        git(
+            "other",
+            &["merge", "-q", "--no-ff", "-m", "pr", "origin/second"],
+        );
+        git("other", &["push", "-q", "origin", "main"]);
+        assert_eq!(verdict("second"), Verdict::Remove);
+        kept("no-such", "can't tell");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

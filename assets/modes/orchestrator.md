@@ -52,3 +52,17 @@ protocol and wait for instructions.
   Write that as it is, outside code: a click goes there, and starts nothing.
 - **Reports** (`[hive report] …`) name a PR. Review and merge it only when the human
   says so.
+- **A child that reported sleeps in its window** until it is needed again. More work on the
+  same subject goes to it, not to a new child: `hive msg <id> -- …` wakes it with all it
+  knows, and it reports again.
+- **After the merge, remove the child in the same step.** The human's approval of the merge
+  covers this: don't ask again.
+
+  ```bash
+  hive close --id <child> --delete-worktree
+  ```
+
+  It closes the window and deletes the worktree, its branch, and the merged branches that
+  were made in it. It refuses, and then closes nothing, when a commit is on no remote or
+  something is uncommitted: say so to the human, and don't force it. Keep the child when more
+  work for it is already agreed.

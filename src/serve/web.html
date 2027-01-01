@@ -2010,6 +2010,7 @@
     font-family: inherit; font-size: 12px; color: var(--on-surface-variant);
   }
   .asleep-line[hidden] { display: none; }
+  .asleep-line.done { width: calc(100% - 32px); min-height: 40px; opacity: 0.75; }
   .asleep-line b { margin-left: auto; color: var(--primary); }
   .link-btn {
     min-height: 44px; padding: 0 12px; border: none; background: none; cursor: pointer;
@@ -2949,6 +2950,7 @@ function renderSessionItem(s, isSkipped) {
   if (windows.length > 1 && !isSkipped) {
     const expanded = expandedSessions.has(s.name) ? ' expanded' : '';
     const windowRows = awake(s).map(w => renderWindowRow(s, w)).join('');
+    const total = windows.filter(w => !isFinished(s, w)).length;
     return `<div class="session-item-wrapper${expanded}" data-session-name="${esc(s.name)}">
       <div class="swipe-action ${swipeClass}">${swipeLabel}</div>
       <div class="session-item accordion-header" onclick="toggleAccordion('${encodeURIComponent(s.name)}')">
@@ -2962,7 +2964,7 @@ function renderSessionItem(s, isSkipped) {
               <span class="material-symbols-outlined chevron">expand_more</span>
             </div>
           </div>
-          <div class="meta"><span class="window-count"><span class="material-symbols-outlined" style="font-size:14px">grid_view</span>${asleepIn(s) ? `${asleepIn(s)} of ${windows.length} asleep` : `${windows.length} windows`}</span>${[cpu, mem].filter(Boolean).map(m => '<span>' + esc(m) + '</span>').join('')}${todoBadge}</div>
+          <div class="meta"><span class="window-count"><span class="material-symbols-outlined" style="font-size:14px">grid_view</span>${asleepIn(s) ? `${asleepIn(s)} of ${total} asleep` : `${total} window${total === 1 ? '' : 's'}`}</span>${[cpu, mem].filter(Boolean).map(m => '<span>' + esc(m) + '</span>').join('')}${todoBadge}</div>
         </div>
       </div>
       <div class="accordion-windows">${windowRows}</div>
@@ -3005,6 +3007,7 @@ function renderWindowRow(s, w) {
 
 function renderList() {
   renderAsleepLine();
+  collectFinished();
   if (listTab === 'resume') { renderResumeList(); return; }
   if (listTab === 'attention') { renderAttentionList(); return; }
   if (listTab === 'recent') { renderRecentList(); return; }
@@ -3019,8 +3022,11 @@ function renderList() {
 
   let html = '<div class="section-header">ACTIVE SESSIONS</div>';
   // A session goes when all it holds is hidden. One that holds more keeps its header.
-  html += active.filter(s => !(s.windows || []).length || awake(s).length).map(s => renderSessionItem(s, false)).join('');
-  html += allAsleepNote();
+  const row = ({ s, w }) => w ? finishedRow({ s, w }) : renderSessionItem(s, false);
+  const listed = s => (s.windows || []).length ? awake(s).length : !isFinished(s, s);
+  html += active.filter(listed).map(s => renderSessionItem(s, false)
+    + awake(s).map(w => finishedUnder(w.session_id, row)).join('')).join('');
+  html += finishedRest(row) + allAsleepNote();
   if (skipped.length) {
     html += '<div class="section-header skipped-header">SKIPPED</div>';
     html += skipped.map(s => renderSessionItem(s, true)).join('');
@@ -5110,10 +5116,10 @@ function renderAttentionList() {
     if (newestFirst) ranked.reverse();
     const shown = ranked.concat(mine.filter(r => r.w.attention_rank == null));
     html += `<div class="section-header">${names[t]} · ${mine.length}</div>`;
-    html += shown.map(r => renderConvRow(r.s, r.w, extractEmoji(r.s.name).rest || r.s.name)).join('');
+    html += shown.map(r => finishedRow(r) + finishedUnder(r.w.session_id)).join('');
   }
   if (!rows.length) html = noneLive();
-  el.innerHTML = html + renderFolds();
+  el.innerHTML = html + finishedRest() + renderFolds();
 }
 
 // --- Recent, and hiding what sleeps ---
@@ -5132,19 +5138,19 @@ function renderRecentList() {
   let html = '', heading = null;
   for (const { s, w } of rows) {
     if (recentHeading(w) !== heading) html += `<div class="section-header">${heading = recentHeading(w)}</div>`;
-    html += renderConvRow(s, w, extractEmoji(s.name).rest || s.name, (w.active_why || [])[0]);
+    html += renderConvRow(s, w, extractEmoji(s.name).rest || s.name, (w.active_why || [])[0]) + finishedUnder(w.session_id);
   }
-  document.getElementById('sessionList').innerHTML = (html || noneLive()) + renderFolds();
+  document.getElementById('sessionList').innerHTML = (html || noneLive()) + finishedRest() + renderFolds();
 }
 // Off by default, and kept on this device.
 const HIDE_ASLEEP_KEY = 'hive.hideAsleep';
 let hideAsleep = false;
 try { hideAsleep = localStorage.getItem(HIDE_ASLEEP_KEY) === '1'; } catch (e) {}
 // The conversation that is open here stays in the list whatever it does.
-const isHidden = (s, w) => hideAsleep && !!w.hideable
-  && !(s.name === selectedSession && (!selectedWindow || w.pane_id === selectedWindow));
-const awake = s => (s.windows || []).filter(w => !isHidden(s, w));
-const asleepIn = s => (s.windows || []).length - awake(s).length;
+const isOpenHere = (s, w) => s.name === selectedSession && (!selectedWindow || w.pane_id === selectedWindow);
+const isHidden = (s, w) => hideAsleep && !!w.hideable && !isOpenHere(s, w) && !isFinished(s, w);
+const awake = s => (s.windows || []).filter(w => !isHidden(s, w) && !isFinished(s, w));
+const asleepIn = s => (s.windows || []).filter(w => isHidden(s, w)).length;
 // How many the open tab leaves out. The skipped ones have a fold of their own, except in Projects,
 // which lists them with the others, and only what belongs to a project.
 function asleepHere() {
@@ -5177,6 +5183,55 @@ function toggleHideAsleep() {
   if (lastSyncAt) renderList();
 }
 paintAsleepBtn();
+
+// --- Finished children ---
+// Rows that the server marks `finished` are left out of the lists. Below the conversation that
+// started them stands one quiet line, which opens and closes them. Without a row for that one the
+// line is in its project, or at the end of the list with that project's name.
+const openFinished = new Set();
+let finishedBy = new Map(); // by manager: what the render that runs has not drawn yet
+const isFinished = (s, x) => !!x.finished && !s.skipped && !isOpenHere(s, x);
+function collectFinished() {
+  finishedBy = new Map();
+  const add = (s, x, r) => {
+    if (isFinished(s, x)) finishedBy.set(x.finished.manager, (finishedBy.get(x.finished.manager) || []).concat(r));
+  };
+  for (const s of sessions) {
+    if (listTab === 'active') add(s, s, { s, f: s.finished }); // its Claude ended: only Live has a row for it
+    for (const w of s.windows || []) add(s, w, { s, w, f: w.finished });
+  }
+}
+const finishedRow = ({ s, w }) => renderConvRow(s, w, extractEmoji(s.name).rest || s.name);
+const finishedIdOf = r => r.w && r.w.session_id;
+function takeFinished(id, deep) {
+  const mine = finishedBy.get(id) || [];
+  finishedBy.delete(id);
+  return deep ? mine.concat(...mine.map(r => takeFinished(finishedIdOf(r), true))) : mine;
+}
+function finishedLine(key, mine, row, of) {
+  if (!mine.length) return '';
+  const open = openFinished.has(key);
+  const rows = open ? mine.map(r => row(r) + finishedUnder(finishedIdOf(r), row)).join('') : '';
+  const n = mine.length + (open ? 0 : mine.reduce((n, r) => n + takeFinished(finishedIdOf(r), true).length, 0));
+  return `<button class="asleep-line done" aria-expanded="${open}" onclick="toggleFinished('${encodeURIComponent(key)}')">${open ? '▾' : '▸'} ${n} finished${of ? ' · ' + esc(of) : ''}</button>${rows}`;
+}
+const finishedUnder = (id, row = finishedRow) => finishedLine(id, takeFinished(id), row);
+// Those of `project` whose manager has no row; one that is finished itself brings its own along.
+function finishedIn(project, row = finishedRow, of = '') {
+  const ids = new Set([...finishedBy.values()].flat().map(finishedIdOf));
+  const mine = [...finishedBy].filter(([m, rows]) => !ids.has(m) && (rows[0].f.project || '') === project);
+  return finishedLine('p:' + project, mine.flatMap(([m]) => takeFinished(m)), row, of);
+}
+function finishedRest(row) {
+  const left = new Set([...finishedBy.values()].flat().map(r => r.f.project || ''));
+  const nameOf = k => ((projectsData || []).find(p => p.key === k) || {}).display_name || k;
+  return [...left].map(k => finishedIn(k, row, nameOf(k))).join('');
+}
+function toggleFinished(k) {
+  k = decodeURIComponent(k);
+  if (!openFinished.delete(k)) openFinished.add(k);
+  renderList();
+}
 
 async function fetchProjects() {
   try {
@@ -5215,7 +5270,7 @@ function renderProjectsList() {
     html += `<div class="arch-row"><span>${showArchived ? 'Showing ' + hidden + ' archived projects' : hidden + ' archived projects hidden'}</span>
       <button class="link-btn" onclick="toggleArchived()">${showArchived ? 'Hide' : 'Show'}</button></div>`;
   }
-  el.innerHTML = html || '<div class="loading">No projects</div>';
+  el.innerHTML = html + finishedRest() || '<div class="loading">No projects</div>';
 }
 function renderProject(i) {
   const p = i.p, key = encodeURIComponent(p.key);
@@ -5232,17 +5287,24 @@ function renderProject(i) {
       <span class="material-symbols-outlined">${muted ? 'notifications_off' : 'notifications'}</span>
     </button>
   </div>`;
-  if (!open) return h;
+  if (!open) {
+    // Its finished ones are in here too, and not at the end of the list.
+    for (const pl of i.places) for (const w of (pl.s && pl.s.windows) || []) takeFinished(w.session_id, true);
+    finishedIn(p.key);
+    return h;
+  }
   h += '<div class="proj-body">';
   for (const pl of i.places) {
     if (pl.label) {
       h += `<div class="proj-wt"><span class="material-symbols-outlined">account_tree</span>${esc(pl.label)}<span class="proj-wt-state">${pl.s ? 'running' : 'not running'}</span></div>`;
     }
-    if (pl.s) h += awake(pl.s).map(w => renderConvRow(pl.s, w, pl.label || 'project checkout')).join('');
+    if (pl.s) h += awake(pl.s).map(w => renderConvRow(pl.s, w, pl.label || 'project checkout') + finishedUnder(w.session_id)).join('');
     h += pl.frozen.map(renderFrozenItem).join('');
   }
+  const done = finishedIn(p.key);
+  h += done;
   if (i.asleep) h += `<div class="proj-empty">${i.asleep} asleep</div>`;
-  else if (!i.count) h += '<div class="proj-empty">No conversations</div>';
+  else if (!i.count && !done) h += '<div class="proj-empty">No conversations</div>';
   h += `<div class="info-actions" style="margin-bottom:8px">
     <button class="freeze-btn" onclick="openNewConversation('${key}')"><span class="material-symbols-outlined" style="font-size:18px">add</span>New conversation</button>
     <button class="freeze-btn" onclick="openProjectArtifacts('${key}')"><span class="material-symbols-outlined" style="font-size:18px">web</span>Artifacts</button>

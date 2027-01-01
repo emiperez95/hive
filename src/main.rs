@@ -195,7 +195,9 @@ fn main() -> Result<()> {
             delete_worktree,
         }) => cli::stage::run_close(id, now, delete_worktree),
         Some(Command::Sleep { dry_run: true, .. }) => cli::sleep::run_dry_run(),
-        Some(Command::Sleep { id, now, .. }) => cli::sleep::run_sleep(id, now),
+        Some(Command::Sleep {
+            id, now, reported, ..
+        }) => cli::sleep::run_sleep(id, now, reported),
         Some(Command::Wake { id }) => cli::sleep::run_wake(&id),
         Some(Command::SleepView { id, ended, peek }) => {
             cli::sleep_view::run_sleep_view(&id, ended, peek)

@@ -150,7 +150,8 @@ pub struct Feed {
     #[serde(default)]
     pub children: Vec<String>,
     /// Those of them still in a window or frozen here: they can still write, reported or
-    /// not, so the relay keeps fetching while any is.
+    /// not, so the relay keeps fetching while any is. Not one that is finished and sleeps: it
+    /// writes only after a message, whose post starts the relay again.
     #[serde(default)]
     pub alive: Vec<String>,
     /// Those of them that sleep without a report (`auto_sleep::gone_quiet`), and since when.
@@ -182,14 +183,20 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
                 reports::file_ended(&c.id, "no window");
             }
         }
+        let mut turns = crate::common::finished::Turns::default();
+        let mut over = |id: &str| {
+            let o = sidecar.conversations.get(id);
+            o.is_some_and(|o| crate::common::finished::handed_in(id, o, &mut turns))
+        };
         alive = children
             .iter()
             .filter(|id| {
+                let c = reg.conversations.get(id.as_str());
                 frozen.get(id).is_some()
-                    || reg
-                        .conversations
-                        .get(id.as_str())
-                        .is_some_and(|c| c.runs_here() || c.is_asleep())
+                    || c.is_some_and(|c| match c.is_asleep() {
+                        true => !over(id),
+                        false => c.runs_here(),
+                    })
             })
             .cloned()
             .collect();
@@ -238,12 +245,20 @@ pub fn post(input: &str) -> PostAnswer {
             answer.unreadable += 1;
             continue;
         };
+        let to = m.to.clone().unwrap_or_default();
         let outcome = match &sidecar {
             Ok(sc) => post_one(&id, m, sc),
             Err(e) => Err(anyhow!("{e}")),
         };
         match outcome {
-            Ok(None) => answer.posted.push(id),
+            Ok(None) => {
+                let note = reports::only_filed(&to);
+                answer.notes.extend(note.map(|why| Refusal {
+                    id: id.clone(),
+                    why,
+                }));
+                answer.posted.push(id)
+            }
             Ok(Some(why)) => answer.refused.push(Refusal { id, why }),
             Err(e) => answer.failed.push(Refusal {
                 id,
@@ -676,6 +691,13 @@ fn post_pending(r: &RemoteConfig, manager: &str, state: &mut RelayState) -> Resu
         }
     }
     for id in &acked.posted {
+        // It may write again now, also one that was finished: the next feed says so.
+        let to = out.iter().find(|m| m.id.as_ref() == Some(id));
+        if let Some(to) = to.and_then(|m| m.to.clone()) {
+            if !state.alive.contains(&to) {
+                state.alive.push(to);
+            }
+        }
         if !state.posted.contains(id) {
             state.posted.push(id.clone());
         }
@@ -755,6 +777,9 @@ pub struct PostAnswer {
     /// Lines it could not read at all (no id to answer for).
     #[serde(default)]
     pub unreadable: usize,
+    /// Posted ones that nobody reads for now, and why (`reports::only_filed`).
+    #[serde(default)]
+    pub notes: Vec<Refusal>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

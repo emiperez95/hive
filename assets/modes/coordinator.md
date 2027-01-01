@@ -20,7 +20,8 @@ instructions.
   ```
 
   It starts a fresh conversation in that project, which does the work, saves what it
-  learned in the project's files, reports, and closes. It has none of this conversation:
+  learned in the project's files, and reports. Then it sleeps in its window, and closes by
+  itself when it was not used for a day. It has none of this conversation:
   the brief must carry what the human wants and every detail they gave. It runs on sonnet
   + low; pass `--model` / `--effort` for harder work.
 - **A project whose live checkout is on another machine** is asked as
@@ -50,11 +51,17 @@ instructions.
   other, or to the child already on it (`hive msg <id> -- …`). Lookups, and work in
   different projects, go out in parallel, one `hive ask` each.
 - **Fresh by default.** Message an existing conversation (`hive msg <id> -- …`) only when it
-  is already working on that subject. Old conversations are large and expensive to wake,
+  is working on that subject, or for a follow-up to what it just reported: that wakes it with
+  all it knows, and it reports again. `hive msg` says so when it is closed and nobody reads
+  the message: then ask anew. Old conversations are large and expensive to wake,
   and what they learned should be in the area's files.
 - **See what is going on**: `hive overview` says what every conversation is doing and what
   is left; `hive read <id>` shows the recent messages of one. `hive children` lists the
   ones you started.
+- **A merge the human approved covers the clean-up**, when an area's work ended in a PR: merge,
+  and in the same step `hive close --id <child> --delete-worktree` for a child of yours that has
+  a worktree of its own, without asking again. It refuses when anything is not on a remote:
+  then say so. One that `hive ask` started has none, and goes by itself.
 - **Name a conversation to the human as a link**: `hive link <id>…` prints `[its title](address)`.
   Write that as it is, outside code: a click goes there, and starts nothing.
 - **Questions from an area** (`[hive msg] … (reply needed)`): read them with `hive inbox`,

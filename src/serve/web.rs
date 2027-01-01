@@ -339,6 +339,7 @@ pub fn run_web_server(
     let screens = auto_sleep.screens();
     let timers = crate::common::timers::Watch::default();
     let mut greeting = crate::cli::greeting::Watch::new(auto_sleep.screens());
+    let mut finished = crate::common::finished::Watch::new(auto_sleep.screens());
 
     // Background data refresh thread (1s interval, same as TUI)
     std::thread::spawn(move || {
@@ -351,6 +352,10 @@ pub fn run_web_server(
         // Which windows pinged and nobody has looked at yet. Same observer, same
         // reason: it needs to see transitions, and this is the thread that does.
         let mut pings = crate::serve::server::UnseenPings::default();
+        // What the transcripts of children say about turns after their reports: of those in a
+        // window, and of those whose Claude ended.
+        let mut turns = crate::common::finished::Turns::default();
+        let mut ended_turns = crate::common::finished::Turns::default();
         // Remote conversations that start waiting on a human ring HERE.
         let mut remote_notifier = crate::serve::server::RemoteNotifier::default();
         let mut attach_idle = crate::common::remote::AttachIdle::default();
@@ -400,6 +405,7 @@ pub fn run_web_server(
             crate::common::remote::close_idle_windows(&mut attach_idle, &shown, attach_idle_limit);
             auto_sleep.tick(&reg, &clients);
             greeting.tick(&reg);
+            finished.tick(&reg);
             timers.tick(&reg);
             let now = chrono::Local::now();
             let mut waiting = timers.waiting(&reg, &now);
@@ -433,8 +439,11 @@ pub fn run_web_server(
                     }
                 })
                 .collect();
+            crate::serve::server::annotate_handed_in(&mut active, &mut turns);
             crate::serve::server::mark_pings(&mut active, &mut pings, &focused);
             crate::serve::server::mark_hideable(&mut active);
+            crate::serve::server::mark_finished(&mut active, &reg);
+            crate::serve::server::mark_finished_sessions(&mut active, &reg, &mut ended_turns);
             for alert in remote_notifier.observe(&active) {
                 crate::serve::server::deliver_remote_alert(&alert, &reg);
             }

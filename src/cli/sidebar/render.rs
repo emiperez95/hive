@@ -459,6 +459,23 @@ impl App {
                     out.push(Line::styled(format!("{gutter}{line}"), t.dim()), whole(w));
                 }
             }
+            Item::Finished {
+                n,
+                open,
+                indent,
+                of,
+                ..
+            } => {
+                let caret = if *open { "▾" } else { "▸" };
+                let of = of.as_ref().map(|p| format!(" · {p}")).unwrap_or_default();
+                // The caret stands where the rows beside it have their title.
+                let text = format!(
+                    "{}{caret} {n} finished{of}",
+                    " ".repeat(*indent as usize + 2)
+                );
+                let fg = if hovered { t.muted } else { t.faint };
+                out.push(Line::styled(fit_cells(&text, w), base.fg(fg)), whole(w));
+            }
             Item::When(label) => {
                 out.push(Line::styled(format!(" {label}"), t.label()), vec![]);
             }

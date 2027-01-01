@@ -239,7 +239,9 @@ pub fn run_spawn(mut args: SpawnArgs) -> Result<()> {
         println!("  discuss mode: talk the feature through in its window; it offers to switch");
         println!("  to ship mode when the plan is agreed, and ships only on your yes");
     } else if args.ship {
-        println!("  ship mode: it builds, opens and reviews a PR, reports, then removes itself;");
+        println!(
+            "  ship mode: it builds, opens and reviews a PR, reports, then sleeps in its window;"
+        );
         println!("  questions arrive as `[hive msg]` — answer with `hive msg --reply-to <id>`");
     } else {
         println!(
@@ -439,6 +441,10 @@ pub fn run_ask(args: AskArgs) -> Result<()> {
     );
     println!("  its answer arrives as `[hive report]`, its questions as `[hive msg]` — read");
     println!("  both with `hive inbox`; `hive children` shows where it stands");
+    println!(
+        "  after its answer it sleeps in its window, and closes when unused for a day: `hive msg \
+         <id> -- …` wakes it for a follow-up"
+    );
     print_plan_note(args.plan, "that window");
     if let Some(note) = trust_note {
         println!("  note: {note}");
@@ -1215,13 +1221,25 @@ pub fn run_report(id: Option<String>, summary: Option<String>) -> Result<()> {
              once foreman has let it go"
         );
     }
+    // Only from inside: there is a turn to wait for. Its step looks at everything again, so a
+    // child that can't go stays awake.
+    let inside = crate::cli::fork::running_conversation_id().as_deref() == Some(child.as_str());
+    let sleeps = inside
+        && crate::cli::stage::defer(&["sleep", "--now", "--reported", &child])
+            .inspect_err(|e| {
+                crate::common::debug::debug_log(&format!("report {child}: stays awake: {e}"))
+            })
+            .is_ok();
     // The pointer is a nudge; the report is already safe in the inbox.
     match reports::spawn_detached(&["deliver", &manager]) {
-        Ok(()) if report.shared => {
-            println!("  the manager is being told; run `hive close`, then end your turn")
-        }
         Ok(()) => println!("  the manager is being told; your part is done — end your turn"),
         Err(e) => println!("  saved to its inbox, but the nudge couldn't start ({e})"),
+    }
+    if sleeps {
+        println!(
+            "  You sleep once it ends, and a message wakes you with all you know. Don't close"
+        );
+        println!("  yourself. After any further work, report again.");
     }
     Ok(())
 }

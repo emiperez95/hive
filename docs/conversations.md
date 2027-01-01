@@ -3,7 +3,7 @@
 Code: `common/registry.rs` (model, overlay), `common/conversations.rs` (the gather),
 `common/instances.rs`, `common/claude_sessions.rs`, `common/jsonl.rs`, `common/frozen.rs`,
 `common/activity.rs`, `common/foreman.rs`, `common/asleep.rs`, `common/run_work.rs`, `common/input_box.rs`,
-`cli/sleep_view.rs`, `cli/conversations.rs` (the TUI).
+`cli/sleep_view.rs`, `common/close_unused.rs`, `cli/conversations.rs` (the TUI).
 
 A conversation is `Live` only when a tmux window runs it now, or [foreman](#in-foreman) does, or a window shows its
 view while it [sleeps](#asleep); else `Closed`. Frozen, asleep and archived are facets, not states.
@@ -157,6 +157,7 @@ time: no pane id is recorded, since after a reboot it names another pane.
   is then the list of what to reopen, and one Claude started on its own would replace it. The message is delivered when
   the view is back.
 - A Claude that runs the conversation wins over the record, and its next hook removes it (`asleep::seen_running`).
+- A child that reports goes to sleep at the end of that turn, whatever `[sleep]` says ([children.md](children.md#after-the-report)).
 - Closing, freezing, and killing its session end the sleep (`asleep::forget`). Closing its tmux window by hand does not: that
   looks like a reboot.
 

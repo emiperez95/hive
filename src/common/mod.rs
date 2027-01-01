@@ -6,6 +6,8 @@ pub mod asleep;
 // Is a conversation's prompt cache still warm? Read from the transcript's usage fields.
 pub mod cache_warmth;
 pub mod chrome;
+// Closes the window of a conversation that nobody uses, or that `hive close` names.
+pub mod close_unused;
 // Claude's own per-process session registry — the first-party status source.
 pub mod claude_sessions;
 pub mod config;
@@ -16,6 +18,8 @@ pub mod conversations;
 pub mod debug;
 // The remote view: other machines' conversations, polled and merged as rows here.
 pub mod federation;
+// Children that reported and sleep: who they are, and what becomes of them.
+pub mod finished;
 // Which conversations foreman (another program) runs: listed, never opened or typed into.
 pub mod foreman;
 // Split a conversation in two: `--resume <id> --fork-session` in another window.

@@ -133,10 +133,24 @@ pub fn run_msg(args: MsgArgs) -> Result<()> {
     if let Err(e) = reports::spawn_detached(&["deliver", &to]) {
         println!("  in its inbox, but the nudge couldn't start ({e})");
     }
+    if let Some(why) = reports::only_filed(&to) {
+        print_only_filed(&to, &why, true);
+    }
     if args.wait {
         return crate::cli::stage::run_wait(WaitMode::Reply, Some(id), Some(me), false);
     }
     Ok(())
+}
+
+/// Say that nobody reads the message for now. `here`: a link to it works on this machine.
+fn print_only_filed(to: &str, why: &str, here: bool) {
+    println!("  ! {why}");
+    if here {
+        println!(
+            "    `hive link {}` prints a link for the human that opens it. Or start a new one.",
+            short(to)
+        );
+    }
 }
 
 /// A message to a child on another machine: queued in this conversation's outbox (with
@@ -168,6 +182,9 @@ fn send_remote(me: &str, to: &str, remote: &str, msg: Report, wait: bool) -> Res
             }
             if a.posted.contains(&id) {
                 println!("Sent {id} to {} ({place}) on @{remote}{needed}", short(to));
+                if let Some(x) = a.notes.iter().find(|x| x.id == id) {
+                    print_only_filed(to, &x.why, false);
+                }
             } else {
                 let why = a.failed.iter().find(|x| x.id == id).map(|x| x.why.clone());
                 queued(&why.unwrap_or_else(|| "it was not answered".into()));

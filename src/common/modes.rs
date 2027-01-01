@@ -571,7 +571,15 @@ mod tests {
         assert_eq!(Mode::parse("off"), None);
         assert_eq!(Mode::parse("discuss"), Some(Mode::Discuss));
         assert_eq!(Mode::parse(Mode::Discuss.name()), Some(Mode::Discuss));
-        assert!(SHIP_MD.contains("hive close --delete-worktree"));
+        // A child reports and sleeps; who merged its work removes it, by the same approval.
+        for md in [SHIP_MD, TASK_MD, DISCUSS_MD] {
+            assert!(!md.contains("--delete-worktree"));
+        }
+        assert!(SHIP_MD.contains("don't close it") && SHIP_MD.contains("**report again**"));
+        for md in [ORCHESTRATOR_MD, COORDINATOR_MD] {
+            assert!(md.contains("hive close --id <child> --delete-worktree"));
+        }
+        assert!(ORCHESTRATOR_MD.contains("covers this: don't ask again"));
         assert!(SHIP_MD.contains("hive msg parent --wait"));
         assert!(ORCHESTRATOR_MD.contains("--ship"));
         assert!(ORCHESTRATOR_MD.contains("--discuss"));
@@ -615,7 +623,7 @@ mod tests {
         assert!(task.contains("hive msg parent --wait"));
         assert!(coordinator.contains("never give that yes yourself"));
         assert!(task.contains("hive report"));
-        assert!(task.contains("Never with `--delete-worktree`"));
+        assert!(task.contains("don't close it yourself") && task.contains("another `hive report`"));
         for cmd in ["hive ask", "hive overview", "hive read", "hive wait --any"] {
             assert!(coordinator.contains(cmd), "missing '{cmd}'");
         }

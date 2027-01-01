@@ -10,9 +10,15 @@ use crate::common::reports::short;
 /// What going to sleep loses that hive can't see, so can't refuse for.
 pub const LOST: &str = "\"Allow for this session\" answers end with it: Claude asks again.";
 
-pub fn run_sleep(id: Option<String>, now: bool) -> Result<()> {
+/// `reported`: the step that `hive report` leaves for the end of its turn.
+pub fn run_sleep(id: Option<String>, now: bool, reported: bool) -> Result<()> {
     let s = subject(id)?;
     let id = s.conv.id.as_str();
+    if reported {
+        crate::common::finished::sleep_after_report(id)?;
+        println!("{} sleeps: it reported", short(id));
+        return Ok(());
+    }
     if s.mid_turn && !now {
         defer(&["sleep", "--now", id])?;
         println!("Will put this conversation to sleep when this turn ends.");

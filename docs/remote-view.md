@@ -113,7 +113,8 @@ a fake ssh). Over the ssh the remote already has: no web endpoint, no API auth.
   (`--reply-to` on a line with `host`, or `child:<project>`) is appended to the outbox first (with
   `host`: the queue), posted, and retried by the relay with the same id; the remote skips an id it has.
 - **The relay runs while there is something to fetch**: a child out, a child still open there (it may
-  write again), a message not posted, a question sent there with no answer. It polls every 10 s, then
+  write again; not one that is [finished](children.md#after-the-report) and sleeps, or there would be an ssh call every 30 s for a
+  day: posting a message to it starts the relay again), a message not posted, a question sent there with no answer. It polls every 10 s, then
   30 s, backing off on failures; `hive inbox` fetches at once; `hive children`, `wait` and `msg` restart
   one that died, and so does `hive web` every minute (`relay::sweep`): a manager that sleeps for `hive wait`
   runs nothing itself, and its remote child counts as out until a report arrives.

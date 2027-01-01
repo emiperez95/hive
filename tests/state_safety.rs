@@ -69,7 +69,8 @@ slug=$(printf %s "$PWD" | tr / -)
 mkdir -p "$cfg/sessions" "$cfg/projects/$slug"
 t="$cfg/projects/$slug/$id.jsonl"
 [ -e "$t" ] || printf '{"type":"user","cwd":"%s","sessionId":"%s","timestamp":"%s","message":{"role":"user","content":"hi"}}\n' "$PWD" "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$t"
-printf '{"pid":%s,"sessionId":"%s","status":"idle"}' $$ "$id" > "$cfg/sessions/$$.json"
+printf '{"pid":%s,"sessionId":"%s","status":"idle","startedAt":%s000}' $$ "$id" "$(date +%s)" > "$cfg/sessions/$$.json"
+printf '────────\n❯ \n────────\n'
 sleep 600
 "#,
         );
@@ -766,6 +767,86 @@ fn close_keeps_a_worktree_with_commits_that_exist_only_there() {
     let out = w.close_with_worktree(C);
     assert!(!out.contains("Kept"), "{out}");
     assert!(!wt.exists());
+}
+
+/// What a manager runs once the human approved the merge: all of it goes, the branches that were
+/// made there too, or nothing does.
+#[test]
+fn a_manager_removes_a_merged_child_with_its_worktree_and_branches_or_not_at_all() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("merged");
+    let wt = w.feat();
+    let front = w.root.join("front");
+    let close = ["close", "--id", A, "--delete-worktree"];
+    let pane = w.claude(FEAT, A, &wt);
+    // Nothing is closed while something would be lost.
+    let refused = |why: &str| {
+        let (ok, out) = w.hive(&close, "");
+        assert!(!ok && out.contains("nothing was closed"), "{out}");
+        assert!(out.contains(why), "{out}");
+        assert!(w.panes().contains(&pane) && wt.is_dir());
+    };
+    std::fs::write(wt.join("new"), "x").unwrap();
+    refused("uncommitted changes");
+    std::fs::remove_file(wt.join("new")).unwrap();
+    git(&wt, &["commit", "-q", "--allow-empty", "-m", "precious"]);
+    refused("1 commit(s) on feat");
+    git(&wt, &["push", "-q", "origin", "feat"]);
+    let other = w.claude("elsewhere", B, &wt);
+    refused("another Claude is running there");
+    w.tmux(&["kill-pane", "-t", &other]);
+
+    // One follow-up was merged, another waits for its review, and one exists only here.
+    for (branch, pushed) in [("second", true), ("open", true), ("local", false)] {
+        git(&wt, &["checkout", "-q", "-b", branch, "feat"]);
+        git(&wt, &["commit", "-q", "--allow-empty", "-m", branch]);
+        if pushed {
+            git(&wt, &["push", "-q", "origin", branch]);
+        }
+    }
+    git(&wt, &["checkout", "-q", "feat"]);
+    git(&front, &["branch", "-q", "not-its", "main"]);
+    git(&front, &["merge", "-q", "--no-ff", "-m", "pr", "second"]);
+    git(&front, &["push", "-q", "origin", "main"]);
+    // It sleeps by then, as a child that reported does.
+    w.ok(&["sleep", A]);
+    let out = w.ok(&close);
+    assert!(out.contains("Removed branch 'second'"), "{out}");
+    assert!(
+        out.contains("'open'") && out.contains("not merged"),
+        "{out}"
+    );
+    assert!(
+        out.contains("'local'") && out.contains("not on any remote"),
+        "{out}"
+    );
+    assert!(!wt.exists() && !w.panes().contains(&pane), "{out}");
+    let left = git(&front, &["branch", "--format=%(refname:short)"]);
+    let left: Vec<&str> = left.lines().collect();
+    assert_eq!(left, ["local", "main", "not-its", "open"], "{out}");
+}
+
+/// A child that was closed before, or whose view is gone, leaves its worktree to be removed.
+#[test]
+fn the_worktree_of_a_closed_child_goes_by_the_same_command() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("clgone");
+    let close = ["close", "--id", A, "--delete-worktree"];
+    for how in ["closed", "asleep"] {
+        let wt = w.feat();
+        let pane = w.claude(FEAT, A, &wt);
+        if how == "asleep" {
+            w.ok(&["sleep", A]);
+        }
+        w.tmux(&["kill-pane", "-t", &pane]);
+        let out = w.ok(&close);
+        assert!(!wt.exists(), "{how}: {out}");
+        git(&w.root.join("front"), &["push", "-q", "origin", ":feat"]);
+    }
 }
 
 #[test]
