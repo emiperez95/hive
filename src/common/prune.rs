@@ -327,44 +327,83 @@ pub fn branches_made_in(dir: &str) -> Vec<String> {
     used.into_iter().map(|(name, _)| name).collect()
 }
 
-/// May local `branch` go because its work is merged? Nothing has it checked out, every commit is
-/// on a remote, and the main branch of a remote, or `base` there, holds them all. What was merged
-/// a moment ago on the server is fetched once to see that.
-pub fn merged_verdict(repo: &str, branch: &str, base: Option<&str>) -> Verdict {
-    let all = list_worktrees(repo);
-    // The main checkout is always listed.
-    if all.is_empty() {
-        return Verdict::Keep("can't list the worktrees".into());
-    }
-    let out = all.iter().any(|w| w.branch.as_deref() == Some(branch));
-    if let keep @ Verdict::Keep(_) = branch_verdict(out, branch_unpushed(repo, branch)) {
-        return keep;
-    }
-    let remotes = git(repo, &["remote"]).unwrap_or_default();
-    let held = || {
-        remotes.lines().any(|r| {
-            let of = |b: &str| format!("refs/remotes/{r}/{b}");
-            // A base can be given as `origin/main` too.
-            let base = base.map(|b| of(b.strip_prefix(&format!("{r}/")).unwrap_or(b)));
-            base.into_iter().chain([of("HEAD")]).any(|into| {
-                let tip = format!("refs/heads/{branch}");
-                git(repo, &["merge-base", "--is-ancestor", &tip, &into]).is_some()
-            })
-        })
-    };
-    if held() {
-        return Verdict::Remove;
-    }
-    if std::env::var_os(crate::common::worktree::NO_FETCH_ENV).is_none() {
-        for r in remotes.lines() {
-            let fetch = crate::common::gitcmd::read_only(repo, &["fetch", "--quiet", r]);
-            crate::common::gitcmd::run_capped(fetch, Duration::from_secs(20));
+/// Which local branches may go because their work is merged into `base`.
+pub struct Merged<'a> {
+    repo: &'a str,
+    base: &'a str,
+    /// The fetch that is made at most once, and whether every remote answered.
+    fetched: Option<bool>,
+}
+
+impl<'a> Merged<'a> {
+    pub fn into(repo: &'a str, base: &'a str) -> Self {
+        Merged {
+            repo,
+            base,
+            fetched: None,
         }
-        if held() {
+    }
+
+    /// May local `branch` go? Nothing has it checked out, every commit is on a remote, and `base`
+    /// or the main branch of a remote holds them all. What was merged a moment ago on the server
+    /// is fetched to see that.
+    pub fn verdict(&mut self, branch: &str) -> Verdict {
+        let repo = self.repo;
+        let all = list_worktrees(repo);
+        // The main checkout is always listed.
+        if all.is_empty() {
+            return Verdict::Keep("can't list the worktrees".into());
+        }
+        let out = all.iter().any(|w| w.branch.as_deref() == Some(branch));
+        if let keep @ Verdict::Keep(_) = branch_verdict(out, branch_unpushed(repo, branch)) {
+            return keep;
+        }
+        let Some(remotes) = git(repo, &["remote"]) else {
+            return Verdict::Keep("can't tell whether its work is merged".into());
+        };
+        if self.held(&remotes, branch) {
             return Verdict::Remove;
         }
+        let fetched = match self.fetched {
+            Some(done) => done,
+            None => {
+                let done = fetch_all(repo, &remotes);
+                self.fetched = Some(done);
+                if self.held(&remotes, branch) {
+                    return Verdict::Remove;
+                }
+                done
+            }
+        };
+        Verdict::Keep(match fetched {
+            true => "its work is not merged".into(),
+            false => "can't tell whether its work is merged: the remote was not asked".into(),
+        })
     }
-    Verdict::Keep("its work is not merged".into())
+
+    fn held(&self, remotes: &str, branch: &str) -> bool {
+        remotes.lines().any(|r| {
+            // A base can be given as `origin/main` too.
+            let base = self
+                .base
+                .strip_prefix(&format!("{r}/"))
+                .unwrap_or(self.base);
+            [base, "HEAD"].iter().any(|into| {
+                let into = format!("refs/remotes/{r}/{into}");
+                let tip = format!("refs/heads/{branch}");
+                git(self.repo, &["merge-base", "--is-ancestor", &tip, &into]).is_some()
+            })
+        })
+    }
+}
+
+/// Fetch every remote. `false` when one didn't answer, or none may be asked.
+fn fetch_all(repo: &str, remotes: &str) -> bool {
+    std::env::var_os(crate::common::worktree::NO_FETCH_ENV).is_none()
+        && remotes.lines().fold(true, |all, r| {
+            let fetch = crate::common::gitcmd::read_only(repo, &["fetch", "--quiet", r]);
+            crate::common::gitcmd::run_capped(fetch, Duration::from_secs(20)).is_some() && all
+        })
 }
 
 /// Why the commits checked out in `w` would be lost with its record: no branch, tag or remote
@@ -522,7 +561,7 @@ prunable gitdir file points to non-existent location
     fn a_branch_goes_when_it_is_on_the_remote_and_merged_there() {
         let (root, git) = with_worktree("merged");
         let repo = root.join("repo");
-        let verdict = |b: &str| merged_verdict(repo.to_str().unwrap(), b, Some("main"));
+        let verdict = |b: &str| Merged::into(repo.to_str().unwrap(), "main").verdict(b);
         let kept = |b: &str, why: &str| match verdict(b) {
             Verdict::Keep(said) => assert!(said.contains(why), "{b}: {said}"),
             Verdict::Remove => panic!("{b} would go"),
@@ -541,6 +580,10 @@ prunable gitdir file points to non-existent location
             &["merge", "-q", "--no-ff", "-m", "pr", "origin/second"],
         );
         git("other", &["push", "-q", "origin", "main"]);
+        let remote = root.join("remote");
+        std::fs::rename(&remote, root.join("away")).unwrap();
+        kept("second", "the remote was not asked");
+        std::fs::rename(root.join("away"), &remote).unwrap();
         assert_eq!(verdict("second"), Verdict::Remove);
         kept("no-such", "can't tell");
         std::fs::remove_dir_all(&root).unwrap();

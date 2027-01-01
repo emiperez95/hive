@@ -5289,7 +5289,7 @@ function renderProject(i) {
   </div>`;
   if (!open) {
     // Its finished ones are in here too, and not at the end of the list.
-    for (const pl of i.places) for (const w of (pl.s && pl.s.windows) || []) takeFinished(w.session_id, true);
+    for (const pl of i.places) for (const w of pl.s ? awake(pl.s) : []) takeFinished(w.session_id, true);
     finishedIn(p.key);
     return h;
   }

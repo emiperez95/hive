@@ -113,11 +113,13 @@ a fake ssh). Over the ssh the remote already has: no web endpoint, no API auth.
   (`--reply-to` on a line with `host`, or `child:<project>`) is appended to the outbox first (with
   `host`: the queue), posted, and retried by the relay with the same id; the remote skips an id it has.
 - **The relay runs while there is something to fetch**: a child out, a child still open there (it may
-  write again; not one that is [finished](children.md#after-the-report) and sleeps, or there would be an ssh call every 30 s for a
-  day: posting a message to it starts the relay again), a message not posted, a question sent there with no answer. It polls every 10 s, then
+  write again), a message not posted, a question sent there with no answer. It polls every 10 s, then
   30 s, backing off on failures; `hive inbox` fetches at once; `hive children`, `wait` and `msg` restart
   one that died, and so does `hive web` every minute (`relay::sweep`): a manager that sleeps for `hive wait`
   runs nothing itself, and its remote child counts as out until a report arrives.
+- **A child that is [finished](children.md#after-the-report) and sleeps there doesn't keep it running**, or there would be an ssh
+  call every 30 s for a day. A message to it starts the relay again. One that a person wakes there can report too: `hive web` makes one pass every
+  10 minutes for those (`relay::look_at_resting`), and `hive inbox` asks at once.
 - The remote answers each posted message on its own: **posted**; **refused** for good (not a child of
   the sender there), which leaves the queue, and `hive` files a notice in the manager's inbox that
   answers it (a `--wait` on it wakes, and the reply it carried no longer counts as answering:

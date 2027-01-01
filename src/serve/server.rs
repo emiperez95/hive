@@ -1097,22 +1097,14 @@ pub(crate) fn annotate_handed_in(
 
 /// Mark the finished children, which the lists fold away: one that handed in its work, sleeps,
 /// and wants nothing of a person (as in [`mark_hideable`]). Not one that waits for something, or
-/// that started a listed conversation which is not finished itself. The one place that decides
-/// it. Runs after `annotate_handed_in` and `mark_pings`.
+/// that started a listed conversation which is not finished itself. Together with
+/// [`mark_finished_sessions`], for those whose Claude ended, this decides it for every list.
+/// Runs after `annotate_handed_in` and `mark_hideable`.
 ///
 /// What a manager's marks count as its children no longer has the finished ones in it.
 pub(crate) fn mark_finished(views: &mut [SessionView], reg: &ConversationRegistry) {
-    let over = |w: &WindowView| {
-        w.handed_in
-            && w.asleep.is_some()
-            && w.status.is_none()
-            && w.host.is_none()
-            && !w.unseen
-            && !w
-                .marks
-                .as_ref()
-                .is_some_and(|m| m.has_open_messages() || m.waiting.is_some())
-    };
+    let waits = |w: &WindowView| w.marks.as_ref().is_some_and(|m| m.waiting.is_some());
+    let over = |w: &WindowView| w.hideable && w.handed_in && !waits(w);
     let parent_of = |w: &WindowView| w.marks.as_ref().and_then(|m| m.reports_to.clone());
     let all = || views.iter().flat_map(|s| &s.windows);
     let mut done: HashSet<String> = all()
@@ -1134,7 +1126,7 @@ pub(crate) fn mark_finished(views: &mut [SessionView], reg: &ConversationRegistr
     let mut finished_of: HashMap<String, u32> = HashMap::new();
     for w in views.iter_mut().flat_map(|s| s.windows.iter_mut()) {
         let id = w.session_id.as_ref().filter(|id| done.contains(*id));
-        w.finished = id.and(parent_of(w)).map(|m| fold_of(m, reg));
+        w.finished = id.and_then(|id| Some(fold_of(parent_of(w)?, id, reg)));
         if let Some(f) = &w.finished {
             *finished_of.entry(f.manager.clone()).or_default() += 1;
         }
@@ -1147,9 +1139,15 @@ pub(crate) fn mark_finished(views: &mut [SessionView], reg: &ConversationRegistr
     }
 }
 
-/// Where the fold of `manager`'s finished children goes.
-fn fold_of(manager: String, reg: &ConversationRegistry) -> crate::common::finished::Finished {
-    let project = reg.conversations.get(manager.as_str()).and_then(|c| {
+/// Where the fold with `child` of `manager` goes: in the child's own project, when that of the
+/// manager is not known.
+fn fold_of(
+    manager: String,
+    child: &str,
+    reg: &ConversationRegistry,
+) -> crate::common::finished::Finished {
+    let of = |id: &str| reg.conversations.get(id).filter(|c| c.parent.is_some());
+    let project = of(&manager).or_else(|| of(child)).and_then(|c| {
         let key = c.parent.as_deref()?.split('/').next()?;
         // As the lists name a project there.
         Some(match &c.host {
@@ -1169,8 +1167,9 @@ pub(crate) fn mark_finished_sessions(
     turns: &mut crate::common::finished::Turns,
 ) {
     let empty = |v: &SessionView| v.windows.is_empty() && v.host.is_none() && !v.skipped;
+    let mut asked = HashSet::new();
     if !views.iter().any(empty) {
-        return;
+        return turns.keep(&asked);
     }
     let sidecar = crate::common::registry::ConversationSidecar::load();
     let worktrees = crate::common::worktree::WorktreeState::load();
@@ -1194,11 +1193,13 @@ pub(crate) fn mark_finished_sessions(
         };
         let open =
             crate::common::reports::conv_marks(id, &sidecar).is_some_and(|m| m.has_open_messages());
+        asked.insert(id.to_string());
         if o.shared_checkout || open || !crate::common::finished::handed_in(id, o, turns) {
             continue;
         }
-        v.finished = o.reports_to.clone().map(|m| fold_of(m, reg));
+        v.finished = o.reports_to.clone().map(|m| fold_of(m, id, reg));
     }
+    turns.keep(&asked);
 }
 
 /// The total order behind both the sidebar's attention view and `cycle-free`.
@@ -2410,6 +2411,7 @@ mod tests {
                 all.push(w);
             }
             let mut views = vec![session("s", false, all)];
+            mark_hideable(&mut views);
             mark_finished(&mut views, &ConversationRegistry::default());
             views.remove(0).windows
         };
@@ -2450,10 +2452,12 @@ mod tests {
             .unwrap();
             reg.conversations.insert(id.to_string(), c);
         }
-        let of = |id: &str| fold_of(id.into(), &reg).project;
+        let of = |id: &str| fold_of(id.into(), "no child", &reg).project;
         assert_eq!(of("here").as_deref(), Some("hive"));
         assert_eq!(of("there").as_deref(), Some("hive @mini"));
         assert_eq!(of("unknown"), None);
+        let own = fold_of("unknown".into(), "here", &reg).project;
+        assert_eq!(own.as_deref(), Some("hive"));
     }
 
     #[test]

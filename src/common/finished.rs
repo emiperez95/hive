@@ -53,7 +53,8 @@ pub fn handed_in(id: &str, o: &ConversationOverlay, turns: &mut Turns) -> bool {
         return false;
     };
     let came = |r: &reports::Report| time(&r.at).is_none_or(|at| at > reported);
-    let told = Inbox::of(id).is_ok_and(|i| i.load().iter().flatten().any(came));
+    let inbox = Inbox::of(id).and_then(|i| i.load_strict());
+    let told = inbox.map_or(true, |all| all.iter().any(came));
     !told && !turns.since(id, reported)
 }
 
@@ -144,8 +145,9 @@ fn turn_since(transcript: &Path, reported: DateTime<Utc>) -> bool {
     }
 }
 
-/// Something to work on: a prompt, whoever sent it, also one typed while a turn ran. Not a
-/// tool's result, and not what Claude writes for itself.
+/// Something to work on: a prompt, whoever sent it, also one typed while a turn ran, and the
+/// notice of background work that starts a turn. Not one that only joins a turn, not a tool's
+/// result, and not what Claude writes for itself.
 fn begins_turn(v: &Value) -> bool {
     if v["isSidechain"] == true || v["isMeta"] == true || v["isCompactSummary"] == true {
         return false;
@@ -212,6 +214,12 @@ fn may_close(
         && handed_in(id, o, turns)
 }
 
+/// Is something from before its report still open with `id`: a message it did not read, a reply
+/// that it owes?
+fn has_open_messages(id: &str, sidecar: &ConversationSidecar) -> bool {
+    reports::conv_marks(id, sidecar).is_some_and(|m| m.has_open_messages())
+}
+
 /// Held by the data thread of `hive web`.
 pub struct Watch {
     last: Option<Instant>,
@@ -266,16 +274,21 @@ fn close_unused_ones(
     screens: &Screens,
     said: &Mutex<HashSet<String>>,
 ) {
-    let sidecar = match ConversationSidecar::load_strict() {
-        Ok(s) => s.conversations,
-        Err(e) => return say(said, &format!("nothing is closed: {e}")),
+    let mut turns = Turns::default();
+    let mut may_go = |c: &Conversation| -> Result<bool> {
+        let (sidecar, id) = (ConversationSidecar::load_strict()?, c.id.as_str());
+        let o = sidecar.conversations.get(id);
+        let over = o.is_some_and(|o| may_close(c, o, unused, Utc::now(), &mut turns));
+        Ok(over && !has_open_messages(id, &sidecar))
     };
-    let (mut turns, now) = (Turns::default(), Utc::now());
-    let over = asleep.iter().filter(|c| {
-        let o = sidecar.get(c.id.as_str());
-        o.is_some_and(|o| may_close(c, o, unused, now, &mut turns))
-    });
-    let over: Vec<&Conversation> = over.collect();
+    let mut over = Vec::new();
+    for c in asleep {
+        match may_go(c) {
+            Ok(true) => over.push(c),
+            Ok(false) => {}
+            Err(e) => return say(said, &format!("nothing is closed: {e}")),
+        }
+    }
     if over.is_empty() {
         return;
     }
@@ -288,8 +301,20 @@ fn close_unused_ones(
         let Some(c) = reg.conversations.get(id).filter(|c| c.is_asleep()) else {
             continue;
         };
+        if !may_go(c).unwrap_or(false) {
+            continue;
+        }
         match close_unused::close_one(c, &reg, unused, &shown) {
-            Ok(()) => persistence::append_log(LOG, &format!("closed {} ({place})", short(id))),
+            Ok(()) => {
+                persistence::append_log(LOG, &format!("closed {} ({place})", short(id)));
+                // Filed in the very moment of the close: whoever sent it was not told of that.
+                if Inbox::of(id).is_ok_and(|i| i.unannounced() > 0) {
+                    let back = crate::common::conversations::bring_back(id, None);
+                    let how =
+                        back.map_or_else(|e| format!("not reopened: {e}"), |_| "reopened".into());
+                    persistence::append_log(LOG, &format!("{} got a message: {how}", short(id)));
+                }
+            }
             Err(e) => say(said, &format!("{} ({place}) stays: {e}", short(id))),
         }
     }
@@ -356,6 +381,10 @@ mod tests {
         };
         assert!(with("typed", &[queued("prompt")]));
         assert!(!with("task", &[queued("task-notification")]));
+        // The same notice after the turn is a turn of its own.
+        let mut notice = prompt(20);
+        notice["turnOrigin"] = json!("task_notification");
+        assert!(with("notice", &[notice]));
     }
 
     #[test]
@@ -373,6 +402,48 @@ mod tests {
         assert!(since("young", &[reply(30)]));
         assert!(since("empty", &[]));
         assert!(turn_since(Path::new("/nowhere.jsonl"), Utc::now()));
+    }
+
+    #[test]
+    fn only_an_asked_child_that_was_long_unused_closes() {
+        let id = "00000000-0000-4000-8000-0000000000f2";
+        let file = std::env::temp_dir().join(format!("hive-fin-close-{}", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        let of = std::fs::metadata(&file).unwrap().modified().ok();
+        let now = time("2027-01-02T10:00:00Z").unwrap();
+        let ago = |h: i64| Some((now - chrono::TimeDelta::hours(h)).to_rfc3339());
+        let may = |change: &dyn Fn(&mut Conversation, &mut ConversationOverlay)| {
+            let mut c: Conversation = serde_json::from_value(json!({
+                "id": id, "cwd": "/p", "lifecycle": "Live",
+                "last_activity": ago(24), "asleep": ago(24),
+            }))
+            .unwrap();
+            let mut o = ConversationOverlay {
+                reports_to: Some("m".into()),
+                reported_at: ago(25),
+                shared_checkout: true,
+                ..Default::default()
+            };
+            change(&mut c, &mut o);
+            let look = Look {
+                transcript: file.clone(),
+                of: (1, of, time(&ago(25).unwrap()).unwrap()),
+                began: false,
+            };
+            let mut turns = Turns(HashMap::from([(id.to_string(), look)]));
+            may_close(&c, &o, UNUSED, now, &mut turns)
+        };
+        assert!(may(&|_, _| {}), "exactly a day");
+        assert!(!may(&|c, _| c.last_activity = ago(23)));
+        assert!(!may(&|c, _| c.last_activity = None));
+        assert!(!may(&|c, _| c.asleep = ago(23)), "woken and asleep again");
+        assert!(!may(&|c, _| c.asleep = Some(String::new())), "not known");
+        assert!(!may(&|c, _| c.asleep = ago(-1)), "the clock was set back");
+        assert!(!may(&|c, _| c.host = Some("mini".into())));
+        assert!(!may(&|c, _| c.foreman = Some("lane".into())));
+        assert!(!may(&|_, o| o.shared_checkout = false), "it has a worktree");
+        assert!(!may(&|_, o| o.reported_at = None));
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

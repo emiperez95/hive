@@ -185,8 +185,8 @@ pub struct WindowView {
     /// Absent from an older dashboard: then nothing is folded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished: Option<crate::common::finished::Finished>,
-    /// It reported, and nothing came to it since (`finished::handed_in`), whatever it does now.
-    /// Read for `mark_pings` and `mark_finished`, so it is not sent.
+    /// It reported, and nothing came to it since (`finished::handed_in`). False while it works:
+    /// its transcript is not read then. For `mark_pings` and `mark_finished`, so it is not sent.
     #[serde(skip)]
     pub handed_in: bool,
     /// Automatic sleep would end this Claude, and something is in the way: what, as of its last

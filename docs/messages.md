@@ -57,10 +57,11 @@ hive close [--id <conv>] --delete-worktree                           # deferred 
   they no longer owe a reply. For a child whose question the human answered in its own window.
 - **Addresses** (v1): full id, short id, `parent`, `child:<branch>`, `child:<project>` (one started by `hive ask`). Resolved and
   validated like every other id (`resolve_id`); the inbox file name is only ever a full id.
-- `hive close --delete-worktree`: after the turn ends, close the window, then
+- `hive close --delete-worktree`, run on itself: after the turn ends, close the window, then
   `hive wt delete` the worktree — **only if nothing exists only there and no other Claude runs there**
   (see [children.md](children.md), "Acting on yourself"), else close only and say why in
-  `after-turn.log`. Refuses while the conversation has children still out.
+  `after-turn.log`. Refuses while the conversation has children still out. With `--id` of another conversation it
+  runs at once, and closes nothing when the worktree has to stay.
 
 ## Delivery
 

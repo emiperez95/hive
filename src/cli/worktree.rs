@@ -376,6 +376,25 @@ pub fn run_wt_delete(project: &str, branch: &str, keep_branch: bool, force: bool
     Ok(())
 }
 
+/// What [`run_wt_delete`] refuses before it does anything, for a caller that does something
+/// else first.
+pub fn check_deletable(wt: &crate::common::worktree::WorktreeEntry) -> Result<()> {
+    let registry = ProjectRegistry::load_strict()?;
+    if !registry.projects.contains_key(&wt.project_key) {
+        bail!(
+            "nothing was closed or deleted: project '{}' is not registered",
+            wt.project_key
+        );
+    }
+    if is_main_checkout(std::path::Path::new(&wt.path), &registry) {
+        bail!(
+            "nothing was closed or deleted: {} is a main checkout, not a linked worktree",
+            wt.path
+        );
+    }
+    Ok(())
+}
+
 /// Is `path` a repository's main working tree, or the root of any registered project? A
 /// linked worktree's `.git` is a file; a main checkout's is a directory.
 fn is_main_checkout(path: &std::path::Path, projects: &ProjectRegistry) -> bool {

@@ -203,9 +203,9 @@ pushed, on its branch and on whatever is checked out there, the tree is clean, a
 its session or directory.
 
 - **Run on another conversation** (`--id`, without `--now`) it is all or nothing: those checks come before the close, and it
-  refuses while that one works or waits for an answer. It also takes one that sleeps without a view, or was closed before.
+  refuses while that one works, waits for an answer or has work in the background. It also takes one that sleeps without a view, or was closed before.
 - **Run on itself** it closes in any case, and the worktree stays when something would be lost.
-- **Other branches that were made in the worktree go too, once merged** (`prune::branches_made_in`, `merged_verdict`). Made there =
+- **Other branches that were made in the worktree go too, once merged** (`prune::branches_made_in`, `Merged`). Made there =
   by the worktree's own reflog, its first checkout is the moment it was created. Merged = every commit is on a remote, and a
   remote's base or main branch has them all; it fetches once when that isn't so yet. One that is only pushed, squash-merged or local stays,
   and the output names it.

@@ -636,6 +636,18 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
     let before = calls();
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(calls(), before, "{}", log());
+    // Woken there by hand it reports again: the inbox asks for that too.
+    w.ok("b", &["wake", &child]);
+    w.ok("b", &["report", "--id", &child, "--", "By hand."]);
+    let news = w.ok("a", &["inbox", "--id", &manager]);
+    let state = w.read(&format!("a/.hive/cache/inbox/{manager}.relay-mini.json"));
+    assert!(
+        news.contains("By hand."),
+        "{news}\n{state}\n{}\n{:?}",
+        log(),
+        w.inbox("b", &manager)
+    );
+    w.ok("b", &["sleep", &child]);
     let to = ["msg", "child:argus", "--id", &manager, "--", "And now?"];
     let out = w.ok("a", &to);
     assert!(

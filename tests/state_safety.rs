@@ -815,7 +815,7 @@ fn a_manager_removes_a_merged_child_with_its_worktree_and_branches_or_not_at_all
     let out = w.ok(&close);
     assert!(out.contains("Removed branch 'second'"), "{out}");
     assert!(
-        out.contains("'open'") && out.contains("not merged"),
+        out.contains("'open'") && out.contains("the remote was not asked"),
         "{out}"
     );
     assert!(

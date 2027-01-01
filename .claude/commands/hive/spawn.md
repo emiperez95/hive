@@ -56,7 +56,8 @@ hive appends the instruction to run `hive report` when finished; don't write tha
   `hive msg <id> -- '<text>'`: it wakes with all it knows, and reports again.
 - Once its work is merged, remove it in the same step: `hive close --id <id> --delete-worktree`
   (window, worktree, its branch, and merged branches made there). The human's approval of the
-  merge covers that. It refuses, and closes nothing, when anything is not on a remote.
+  merge covers that. It refuses, and closes nothing, when anything is not on a remote: after a
+  local merge, push first.
 - A child may ASK you something: a line starting `[hive msg]` arrives. Run `hive inbox`,
   then answer with `hive msg --reply-to <id> -- '<answer>'` (ask the human first if you
   don't know).

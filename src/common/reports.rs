@@ -361,6 +361,17 @@ impl Inbox {
         read_lines(&self.file())
     }
 
+    /// [`load`](Self::load), for what acts on a message *not* being there. No file is an empty
+    /// inbox; one that can't be read, or a line that can't, is an error.
+    pub fn load_strict(&self) -> Result<Vec<Report>> {
+        match std::fs::read_to_string(self.file()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            text => text.map(drop)?,
+        }
+        let lines = self.load().into_iter().collect::<Option<Vec<_>>>();
+        lines.ok_or_else(|| anyhow!("a line in the inbox of {} can't be read", self.manager))
+    }
+
     pub fn state(&self) -> InboxState {
         std::fs::read_to_string(self.state_file())
             .ok()
@@ -880,15 +891,15 @@ pub fn only_filed(to: &str) -> Option<String> {
     if c.is_some_and(|c| c.runs_here() || c.is_asleep()) {
         return None;
     }
-    let frozen = c.is_some_and(|c| c.is_frozen());
-    Some(match frozen {
-        // It may be this message that it was frozen for, by an older hive.
-        true if o.and_then(armed_wait).is_some() => return None,
-        true => "it is FROZEN, so this was only filed: it reads it once someone thaws it".into(),
-        false => {
-            "it is CLOSED, so this was only filed: it reads it once someone opens it again".into()
-        }
-    })
+    if !c.is_some_and(|c| c.is_frozen()) {
+        let why = "it is CLOSED, so this was only filed: it reads it once someone opens it again";
+        return Some(why.into());
+    }
+    // It may be this message that it was frozen for, by an older hive.
+    if o.and_then(armed_wait).is_some() {
+        return None;
+    }
+    Some("it is FROZEN, so this was only filed: it reads it once someone thaws it".into())
 }
 
 // ── Waiting: a manager that freezes itself until its children are done ──────────────

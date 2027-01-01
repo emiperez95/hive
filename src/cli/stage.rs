@@ -193,6 +193,8 @@ pub fn run_close(id: Option<String>, now: bool, delete_worktree: bool) -> Result
     // Asked by another one, such as its manager after the merge: all of it, or nothing. One that
     // closes itself (and its later step, `--now`) is done with its window in any case.
     if !s.mid_turn && !now {
+        // First what the deletion itself refuses, which would come after the close.
+        crate::cli::worktree::check_deletable(&wt)?;
         let why = at_work(&s.conv).or_else(|| why_kept(&wt, Some(&s.conv)));
         if let Some(why) = why {
             bail!(
@@ -205,11 +207,17 @@ pub fn run_close(id: Option<String>, now: bool, delete_worktree: bool) -> Result
     close_subject(&s, now, Some(wt))
 }
 
-/// Is a turn running in `c`, or open at a question? Closing it cuts that off.
+/// Is a turn running in `c`, or open at a question, or work in the background? Closing it ends that.
 fn at_work(c: &Conversation) -> Option<String> {
     use crate::ipc::messages::SessionStatus;
     match c.status.as_ref().map(|s| &s.status)? {
-        SessionStatus::Working => Some(format!("{} is working", short(c.id.as_str()))),
+        SessionStatus::Working | SessionStatus::Unknown => {
+            Some(format!("{} is working", short(c.id.as_str())))
+        }
+        SessionStatus::RunningWorkflow { summary } => Some(format!(
+            "{} has work running in the background ({summary})",
+            short(c.id.as_str())
+        )),
         s if s.blocks_human() => Some(format!("{} waits for an answer", short(c.id.as_str()))),
         _ => None,
     }
@@ -275,9 +283,9 @@ fn delete_own_worktree(
     let repo = root.to_string_lossy();
     // As `hive spawn` picks one.
     let base = base.or(project.default_base_branch.as_deref());
-    let base = base.or(Some("main"));
+    let mut merged = prune::Merged::into(&repo, base.unwrap_or("main"));
     for b in made {
-        let gone = match prune::merged_verdict(&repo, &b, base) {
+        let gone = match merged.verdict(&b) {
             Verdict::Keep(why) => Err(why),
             Verdict::Remove => {
                 prune::git_run(&repo, &["branch", "-D", "--", &b]).map_err(|e| e.to_string())
@@ -384,14 +392,18 @@ fn close_subject(
             // Or not up yet: it went to sleep this very moment, at the end of the same turn.
             let asleep = s.conv.asleep.as_deref().and_then(reports::secs_since);
             let just_now = asleep.is_some_and(|s| s < 60);
-            if !just_now || crate::common::close_unused::close_asked(id, None).is_err() {
+            if just_now && crate::common::close_unused::close_asked(id, None).is_ok() {
+                crate::common::reports::note_ended(id, "closed");
+            } else {
+                // Says so when it is in a window after all.
                 crate::common::asleep::close_unseen(id)?;
             }
             println!("Closed {}, which was asleep", short(id));
             return then();
         }
         // Closed before, with its worktree left. Not one that is set aside.
-        if delete.is_some() && !s.conv.is_frozen() && s.conv.in_foreman().is_none() {
+        let runs = || crate::common::asleep::running_claude(id).is_some();
+        if delete.is_some() && !s.conv.is_frozen() && s.conv.in_foreman().is_none() && !runs() {
             println!("{} was closed already", short(id));
             return then();
         }
@@ -766,6 +778,26 @@ fn short(id: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_that_does_something_is_not_removed_by_another() {
+        use crate::ipc::messages::SessionStatus as S;
+        let why = |status: Option<S>| {
+            let status = status.map(|s| serde_json::json!({"status": s, "needs_attention": false}));
+            let c =
+                serde_json::json!({"id": "x", "cwd": "/p", "lifecycle": "Live", "status": status});
+            at_work(&serde_json::from_value(c).unwrap())
+        };
+        assert_eq!(why(None), None, "asleep or closed");
+        assert_eq!(why(Some(S::Waiting)), None);
+        assert!(why(Some(S::Working)).unwrap().contains("is working"));
+        assert!(why(Some(S::PlanReview))
+            .unwrap()
+            .contains("waits for an answer"));
+        let summary = "1 shell".to_string();
+        let busy = why(Some(S::RunningWorkflow { summary })).unwrap();
+        assert!(busy.contains("in the background (1 shell)"), "{busy}");
+    }
 
     #[test]
     fn stages_parse_with_the_spellings_people_type() {

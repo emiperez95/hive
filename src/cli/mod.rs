@@ -242,8 +242,9 @@ pub enum Command {
         /// Switch the tmux client to the new conversation (default: stay)
         #[arg(long)]
         switch: bool,
-        /// Ship mode: the child builds, tests, opens and reviews a PR, reports and
-        /// removes itself, asking only for product / irreversible / costly decisions.
+        /// Ship mode: the child builds, tests, opens and reviews a PR, reports and sleeps in its
+        /// window, asking only for product / irreversible / costly decisions. After the merge:
+        /// `hive close --id <child> --delete-worktree`.
         /// Started with `--permission-mode auto`. Needs --model and --effort.
         #[arg(long, conflicts_with = "discuss")]
         ship: bool,

@@ -957,7 +957,16 @@ fn fold_finished(
             None => folds.push(Fold { key, rows: vec![i] }),
         }
     }
-    let flat = matches!(st.view, View::Attention | View::Recent);
+    let level = |it: &Item| match it {
+        Item::Conv { tree, .. } | Item::Frozen { tree, .. } => Some(*tree),
+        _ => None,
+    };
+    // The manager nearest to the top first: its line goes below all of its children, and theirs
+    // are not in between yet.
+    folds.sort_by_cached_key(|f| {
+        let is = |it: &&Item| ids_of(it, convs, frozen).0.as_ref() == Some(&f.key);
+        items.iter().find(is).and_then(level)
+    });
     let mut at_end = false;
     for f in &folds {
         if tree.by_id.contains_key(f.key.as_str()) {
@@ -968,15 +977,11 @@ fn fold_finished(
             let Some(at) = items.iter().position(is) else {
                 continue;
             };
-            let level = |it: &Item| match it {
-                Item::Conv { tree, .. } | Item::Frozen { tree, .. } => Some(*tree),
-                _ => None,
-            };
             let mine = level(&items[at]).unwrap_or(0);
             let below = items[at + 1..].iter();
             let below = below.take_while(|it| level(it).is_some_and(|l| l > mine));
             let end = at + 1 + below.count();
-            let lines = tree.lines(f, &folds, if flat { 0 } else { mine + 1 }, None);
+            let lines = tree.lines(f, &folds, mine + 1, None);
             items.splice(end..end, lines);
             continue;
         };
@@ -1045,10 +1050,10 @@ impl Finishes<'_> {
     }
 
     /// The line of fold `f`, and its rows when it is open, each with the fold of its own below.
-    /// `level`: how deep they are nested under their manager, 0 = not at all.
+    /// `level`: how deep they are nested under their manager, 0 = not at all, as in a flat view.
     fn lines(&self, f: &Fold, all: &[Fold], level: u8, of: Option<String>) -> Vec<Item> {
         let flat = matches!(self.st.view, View::Attention | View::Recent);
-        let tree = level.min(2);
+        let tree = if flat { 0 } else { level.min(2) };
         // As the rows beside them: see `nest_children` and `projects_view`.
         let indent = match self.st.view {
             _ if flat => 0,
@@ -1077,8 +1082,7 @@ impl Finishes<'_> {
             });
             let own = all.iter().find(|o| Some(&o.key) == c.session_id.as_ref());
             if let Some(own) = own {
-                let below = if flat { 0 } else { level + 1 };
-                out.extend(self.lines(own, all, below, None));
+                out.extend(self.lines(own, all, level + 1, None));
             }
         }
         out
@@ -2586,6 +2590,32 @@ mod tests {
         assert_eq!(
             folded(View::Live, &c, &[], "", false),
             ["Nothing awake", "▸ 2 finished · hive"]
+        );
+    }
+
+    #[test]
+    fn the_line_of_a_manager_stands_below_all_of_its_children_and_their_lines() {
+        // Listed in an order in which the inner fold comes first.
+        let c = with_finished(
+            &[
+                ("📁 hive", &[("mgr", 0, false, None)]),
+                ("🐝 [hive] a", &[("a", 1, true, Some("kid"))]),
+                ("🐝 [hive] b", &[("b", 2, true, Some("mgr"))]),
+                ("🐝 [hive] kid", &[("kid", 3, false, Some("mgr"))]),
+                ("🐝 [hive] other", &[("other", 4, false, Some("mgr"))]),
+            ],
+            &["a", "b"],
+        );
+        assert_eq!(
+            folded(View::Live, &c, &[], "", false),
+            [
+                "# hive",
+                "mgr",
+                "↳kid",
+                "▸ 1 finished",
+                "↳other",
+                "▸ 1 finished"
+            ]
         );
     }
 

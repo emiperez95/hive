@@ -300,10 +300,6 @@ done
         std::fs::write(self.root.join("home/.hive/config.toml"), text).unwrap();
     }
 
-    fn close_finished_after(&mut self, secs: Option<u32>) {
-        self.unused = secs;
-    }
-
     fn start_web(&mut self) {
         let any = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = any.local_addr().unwrap().port();
@@ -1951,7 +1947,7 @@ fn a_finished_child_without_a_worktree_closes_by_itself() {
     for id in kids {
         w.ok(&["sleep", id]);
     }
-    w.close_finished_after(Some(3));
+    w.unused = Some(3);
     w.start_web();
     wait_for("B to close", || (!w.asleep(B)).then_some(()));
     let log = || w.read("home/.hive/cache/finished.log");
@@ -1971,4 +1967,82 @@ fn a_finished_child_without_a_worktree_closes_by_itself() {
     assert!(!inbox.contains("WITHOUT"), "{inbox}");
     let said = w.as_conversation(A, &["msg", B, "--", "one more thing"]);
     assert!(said.contains("CLOSED"), "{said}");
+}
+
+/// The worktree of a child whose Claude ended after its report still has a window, and that row
+/// is folded too: while nothing came to the child, and it was the last conversation there.
+#[test]
+fn a_worktree_whose_finished_claude_ended_is_folded_too() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("finwt");
+    w.open(A);
+    let wt = w.root.join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    let entry = json!({"project_key": "proj", "branch": "x", "worktree_type": "worktree",
+        "path": wt, "session_name": "P [proj] x", "created_at": ""});
+    let file = w.root.join("home/.hive/cache/worktrees.json");
+    std::fs::write(file, json!({"worktrees": {"proj/x": entry}}).to_string()).unwrap();
+    let new = [
+        "new-session",
+        "-d",
+        "-s",
+        "P [proj] x",
+        "-P",
+        "-F",
+        "#{pane_id}",
+    ];
+    let pane = w.tmux(&[&new[..], &["-c", wt.to_str().unwrap()]].concat());
+    let run = |w: &World, id: &str| {
+        let start = format!("claude --session-id {id}");
+        w.tmux(&["send-keys", "-t", &pane, &start, "Enter"]);
+        w.record(id)
+    };
+    let end = |record: PathBuf| {
+        let pid = record
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        // SAFETY: the fake Claude that was just started.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        wait_for("it to end", || (!runs(&pid.to_string())).then_some(()));
+    };
+    let record = run(&w, B);
+    w.spawned(&[B]);
+    next_second();
+    w.as_conversation(B, &["report", "--", "done"]);
+    end(record);
+    w.start_web();
+    let session = |w: &World| {
+        let all: Value = serde_json::from_str(&w.http("GET", "/api/active", "")).ok()?;
+        let all = all.as_array()?.clone();
+        all.into_iter().find(|s| s["name"] == "P [proj] x")
+    };
+    let fold = json!({"manager": A, "project": "proj"});
+    wait_for("the fold", || {
+        (session(&w)?["finished"] == fold).then_some(())
+    });
+    // A message it can't read.
+    w.msg(A, B, "one more thing");
+    wait_for("its row", || {
+        session(&w)?["finished"].is_null().then_some(())
+    });
+    // Read since, and then a later conversation there, which nobody spawned.
+    w.as_conversation(B, &["inbox"]);
+    next_second();
+    w.as_conversation(B, &["report", "--", "done again"]);
+    wait_for("the fold", || {
+        (session(&w)?["finished"] == fold).then_some(())
+    });
+    const C: &str = "cccccccc-0000-4000-8000-000000000003";
+    next_second();
+    end(run(&w, C));
+    wait_for("its row", || {
+        let s = session(&w)?;
+        (s["finished"].is_null() && s["windows"].is_null()).then_some(())
+    });
 }

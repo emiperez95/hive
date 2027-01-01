@@ -864,11 +864,9 @@ impl App {
     fn folds_change(&self, v: &[SessionView]) -> bool {
         let new = v.iter().flat_map(|s| &s.windows);
         let new = new.filter(|w| w.finished.is_some());
-        let mut new: Vec<_> = new.filter_map(|w| w.session_id.as_deref()).collect();
+        let new: HashSet<_> = new.filter_map(|w| w.session_id.as_deref()).collect();
         let now = self.convs.iter().filter(|c| c.finished.is_some());
-        let mut now: Vec<_> = now.filter_map(|c| c.session_id.as_deref()).collect();
-        new.sort_unstable();
-        now.sort_unstable();
+        let now: HashSet<_> = now.filter_map(|c| c.session_id.as_deref()).collect();
         new != now
     }
 
@@ -878,7 +876,8 @@ impl App {
         if !open.remove(key) {
             open.insert(key.to_string());
         }
-        // Not for ever: one whose children are gone has no line that could close it.
+        // Not for ever: one whose children are gone has no line that could close it. Those of a
+        // project (`p:`) stay, there are only so many.
         let convs = &self.convs;
         open.retain(|k| {
             let mut finished = convs.iter().filter_map(|c| c.finished.as_ref());
