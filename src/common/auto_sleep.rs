@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
-use crate::common::asleep;
+use crate::common::asleep::{self, Because, Stays};
 use crate::common::cache_warmth::Warmth;
 use crate::common::claude_sessions;
 use crate::common::config::{AutoSleep, HiveConfig, SleepConfig};
@@ -127,15 +128,21 @@ fn describe(c: &Conversation) -> String {
 }
 
 /// A reason without the words that `asleep` starts it with.
-fn reason(id: &str, e: &anyhow::Error) -> String {
-    let e = e.to_string();
-    let start = format!("{} stays awake: ", short(id));
-    e.strip_prefix(&start).unwrap_or(&e).to_string()
+fn reason(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<Stays>() {
+        Some(s) => s.why.clone(),
+        None => e.to_string(),
+    }
 }
 
 /// What automatic sleep would do with each conversation right now, for `hive sleep --dry-run`:
-/// a line on it, and why it stays awake (`None`: it would sleep).
-pub fn dry_run(min_idle: Duration) -> Vec<(String, Option<String>)> {
+/// a line on it, and why it stays awake (`None`: it would sleep). `shown`: who was on a screen a
+/// moment ago, and how many seconds ago. Only `hive web` knows ([`Screens`]); `None`: nobody
+/// could be asked.
+pub fn dry_run(
+    min_idle: Duration,
+    shown: Option<&HashMap<String, u64>>,
+) -> Vec<(String, Option<String>)> {
     let mut sys = sysinfo::System::new_all();
     let reg = crate::common::conversations::gather_conversations_stats(&mut sys);
     let (started, clients) = (started(), crate::common::tmux::list_clients());
@@ -148,7 +155,11 @@ pub fn dry_run(min_idle: Duration) -> Vec<(String, Option<String>)> {
                     true => Err("it is on your screen".to_string()),
                     false => Ok(()),
                 })
-                .and_then(|()| asleep::check(id, &reg).map_err(|e| reason(id, &e)));
+                .and_then(|()| match shown.and_then(|s| s.get(id)) {
+                    Some(ago) => Err(format!("it was on your screen {}m ago", ago / 60)),
+                    None => Ok(()),
+                })
+                .and_then(|()| asleep::check(id, &reg).map_err(|e| reason(&e)));
             (format!("{}  {}", short(id), describe(c)), why.err())
         })
         .collect();
@@ -164,6 +175,51 @@ struct Seen {
     used: Option<String>,
     at: Instant,
     said: String,
+    /// It was on a screen since that look: something may have been typed.
+    shown: bool,
+    /// What the lists say of it, when something holds it back.
+    kept: Option<Kept>,
+}
+
+struct Kept {
+    why: String,
+    draft: bool,
+    at_ms: i64,
+}
+
+/// Why a conversation that is due stays awake, for the dashboard's clients (`WindowView`).
+/// As it was at the last look, which is up to [`AGAIN`] old, or older while it is on a screen.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeptAwake {
+    /// "unsent draft". Never what the draft says.
+    pub why: String,
+    /// When that was seen (epoch ms).
+    pub seen_ms: i64,
+    /// A message was typed and not sent, and nobody looked at the conversation since: the mark
+    /// on its row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
+}
+
+/// What the lists say for the refusal `e`: nothing for one that is in use after all. `draft`
+/// looks at the input box, which is the last thing checked: another reason may have come first.
+fn worth_saying(e: &anyhow::Error, draft: impl FnOnce() -> bool) -> Option<(String, bool)> {
+    let s = e.downcast_ref::<Stays>()?;
+    match s.because {
+        Because::InUse => None,
+        Because::Draft if s.why == crate::common::input_box::STASHED => {
+            Some(("stashed draft (Ctrl+S)".into(), true))
+        }
+        Because::Draft => Some(("unsent draft".into(), true)),
+        Because::Held => {
+            let why = s.why.trim_end_matches(", and it would end");
+            Some(match draft() {
+                true => (format!("{why}; unsent draft"), true),
+                false => (why.to_string(), false),
+            })
+        }
+    }
 }
 
 /// What the passes share with the refresh loop.
@@ -194,6 +250,22 @@ pub struct Watch {
     running: Arc<AtomicBool>,
 }
 
+/// Who was on a screen in the last [`SHOWN`], for a request handler of `hive web`.
+#[derive(Clone)]
+pub struct Screens(Arc<Mutex<Memory>>);
+
+impl Screens {
+    /// Conversation id → seconds ago.
+    pub fn ago(&self) -> HashMap<String, u64> {
+        let (memory, now) = (lock(&self.0), Instant::now());
+        let ago = |t: &Instant| now.duration_since(*t);
+        let recent = memory.shown.iter().filter(|(_, t)| ago(t) < SHOWN);
+        recent
+            .map(|(id, t)| (id.clone(), ago(t).as_secs()))
+            .collect()
+    }
+}
+
 fn lock(memory: &Mutex<Memory>) -> std::sync::MutexGuard<'_, Memory> {
     memory.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -217,7 +289,7 @@ impl Watch {
         if let Some(p) = &sleep.problem {
             problem(&self.memory, &format!("off: in config.toml, {p}"));
         }
-        if sleep.auto == AutoSleep::Off {
+        if self.turned_off(&sleep) {
             return;
         }
         let due = self.due_now(reg, &sleep, &started(), now, Utc::now());
@@ -230,12 +302,63 @@ impl Watch {
         });
     }
 
+    /// Is it off? Then what was seen is over too: nothing holds back what nobody would end.
+    fn turned_off(&self, sleep: &SleepConfig) -> bool {
+        let off = sleep.auto == AutoSleep::Off;
+        if off {
+            lock(&self.memory).seen.clear();
+        }
+        off
+    }
+
     /// Note who is on a screen.
     fn look(&mut self, reg: &ConversationRegistry, clients: &[ClientInfo], now: Instant) {
         let mut memory = lock(&self.memory);
-        for c in awake_here(reg).filter(|c| on_screen(c, clients)) {
-            memory.shown.insert(c.id.as_str().to_string(), now);
+        let mut here = HashSet::new();
+        for c in awake_here(reg) {
+            let id = c.id.as_str();
+            here.insert(id);
+            if on_screen(c, clients) {
+                memory.shown.insert(id.to_string(), now);
+                if let Some(s) = memory.seen.get_mut(id) {
+                    s.shown = true;
+                }
+            }
         }
+        // Asleep, frozen or closed since: another Claude may run it when it is back.
+        for (id, s) in memory.seen.iter_mut() {
+            if !here.contains(id.as_str()) {
+                s.kept = None;
+            }
+        }
+    }
+
+    pub fn screens(&self) -> Screens {
+        Screens(Arc::clone(&self.memory))
+    }
+
+    /// What holds back each conversation that is due, by id: what the passes found, as long as
+    /// it was not used since. Reads nothing.
+    pub fn kept_awake(&self, reg: &ConversationRegistry) -> HashMap<String, KeptAwake> {
+        let memory = lock(&self.memory);
+        let idle = |c: &Conversation| {
+            let status = c.status.as_ref().map(|s| &s.status);
+            status == Some(&SessionStatus::Waiting) && !c.pinned
+        };
+        awake_here(reg)
+            .filter(|c| idle(c))
+            .filter_map(|c| {
+                let id = c.id.as_str();
+                let s = memory.seen.get(id)?;
+                let k = s.kept.as_ref().filter(|_| s.used == c.last_activity)?;
+                let kept = KeptAwake {
+                    why: k.why.clone(),
+                    seen_ms: k.at_ms,
+                    draft: k.draft && !s.shown,
+                };
+                Some((id.to_string(), kept))
+            })
+            .collect()
     }
 
     fn minute_passed(&mut self, now: Instant) -> bool {
@@ -281,7 +404,8 @@ impl Drop for Done {
 }
 
 /// The ones to look at in this pass: the longest unused first, and none again that was looked at
-/// a moment ago. One that the log says would sleep is not written there again until it is used.
+/// a moment ago. One that only the log says would sleep is not looked at again until it is used or
+/// was on a screen: a message may have been typed there, and that changes nothing else.
 fn pick(
     mut due: Vec<Conversation>,
     seen: &HashMap<String, Seen>,
@@ -291,7 +415,7 @@ fn pick(
     due.retain(|c| {
         seen.get(c.id.as_str()).is_none_or(|s| {
             let same = s.used == c.last_activity;
-            !same || (now.duration_since(s.at) >= AGAIN && (act || s.said != WOULD))
+            !same || (now.duration_since(s.at) >= AGAIN && (act || s.shown || s.said != WOULD))
         })
     });
     due.sort_by(|a, b| a.last_activity.cmp(&b.last_activity));
@@ -306,23 +430,31 @@ fn pass(due: Vec<Conversation>, sleep: &SleepConfig, memory: &Mutex<Memory>) {
     let reg = (!act && !due.is_empty()).then(gather_conversations);
     for c in due {
         let id = c.id.as_str();
+        let (at, at_ms) = (Instant::now(), Utc::now().timestamp_millis());
         let did = match &reg {
             Some(reg) => asleep::check(id, reg).map(|()| WOULD),
             // The list is a moment old, and the ones before it took their time.
             None => asleep::put_to_sleep_if(id, |c| still_due(c, sleep, memory)).map(|()| "sleeps"),
         };
-        let said = match did {
-            Ok(did) => did.to_string(),
-            Err(e) => format!("stays awake ({})", reason(id, &e)),
+        let (said, held) = match did {
+            Ok(did) => (did.to_string(), None),
+            Err(e) => (
+                format!("stays awake ({})", reason(&e)),
+                worth_saying(&e, || asleep::holds_draft(&c)),
+            ),
         };
-        let before = lock(memory).seen.insert(
-            id.to_string(),
-            Seen {
+        let before = {
+            let mut memory = lock(memory);
+            let shown = memory.shown.get(id).is_some_and(|t| *t >= at);
+            let seen = Seen {
                 used: c.last_activity.clone(),
                 at: Instant::now(),
                 said: said.clone(),
-            },
-        );
+                kept: held.map(|(why, draft)| Kept { why, draft, at_ms }),
+                shown,
+            };
+            memory.seen.insert(id.to_string(), seen)
+        };
         if before.is_none_or(|b| b.said != said || b.used != c.last_activity) {
             log(&format!("{} {said}: {}", short(id), describe(&c)));
         }
@@ -612,7 +744,16 @@ mod tests {
         let seen = |id: usize, said: &str| {
             let used = all[id].last_activity.clone();
             let said = said.to_string();
-            HashMap::from([(format!("c{id}"), Seen { used, at, said })])
+            HashMap::from([(
+                format!("c{id}"),
+                Seen {
+                    used,
+                    at,
+                    said,
+                    shown: false,
+                    kept: None,
+                },
+            )])
         };
         let none = HashMap::new();
         assert_eq!(
@@ -624,13 +765,20 @@ mod tests {
         let soon = at + Duration::from_secs(60);
         assert_eq!(ids(pick(all.clone(), &draft, true, soon))[0], "c5");
         assert_eq!(ids(pick(all.clone(), &draft, true, at + AGAIN))[0], "c6");
-        // The log says it once.
+        // The log says it once, and looks again where someone was since.
         let said = seen(6, WOULD);
         assert_eq!(ids(pick(all.clone(), &said, false, at + AGAIN))[0], "c5");
         assert_eq!(
             ids(pick(all.clone(), &said, true, at + AGAIN))[0],
             "c6",
             "turned on"
+        );
+        let mut looked_at = said;
+        looked_at.get_mut("c6").unwrap().shown = true;
+        assert_eq!(ids(pick(all.clone(), &looked_at, false, soon))[0], "c5");
+        assert_eq!(
+            ids(pick(all.clone(), &looked_at, false, at + AGAIN))[0],
+            "c6"
         );
         let mut used = all.clone();
         used[6].last_activity = Some("2026-12-31T03:30:00Z".into());
@@ -675,6 +823,132 @@ mod tests {
         // A pass a minute.
         assert!(w.minute_passed(t) && !w.minute_passed(t + Duration::from_secs(59)));
         assert!(w.minute_passed(t + Duration::from_secs(60)));
+    }
+
+    fn refused(because: Because, why: &str) -> anyhow::Error {
+        asleep::Stays::new("a", because, why).into()
+    }
+
+    #[test]
+    fn the_lists_say_what_is_in_the_way_and_nothing_of_one_in_use() {
+        let says = |e: &anyhow::Error, draft: bool| worth_saying(e, || draft);
+        let some = |why: &str, draft| Some((why.to_string(), draft));
+        let held = |why: &str| refused(Because::Held, why);
+        use crate::common::input_box::{DRAFT, STASHED};
+        assert_eq!(
+            says(&refused(Because::Draft, DRAFT), false),
+            some("unsent draft", true)
+        );
+        assert_eq!(
+            says(&refused(Because::Draft, STASHED), false),
+            some("stashed draft (Ctrl+S)", true)
+        );
+        let wakeup = held("a wakeup is scheduled, and it would end");
+        assert_eq!(says(&wakeup, false), some("a wakeup is scheduled", false));
+        // The box is the last thing checked: what came before must not hide a draft.
+        assert_eq!(
+            says(&wakeup, true),
+            some("a wakeup is scheduled; unsent draft", true)
+        );
+        assert_eq!(
+            says(&held("its screen can't be read"), false),
+            some("its screen can't be read", false)
+        );
+        // It was used or looked at between the list and the look.
+        assert_eq!(says(&refused(Because::InUse, "it is working"), true), None);
+        assert_eq!(says(&anyhow!("it is on a screen"), true), None);
+    }
+
+    /// A watch that found a draft in `a` at `t`.
+    fn found_a_draft(t: Instant) -> (Watch, ConversationRegistry) {
+        let w = Watch::default();
+        let mut reg = ConversationRegistry::default();
+        reg.conversations.insert("a".into(), idle("a"));
+        let kept = Kept {
+            why: "unsent draft".into(),
+            draft: true,
+            at_ms: 7,
+        };
+        let seen = Seen {
+            used: idle("a").last_activity,
+            at: t,
+            said: String::new(),
+            shown: false,
+            kept: Some(kept),
+        };
+        lock(&w.memory).seen.insert("a".into(), seen);
+        (w, reg)
+    }
+
+    #[test]
+    fn the_reason_goes_once_it_is_used_and_the_mark_once_it_is_looked_at() {
+        let t = Instant::now();
+        let looks = ClientInfo {
+            tty: "t".into(),
+            session: "s".into(),
+            window_index: "1".into(),
+            activity: 0,
+            control: false,
+            pane_id: "%7".into(),
+        };
+        let (mut w, mut reg) = found_a_draft(t);
+        w.look(&reg, &[], t);
+        let kept = w.kept_awake(&reg).remove("a").unwrap();
+        assert_eq!(
+            (&*kept.why, kept.seen_ms, kept.draft),
+            ("unsent draft", 7, true)
+        );
+        // Looked at: the draft is in front of them, and the details say why it stays awake.
+        w.look(&reg, &[looks], t);
+        w.look(&reg, &[], t + Duration::from_secs(1));
+        let kept = w.kept_awake(&reg).remove("a").unwrap();
+        assert_eq!((&*kept.why, kept.draft), ("unsent draft", false));
+
+        let change = |f: &dyn Fn(&mut Conversation)| {
+            let (w, mut reg) = found_a_draft(t);
+            f(reg.conversations.get_mut("a").unwrap());
+            w.kept_awake(&reg).len()
+        };
+        assert_eq!(change(&|_| {}), 1);
+        let used = Some("2026-12-31T12:00:00Z".to_string());
+        assert_eq!(change(&|c| c.last_activity = used.clone()), 0);
+        assert_eq!(change(&|c| c.pinned = true), 0);
+        let works = |c: &mut Conversation| {
+            c.status.as_mut().unwrap().status = SessionStatus::Working;
+        };
+        assert_eq!(change(&works), 0);
+
+        // Turned off, while the dashboard runs.
+        let set = |auto| SleepConfig {
+            auto,
+            ..Default::default()
+        };
+        let (on, _) = found_a_draft(t);
+        assert!(!on.turned_off(&set(AutoSleep::Log)) && !on.kept_awake(&reg).is_empty());
+        assert!(on.turned_off(&set(AutoSleep::Off)) && on.kept_awake(&reg).is_empty());
+
+        // It slept or was closed, and is back with another Claude: what was seen is over.
+        reg.conversations.get_mut("a").unwrap().asleep = Some(String::new());
+        w.look(&reg, &[], t);
+        reg.conversations.get_mut("a").unwrap().asleep = None;
+        w.look(&reg, &[], t);
+        assert!(w.kept_awake(&reg).is_empty());
+    }
+
+    #[test]
+    fn who_was_on_a_screen_is_told_for_ten_minutes() {
+        let w = Watch::default();
+        let ago = |m: u64| Instant::now().checked_sub(Duration::from_secs(m * 60));
+        let mut shown = lock(&w.memory);
+        for (id, at) in [("now", ago(0)), ("nine", ago(9)), ("eleven", ago(11))] {
+            // A machine that has just started has no such moment.
+            let Some(at) = at else { return };
+            shown.shown.insert(id.into(), at);
+        }
+        drop(shown);
+        let told = w.screens().ago();
+        assert_eq!(told.len(), 2);
+        assert_eq!((told["now"], told["nine"] / 60), (0, 9));
     }
 
     /// `m` waits for `c`, which sleeps since 11:00; `f` changes that.

@@ -28,6 +28,10 @@ struct Cell {
 /// A rule is at least this many `─`: the box is as wide as the pane.
 const RULE_MIN: usize = 8;
 
+/// The two errors that say a message is waiting to be sent. Never with its text.
+pub const DRAFT: &str = "its input box holds a draft";
+pub const STASHED: &str = "it holds a stashed draft (Ctrl+S)";
+
 /// `Ok` when `screen` (from `capture-pane -e -p`) shows an empty input box.
 pub fn check_empty(screen: &str) -> Result<(), String> {
     let lines = cells(screen);
@@ -47,12 +51,12 @@ pub fn check_empty(screen: &str) -> Result<(), String> {
     }
     let rest: Vec<Cell> = first.copied().collect();
     if !only_a_suggestion(&rest) || !more.iter().all(|l| only_dim(l)) {
-        return Err("its input box holds a draft".into());
+        return Err(DRAFT.into());
     }
     // The hint stands right above the box, whose own text is then empty.
     let above = lines[..top].iter().rev().take(2);
     if above.map(|l| text(l)).any(|t| t.contains("stashed")) {
-        return Err("it holds a stashed draft (Ctrl+S)".into());
+        return Err(STASHED.into());
     }
     Ok(())
 }

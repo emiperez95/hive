@@ -122,6 +122,7 @@ into some other program. Starting a todo never completes it.
   which also keeps the conversation that is open here. A working row reads "for 40m" here in Recent too,
   where the sidebar, which has no room for the word, reads `now`. The quiet line with the count sits above the list, outside of it.
   The choice stays on the device (`hive.hideAsleep`). Resume hides nothing: it lists closed conversations.
+- "Unsent draft" on a row, and "Stays awake" in the info sheet, are `kept_awake` ([conversations.md](conversations.md#asleep)).
 - The mic button and the gear in the header show only inside the iPhone app, which fills the message
   box and never sends: see [ios-app.md](ios-app.md).
 - **A sent message is drawn at once**, from the page's own list (`outbox`, in memory, per session and

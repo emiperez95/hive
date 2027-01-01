@@ -158,6 +158,10 @@ pub struct WindowView {
     /// (`mark_hideable`). False from an older dashboard: then nothing is hidden.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hideable: bool,
+    /// Automatic sleep would end this Claude, and something is in the way: what, as of its last
+    /// look. Absent for one in use, and when automatic sleep is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_awake: Option<crate::common::auto_sleep::KeptAwake>,
     /// Mode, spawn tree and messages (`hive msg`, `hive mode`). `None` when there is
     /// nothing to mark — the common case. Computed in Rust; the sidebar only draws it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -329,6 +329,9 @@ pub fn run_web_server(
     let shared_registry: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let registry_for_thread = Arc::clone(&shared_registry);
 
+    let mut auto_sleep = crate::common::auto_sleep::Watch::default();
+    let screens = auto_sleep.screens();
+
     // Background data refresh thread (1s interval, same as TUI)
     std::thread::spawn(move || {
         let mut sys = System::new_all();
@@ -344,7 +347,6 @@ pub fn run_web_server(
         let mut remote_notifier = crate::serve::server::RemoteNotifier::default();
         let mut attach_idle = crate::common::remote::AttachIdle::default();
         let mut last_relay_sweep = std::time::Instant::now();
-        let mut auto_sleep = crate::common::auto_sleep::Watch::default();
 
         loop {
             // Gather the conversation registry ONCE, then project it into the Active view
@@ -390,6 +392,11 @@ pub fn run_web_server(
                 .collect();
             crate::common::remote::close_idle_windows(&mut attach_idle, &shown, attach_idle_limit);
             auto_sleep.tick(&reg, &clients);
+            let mut kept = auto_sleep.kept_awake(&reg);
+            let local = active.iter_mut().filter(|s| s.host.is_none());
+            for w in local.flat_map(|s| s.windows.iter_mut()) {
+                w.kept_awake = w.session_id.as_ref().and_then(|id| kept.remove(id));
+            }
             // A relay that died with nobody to notice (a frozen, waiting manager runs
             // nothing) is restarted from here, the one process always running.
             if last_relay_sweep.elapsed() >= std::time::Duration::from_secs(60) {
@@ -1236,6 +1243,15 @@ pub fn run_web_server(
                 let json = ambient_json(focus.current());
                 let header = Header::from_bytes("Content-Type", "application/json").unwrap();
                 let _ = request.respond(Response::from_string(json).with_header(header));
+            }
+
+            // Who was on a screen in the last ten minutes: automatic sleep leaves those alone,
+            // and `hive sleep --dry-run` asks.
+            (Method::Get, "/api/auto-sleep") => {
+                wire::json(
+                    request,
+                    serde_json::json!({ "shown": screens.ago() }).to_string(),
+                );
             }
 
             // The same payload, pushed: held open until the client moves past the

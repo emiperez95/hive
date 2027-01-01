@@ -527,6 +527,7 @@ fn conv_to_window_view(c: &Conversation, is_auto_approve: bool) -> WindowView {
         marks: None,
         asleep: c.asleep.clone(),
         hideable: false,
+        kept_awake: None,
         status_since_ms: c.status_since_ms,
     }
 }
@@ -1152,6 +1153,7 @@ mod tests {
             unseen: false,
             asleep: None,
             hideable: false,
+            kept_awake: None,
             marks: None,
             status_since_ms: None,
             cache: None,
