@@ -34,7 +34,13 @@ pub(crate) fn unescape_newlines(s: &str) -> String {
 }
 
 /// Get the hive home directory: ~/.hive/
+///
+/// In unit tests it is a folder that is not there, so they neither read nor write the files of
+/// whoever runs them: a log line of a test once went into the real log on every `cargo test`.
 pub(crate) fn hive_home() -> Option<PathBuf> {
+    if cfg!(test) {
+        return Some("/nonexistent/hive-unit-tests".into());
+    }
     dirs::home_dir().map(|p| p.join(".hive"))
 }
 
@@ -597,6 +603,16 @@ mod tests {
     }
 
     // --- escape / unescape ---
+
+    #[test]
+    fn unit_tests_stay_out_of_the_real_hive_home() {
+        let real = dirs::home_dir().unwrap().join(".hive");
+        for dir in [hive_home(), cache_dir(), crate::common::modes::modes_dir()] {
+            assert!(!dir.unwrap().starts_with(&real));
+        }
+        append_log("unit-test.log", "a line that goes nowhere");
+        assert!(!real.join("cache/unit-test.log").exists());
+    }
 
     #[test]
     fn test_escape_no_special_chars() {
