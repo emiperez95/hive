@@ -336,6 +336,16 @@ fn a_tmux_directory_that_is_gone_is_refused() {
     isolated_with("/tmp/hive-no-such-directory");
 }
 
+/// The descriptors it may not pass on are marked, not closed: one of them reports this.
+#[test]
+fn an_isolated_program_that_is_not_there_is_an_error() {
+    let mut c = Command::new("/hive-no-such-program");
+    c.env_remove("TMUX")
+        .env("TMUX_TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let e = support::isolated(c).spawn().unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+}
+
 fn refusal(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
     let panic = std::panic::catch_unwind(f).expect_err("it was accepted");
     panic.downcast_ref::<String>().unwrap().clone()
