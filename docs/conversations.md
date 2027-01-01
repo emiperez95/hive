@@ -190,7 +190,7 @@ after_minutes = 60   # not used for at least this long
 - Nothing of this run would end with it: a Monitor, a scheduled wakeup, a session cron or `/loop`. Read from the transcript
   since the process started (`startedAt`), with what its subagents started. **A cron survives `/clear`** (measured with
   2.1.358), so the conversations that were cleared in this run are read too: a transcript names the one before
-  it in a `derived-from` entry.
+  it in a `derived-from` entry. A recurring cron counts for 30 days, after which Claude drops it.
 - The input box is empty on the screen: the last two rules with a `❯` line between them. Dim text is Claude's
   suggestion. A draft stashed with Ctrl+S leaves an empty box and only the words "draft stashed" above it.
 - foreman does not hold it, it is on this machine, and no message for it is on its way (unless it goes to sleep for a
