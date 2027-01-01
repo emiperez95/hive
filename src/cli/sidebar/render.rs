@@ -92,6 +92,26 @@ pub(super) fn dot(c: &model::Conv) -> &'static str {
 
 const TIERS: [&str; 4] = ["NEEDS YOU", "READY FOR REVIEW", "IDLE", "WORKING"];
 
+/// `place · why` for a second line of `room` cells. The reason is what the line is read for, so
+/// the place is cut for it, and goes altogether when nothing readable of it would be left.
+fn place_and_why(place: &str, why: Option<&str>, room: usize) -> String {
+    const LEAST: usize = 6;
+    let Some(why) = why else {
+        return place.to_string();
+    };
+    let left = room.saturating_sub(width(why) + 3);
+    match left {
+        _ if width(place) <= left => format!("{place} · {why}"),
+        LEAST.. => format!("{} · {why}", fit_cells(place, left).trim_end()),
+        // It is cut whatever is done: some of each says more than the start of it alone.
+        _ if width(why) > room && room / 3 >= LEAST => {
+            let place = fit_cells(place, room / 3);
+            format!("{} · {why}", place.trim_end())
+        }
+        _ => why.to_string(),
+    }
+}
+
 /// `⎇ branch ` ahead of a coupled FROZEN row's note, cut so the note keeps at
 /// least half the room: the branch says which worktree, the note says why it
 /// is parked. (A live coupled row shows the branch alone.)
@@ -644,15 +664,15 @@ impl App {
                             .unwrap_or_else(|| p.chars().take(8).collect());
                         place.push_str(&format!(" · ↰ {who}"));
                     }
+                    let room = w.saturating_sub(gutter.len() + 3);
+                    let why = c.why.first().filter(|_| self.prefs.view == View::Recent);
+                    let place = place_and_why(&place, why.map(String::as_str), room);
                     out.push(
                         Line::from(vec![
                             Span::raw(gutter.clone()),
                             bar,
                             Span::styled(" ", card),
-                            Span::styled(
-                                fit_cells(&place, w.saturating_sub(gutter.len() + 3)),
-                                card.fg(place_fg),
-                            ),
+                            Span::styled(fit_cells(&place, room), card.fg(place_fg)),
                             Span::styled(" ", card),
                         ]),
                         whole(w),
@@ -906,12 +926,16 @@ impl App {
             d if d == "now" => "seen just now".to_string(),
             d => format!("seen {d} ago"),
         };
-        let text = format!("{} · {seen}", k.why);
-        wrap_words(&text, w.saturating_sub(9))
+        self.detail_lines(" Awake  ", &format!("{} · {seen}", k.why), w)
+    }
+
+    /// `text` after an 8-cell label, wrapped under itself.
+    fn detail_lines(&self, label: &str, text: &str, w: usize) -> Vec<Line<'static>> {
+        wrap_words(text, w.saturating_sub(9))
             .into_iter()
             .enumerate()
             .map(|(i, line)| {
-                let head = if i == 0 { " Awake  " } else { "        " };
+                let head = if i == 0 { label } else { "        " };
                 Line::styled(format!("{head}{line}"), self.theme.dim())
             })
             .collect()
@@ -1050,6 +1074,9 @@ impl App {
         ));
         lines.extend(self.column_lines(conv.session_id.as_deref(), w));
         lines.extend(self.cache_line(&conv));
+        if !conv.why.is_empty() {
+            lines.extend(self.detail_lines(" Waits  ", &conv.why.join(" · "), w));
+        }
         lines.extend(self.awake_lines(&conv, w));
         // Mode, messages and children. The mode line is clickable: it opens the selector.
         let mode_row = lines.len();
@@ -1661,6 +1688,28 @@ mod tests {
         assert!(long.starts_with("⎇ feat/"), "{long}");
         // No room worth a tag: the title keeps the line.
         assert_eq!(branch_tag(Some("x"), 5), "");
+    }
+
+    #[test]
+    fn the_reason_of_a_row_stays_whole_while_its_place_is_cut() {
+        let place = "🐝 Hive · recent-groups · ↰ orchestrate";
+        let line = |why: &str, room| {
+            let text = place_and_why(place, Some(why), room);
+            fit_cells(&text, room).trim_end().to_string()
+        };
+        let why = "waiting for a report";
+        assert_eq!(line(why, 90), format!("{place} · {why}"));
+        assert_eq!(line(why, 40), format!("🐝 Hive · recent… · {why}"));
+        assert_eq!(line(why, 30), format!("🐝 Hiv… · {why}"));
+        assert_eq!(line(why, 26), why, "nothing readable of the place is left");
+        assert_eq!(line(why, 20), why);
+        for room in 0..90 {
+            let text = line(why, room);
+            assert!(width(&text) <= room && (room < 20 || text.contains(why)));
+        }
+        let long = "Monitor on: the deploy of the staging server";
+        assert_eq!(line(long, 36), "🐝 Hive · r… · Monitor on: the depl…");
+        assert_eq!(place_and_why(place, None, 10), place);
     }
 
     #[test]

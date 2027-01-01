@@ -2006,6 +2006,38 @@ mod tests {
     }
 
     #[test]
+    fn an_active_row_says_why_in_recent_and_the_details_say_all_of_it() {
+        let mut a = app();
+        let w = &mut a.sessions[0].windows[0];
+        (w.recent_rank, w.recent_group) = (Some(0), Some(0));
+        w.active_why = vec!["1 child working".into(), "wakes at 15:40".into()];
+        a.rebuild();
+        a.prefs.view = View::Recent;
+        let row = |s: &str| {
+            let at = s.lines().position(|l| l.contains("fix the")).unwrap();
+            s.lines().nth(at + 1).unwrap().trim_end().to_string()
+        };
+        let s = screen(&mut a, 44, 40);
+        assert!(row(&s).ends_with("· 1 child working"), "{s}");
+        assert!(s.contains("Waits  1 child working · wakes at 15:40"), "{s}");
+        let s = screen(&mut a, 22, 40);
+        assert!(row(&s).contains("1 child working"), "{s}");
+        for w in [3, 9, 15] {
+            screen(&mut a, w, 30);
+        }
+        // The other view is about something else.
+        a.prefs.view = View::Attention;
+        let s = screen(&mut a, 44, 40);
+        assert!(!row(&s).contains("child"), "{s}");
+        // One that works, and any from an older dashboard.
+        a.sessions[0].windows[0].active_why.clear();
+        a.rebuild();
+        a.prefs.view = View::Recent;
+        let s = screen(&mut a, 44, 40);
+        assert!(!s.contains("Waits") && !s.contains("child"), "{s}");
+    }
+
+    #[test]
     fn an_unsent_draft_marks_its_row_until_it_is_on_screen_and_the_details_say_why() {
         use crate::common::auto_sleep::KeptAwake;
         let mut a = app();
@@ -2014,7 +2046,6 @@ mod tests {
             why: "unsent draft".into(),
             seen_ms: chrono::Utc::now().timestamp_millis() - 12 * 60_000,
             draft: true,
-            ..Default::default()
         });
         a.rebuild();
         let s = screen(&mut a, 40, 40);

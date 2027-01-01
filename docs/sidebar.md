@@ -41,9 +41,15 @@ Both answer from the server's data, so the sidebar and the phone page agree (`ra
 - **Active is what works, or waits for something that is not a person** (`waits_for_work`): it sleeps in a `hive wait`
   or `hive msg --wait` (`⧗`), a conversation it spawned works right now, or a wakeup, a cron or a Monitor is on. One that
   waits for an answer goes by its time, whatever else it has going, and so does one with only an unsent draft.
-  - **A wakeup, a cron or a Monitor counts only once automatic sleep found it** (`kept_awake.work`): it is on or in `log`, and the
-    conversation was not used for `after_minutes`, has a cold cache, is not pinned and not on a screen. So one that fires sooner
-    than that, like most wakeups, is never seen: the row goes by its time.
+  - **A timer counts as soon as the turn that set it ended** (`common/timers.rs`), with automatic sleep off too. `hive web`
+    reads the transcript on a thread of its own, one conversation at a time, and again only after a file it read has changed.
+    The row leaves when the timer is cancelled, or a minute after its time if no turn began.
+  - Only a timer that is **certainly** on counts. A result that can't be read keeps a Claude awake and makes nothing active, and
+    so does a wakeup that was set before someone pressed Stop: that may cancel it, and no tool result says so.
+  - **An active row that doesn't work says why** (`active_why`), on its second line: `1 child working`, `waiting for a report`,
+    `waiting for a reply`, `wakes at 15:40`, `runs every hour at :23` (a schedule as Claude words it), `Monitor on: …`. One
+    reason, the first in that order; the details have all. The server words them, and its clock gives the time. In a narrow
+    split the place is cut for it.
   - Another machine's row is active only while it works: its waits are not on the wire. A child there doesn't count for an
     idle manager here either.
 - Active rows are ordered by session and window alone: the `last_activity` of one that works moves with every tool call, and

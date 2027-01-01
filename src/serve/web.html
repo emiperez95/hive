@@ -5015,15 +5015,19 @@ function renderAwakeRow(k) {
 }
 const draftMark = w => w.kept_awake && w.kept_awake.draft
   ? `<span class="draft-mark" title="Seen in its input box ${relativeTime(new Date(w.kept_awake.seen_ms).toISOString())}">Unsent draft</span>` : '';
-const infoCacheRows = w => renderCacheRow(w.cache) + renderAwakeRow(w.kept_awake);
-function renderConvRow(s, w, place) {
+// Why one is active though it doesn't work, in the server's words (`active_why`): all of it in the
+// info sheet, the first on its row in Recent, on the line that says what a busy one runs.
+const renderWhyRow = why => !why || !why.length ? '' : `<div class="stat-row"><span class="m" style="flex:none;font-weight:400;color:var(--on-surface-variant)">Waits</span><span style="margin-left:auto;text-align:right">${why.map(esc).join(' · ')}</span></div>`;
+const infoCacheRows = w => renderCacheRow(w.cache) + renderWhyRow(w.active_why) + renderAwakeRow(w.kept_awake);
+function renderConvRow(s, w, place, why) {
   const si = (w.attention === 1 && w.asleep == null)
     ? { label: 'Review', color: 'var(--primary)', dotColor: 'var(--primary)' }
     : statusInfo(w);
   const { emoji } = extractEmoji(s.name);
   const sel = (s.name === selectedSession && w.pane_id === selectedWindow) ? ' selected' : '';
   const ping = w.unseen ? '<span class="ping-dot" role="img" aria-label="Unseen change"></span>' : '';
-  const detail = statusDetail(w);
+  // One that has a status to detail works or asks, and then there is no `why`.
+  const detail = statusDetail(w) || why;
   return `<div class="conv-row-wrap">
     <div class="session-item conv-row${sel}" onclick="selectWindow('${encodeURIComponent(s.name)}','${encodeURIComponent(w.pane_id)}')">
       <div class="emoji-box">${emoji || '\u{1F4BB}'}${ping}</div>
@@ -5125,7 +5129,7 @@ function renderRecentList() {
   let html = '', heading = null;
   for (const { s, w } of rows) {
     if (recentHeading(w) !== heading) html += `<div class="section-header">${heading = recentHeading(w)}</div>`;
-    html += renderConvRow(s, w, extractEmoji(s.name).rest || s.name);
+    html += renderConvRow(s, w, extractEmoji(s.name).rest || s.name, (w.active_why || [])[0]);
   }
   document.getElementById('sessionList').innerHTML = (html || noneLive()) + renderFolds();
 }
