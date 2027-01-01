@@ -37,7 +37,7 @@ pub fn run_new(project: &str, prompt: Option<String>, no_switch: bool) -> Result
 }
 
 /// Put `pane` in front of the person.
-fn show(pane: &str) -> Result<(), String> {
+pub(crate) fn show(pane: &str) -> Result<(), String> {
     let tty = match attached_tty() {
         Some(tty) => tty,
         None => start_terminal()?,

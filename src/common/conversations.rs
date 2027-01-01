@@ -751,6 +751,17 @@ pub fn start_conversation(
 /// where it is.
 pub fn start_in_session(session: &str, prompt: Option<&str>, current: bool) -> Result<String> {
     let target = resolve_session_target(session);
+    type_in_new_window(session, target, || claude_with(prompt), current)
+}
+
+/// A new window of `session` with what `command` gives typed into its shell; the id of its
+/// pane. `target`: where the window starts, and what a session that isn't there is made from. An error: nothing runs, and no window is left.
+pub fn type_in_new_window(
+    session: &str,
+    target: Option<SessionTarget>,
+    command: impl FnOnce() -> String,
+    current: bool,
+) -> Result<String> {
     if let Some(t) = &target {
         // tmux opens the window in $HOME, without a word, when its directory is gone.
         if !std::path::Path::new(&t.cwd).is_dir() {
@@ -774,7 +785,7 @@ pub fn start_in_session(session: &str, prompt: Option<&str>, current: bool) -> R
     // Into the pane tmux named, not the session's active one: the person, or another start,
     // may have changed that in between, and this ends in an Enter.
     let mut keys = crate::common::tmux::command();
-    keys.args(["send-keys", "-t", &pane, &claude_with(prompt), "Enter"]);
+    keys.args(["send-keys", "-t", &pane, &command(), "Enter"]);
     if let Err(e) = tmux_output(&mut keys) {
         // Nothing runs in it. Best effort: the error below is what matters.
         let _ = crate::common::tmux::command()

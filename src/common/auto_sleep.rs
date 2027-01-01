@@ -83,6 +83,30 @@ pub fn due(
     Ok(())
 }
 
+/// Is `c` left alone right now: [`due`], and on no screen?
+pub fn left_alone(c: &Conversation, min_idle: Duration) -> Result<()> {
+    let started = started().get(c.id.as_str()).copied();
+    due(c, started, min_idle, Utc::now()).map_err(|why| anyhow!(why))?;
+    off_screen(c)
+}
+
+/// The conversations here that are in front of a person right now.
+pub fn on_screens(reg: &ConversationRegistry) -> HashSet<String> {
+    let clients = crate::common::tmux::list_clients();
+    let all = reg.conversations.values().filter(|c| !c.is_remote());
+    all.filter(|c| on_screen(c, &clients))
+        .map(|c| c.id.as_str().to_string())
+        .collect()
+}
+
+/// An error when `c` is in front of a person, or that can't be told.
+pub fn off_screen(c: &Conversation) -> Result<()> {
+    if on_screen(c, &crate::common::tmux::list_clients_checked()?) {
+        bail!("it is on a screen");
+    }
+    Ok(())
+}
+
 /// The conversations here with a Claude in a window: the ones there is something to say about.
 fn awake_here(reg: &ConversationRegistry) -> impl Iterator<Item = &Conversation> {
     reg.conversations.values().filter(|c| {
@@ -314,10 +338,10 @@ impl Watch {
     /// Note who is on a screen.
     fn look(&mut self, reg: &ConversationRegistry, clients: &[ClientInfo], now: Instant) {
         let mut memory = lock(&self.memory);
-        let mut here = HashSet::new();
-        for c in awake_here(reg) {
+        let here: HashSet<&str> = awake_here(reg).map(|c| c.id.as_str()).collect();
+        // Also one that sleeps: its view is read, and what closes windows must know.
+        for c in reg.conversations.values().filter(|c| !c.is_remote()) {
             let id = c.id.as_str();
-            here.insert(id);
             if on_screen(c, clients) {
                 memory.shown.insert(id.to_string(), now);
                 if let Some(s) = memory.seen.get_mut(id) {
@@ -469,10 +493,8 @@ fn pass(due: Vec<Conversation>, sleep: &SleepConfig, memory: &Mutex<Memory>) {
 /// Nobody used it, pinned it or looked at it since the pass began.
 fn still_due(c: &Conversation, sleep: &SleepConfig, memory: &Mutex<Memory>) -> Result<()> {
     let id = c.id.as_str();
-    let started = started().get(id).copied();
-    due(c, started, sleep.min_idle(), Utc::now()).map_err(|why| anyhow!(why))?;
-    let clients = crate::common::tmux::list_clients_checked()?;
-    if on_screen(c, &clients) || lock(memory).just_shown(id, Instant::now()) {
+    left_alone(c, sleep.min_idle())?;
+    if lock(memory).just_shown(id, Instant::now()) {
         bail!("it is on a screen");
     }
     Ok(())
@@ -480,16 +502,7 @@ fn still_due(c: &Conversation, sleep: &SleepConfig, memory: &Mutex<Memory>) -> R
 
 /// One line in `cache/auto-sleep.log`. Best effort: it is there to be read, nothing reads it.
 fn log(line: &str) {
-    use std::io::Write;
-    let path = crate::common::persistence::cache_dir().map(|d| d.join("auto-sleep.log"));
-    let file = path.and_then(|p| {
-        let mut o = std::fs::OpenOptions::new();
-        o.append(true).create(true).open(p).ok()
-    });
-    if let Some(mut f) = file {
-        let now = chrono::Local::now().format("%F %T");
-        let _ = f.write_all(format!("{now} {line}\n").as_bytes());
-    }
+    crate::common::persistence::append_log("auto-sleep.log", line);
 }
 
 /// [`log`], once: what is wrong now is wrong in the next pass too.
@@ -823,6 +836,28 @@ mod tests {
         // A pass a minute.
         assert!(w.minute_passed(t) && !w.minute_passed(t + Duration::from_secs(59)));
         assert!(w.minute_passed(t + Duration::from_secs(60)));
+    }
+
+    /// Its view is read too, and what closes the window of a greeting asks for it.
+    #[test]
+    fn one_that_sleeps_is_remembered_when_it_was_on_a_screen() {
+        let mut w = Watch::default();
+        let mut reg = ConversationRegistry::default();
+        let mut c = idle("a");
+        c.asleep = Some(String::new());
+        reg.conversations.insert("a".into(), c);
+        let looks = ClientInfo {
+            tty: "t".into(),
+            session: "s".into(),
+            window_index: "1".into(),
+            activity: 0,
+            control: false,
+            pane_id: "%7".into(),
+        };
+        w.look(&reg, &[looks], Instant::now());
+        w.look(&reg, &[], Instant::now());
+        assert!(w.screens().ago().contains_key("a"));
+        assert!(w.kept_awake(&reg).is_empty());
     }
 
     fn refused(because: Because, why: &str) -> anyhow::Error {
