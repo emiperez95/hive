@@ -179,6 +179,7 @@ after_minutes = 60   # not used for at least this long
   warm or pinned, and nothing while automatic sleep is off. In `log` mode too, since the look is the same.
   - It is **as old as the look**, which comes every 10 minutes and not while the conversation is on a screen. So it goes with its
     time ("seen 12m ago"), and is dropped when the conversation is used, sleeps or closes.
+  - `work` says that it is something that goes on without a person, which the Recent view of the lists counts as active.
   - An unsent or stashed draft also marks the row until someone looks at the conversation. The input box is the last thing checked, so
     when something else is in the way it is looked at once more for that. **What a draft says is never kept**: not in the log, the
     API or a file.

@@ -35,9 +35,19 @@ const TOOLS: [&str; 5] = [
     "TaskStop",
 ];
 
-/// Something the end of this run would end, in words, or `None`. `transcript`: the
+/// Something that the end of this run would end.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alive {
+    /// In words.
+    pub what: String,
+    /// It is known to be on, not only possible: a result or a time could not be read. Enough to
+    /// keep a Claude awake, not to say that it works.
+    pub sure: bool,
+}
+
+/// What the end of this run would end, or `None`. `transcript`: the
 /// conversation's file. `started_ms`: when its process started (epoch ms).
-pub fn alive(transcript: &Path, started_ms: i64, now_ms: i64) -> Result<Option<String>> {
+pub fn alive(transcript: &Path, started_ms: i64, now_ms: i64) -> Result<Option<Alive>> {
     let mut chain = vec![transcript.to_path_buf()];
     while let Some(id) = cleared_from(&chain[chain.len() - 1])? {
         let before = transcript.with_file_name(format!("{id}.jsonl"));
@@ -123,8 +133,10 @@ fn subagents(transcript: &Path, started_ms: i64) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// When something ends by itself (epoch ms); `None` = never, or not known.
+/// When something ends by itself (epoch ms); `None` = not known.
 type Until = Option<i64>;
+/// It doesn't. (Far from the largest number: the slack is added to it.)
+const NEVER: i64 = i64::MAX / 2;
 
 #[derive(Default)]
 struct Work {
@@ -213,30 +225,42 @@ impl Work {
             }
             "CronDelete" => drop(self.crons.remove(&id("id"))),
             "Monitor" => {
-                let ends = r["persistent"] == false;
-                let until = r["timeoutMs"].as_i64().zip(at).filter(|_| ends);
-                self.monitors
-                    .insert(id("taskId"), (what, until.map(|(ms, t)| t + ms)));
+                let until = match r["persistent"].as_bool() {
+                    Some(true) => Some(NEVER),
+                    Some(false) => r["timeoutMs"].as_i64().zip(at).map(|(ms, t)| t + ms),
+                    None => None,
+                };
+                self.monitors.insert(id("taskId"), (what, until));
             }
             "TaskStop" => drop(self.monitors.remove(&id("task_id"))),
             _ => {}
         }
     }
 
-    fn alive(&self, now_ms: i64) -> Option<String> {
-        let still = |until: &Until| until.is_none_or(|t| t + SLACK_MS > now_ms);
+    fn alive(&self, now_ms: i64) -> Option<Alive> {
+        let on = |until: &Until| until.is_some_and(|t| t + SLACK_MS > now_ms);
+        let found = |what, sure| Some(Alive { what, sure });
+        // What is known to be on first: one that can't be told must not hide it.
+        if let Some(what) = self.first(on) {
+            return found(what, true);
+        }
         // Asked for, and no result: it may be on.
         let starts = ["ScheduleWakeup", "CronCreate", "Monitor"];
         if let Some((name, _)) = self.calls.values().find(|(n, _)| starts.contains(&&**n)) {
-            return Some(format!("its {name} has no result that can be read"));
+            return found(format!("its {name} has no result that can be read"), false);
         }
-        if self.wakeups.iter().any(still) {
+        found(self.first(Option::is_none)?, false)
+    }
+
+    /// One whose end is as `wanted`, in words.
+    fn first(&self, wanted: impl Fn(&Until) -> bool) -> Option<String> {
+        if self.wakeups.iter().any(&wanted) {
             return Some("a wakeup is scheduled (a /loop, or ScheduleWakeup)".into());
         }
-        if let Some((when, _)) = self.crons.values().find(|(_, u)| still(u)) {
+        if let Some((when, _)) = self.crons.values().find(|(_, u)| wanted(u)) {
             return Some(format!("a session cron or /loop is on ({when})"));
         }
-        let (what, _) = self.monitors.values().find(|(_, u)| still(u))?;
+        let (what, _) = self.monitors.values().find(|(_, u)| wanted(u))?;
         Some(format!("a Monitor is watching ({what})"))
     }
 }
@@ -298,7 +322,11 @@ mod tests {
     }
 
     fn at(p: &Path, min: i64) -> Option<String> {
-        alive(p, START, START + min * MIN).unwrap()
+        alive(p, START, START + min * MIN).unwrap().map(|a| a.what)
+    }
+
+    fn sure(p: &Path, min: i64) -> bool {
+        alive(p, START, START + min * MIN).unwrap().unwrap().sure
     }
 
     #[test]
@@ -311,7 +339,7 @@ mod tests {
             json!({"scheduledFor": START + 20 * MIN}),
         );
         let p = d.write("a.jsonl", std::slice::from_ref(&set));
-        assert!(at(&p, 5).unwrap().contains("wakeup"));
+        assert!(at(&p, 5).unwrap().contains("wakeup") && sure(&p, 5));
         assert!(at(&p, 25).is_some(), "it may be about to fire");
         assert_eq!(at(&p, 31), None);
         let stop = call(
@@ -330,7 +358,7 @@ mod tests {
             json!({"id": "dc5c4397", "humanSchedule": "Every hour at :23", "recurring": true});
         let set = call(1, "CronCreate", json!({}), made);
         let p = d.write("a.jsonl", std::slice::from_ref(&set));
-        assert!(at(&p, 60 * 24).unwrap().contains("Every hour at :23"));
+        assert!(at(&p, 60 * 24).unwrap().contains("Every hour at :23") && sure(&p, 5));
         assert!(at(&p, 60 * 24 * 8).is_some(), "it runs for 30 days, not 7");
         assert_eq!(at(&p, 60 * 24 * 31), None);
         let gone = call(9, "CronDelete", json!({}), json!({"id": "dc5c4397"}));
@@ -357,9 +385,9 @@ mod tests {
             ]
         };
         let p = d.write("a.jsonl", &[set(false), notice("<event>red</event>")]);
-        assert!(at(&p, 5).unwrap().contains("watch CI"));
+        assert!(at(&p, 5).unwrap().contains("watch CI") && sure(&p, 5));
         assert_eq!(at(&p, 42), None, "its timeout is over");
-        assert!(at(&d.write("b.jsonl", &[set(true)]), 60 * 24).is_some());
+        assert!(sure(&d.write("b.jsonl", &[set(true)]), 60 * 24));
         let ended = notice("<status>completed</status>");
         assert_eq!(at(&d.write("c.jsonl", &[set(true), ended]), 5), None);
         let stop = call(4, "TaskStop", json!({}), json!({"task_id": "bl2ac0x5i"}));
@@ -372,8 +400,13 @@ mod tests {
         for name in ["ScheduleWakeup", "CronCreate", "Monitor"] {
             let mut only = call(1, name, json!({}), json!({}));
             only.truncate(1);
-            let p = d.write("a.jsonl", &[only]);
-            assert!(at(&p, 5).unwrap().contains(name));
+            let p = d.write("a.jsonl", &[only.clone()]);
+            assert!(at(&p, 5).unwrap().contains(name) && !sure(&p, 5));
+            // One that is known to be on is not hidden by it.
+            let r = json!({"taskId": "m", "persistent": true});
+            let on = call(2, "Monitor", json!({"description": "watch CI"}), r);
+            let p = d.write("a.jsonl", &[only, on]);
+            assert!(at(&p, 5).unwrap().contains("watch CI") && sure(&p, 5));
         }
         // A deletion that names nothing ends nothing, and two unknown ones are two.
         let made = |min| call(min, "CronCreate", json!({}), json!({"recurring": true}));
@@ -419,7 +452,11 @@ mod tests {
         failed[1]["message"]["content"][0]["is_error"] = json!(true);
         assert_eq!(at(&d.write("a.jsonl", &[failed]), 5), None);
         let odd = call(1, "ScheduleWakeup", json!({}), json!("a new format"));
-        assert!(at(&d.write("b.jsonl", &[odd]), 60 * 24 * 30).is_some());
+        assert!(!sure(&d.write("b.jsonl", &[odd]), 60 * 24 * 30));
+        for name in ["CronCreate", "Monitor"] {
+            let odd = call(1, name, json!({}), json!("a new format"));
+            assert!(!sure(&d.write("c.jsonl", &[odd]), 5), "{name}");
+        }
     }
 
     #[test]

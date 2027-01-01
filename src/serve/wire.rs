@@ -845,7 +845,7 @@ mod tests {
     #[test]
     fn the_lists_tag_covers_what_a_person_reads() {
         type Change = fn(&mut SessionView);
-        let changes: [(&str, Change); 13] = [
+        let changes: [(&str, Change); 14] = [
             ("status", |s| {
                 s.windows[0].status = Some(SessionStatus::NeedsPermission {
                     tool_name: "Bash".into(),
@@ -854,8 +854,13 @@ mod tests {
             }),
             ("tier", |s| s.windows[0].attention = 1),
             ("rank", |s| s.windows[0].attention_rank = Some(4)),
-            ("place by last use", |s| s.windows[0].recent_rank = Some(4)),
+            ("place in the Recent view", |s| {
+                s.windows[0].recent_rank = Some(4)
+            }),
             ("its day, at midnight", |s| s.windows[0].recent_day = 1),
+            ("its heading, after an hour", |s| {
+                s.windows[0].recent_group = Some(2)
+            }),
             ("why it stays awake", |s| {
                 s.windows[0].kept_awake = Some(Default::default())
             }),

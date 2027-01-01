@@ -5110,19 +5110,21 @@ function renderAttentionList() {
 }
 
 // --- Recent, and hiding what sleeps ---
-// Both by the server's word: the place by last use (`recent_rank`), the day that was
-// (`recent_day`), and which sleeping conversations want nothing of anyone (`hideable`).
-// The terminal sidebar draws the same.
+// Both by the server's word: the place (`recent_rank`) and the heading (`recent_group`, or only
+// the day from an older dashboard), and which sleeping conversations want nothing of anyone
+// (`hideable`). The terminal sidebar draws the same.
+const RECENT_GROUPS = ['Active', 'Last hour', 'Earlier today', 'Yesterday', 'Last 7 days', 'Older'];
 const DAYS = ['Today', 'Yesterday', 'Last 7 days', 'Older'];
+const recentHeading = w => (w.recent_group != null ? RECENT_GROUPS[w.recent_group] : DAYS[w.recent_day]) || 'Older';
 function renderRecentList() {
   const rows = [];
   for (const s of sessions) {
     for (const w of awake(s)) if (w.recent_rank != null) rows.push({ s, w });
   }
   rows.sort((a, b) => a.w.recent_rank - b.w.recent_rank);
-  let html = '', day = null;
+  let html = '', heading = null;
   for (const { s, w } of rows) {
-    if (w.recent_day !== day) html += `<div class="section-header">${DAYS[day = w.recent_day] || 'Older'}</div>`;
+    if (recentHeading(w) !== heading) html += `<div class="section-header">${heading = recentHeading(w)}</div>`;
     html += renderConvRow(s, w, extractEmoji(s.name).rest || s.name);
   }
   document.getElementById('sessionList').innerHTML = (html || noneLive()) + renderFolds();

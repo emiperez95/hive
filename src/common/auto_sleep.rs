@@ -208,6 +208,7 @@ struct Seen {
 struct Kept {
     why: String,
     draft: bool,
+    work: bool,
     at_ms: i64,
 }
 
@@ -224,6 +225,10 @@ pub struct KeptAwake {
     /// on its row.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub draft: bool,
+    /// It has something running or pending that goes on without a person: background work, a
+    /// wakeup, a session cron, a Monitor.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub work: bool,
 }
 
 /// What the lists say for the refusal `e`: nothing for one that is in use after all. `draft`
@@ -236,7 +241,7 @@ fn worth_saying(e: &anyhow::Error, draft: impl FnOnce() -> bool) -> Option<(Stri
             Some(("stashed draft (Ctrl+S)".into(), true))
         }
         Because::Draft => Some(("unsent draft".into(), true)),
-        Because::Held => {
+        Because::Work | Because::Held => {
             let why = s.why.trim_end_matches(", and it would end");
             Some(match draft() {
                 true => (format!("{why}; unsent draft"), true),
@@ -244,6 +249,12 @@ fn worth_saying(e: &anyhow::Error, draft: impl FnOnce() -> bool) -> Option<(Stri
             })
         }
     }
+}
+
+/// Is the refusal `e` about something that goes on in it?
+fn has_work(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Stays>()
+        .is_some_and(|s| s.because == Because::Work)
 }
 
 /// What the passes share with the refresh loop.
@@ -379,6 +390,7 @@ impl Watch {
                     why: k.why.clone(),
                     seen_ms: k.at_ms,
                     draft: k.draft && !s.shown,
+                    work: k.work,
                 };
                 Some((id.to_string(), kept))
             })
@@ -464,7 +476,12 @@ fn pass(due: Vec<Conversation>, sleep: &SleepConfig, memory: &Mutex<Memory>) {
             Ok(did) => (did.to_string(), None),
             Err(e) => (
                 format!("stays awake ({})", reason(&e)),
-                worth_saying(&e, || asleep::holds_draft(&c)),
+                worth_saying(&e, || asleep::holds_draft(&c)).map(|(why, draft)| Kept {
+                    why,
+                    draft,
+                    work: has_work(&e),
+                    at_ms,
+                }),
             ),
         };
         let before = {
@@ -474,7 +491,7 @@ fn pass(due: Vec<Conversation>, sleep: &SleepConfig, memory: &Mutex<Memory>) {
                 used: c.last_activity.clone(),
                 at: Instant::now(),
                 said: said.clone(),
-                kept: held.map(|(why, draft)| Kept { why, draft, at_ms }),
+                kept: held,
                 shown,
             };
             memory.seen.insert(id.to_string(), seen)
@@ -878,7 +895,7 @@ mod tests {
             says(&refused(Because::Draft, STASHED), false),
             some("stashed draft (Ctrl+S)", true)
         );
-        let wakeup = held("a wakeup is scheduled, and it would end");
+        let wakeup = refused(Because::Work, "a wakeup is scheduled, and it would end");
         assert_eq!(says(&wakeup, false), some("a wakeup is scheduled", false));
         // The box is the last thing checked: what came before must not hide a draft.
         assert_eq!(
@@ -892,6 +909,9 @@ mod tests {
         // It was used or looked at between the list and the look.
         assert_eq!(says(&refused(Because::InUse, "it is working"), true), None);
         assert_eq!(says(&anyhow!("it is on a screen"), true), None);
+        assert!(has_work(&wakeup));
+        assert!(!has_work(&held("its screen can't be read")));
+        assert!(!has_work(&refused(Because::Draft, DRAFT)));
     }
 
     /// A watch that found a draft in `a` at `t`.
@@ -902,6 +922,7 @@ mod tests {
         let kept = Kept {
             why: "unsent draft".into(),
             draft: true,
+            work: true,
             at_ms: 7,
         };
         let seen = Seen {
@@ -930,14 +951,17 @@ mod tests {
         w.look(&reg, &[], t);
         let kept = w.kept_awake(&reg).remove("a").unwrap();
         assert_eq!(
-            (&*kept.why, kept.seen_ms, kept.draft),
-            ("unsent draft", 7, true)
+            (&*kept.why, kept.seen_ms, kept.draft, kept.work),
+            ("unsent draft", 7, true, true)
         );
         // Looked at: the draft is in front of them, and the details say why it stays awake.
         w.look(&reg, &[looks], t);
         w.look(&reg, &[], t + Duration::from_secs(1));
         let kept = w.kept_awake(&reg).remove("a").unwrap();
-        assert_eq!((&*kept.why, kept.draft), ("unsent draft", false));
+        assert_eq!(
+            (&*kept.why, kept.draft, kept.work),
+            ("unsent draft", false, true)
+        );
 
         let change = |f: &dyn Fn(&mut Conversation)| {
             let (w, mut reg) = found_a_draft(t);
