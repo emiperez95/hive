@@ -246,7 +246,7 @@ fixes the file, or moves it away to start empty.
 | `greetings.json` | no [greeting](greeting.md) opens, by itself or by hand |
 | `state.json` | written anew: every hook writes it and its entries live ten minutes, so refusing would stop every status until someone noticed |
 | `favorites.txt`, `muted*.txt`, `skipped.txt`, `auto-approve.txt` | any text is a list of names; a line that is not text ends it, and the next change drops the rest |
-| scan and usage caches, `inbox/*.json` (counters and relay cursors; messages are told apart by id), `sidebar.json` (pane sizes) | start again from nothing |
+| scan and usage caches, `inbox/*.json` (counters and relay cursors; messages are told apart by id), `sidebar.json` (the view, folds, pane sizes) | start again from nothing |
 | `config.toml` | `hive remote add` and `remove` change its text, not what was parsed, so the rest stays |
 
 What follows from a broken file, until it is fixed:

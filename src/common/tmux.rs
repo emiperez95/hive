@@ -204,6 +204,58 @@ pub fn select_window(session: &str, window_index: &str) {
     let _ = command().args(["select-window", "-t", &target]).output();
 }
 
+/// Where a pane is right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanePlace {
+    pub session: String,
+    pub window_index: String,
+    pub window_id: String,
+}
+
+/// Every pane by its id, also those of hive's attach windows. Sessions in a group list the same
+/// panes each: the views that other machines open of a session here
+/// ([`crate::common::remote`]) are left out, so a pane is in the session it belongs to.
+pub fn pane_places() -> std::collections::HashMap<String, PanePlace> {
+    let out = command()
+        .args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_id}\t#{window_id}\t#{window_index}\t#{session_name}",
+        ])
+        .output();
+    out.map(|o| parse_places(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn parse_places(listing: &str) -> std::collections::HashMap<String, PanePlace> {
+    let place = |line: &str| {
+        let mut f = line.splitn(4, '\t').map(str::to_string);
+        let pane = f.next()?;
+        let (window_id, window_index, session) = (f.next()?, f.next()?, f.next()?);
+        let place = PanePlace {
+            session,
+            window_index,
+            window_id,
+        };
+        Some((pane, place))
+    };
+    listing
+        .lines()
+        .filter_map(place)
+        .filter(|(_, p)| {
+            !p.session
+                .starts_with(crate::common::config::VIEW_SESSION_PREFIX)
+        })
+        .collect()
+}
+
+/// Move the client to `target`: a session ([`exact`]), a window by its id
+/// (`exact_window(session, "@34")`) or a pane by its id.
+pub fn switch_to(target: &str) {
+    let _ = command().args(["switch-client", "-t", target]).output();
+}
+
 /// Get list of currently running tmux session names
 pub fn get_current_tmux_session_names() -> Vec<String> {
     command()
@@ -265,6 +317,16 @@ pub fn get_current_tmux_session() -> Option<String> {
                 Some(name)
             }
         })
+}
+
+/// The id of the current pane, for a command run by hand. A key binding passes its own.
+pub fn get_current_tmux_pane() -> Option<String> {
+    let out = command()
+        .args(["display-message", "-p", "#{pane_id}"])
+        .output()
+        .ok()?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!id.is_empty()).then_some(id)
 }
 
 /// Get the current active tmux pane's working directory. Read from tmux rather
@@ -912,9 +974,21 @@ pub fn clean_claude_title(title: &str) -> String {
 mod tests {
     use super::{
         cat_arg, clean_claude_title, exact, exact_active_pane, exact_pane, exact_window,
-        is_automatic_window_name, parse_clients, parse_sessions, pick_client, private_socket,
-        prompt_arg_in, sh_quote, window_name_arg, write_prompt_file, INLINE_PROMPT_MAX,
+        is_automatic_window_name, parse_clients, parse_places, parse_sessions, pick_client,
+        private_socket, prompt_arg_in, sh_quote, window_name_arg, write_prompt_file,
+        INLINE_PROMPT_MAX,
     };
+
+    #[test]
+    fn a_pane_is_in_its_own_session_and_not_in_a_view_of_it() {
+        let listing = "%1\t@1\t0\tWork [x] a b\n%9\t@9\t3\t__hive_remote\n\
+                       %1\t@1\t0\t__hive_view_0_77\nnonsense\n";
+        let places = parse_places(listing);
+        let place = |p: &str| (places[p].session.as_str(), places[p].window_id.as_str());
+        assert_eq!(place("%1"), ("Work [x] a b", "@1"));
+        assert_eq!(place("%9"), ("__hive_remote", "@9"));
+        assert_eq!(places.len(), 2);
+    }
 
     #[test]
     fn a_private_server_is_named_by_its_socket_also_once_it_is_gone() {

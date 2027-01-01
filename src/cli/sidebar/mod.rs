@@ -18,6 +18,7 @@ mod api;
 mod editor;
 mod model;
 mod render;
+mod step;
 mod theme;
 
 use anyhow::{Context, Result};
@@ -39,6 +40,8 @@ use crate::serve::web_types::{BoardCard, SessionView};
 use api::{Api, Focus, FrozenItem, Msg, Stats, Todos};
 use editor::Editor;
 use model::{Conv, Item, ListState, Projects, Sect, View};
+
+pub use step::{step, Here, Lists, Stop};
 
 /// Width the sidebar settles at when it opens as a split, in columns — about
 /// 280px at a typical cell width.
@@ -72,7 +75,7 @@ enum KeyFocus {
 /// resets on every restart reads as the feature not working.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-struct Prefs {
+pub struct Prefs {
     view: View,
     /// `view` is [`View::Recent`]. In the file only, see [`Prefs::to_json`].
     recent_view: bool,
@@ -80,6 +83,8 @@ struct Prefs {
     skipped_open: bool,
     frozen_open: bool,
     show_archived: bool,
+    /// The projects open in the Projects view.
+    expanded: HashSet<String>,
     details_collapsed: bool,
     project_collapsed: bool,
     notes_collapsed: bool,
@@ -101,6 +106,7 @@ impl Default for Prefs {
             skipped_open: false,
             frozen_open: false,
             show_archived: false,
+            expanded: HashSet::new(),
             details_collapsed: false,
             project_collapsed: false,
             notes_collapsed: false,
@@ -124,6 +130,42 @@ impl Prefs {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| Self::from_json(&s).ok())
             .unwrap_or_default()
+    }
+
+    /// What the sidebar shows, for the keys that follow it. `None` when no sidebar was ever
+    /// used or the file can't be read, and in the Projects view also when an older build wrote
+    /// it, which doesn't say which projects are open.
+    pub fn saved() -> Option<Self> {
+        Self::as_saved(&std::fs::read_to_string(Self::path()?).ok()?)
+    }
+
+    fn as_saved(s: &str) -> Option<Self> {
+        let p = Self::from_json(s).ok()?;
+        let whole = p.view != View::Projects
+            || serde_json::from_str::<serde_json::Value>(s)
+                .is_ok_and(|v| v.get("expanded").is_some());
+        whole.then_some(p)
+    }
+
+    /// The list that these preferences draw, without the conversations in `hidden`.
+    fn list<'a>(&'a self, hidden: &'a HashSet<String>) -> ListState<'a> {
+        ListState {
+            view: self.view,
+            skipped_open: self.skipped_open,
+            frozen_open: self.frozen_open,
+            show_archived: self.show_archived,
+            expanded: &self.expanded,
+            hidden,
+        }
+    }
+
+    /// What "hide sleeping" leaves out of it.
+    fn hidden(&self, convs: &[Conv], on_screen: impl Fn(&Conv) -> bool) -> HashSet<String> {
+        if self.hide_asleep {
+            model::to_hide(convs, on_screen)
+        } else {
+            HashSet::new()
+        }
     }
 
     fn from_json(s: &str) -> serde_json::Result<Self> {
@@ -301,7 +343,6 @@ pub(crate) struct App {
     /// Ids clicked since the last poll: clears a ping instantly instead of when
     /// the server next sees the client land.
     seen: HashSet<String>,
-    expanded: HashSet<String>,
 
     sel_key: Option<String>,
     follow_sel: bool,
@@ -440,6 +481,8 @@ pub fn run_sidebar(split: bool, fit: bool) -> Result<()> {
         fit_width();
     }
     let mut app = App::new(api);
+    // `Ctrl+n` / `Ctrl+p` read there what is on this screen, also before anything is changed.
+    app.prefs.save();
     // A first read that came back as the wrong mode (no answer in time reads
     // as dark) gets the same retries as a flip.
     if palette.dark != os_dark {
@@ -547,7 +590,6 @@ impl App {
             error: None,
             flash: None,
             seen: HashSet::new(),
-            expanded: HashSet::new(),
             sel_key: None,
             follow_sel: false,
             list_scroll: 0,
@@ -795,11 +837,7 @@ impl App {
 
     /// Work out anew what "hide sleeping" leaves out. Returns whether that changed.
     fn refresh_hidden(&mut self) -> bool {
-        let now = if self.prefs.hide_asleep {
-            model::to_hide(&self.convs, |c| self.is_current(c))
-        } else {
-            HashSet::new()
-        };
+        let now = self.prefs.hidden(&self.convs, |c| self.is_current(c));
         let changed = now != self.hidden;
         self.hidden = now;
         changed
@@ -972,14 +1010,7 @@ impl App {
     // ── list ────────────────────────────────────────────────────────────────
 
     pub(crate) fn items(&self) -> Vec<Item> {
-        let st = ListState {
-            view: self.prefs.view,
-            skipped_open: self.prefs.skipped_open,
-            frozen_open: self.prefs.frozen_open,
-            show_archived: self.prefs.show_archived,
-            expanded: &self.expanded,
-            hidden: &self.hidden,
-        };
+        let st = self.prefs.list(&self.hidden);
         model::build_items(&st, &self.convs, &self.frozen, &self.projects)
     }
 
@@ -1045,10 +1076,11 @@ impl App {
                 self.prefs.save();
             }
             Item::Asleep(_) | Item::AsleepHere(_) => self.toggle_hide_asleep(),
-            // Toggle: the guard's `remove` collapses an open project; only a
-            // closed one falls through to be opened.
-            Item::ProjectHead { key, .. } if !self.expanded.remove(key) => {
-                self.expanded.insert(key.clone());
+            Item::ProjectHead { key, .. } => {
+                if !self.prefs.expanded.remove(key) {
+                    self.prefs.expanded.insert(key.clone());
+                }
+                self.prefs.save();
             }
             _ => {}
         }
@@ -1886,6 +1918,29 @@ mod tests {
         };
         let back = Prefs::from_json(&left.to_json().unwrap()).unwrap();
         assert_eq!(back.view, View::Attention);
+    }
+
+    #[test]
+    fn the_keys_follow_the_file_unless_it_cannot_say_what_is_on_screen() {
+        for bad in ["", "{", r#"{"view":"timeline"}"#] {
+            assert!(Prefs::as_saved(bad).is_none(), "{bad}");
+        }
+        let old = |view: &str| Prefs::as_saved(&format!(r#"{{"view":"{view}"}}"#));
+        assert_eq!(old("attention").unwrap().view, View::Attention);
+        assert!(
+            old("projects").is_none(),
+            "which ones are open is not known"
+        );
+        let mut a = app();
+        a.prefs.view = View::Projects;
+        let saved = |a: &App| Prefs::as_saved(&a.prefs.to_json().unwrap()).unwrap();
+        assert!(saved(&a).expanded.is_empty());
+        let head = a.items().into_iter().find(Item::selectable).unwrap();
+        a.activate(&head);
+        assert_eq!(saved(&a).expanded, a.prefs.expanded);
+        assert_eq!(a.prefs.expanded.len(), 1);
+        a.activate(&a.items()[1].clone());
+        assert!(saved(&a).expanded.is_empty());
     }
 
     /// `app()` with a second conversation beside the one on screen, both asleep.

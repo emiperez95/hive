@@ -421,10 +421,11 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
     // ── Each registers the other. A's config is one the earlier build wrote: old fields
     //    and all, plus a remote nothing listens on. ──
     a.remotes(&format!(
-        "[web]\naccept_boxes = true\n\n[sandbox]\nenabled = false\n\n\
+        "[web]\naccept_boxes = true\nport = {}\n\n[sandbox]\nenabled = false\n\n\
          [[remotes]]\nname = \"b\"\nssh = \"x@b\"\napi = \"http://127.0.0.1:{}\"\n\
          hive_path = \"/opt/hive-boxes\"\n\n\
          [[remotes]]\nname = \"dead\"\nssh = \"x@dead\"\napi = \"http://127.0.0.1:{}\"\n",
+        a.port,
         b.port,
         free_port()
     ));
@@ -819,6 +820,49 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
         a_before.len() + 1,
         "A's own window, plus the attach one"
     );
+    // `Ctrl+n` steps from A's own row to B's, in that window, and from there on again.
+    let client = format!("env -u TMUX tmux attach -t '={SESSION}'");
+    a.tmux(&["new-session", "-d", "-s", "__hive_view_person", &client]);
+    let looks = || {
+        let on = a.tmux(&["list-clients", "-F", "#{session_name}|#{pane_id}"]);
+        on.trim()
+            .split_once('|')
+            .map(|(s, p)| (s.to_string(), p.to_string()))
+    };
+    wait_for("a person on A", looks);
+    std::fs::write(
+        a.home.join(".hive/cache/sidebar.json"),
+        "{\"view\": \"live\"}",
+    )
+    .unwrap();
+    // It was skipped above, which the keys keep to.
+    let toggle_skip = || {
+        let v = post(
+            pa,
+            "/api/toggle-flag",
+            serde_json::json!({"session": listed, "flag": "skip"}),
+        );
+        assert!(v["error"].is_null(), "{v}");
+    };
+    toggle_skip();
+    wait_for("B's row is not skipped", || {
+        let v = get_json(pa, "/api/active");
+        session(&v, &listed)?["skipped"].is_null().then_some(())
+    });
+    for (key, to) in [
+        ("cycle-next", "__hive_remote"),
+        ("cycle-next", SESSION),
+        ("cycle-prev", "__hive_remote"),
+        ("cycle-prev", SESSION),
+    ] {
+        let (_, pane) = looks().unwrap();
+        let (ok, out) = a.hive(&[key, "--pane", &pane]);
+        assert!(ok, "{out}");
+        assert_eq!(looks().unwrap().0, to, "{key}: {out}");
+    }
+    assert_eq!(attach_windows(&a), vec![attach_name.clone()]);
+    a.tmux(&["kill-session", "-t", "=__hive_view_person"]);
+    toggle_skip();
     // Something that is not a window index is not opened.
     let bogus = post(
         pa,

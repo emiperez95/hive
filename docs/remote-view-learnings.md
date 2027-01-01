@@ -102,7 +102,7 @@ run in a window of the hidden session.
   the "you are here" marker disappears.
 - **`Ctrl+n/p` must read the same list the sidebar shows.** They first cycled only through
   attach windows already open, so a remote row in the sidebar could not be reached by key. They
-  now read this machine's `/api/active` (one localhost request, no other machine contacted on a
+  now read this machine's dashboard (localhost only, no other machine contacted on a
   keypress) and fall back to open attach windows when the dashboard is down.
 - **`Ctrl+g` ranks remote rows in the same attention order**, after one `merge_now`.
 - **A conversation that is not running on its machine** is listed in the set-aside section. A
