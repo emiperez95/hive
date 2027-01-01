@@ -11,7 +11,7 @@ conversation that runs it. Claude writes that when it names a conversation (the 
 ## The address
 
 `http://localhost:<[web] port>/c/<id>`, the dashboard's own page. Claude renders `hive://c/<id>` as well, but nothing
-else can open that one. This one also works in a browser, and with Claude's own Option+click or Ctrl+click.
+else can open that one: Claude itself never does. This one also works in a browser.
 
 **It is untrusted**: any page or file that Claude quotes can hold one, under any text.
 
@@ -40,7 +40,12 @@ goes to its pane, not to whatever window is current. It refuses one that runs ou
 - tmux's bindings win also when Claude itself has the mouse (its fullscreen mode).
 - A drag ends in another event, so text that starts on a link can still be selected.
 - With the press instead, the client has moved when the button is let go, and the other window's Claude gets that release.
-- Press and release still go to the program, for every click. Claude does nothing with a plain click on a link.
+- **The program gets the press, and not the release, of a click on one of our links.** Claude opens a link that is clicked when its
+  terminal is Ghostty, and with Option or Ctrl in any: the click went to the conversation and opened the browser as well. A press
+  alone leaves nothing behind there: no selection, and the next click or drag is whole. Every other click goes to it as before, other
+  links included.
+- The same for Ctrl, Option and Shift, which are keys of their own in tmux. Cmd is in no mouse report: Cmd+click is a plain one.
+  **Cmd+Shift+click never reaches tmux**: Ghostty opens the address in the browser.
 - It needs tmux's `mouse on`, and a tmux that knows `mouse_hyperlink`. Without them nothing changes.
 - Only what the terminal was told is a link counts. An address that a program prints as plain text is not one.
 
@@ -48,8 +53,12 @@ goes to its pane, not to whatever window is current. It refuses one that runs ou
 `last-window` inside one, and neither knows which of them a click was. So the pane is kept in a tmux server option named after the client's tty
 (`@hive_back_…`), until the server ends.
 
-`hive setup` installs both keys in the running tmux and prints the lines for `~/.tmux.conf`. A key that already does something
-else is left alone and reported as skipped.
+`hive setup` writes the keys to `~/.hive/link-keys.tmux`, reads that into the running tmux and has `~/.tmux.conf` read it. It takes the
+place of the two lines that the first version had pasted there. A key that already does something else is left alone and reported
+as skipped.
+
+**To try a click, be Ghostty.** Claude asks tmux for `#{client_termtype}`, which is what the terminal answers to `CSI > q`. A
+test client that doesn't answer it gets another Claude, one that opens nothing on a plain click.
 
 ## On the pages
 
