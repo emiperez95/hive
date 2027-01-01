@@ -22,7 +22,7 @@ others go on. The file is read before each look, so a change needs no restart of
 | Command | |
 |---|---|
 | `hive greeting [project]` | go to today's, or open it now (also before the hour, and after failed tries) |
-| `hive greeting --no-switch` | the same, and no screen moves |
+| `hive greeting --no-switch` | the same, and no screen moves; one whose window was closed stays closed |
 | `hive greeting --dry-run` | when the next one is due, and why there is none yet |
 
 ## When
@@ -44,13 +44,15 @@ others go on. The file is read before each look, so a change needs no restart of
 
 - **The try is written before the start**, under `greetings.lock`, which is held until the outcome is written. A hive that can't
   take the lock starts nothing (other state files are written without theirs after 2 s; here that could open two).
-- A try without an outcome belongs to a hive that ended in the middle. The next look settles it: opened when its Claude runs or it has
-  a transcript, else failed.
+- A try without an outcome belongs to a hive that ended in the middle. The next look settles it: opened when its Claude runs or is
+  starting (its argv), or it has a transcript, else failed.
 - **Opened means that Claude's own record names the conversation**, or that its process stayed for 20 s.
 - **A start that fails** is tried again after 5 and after 15 minutes, then not any more that day. Its window is closed, and the
-  end of what it said is the reason. After the third one there is a notification (not when the project is muted).
+  end of what it said is the reason. After the third one there is a notification.
 - What keeps a start from being tried (no such file, a file outside the project, a folder Claude was never told to trust) costs no
-  try: it opens in the minute after that is put right. There is one notification a day for it.
+  try: it opens in the minute after that is put right. There is a notification for it too.
+- A notification comes once a day for each reason, and not when the project is muted. A wrong value in `config.toml` is only in the
+  log and in `--dry-run`.
 - A `greetings.json` that can't be read opens nothing, and is left as it is.
 
 ## The conversation
@@ -69,8 +71,10 @@ others go on. The file is read before each look, so a change needs no restart of
 When one opens, the windows of the earlier ones are closed; their transcripts stay. An idle one is put to sleep first, which ends its
 Claude by the rules of `hive sleep`, and then its window goes. It stays open, with the reason in the log, when it
 
-- was used within `[sleep] after_minutes` (60 unless set), or its prompt cache is warm;
-- is on a screen, or was in the last 10 minutes, or is pinned;
+- is awake, and was used within `[sleep] after_minutes` (60 unless set) or has a warm prompt cache;
+- is on a screen, or was in the last 10 minutes, asleep or not. Those 10 minutes are in the memory of `hive web`: by hand, with none
+  that answers, only what is on a screen right now counts;
+- is pinned, or its window was split: what runs beside it would be closed too;
 - has a draft, work in the background, a wakeup or a cron, or anything else that keeps one awake ([conversations.md](conversations.md#asleep));
 - waits for another conversation, started one that is still out, or has a message on its way.
 

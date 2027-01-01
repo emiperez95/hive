@@ -301,9 +301,9 @@ while read -r line; do :; done
         dir.join(format!("{id}.jsonl"))
     }
 
-    /// Its last turn was two hours ago, and its prompt cache has expired.
-    fn cold(&self, id: &str) {
-        let at = |m: i64| (chrono::Utc::now() - chrono::Duration::minutes(m)).to_rfc3339();
+    /// The last turn of `id` was `ago` minutes ago, with a prompt cache that lives an hour.
+    fn last_turn(&self, id: &str, ago: i64) {
+        let at = |m: i64| (chrono::Utc::now() - chrono::Duration::minutes(ago + m)).to_rfc3339();
         let reply = |n: &str, m: i64| {
             json!({"type": "assistant", "timestamp": at(m), "message": {"id": n,
                 "role": "assistant", "content": [{"type": "text", "text": "42"}],
@@ -312,11 +312,35 @@ while read -r line; do :; done
         };
         let ask = |m: i64| json!({"type": "user", "timestamp": at(m), "message": {"role": "user", "content": "?"}});
         let cwd = self.root.join("proj");
-        let first = json!({"type": "user", "cwd": cwd, "sessionId": id, "timestamp": at(140),
+        let first = json!({"type": "user", "cwd": cwd, "sessionId": id, "timestamp": at(20),
             "message": {"role": "user", "content": "hi"}});
-        let lines = [first, ask(130), reply("a", 129), ask(121), reply("b", 120)];
+        let lines = [first, ask(10), reply("a", 9), ask(1), reply("b", 0)];
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
         std::fs::write(self.transcript(id), text).unwrap();
+    }
+
+    /// Every Claude that runs now was started a day ago, by its record.
+    fn started_long_ago(&self) {
+        let day_ago = (chrono::Utc::now() - chrono::Duration::days(1)).timestamp_millis();
+        for f in std::fs::read_dir(self.root.join("home/.claude/sessions")).unwrap() {
+            let p = f.unwrap().path();
+            let mut r: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            r["startedAt"] = json!(day_ago);
+            std::fs::write(p, r.to_string()).unwrap();
+        }
+    }
+
+    fn sleep_after(&self, minutes: u32) {
+        let file = self.root.join("home/.hive/config.toml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let text = text.replace("after_minutes = 0", &format!("after_minutes = {minutes}"));
+        std::fs::write(file, text).unwrap();
+    }
+
+    /// Does `pane` show the input box of a Claude?
+    fn shows(&self, pane: &str) -> bool {
+        let s = self.tmux(&["capture-pane", "-p", "-t", pane]);
+        s.matches(RULE).count() == 2 && !s.contains("Enter loads Claude")
     }
 }
 
@@ -482,7 +506,11 @@ fn a_start_that_fails_is_tried_three_times_and_leaves_no_window() {
     assert!(dry.contains("it failed 3 times today"), "{dry}");
     assert_eq!(w.started().len(), 3);
     let all: Value = serde_json::from_str(&w.read("home/.hive/cache/greetings.json")).unwrap();
-    assert_eq!(all["projects"]["proj"]["told"], *today());
+    let told = all["projects"]["proj"]["told"].as_str().unwrap();
+    assert!(
+        told.starts_with(&today()) && told.contains("3 times"),
+        "{told}"
+    );
     // By hand it is, once it can.
     std::fs::remove_file(w.root.join("dies")).unwrap();
     assert!(w.ok(&["greeting", "--no-switch"]).contains("Opened"));
@@ -503,7 +531,8 @@ fn a_hive_that_ended_in_the_middle_of_a_start_leaves_one_greeting() {
     assert!(w.started().is_empty());
     // It did not: a failed try, just now.
     w.stop_webs();
-    let mut lost = a_try(&today(), B, false);
+    // Not an id of another test file: whether it starts is asked of all processes here.
+    let mut lost = a_try(&today(), "9ee71149-0000-4000-8000-000000000009", false);
     lost["at"] = json!(chrono::Utc::now().to_rfc3339());
     w.write_tries(&[lost]);
     w.web();
@@ -544,20 +573,35 @@ fn earlier_ones_that_nobody_uses_are_closed_and_their_transcripts_stay() {
         return;
     }
     let mut w = World::new("old");
-    let ids: Vec<String> = (1..=7)
-        .map(|n| format!("cccccccc-0000-4000-8000-00000000000{n}"))
+    w.sleep_after(180);
+    let ids: Vec<String> = (0..11)
+        .map(|n| format!("cccccc{n:02}-0000-4000-8000-000000000000"))
         .collect();
-    let [idle, asleep, draft, looked_at, pinned, warm, waits] = &ids[..] else {
+    let [idle, asleep, draft, looked_at, pinned, unknown, waits, warm, used, split, parent] =
+        &ids[..]
+    else {
         unreachable!()
     };
     let panes: Vec<String> = ids.iter().map(|id| w.open(id)).collect();
     let other = w.open(A);
-    for id in ids.iter().filter(|id| *id != warm) {
-        w.cold(id);
+    for id in ids
+        .iter()
+        .filter(|id| *id != unknown)
+        .chain([&A.to_string()])
+    {
+        // Its cache lives an hour, and it counts as used for three.
+        let ago = match id {
+            id if id == warm => 30,
+            id if id == used => 120,
+            _ => 300,
+        };
+        w.last_turn(id, ago);
     }
-    w.cold(A);
+    w.started_long_ago();
     w.ok(&["sleep", asleep]);
     w.ok(&["sleep", waits]);
+    // A person's shell beside an earlier one.
+    w.tmux(&["split-window", "-d", "-t", &panes[9]]);
     let tty = w.tmux(&["display-message", "-p", "-t", &panes[2], "#{pane_tty}"]);
     w.tmux(&["send-keys", "-t", &panes[2], "-R"]);
     std::fs::write(tty, format!("{RULE}\r\n❯ half a thought\r\n{RULE}\r\n")).unwrap();
@@ -569,6 +613,8 @@ fn earlier_ones_that_nobody_uses_are_closed_and_their_transcripts_stay() {
     let mut all: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     all["conversations"][pinned]["pinned"] = json!(true);
     all["conversations"][waits]["wait"] = json!({"mode": "all", "at": "x", "armed": true});
+    let now = chrono::Utc::now().to_rfc3339();
+    all["conversations"][B] = json!({"reports_to": parent, "spawned_at": now});
     std::fs::write(&file, all.to_string()).unwrap();
     w.tmux(&["select-window", "-t", &panes[3]]);
     let client = "env -u TMUX tmux attach -t '=P proj'";
@@ -579,36 +625,125 @@ fn earlier_ones_that_nobody_uses_are_closed_and_their_transcripts_stay() {
     });
     let tries: Vec<Value> = ids.iter().map(|id| a_try("2026-12-20", id, true)).collect();
     w.write_tries(&tries);
+    let before = w.panes();
 
     w.web();
     w.opened("proj");
-    let logged = |id: &str| w.log().contains(&format!("earlier {} ", &id[..8]));
     wait_for("the last of them", || {
-        let n = w.log().matches(": earlier ").count();
-        (logged(idle) && n == ids.len()).then_some(())
+        (w.log().matches(": earlier ").count() == ids.len()).then_some(())
     });
-    let left = w.panes();
-    let gone = [&panes[0], &panes[1]];
-    for p in gone {
-        assert!(!left.contains(p), "{p} is still there: {}", w.log());
-    }
-    for p in panes[2..].iter().chain([&other]) {
-        assert!(left.contains(p), "{p} was closed: {}", w.log());
-    }
+    let said = |id: &str| {
+        let log = w.log();
+        let line = log
+            .lines()
+            .find(|l| l.contains(&format!("earlier {} ", &id[..8])));
+        line.unwrap_or_default().to_string()
+    };
     for (id, why) in [
+        (idle, "closed"),
+        (asleep, "closed"),
         (draft, "holds a draft"),
         (looked_at, "on a screen"),
         (pinned, "pinned"),
-        (warm, "not known"),
+        (unknown, "not known"),
         (waits, "until another conversation answers"),
+        (warm, "its cache is warm"),
+        (used, "it was used 1"),
+        (split, "another pane"),
+        (parent, "still out"),
     ] {
-        assert!(w.log().contains(why), "{id}: {}", w.log());
+        assert!(said(id).contains(why), "{id}, {why}: {}", w.log());
     }
+    let left = w.panes();
+    let gone: Vec<&String> = before.iter().filter(|p| !left.contains(p)).collect();
+    assert_eq!(gone, [&panes[0], &panes[1]], "{}", w.log());
+    assert!(left.contains(&other));
     for id in &ids {
         assert!(w.transcript(id).exists());
     }
     assert!(w.overlay(idle)["asleep"].is_null() && w.overlay(asleep)["asleep"].is_null());
     assert!(!w.log().contains("half a thought"));
+}
+
+/// Before the hour, and with the one that the person looks at left alone.
+#[test]
+fn by_hand_it_opens_now_and_again_once_it_is_gone() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("hand");
+    w.config(
+        "[greeting]\nproject = \"proj\"\nprompt_file = \"docs/greeting.md\"\nafter = \"23:59\"",
+    );
+    // An earlier one sleeps, and its view is on the screen.
+    let pane = w.open(A);
+    w.last_turn(A, 300);
+    w.ok(&["sleep", A]);
+    let client = "env -u TMUX tmux attach -t '=P proj'";
+    w.tmux(&["new-session", "-d", "-s", "person", client]);
+    wait_for("the client", || {
+        let on = w.tmux(&["list-clients", "-F", "#{session_name}"]);
+        on.contains("P proj").then_some(())
+    });
+    w.write_tries(&[a_try("2026-12-20", A, true)]);
+    let run = || w.ok(&["greeting", "--no-switch"]);
+    assert!(run().contains("Opened"));
+    assert!(w.panes().contains(&pane), "{}", w.log());
+    assert!(w.log().contains("on a screen"), "{}", w.log());
+    let id = w.opened("proj");
+
+    // Its window is closed: it is still today's, and nobody asked to see it.
+    wait_for("its window", || {
+        let all = w.tmux(&["list-panes", "-a", "-F", "#{pane_id}"]);
+        let p = all.lines().find(|p| **p != *pane && w.shows(p))?;
+        w.tmux(&["kill-pane", "-t", p]);
+        Some(())
+    });
+    wait_for("it to end", || {
+        let said = run();
+        said.contains("was closed").then_some(())
+    });
+    assert_eq!((w.started().len(), w.tries("proj").len()), (1, 2));
+    // And without its transcript there is none.
+    std::fs::remove_file(w.transcript(&id)).unwrap();
+    assert!(run().contains("Opened"));
+    assert_eq!(w.started().len(), 2);
+    let said = run();
+    assert!(
+        !said.contains("Opened") && !said.contains(&id[..8]),
+        "{said}"
+    );
+}
+
+/// Two projects with one name have one session too: the folder and the profile are the key's.
+#[test]
+fn a_project_that_shares_its_name_gets_its_own_folder_and_profile() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("names");
+    let r = w.root.display();
+    let twins = format!(
+        "[projects.proj]\nemoji = \"P\"\ndisplay_name = \"Same\"\nproject_root = \"{r}/proj\"\n\
+         [projects.work]\nemoji = \"P\"\ndisplay_name = \"Same\"\nproject_root = \"{r}/work\"\n\
+         auth_profile = \"work\"\n"
+    );
+    std::fs::write(w.root.join("home/.hive/projects.toml"), twins).unwrap();
+    w.config(
+        "[[greeting]]\nproject = \"proj\"\nprompt_file = \"docs/greeting.md\"\n\
+         [[greeting]]\nproject = \"work\"\nprompt_file = \"hello.md\"",
+    );
+    w.ok(&["greeting", "proj", "--no-switch"]);
+    w.ok(&["greeting", "work", "--no-switch"]);
+    let all = w.started();
+    assert!(
+        all[0][0] == "default" && all[0][1].ends_with("/proj"),
+        "{all:?}"
+    );
+    assert!(
+        all[1][0].ends_with("/.claude-work") && all[1][1].ends_with("/work"),
+        "{all:?}"
+    );
 }
 
 #[test]
@@ -686,12 +821,31 @@ fn what_keeps_it_from_opening_is_said_and_costs_no_try() {
     assert_eq!(std::fs::read_to_string(&record).unwrap(), "{broken");
     assert!(w.started().is_empty());
 
-    // Not set up: nothing opens, and it says how.
+    // All put right: it opens.
     w.stop_webs();
     std::fs::remove_file(&record).unwrap();
+    w.web();
+    w.opened("proj");
+    assert_eq!(w.started().len(), 1);
+
+    // A config that can't be read is not one without a greeting.
+    w.stop_webs();
+    std::fs::remove_file(&record).unwrap();
+    w.config("[greeting");
+    for args in [&["greeting", "--dry-run"][..], &["greeting", "--no-switch"]] {
+        let (ok, said) = w.hive(args);
+        assert!(!ok && said.contains("config.toml can't be read"), "{said}");
+    }
+    w.web();
+    wait_for("the log", || {
+        w.log().contains("config.toml can't be read").then_some(())
+    });
+
+    // Not set up: nothing opens, and it says how.
+    w.stop_webs();
     w.config("");
     w.web();
     std::thread::sleep(Duration::from_secs(3));
-    assert!(w.started().is_empty());
+    assert_eq!(w.started().len(), 1);
     assert!(w.dry().contains("[greeting]"));
 }

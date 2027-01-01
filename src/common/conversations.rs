@@ -750,17 +750,18 @@ pub fn start_conversation(
 /// client to the session wants. Without it, a client that is looking at the session stays
 /// where it is.
 pub fn start_in_session(session: &str, prompt: Option<&str>, current: bool) -> Result<String> {
-    type_in_new_window(session, || claude_with(prompt), current)
+    let target = resolve_session_target(session);
+    type_in_new_window(session, target, || claude_with(prompt), current)
 }
 
 /// A new window of `session` with what `command` gives typed into its shell; the id of its
-/// pane. The session is made when it isn't there. An error: nothing runs, and no window is left.
+/// pane. `target`: where the window starts, and what a session that isn't there is made from. An error: nothing runs, and no window is left.
 pub fn type_in_new_window(
     session: &str,
+    target: Option<SessionTarget>,
     command: impl FnOnce() -> String,
     current: bool,
 ) -> Result<String> {
-    let target = resolve_session_target(session);
     if let Some(t) = &target {
         // tmux opens the window in $HOME, without a word, when its directory is gone.
         if !std::path::Path::new(&t.cwd).is_dir() {

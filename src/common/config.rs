@@ -1,7 +1,7 @@
 //! `~/.hive/config.toml` — global hive settings.
 //!
-//! Currently just the `[web]` block that drives web-server autostart. Kept
-//! separate from `projects.toml` (the project registry) so unrelated settings
+//! What hive does by itself (`[web]` autostart, `[sleep]`, `[greeting]`), other machines
+//! (`[[remotes]]`) and prices. Kept separate from `projects.toml` (the project registry) so unrelated settings
 //! don't churn that file. Loading is best-effort: a missing or malformed file
 //! yields defaults (every feature off), never an error.
 
@@ -255,7 +255,26 @@ impl Default for SleepConfig {
 }
 
 /// The efforts `claude --effort` takes.
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub fn name(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
+}
 
 /// Could `m` be a model's name or id? A leading `-` would be read by `claude` as an option.
 pub fn is_model_name(m: &str) -> bool {
@@ -276,7 +295,7 @@ pub struct GreetingConfig {
     /// From when on, by the local clock.
     pub after: chrono::NaiveTime,
     pub model: String,
-    pub effort: String,
+    pub effort: Effort,
     pub problem: Option<String>,
 }
 
@@ -295,7 +314,7 @@ impl GreetingConfig {
             prompt_file: String::new(),
             after: chrono::NaiveTime::from_hms_opt(5, 0, 0).unwrap_or_default(),
             model: "sonnet".into(),
-            effort: "medium".into(),
+            effort: Effort::Medium,
             problem: None,
         };
         if let Err(problem) = g.fill(value) {
@@ -339,10 +358,12 @@ impl GreetingConfig {
                         .to_string();
                 }
                 "effort" => {
-                    self.effort = text
-                        .filter(|e| EFFORTS.contains(e))
-                        .ok_or_else(|| odd(&format!("one of {}", EFFORTS.join(", "))))?
-                        .to_string();
+                    let all = <Effort as clap::ValueEnum>::value_variants();
+                    self.effort =
+                        *all.iter().find(|e| text == Some(e.name())).ok_or_else(|| {
+                            let names: Vec<&str> = all.iter().map(|e| e.name()).collect();
+                            odd(&format!("one of {}", names.join(", ")))
+                        })?;
                 }
                 // `affter = "07:00"` would otherwise open it at five, and nothing would say so.
                 _ => return Err(format!("{key} is not a setting of it")),
@@ -369,10 +390,9 @@ fn read_greetings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Greeting
         one => vec![GreetingConfig::read(one)],
     };
     // What was opened is on record by project, so there is one for each.
-    for i in 1..all.len() {
-        let (before, rest) = all.split_at_mut(i);
-        let g = &mut rest[0];
-        if !g.project.is_empty() && before.iter().any(|b| b.project == g.project) {
+    let mut seen = std::collections::HashSet::new();
+    for g in &mut all {
+        if !g.project.is_empty() && !seen.insert(g.project.clone()) {
             g.problem = Some("it is the second one for this project".into());
         }
     }
@@ -630,8 +650,8 @@ hive_path = "/Users/me/.local/bin/hive-boxes"
         let least = "[greeting]\nproject = \"secretary\"\nprompt_file = \"docs/greeting.md\"";
         let g = read(least).remove(0);
         assert_eq!(
-            (&*g.project, &*g.prompt_file, &*g.model, &*g.effort),
-            ("secretary", "docs/greeting.md", "sonnet", "medium")
+            (&*g.project, &*g.prompt_file, &*g.model, g.effort),
+            ("secretary", "docs/greeting.md", "sonnet", Effort::Medium)
         );
         assert_eq!(
             (g.after.to_string().as_str(), g.problem),
@@ -640,8 +660,8 @@ hive_path = "/Users/me/.local/bin/hive-boxes"
         let all = format!("{least}\nafter = \"6:30\"\nmodel = \"opus[1m]\"\neffort = \"high\"");
         let g = read(&all).remove(0);
         assert_eq!(
-            (&*g.after.to_string(), &*g.model, &*g.effort, g.problem),
-            ("06:30:00", "opus[1m]", "high", None)
+            (&*g.after.to_string(), &*g.model, g.effort, g.problem),
+            ("06:30:00", "opus[1m]", Effort::High, None)
         );
 
         for odd in [

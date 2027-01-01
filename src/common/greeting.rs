@@ -48,9 +48,9 @@ pub struct Record {
     /// Oldest first.
     #[serde(default)]
     pub tries: Vec<Try>,
-    /// The last day a person was told that there is no greeting.
+    /// What a person was last told about a day without a greeting: the day, and why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub told: Option<NaiveDate>,
+    pub told: Option<String>,
 }
 
 /// `greetings.json`: a record for each project.
@@ -63,9 +63,20 @@ pub struct Greetings {
 /// Held by whoever opens a greeting, or changes the file. Freed with its holder.
 pub struct Lock(#[allow(dead_code)] std::fs::File);
 
-/// The lock, or `None` when another hive still has it after `max`.
-pub fn lock(max: Duration) -> Option<Lock> {
-    crate::common::persistence::lock_cache_file("greetings.lock", max).map(Lock)
+const LOCK: &str = "greetings.lock";
+
+/// The lock, or `None` when another hive still has it after `max`. An error: nobody can take it.
+pub fn lock(max: Duration) -> Result<Option<Lock>> {
+    use crate::common::persistence::{cache_dir, lock_cache_file};
+    if let Some(lock) = lock_cache_file(LOCK, max) {
+        return Ok(Some(Lock(lock)));
+    }
+    // Held, or can it not even be opened?
+    let path = cache_dir()
+        .map(|d| d.join(LOCK))
+        .ok_or_else(|| anyhow!("Cannot determine cache directory"))?;
+    std::fs::File::open(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    Ok(None)
 }
 
 impl Greetings {
@@ -87,7 +98,13 @@ impl Greetings {
         Ok(())
     }
 
-    pub fn of(&mut self, project: &str) -> &mut Record {
+    /// To look at. Nothing on record is an empty one.
+    pub fn of(&self, project: &str) -> Record {
+        self.projects.get(project).cloned().unwrap_or_default()
+    }
+
+    /// To change.
+    pub fn of_mut(&mut self, project: &str) -> &mut Record {
         self.projects.entry(project.to_string()).or_default()
     }
 }
@@ -408,7 +425,7 @@ mod tests {
     #[test]
     fn the_file_is_read_back_and_one_of_a_later_build_too() {
         let mut g = Greetings::default();
-        *g.of("secretary") = opened("2027-01-02");
+        *g.of_mut("secretary") = opened("2027-01-02");
         let text = serde_json::to_string(&g).unwrap();
         let back: Greetings = serde_json::from_str(&text).unwrap();
         assert_eq!(back.projects, g.projects);

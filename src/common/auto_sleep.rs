@@ -83,11 +83,20 @@ pub fn due(
     Ok(())
 }
 
-/// Is `c` left alone right now: [`due`], and on no screen? For one that is closed by hive.
+/// Is `c` left alone right now: [`due`], and on no screen?
 pub fn left_alone(c: &Conversation, min_idle: Duration) -> Result<()> {
     let started = started().get(c.id.as_str()).copied();
     due(c, started, min_idle, Utc::now()).map_err(|why| anyhow!(why))?;
     off_screen(c)
+}
+
+/// The conversations here that are in front of a person right now.
+pub fn on_screens(reg: &ConversationRegistry) -> HashSet<String> {
+    let clients = crate::common::tmux::list_clients();
+    let all = reg.conversations.values().filter(|c| !c.is_remote());
+    all.filter(|c| on_screen(c, &clients))
+        .map(|c| c.id.as_str().to_string())
+        .collect()
 }
 
 /// An error when `c` is in front of a person, or that can't be told.
@@ -329,10 +338,10 @@ impl Watch {
     /// Note who is on a screen.
     fn look(&mut self, reg: &ConversationRegistry, clients: &[ClientInfo], now: Instant) {
         let mut memory = lock(&self.memory);
-        let mut here = HashSet::new();
-        for c in awake_here(reg) {
+        let here: HashSet<&str> = awake_here(reg).map(|c| c.id.as_str()).collect();
+        // Also one that sleeps: its view is read, and what closes windows must know.
+        for c in reg.conversations.values().filter(|c| !c.is_remote()) {
             let id = c.id.as_str();
-            here.insert(id);
             if on_screen(c, clients) {
                 memory.shown.insert(id.to_string(), now);
                 if let Some(s) = memory.seen.get_mut(id) {

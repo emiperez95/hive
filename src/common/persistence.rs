@@ -45,7 +45,8 @@ pub(crate) fn cache_dir() -> Option<PathBuf> {
 
 /// An exclusive `flock` on `<cache>/<name>` (created if missing), held until the returned
 /// file is dropped; the kernel frees it with its holder. Waits at most `max`, then
-/// `None`: every caller would rather go on unlocked than hang on a stuck holder.
+/// `None`. Most callers go on unlocked then, rather than hang on a stuck holder;
+/// `greeting::lock` must not.
 pub(crate) fn lock_cache_file(name: &str, max: std::time::Duration) -> Option<std::fs::File> {
     let dir = cache_dir()?;
     std::fs::create_dir_all(&dir).ok()?;

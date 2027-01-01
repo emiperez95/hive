@@ -204,7 +204,7 @@ Claude brings the model and the permission mode back by itself, not the effort. 
 (`--dangerously-skip-permissions`, `--add-dir`) is lost, as with a thaw.
 
 - **One Claude, never two**: going to sleep and waking hold `<id>.wake.lock`. A wake keeps it until its Claude has a record, or
-  its process stays for 3 s (at most 30 s), and going to sleep until the old one has ended (0.45 s; it is told to after 5 s), so the next in line sees it.
+  its process stays for 3 s (at most about 33 s), and going to sleep until the old one has ended (0.45 s; it is told to after 5 s), so the next in line sees it.
   Without the lock neither is done. `/api/resume` starts nothing for a conversation that runs: an old page asks twice.
 - The view runs `hive wake` in a session of its own, since the wake ends the view. A wake that fails leaves the view, which
   says why. When the view is gone by then, the reason is in the window, or in `cache/after-turn.log`.

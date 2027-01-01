@@ -658,7 +658,7 @@ fn config_dir_of(asleep: &Asleep, c: &Conversation) -> Option<String> {
 }
 
 /// `startup`, made to run under the default profile where the session has another one.
-fn with_profile(startup: &str, config_dir: Option<&str>, session: &str) -> String {
+pub fn with_profile(startup: &str, config_dir: Option<&str>, session: &str) -> String {
     match config_dir {
         Some(_) => startup.to_string(),
         None => format!("{}{startup}", frozen::default_profile_prefix(session)),
