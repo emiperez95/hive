@@ -2058,6 +2058,7 @@ mod tests {
             s.contains("▸ 1 finished") && !s.contains("the other one"),
             "{s}"
         );
+        assert!(s.contains("1 LIVE"), "{s}");
         // Anywhere on the line.
         for x in [0, 20, 39] {
             assert!(matches!(a.hit_at(x, y(&s) as u16), Some(Hit::Item(_))));

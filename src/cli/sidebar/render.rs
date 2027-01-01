@@ -255,7 +255,7 @@ impl App {
         let live: Vec<_> = self
             .convs
             .iter()
-            .filter(|c| !c.skipped && c.window_index.is_some())
+            .filter(|c| !c.skipped && c.window_index.is_some() && !c.folds())
             .collect();
         let need = live.iter().filter(|c| c.blocks()).count();
         // `@pc ✗`: a machine listed here is not answering; its rows are as last seen.

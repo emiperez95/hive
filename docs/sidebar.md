@@ -89,7 +89,7 @@ started it stands one dim line, `▸ 2 finished`, and a click opens and closes i
 - **Where the line goes** (`model::fold_finished`): after the manager's other children. Without a row for the manager, at the end of its
   project; without that either, at the end of the list, with the project's name. A finished child of a finished child is counted
   where the line can be seen.
-- Counts of rows, tiers, projects and `N children` leave them out. "Hide sleeping" doesn't count or hide them: their fold says
+- The counts of live ones, tiers, projects and `N children` leave them out. "Hide sleeping" doesn't count or hide them: their fold says
   whether they show.
 - What is open is in `sidebar.json` (`finished_open`), so `Ctrl+n` / `Ctrl+p` pass a closed fold and visit an open one.
 - **A worktree session whose Claude ended** is folded too (`SessionView::finished`), when that child was the last conversation there.
