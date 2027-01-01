@@ -328,6 +328,7 @@ fn gather_conversations_inner(
                 status,
             });
             c.status_since_ms = fp.status_updated_at;
+            c.claude_started_ms = fp.started_at;
             // No real entry was found in the transcript, so `last_activity` is a hook
             // stamp or the mtime. While Claude says idle, nothing real can have
             // happened after it went idle: that transition bounds the guess.

@@ -973,6 +973,179 @@ fn it_wakes_under_the_profile_it_ran_under() {
     assert!(w.resumed(B)[0].starts_with(work), "{:?}", w.resumed(B));
 }
 
+/// `Ctrl+n` and `Ctrl+p` as a person presses them, over the list that the sidebar shows.
+#[test]
+fn the_cycle_keys_follow_the_sidebar_and_wake_nothing() {
+    if no_tmux() {
+        return;
+    }
+    const C: &str = "cccccccc-0000-4000-8000-000000000003";
+    let mut w = World::new("keys");
+    let (a, b) = (w.open(A), w.open(B));
+    let run = format!("claude --session-id {C}");
+    let c = ["new-session", "-d", "-s", "L lab", "-P", "-F", "#{pane_id}"];
+    let c = w.tmux(&[&c[..], &["-c", w.root.to_str().unwrap(), &run]].concat());
+    w.record(C);
+    w.sleep(B, &b);
+    // Each has one entry, which says when it was used: the fakes all started just now.
+    for (id, dir, minutes) in [(A, "proj", 50), (B, "proj", 10), (C, "", 30)] {
+        let at = (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+        let cwd = w.root.join(dir);
+        let cwd = cwd.to_str().unwrap().trim_end_matches('/');
+        let said = json!({"type": "user", "cwd": cwd, "sessionId": id, "timestamp": at,
+            "message": {"role": "user", "content": "x"}});
+        let t = format!("home/.claude/projects/{}/{id}.jsonl", cwd.replace('/', "-"));
+        assert!(w.root.join(&t).exists(), "{t}");
+        std::fs::write(w.root.join(t), format!("{said}\n")).unwrap();
+    }
+    w.start_web();
+    // Also says where the dashboard is.
+    w.auto_sleep("off");
+
+    // The panes, by last use.
+    let recent = || {
+        let list: Value =
+            serde_json::from_str(&w.http("GET", "/api/active", "")).unwrap_or_default();
+        let rows = list.as_array().into_iter().flatten();
+        let mut rows: Vec<_> = rows
+            .flat_map(|s| s["windows"].as_array().cloned().unwrap_or_default())
+            .map(|r| (r["recent_rank"].as_u64(), r["pane_id"].to_string()))
+            .collect();
+        rows.sort();
+        let ids = rows.iter().map(|(_, pane)| pane.trim_matches('"'));
+        ids.collect::<Vec<_>>().join(" ")
+    };
+    let by_use = format!("{b} {c} {a}");
+    wait_for("the three rows", || (recent() == by_use).then_some(()));
+
+    for (key, command) in [("C-n", "cycle-next"), ("C-p", "cycle-prev")] {
+        let run = format!(
+            "'{}' {command} --pane #{{pane_id}}",
+            env!("CARGO_BIN_EXE_hive")
+        );
+        w.tmux(&["bind-key", "-n", key, "run-shell", &run]);
+    }
+    // The person's terminal: a pane of a session that no list shows.
+    let client = "env -u TMUX tmux attach -t '=P proj'";
+    w.tmux(&["new-session", "-d", "-s", "__hive_view_person", client]);
+    let looks = || w.tmux(&["list-clients", "-F", "#{pane_id}"]);
+    wait_for("the client", || (!looks().is_empty()).then_some(()));
+    let go = |pane: &str| w.tmux(&["switch-client", "-t", pane]);
+    let press = |keys: &[&str], to: &str, what: &str| {
+        w.tmux(&[&["send-keys", "-t", "=__hive_view_person:"][..], keys].concat());
+        let t = Instant::now();
+        while looks() != to {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "{what}: on {}, recent {}",
+                looks(),
+                recent()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let sidebar = |text: &str| {
+        std::fs::write(w.root.join("home/.hive/cache/sidebar.json"), text).unwrap();
+    };
+
+    // No sidebar yet: one stop for each session, at the window it was left on.
+    go(&a);
+    press(&["C-n"], &c, "no sidebar");
+    press(&["C-n"], &a, "no sidebar, around");
+    sidebar("{broken");
+    press(&["C-n"], &c, "a file that can't be read");
+
+    // By last use: B, C, A.
+    sidebar(r#"{"view": "live", "recent_view": true}"#);
+    press(&["C-n"], &a, "recent");
+    press(&["C-n"], &b, "recent, around the end to one that sleeps");
+    press(&["C-p"], &a, "recent, back around");
+    press(&["C-p"], &c, "recent, up");
+    press(&["C-n", "C-n"], &b, "two at once");
+    sidebar(r#"{"view": "live", "recent_view": true, "hide_asleep": true}"#);
+    press(
+        &["C-n"],
+        &c,
+        "from one that only stays because it is on screen",
+    );
+    press(&["C-n"], &a, "hide sleeping");
+    press(&["C-n"], &c, "around, over the one that is hidden");
+
+    // By project: lab, then the two windows of proj.
+    sidebar(r#"{"view": "live"}"#);
+    press(&["C-n"], &a, "live");
+    press(&["C-n"], &b, "live, the other window of the session");
+    press(&["C-n"], &c, "live, around the end");
+    sidebar(r#"{"view": "projects", "expanded": ["proj"]}"#);
+    press(&["C-n"], &a, "projects, from a closed one");
+    press(&["C-n"], &b, "projects");
+    press(&["C-n"], &a, "projects, over the closed one");
+
+    sidebar(r#"{"view": "projects", "expanded": []}"#);
+    w.tmux(&["send-keys", "-t", "=__hive_view_person:", "C-n"]);
+    wait_for("why nothing moved", || {
+        let s = w.screen("=__hive_view_person:");
+        s.contains("no other conversation to go to").then_some(())
+    });
+    assert_eq!(looks(), a, "every project is closed");
+
+    // B, C, A again, without C.
+    sidebar(r#"{"view": "live", "recent_view": true}"#);
+    let skipped = w.root.join("home/.hive/cache/skipped.txt");
+    std::fs::write(&skipped, "L lab\n").unwrap();
+    press(&["C-p"], &b, "recent, over a skipped one");
+    std::fs::remove_file(&skipped).unwrap();
+
+    assert!(w.asleep(B) && w.resumed(B).is_empty(), "a visit woke it");
+    std::fs::write(w.root.join("home/.hive/config.toml"), "[web]\nport = 1\n").unwrap();
+    press(&["C-n"], &c, "no dashboard");
+}
+
+/// What is on the sidebar's screen is in the file that the cycle keys read: when it opens, and
+/// after each change of the view or of what is open there.
+#[test]
+fn an_open_sidebar_saves_what_the_cycle_keys_go_by() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("bar");
+    w.open(A);
+    w.start_web();
+    w.auto_sleep("off");
+    let bar = format!("'{}' sidebar", env!("CARGO_BIN_EXE_hive"));
+    let size = ["-x", "44", "-y", "40"];
+    w.tmux(
+        &[
+            &["new-session", "-d", "-s", "__hive_view_bar"][..],
+            &size,
+            &[&bar],
+        ]
+        .concat(),
+    );
+    let saved = |view: &str, open: Value| {
+        wait_for(&format!("{view} with {open} open"), || {
+            let p: Value = serde_json::from_str(&w.read("home/.hive/cache/sidebar.json")).ok()?;
+            (p["view"] == view && p["expanded"] == open).then_some(())
+        });
+    };
+    let screen = |what: &str| {
+        wait_for(what, || {
+            let s = w.screen("=__hive_view_bar:");
+            s.contains(what).then_some(())
+        });
+    };
+    let press = |key: &str| w.tmux(&["send-keys", "-t", "=__hive_view_bar:", key]);
+    saved("live", json!([]));
+    screen("PROJ");
+    press("p");
+    saved("projects", json!([]));
+    screen("1 project");
+    press("Enter");
+    saved("projects", json!(["proj"]));
+    press("Enter");
+    saved("projects", json!([]));
+}
+
 /// The pages: nothing is typed into the view, Wake loads Claude, and an old page's second Wake
 /// starts no other.
 #[test]
@@ -1350,12 +1523,18 @@ fn a_conversation_nobody_uses_is_put_to_sleep_when_the_config_says_so() {
     for id in [A, B, C, E] {
         assert!(kept(&w, id).is_null(), "{id}");
     }
-    // Recent: the wakeup and the wait make theirs active, a draft doesn't.
+    // Recent: the wakeup and the wait make theirs active, a draft doesn't. Another thread finds it.
+    wait_for("the wakeup", || {
+        (row(&w, F)["recent_group"] == 0).then_some(())
+    });
     for (id, active) in [(F, true), (C, true), (D, false), (A, false)] {
         let row = row(&w, id);
         assert_eq!(row["recent_group"] == 0, active, "{row}");
     }
-    assert_eq!(kept(&w, F)["work"], true);
+    let why = |w: &World, id: &str| row(w, id)["active_why"][0].as_str().map(str::to_string);
+    assert!(why(&w, F).unwrap().starts_with("wakes "));
+    assert_eq!(why(&w, C).as_deref(), Some("waiting for a report"));
+    assert_eq!(why(&w, D), None);
     // Someone looks at D instead: the mark goes, the reason stays. E was on the screen.
     w.auto_sleep("log");
     w.tmux(&["select-window", "-t", &panes[3]]);
@@ -1392,6 +1571,50 @@ fn a_conversation_nobody_uses_is_put_to_sleep_when_the_config_says_so() {
         &[json!({"type": "user", "timestamp": now, "message": {"role": "user", "content": "go"}})],
     );
     wait_for("it to go", || kept(&w, D).is_null().then_some(()));
+}
+
+/// The Recent view says when it wakes as soon as its turn ended: without automatic sleep, and for
+/// one that was used a moment ago.
+#[test]
+fn a_pending_wakeup_makes_its_row_active_until_it_is_called_off() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("timer");
+    w.open(A);
+    w.start_web();
+    let row = |w: &World| -> Value {
+        let list: Value = serde_json::from_str(&w.http("GET", "/api/active", "")).unwrap();
+        list[0]["windows"][0].clone()
+    };
+    wait_for("the row", || (row(&w)["recent_group"] == 1).then_some(()));
+    let call = |id: &str, result: Value| {
+        let now = chrono::Utc::now().to_rfc3339();
+        w.add(
+            A,
+            &[
+                json!({"type": "assistant", "timestamp": now, "message": {"content": [
+                    {"type": "tool_use", "id": id, "name": "ScheduleWakeup", "input": {}}]}}),
+                json!({"type": "user", "timestamp": now, "toolUseResult": result, "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}}),
+            ],
+        );
+    };
+    let at = chrono::Local::now() + chrono::Duration::minutes(20);
+    call("t1", json!({"scheduledFor": at.timestamp_millis()}));
+    wait_for("the wakeup", || {
+        (row(&w)["recent_group"] == 0).then_some(())
+    });
+    let said = row(&w)["active_why"][0].as_str().unwrap().to_string();
+    let time = at.format("%H:%M").to_string();
+    assert!(
+        said.starts_with("wakes ") && said.ends_with(&time),
+        "{said}"
+    );
+    assert!(row(&w)["kept_awake"].is_null());
+    call("t2", json!({"scheduledFor": 0, "stopped": true}));
+    wait_for("it to go", || (row(&w)["recent_group"] == 1).then_some(()));
+    assert!(row(&w)["active_why"].is_null());
 }
 
 /// Its manager waits for all it spawned, and the child went quiet: nothing would wake either.

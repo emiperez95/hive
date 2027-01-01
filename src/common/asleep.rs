@@ -191,8 +191,6 @@ pub enum Because {
     InUse,
     /// A message was typed and not sent.
     Draft,
-    /// Something it is known to have running would end: background work, a wakeup, a Monitor.
-    Work,
     /// Something else would be lost, or can't be told for certain.
     Held,
 }
@@ -360,15 +358,7 @@ fn ready(id: &str, reg: &ConversationRegistry) -> Result<Ready> {
     let now = chrono::Utc::now();
     match crate::common::run_work::alive(&transcript, started, now.timestamp_millis()) {
         Ok(None) => {}
-        Ok(Some(found)) => {
-            let why = format!("{}, and it would end", found.what);
-            let because = if found.sure {
-                Because::Work
-            } else {
-                Because::Held
-            };
-            return Err(Stays::new(id, because, why).into());
-        }
+        Ok(Some(what)) => return Err(stays(&format!("{what}, and it would end"))),
         Err(e) => return Err(stays(&format!("what it has running can't be read: {e}"))),
     }
     let ready = Ready {
@@ -399,7 +389,7 @@ fn quiet(status: Option<ClaudeSessionStatus>) -> std::result::Result<(), (Becaus
         Some(ClaudeSessionStatus::Busy) => (Because::InUse, "it is working"),
         Some(ClaudeSessionStatus::Waiting) => (Because::InUse, "it waits for an answer from you"),
         Some(ClaudeSessionStatus::Shell) => (
-            Because::Work,
+            Because::Held,
             "it has work running in the background, and it would end",
         ),
         None => (Because::Held, "what it is doing is not known for certain"),
@@ -897,7 +887,7 @@ mod tests {
         for (s, because) in [
             (Some(Busy), Because::InUse),
             (Some(Waiting), Because::InUse),
-            (Some(Shell), Because::Work),
+            (Some(Shell), Because::Held),
             (None, Because::Held),
         ] {
             assert_eq!(quiet(s).unwrap_err().0, because, "{s:?}");

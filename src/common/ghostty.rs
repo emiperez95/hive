@@ -163,8 +163,8 @@ pub fn hive_root_keys(list_keys: &str) -> Vec<String> {
 /// entry here simply gets none, which is the safe way for a new binding to be missing.
 fn chord_for(tmux_key: &str) -> Option<(&'static str, &'static str)> {
     match tmux_key {
-        "C-n" => Some(("cmd+shift+bracket_right", "next session")),
-        "C-p" => Some(("cmd+shift+bracket_left", "previous session")),
+        "C-n" => Some(("cmd+shift+bracket_right", "next conversation")),
+        "C-p" => Some(("cmd+shift+bracket_left", "previous conversation")),
         "C-\\" => Some(("cmd+shift+backslash", "next window in the session")),
         "C-g" => Some(("cmd+shift+quote", "next free conversation")),
         _ => None,

@@ -166,6 +166,9 @@ pub struct Conversation {
     /// record for it. The only first-party answer to "working since when".
     #[serde(default)]
     pub status_since_ms: Option<i64>,
+    /// Runtime-only: when the Claude that runs it here started (epoch ms), from the same record.
+    #[serde(skip)]
+    pub claude_started_ms: Option<i64>,
     /// The machine this conversation lives on, when it is not this one: the name of the
     /// `[[remotes]]` entry that reported it. `None` = here. Set only by
     /// [`ConversationRegistry::merge_remote`]; see [`Conversation::is_remote`].
@@ -871,6 +874,7 @@ impl ConversationRegistry {
                     ports: Vec::new(),
                     pids: Vec::new(),
                     status_since_ms: None,
+                    claude_started_ms: None,
                     foreman: None,
                     asleep: None,
                     cache: None,
@@ -937,6 +941,7 @@ impl ConversationRegistry {
                             ports: Vec::new(),
                             pids: Vec::new(),
                             status_since_ms: None,
+                            claude_started_ms: None,
                             foreman: None,
                             asleep: None,
                             cache: None,
@@ -1305,6 +1310,7 @@ mod tests {
             ports: Vec::new(),
             pids: Vec::new(),
             status_since_ms: None,
+            claude_started_ms: None,
             foreman: None,
             asleep: None,
             cache: None,
@@ -1763,6 +1769,7 @@ mod tests {
             ports: Vec::new(),
             pids: Vec::new(),
             status_since_ms: None,
+            claude_started_ms: None,
             foreman: None,
             asleep: None,
             cache: None,

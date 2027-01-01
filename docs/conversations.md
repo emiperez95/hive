@@ -179,7 +179,6 @@ after_minutes = 60   # not used for at least this long
   warm or pinned, and nothing while automatic sleep is off. In `log` mode too, since the look is the same.
   - It is **as old as the look**, which comes every 10 minutes and not while the conversation is on a screen. So it goes with its
     time ("seen 12m ago"), and is dropped when the conversation is used, sleeps or closes.
-  - `work` says that it is something that goes on without a person, which the Recent view of the lists counts as active.
   - An unsent or stashed draft also marks the row until someone looks at the conversation. The input box is the last thing checked, so
     when something else is in the way it is looked at once more for that. **What a draft says is never kept**: not in the log, the
     API or a file.
@@ -189,7 +188,8 @@ after_minutes = 60   # not used for at least this long
 
 - Claude's own record says `idle`, and is the only record in the window. `shell` is background work.
 - Nothing of this run would end with it: a Monitor, a scheduled wakeup, a session cron or `/loop`. Read from the transcript
-  since the process started (`startedAt`), with what its subagents started. **A cron survives `/clear`** (measured with
+  since the process started (`startedAt`), with what its subagents started. In doubt it is on. The Recent view reads the same
+  entries with the opposite answer in doubt (`run_work::timers`, see [sidebar.md](sidebar.md#recent-and-hiding-what-sleeps)). **A cron survives `/clear`** (measured with
   2.1.358), so the conversations that were cleared in this run are read too: a transcript names the one before
   it in a `derived-from` entry. A recurring cron counts for 30 days, after which Claude drops it.
 - The input box is empty on the screen: the last two rules with a `❯` line between them. Dim text is Claude's
@@ -246,7 +246,7 @@ fixes the file, or moves it away to start empty.
 | `greetings.json` | no [greeting](greeting.md) opens, by itself or by hand |
 | `state.json` | written anew: every hook writes it and its entries live ten minutes, so refusing would stop every status until someone noticed |
 | `favorites.txt`, `muted*.txt`, `skipped.txt`, `auto-approve.txt` | any text is a list of names; a line that is not text ends it, and the next change drops the rest |
-| scan and usage caches, `inbox/*.json` (counters and relay cursors; messages are told apart by id), `sidebar.json` (pane sizes) | start again from nothing |
+| scan and usage caches, `inbox/*.json` (counters and relay cursors; messages are told apart by id), `sidebar.json` (the view, folds, pane sizes) | start again from nothing |
 | `config.toml` | `hive remote add` and `remove` change its text, not what was parsed, so the rest stays |
 
 What follows from a broken file, until it is fixed:

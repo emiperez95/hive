@@ -1,7 +1,7 @@
 # Sidebar, attention order, Ghostty
 
 Code: `cli/sidebar/` (`api` HTTP client, `model` rows, `render` drawing and click map, `editor` notes,
-`theme`), `common/terminal.rs`, `common/ghostty.rs`. The ranking is in `serve/server.rs`.
+`theme`, `step` for `Ctrl+n` / `Ctrl+p`), `common/terminal.rs`, `common/ghostty.rs`. The ranking is in `serve/server.rs`.
 
 `hive sidebar` runs in a Ghostty split **outside tmux**, so it stays put when the client changes session.
 
@@ -41,9 +41,16 @@ Both answer from the server's data, so the sidebar and the phone page agree (`ra
 - **Active is what works, or waits for something that is not a person** (`waits_for_work`): it sleeps in a `hive wait`
   or `hive msg --wait` (`⧗`), a conversation it spawned works right now, or a wakeup, a cron or a Monitor is on. One that
   waits for an answer goes by its time, whatever else it has going, and so does one with only an unsent draft.
-  - **A wakeup, a cron or a Monitor counts only once automatic sleep found it** (`kept_awake.work`): it is on or in `log`, and the
-    conversation was not used for `after_minutes`, has a cold cache, is not pinned and not on a screen. So one that fires sooner
-    than that, like most wakeups, is never seen: the row goes by its time.
+  - **A timer counts as soon as the turn that set it ended** (`common/timers.rs`), with automatic sleep off too. `hive web`
+    reads the transcript on a thread of its own, one conversation at a time, and again only after a file it read has changed. Of the subagents' files, which can be
+    gigabytes, it then skips those that told nothing of a timer and are the same.
+    The row leaves when the timer is cancelled, or a minute after its time if no turn began.
+  - Only a timer that is **certainly** on counts. A result that can't be read keeps a Claude awake and makes nothing active, and
+    so does a wakeup that was set before someone pressed Stop: that may cancel it, and no tool result says so.
+  - **An active row that doesn't work says why** (`active_why`), on its second line: `1 child working`, `waiting for a report`,
+    `waiting for a reply`, `wakes at 15:40`, `runs every hour at :23` (a schedule as Claude words it), `Monitor on: …`. One
+    reason, the first in that order; the details have all. The server words them, and its clock gives the time. In a narrow
+    split the place is cut for it.
   - Another machine's row is active only while it works: its waits are not on the wire. A child there doesn't count for an
     idle manager here either.
 - Active rows are ordered by session and window alone: the `last_activity` of one that works moves with every tool call, and
@@ -84,6 +91,28 @@ Both answer from the server's data, so the sidebar and the phone page agree (`ra
   behind them must not change the target.
 - Notes are saved as you type and flushed when the focused conversation changes, so text never lands on
   the wrong one. `notes` (multi-line) is not `note` (one line, drawn on rows).
+
+## `Ctrl+n` / `Ctrl+p`: the row below, the row above
+
+`hive cycle-next` / `cycle-prev` go through the list that the sidebar shows, in its current view (`sidebar/step.rs`).
+
+- **The order is `build_items`'s, never one of its own.** The key reads what the sidebar reads (`/api/active`, `/api/frozen`,
+  `/api/projects`) and what the sidebar saved in `sidebar.json`: the view, "hide sleeping", the folds, the open projects.
+  So whatever changes the list and is only in the sidebar's memory must be saved there too, or the key goes another way
+  than the screen. What is not: a refresh held back while the pointer is over the list (2 s), and lists that are a poll old.
+- **Several sidebars share that file**: the one that changed something last counts. Each writes it when it opens. The view of a
+  sidebar that was closed since still counts.
+- **Stops**: each conversation with a window, also two in one session and one that sleeps (its view is shown, nothing wakes),
+  a session without a Claude where the view lists it, and rows of other machines that answer. Never one in a skipped session, in a session that another client
+  shows, frozen, or in a closed project. With no other stop it says so in the status line.
+- **From a place that has no row**, the step starts just above the first row of the same session, else at the heading of its
+  project, else at the top. In the Live view a skipped conversation starts where it would stand; the server ranks none for the others.
+- The place of the current one is looked up by its pane at each press, and going somewhere moves no row: Attention and Recent go by states
+  and times of use, Live and Projects by project, and a visit changes none of these. So pressing quickly goes on and never back. (A sleeping one that is only listed because it is on screen leaves the list behind you.)
+- It goes by window id, and by pane id only where two Claudes share a window. On another machine such a window is one stop.
+- **No `sidebar.json`, one that can't be read, or no dashboard (or one that has just started)**: from session to session, by project (`cycle_sessions`). Also in the Projects
+  view when an older build wrote the file, which doesn't say what is open.
+- `Ctrl+g` goes by the attention order whatever the view, and `Ctrl+\` by the windows of the session.
 
 ## Switching the tmux client
 

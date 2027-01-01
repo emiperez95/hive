@@ -337,6 +337,7 @@ pub fn run_web_server(
 
     let mut auto_sleep = crate::common::auto_sleep::Watch::default();
     let screens = auto_sleep.screens();
+    let timers = crate::common::timers::Watch::default();
     let mut greeting = crate::cli::greeting::Watch::new(auto_sleep.screens());
 
     // Background data refresh thread (1s interval, same as TUI)
@@ -399,12 +400,17 @@ pub fn run_web_server(
             crate::common::remote::close_idle_windows(&mut attach_idle, &shown, attach_idle_limit);
             auto_sleep.tick(&reg, &clients);
             greeting.tick(&reg);
+            timers.tick(&reg);
+            let now = chrono::Local::now();
+            let mut waiting = timers.waiting(&reg, &now);
             let mut kept = auto_sleep.kept_awake(&reg);
             let local = active.iter_mut().filter(|s| s.host.is_none());
             for w in local.flat_map(|s| s.windows.iter_mut()) {
                 w.kept_awake = w.session_id.as_ref().and_then(|id| kept.remove(id));
+                let timers = w.session_id.as_ref().and_then(|id| waiting.remove(id));
+                w.timers = timers.unwrap_or_default();
             }
-            crate::serve::server::rank_recent(&mut active, &chrono::Local::now());
+            crate::serve::server::rank_recent(&mut active, &now);
             // A relay that died with nobody to notice (a frozen, waiting manager runs
             // nothing) is restarted from here, the one process always running.
             if last_relay_sweep.elapsed() >= std::time::Duration::from_secs(60) {

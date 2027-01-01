@@ -221,7 +221,7 @@ function openList(sessions, stored = new Map(), { loaded = true, storage = true 
   vm.runInContext(`
     var listTab = 'attention', lastSyncAt = ${loaded ? 1 : 0}, sessions = ${JSON.stringify(sessions)};
     const extractEmoji = name => ({ emoji: '', rest: name });
-    const renderConvRow = (s, w) => w.title + ';';
+    const renderConvRow = (s, w, place, why) => w.title + (why ? ' (' + why + ')' : '') + ';';
     const renderFolds = () => '';
     const fetchConversations = () => {}, fetchProjects = () => {}, renderResumeList = () => {};
     const renderFrozenItem = f => f.key + ';', esc = s => s;
@@ -282,13 +282,13 @@ const mixed = () => [
 const tests = {
   async 'Recent stands under the headings the server gives, in its order'() {
     const p = openList([
-      { name: 'a', windows: [grouped('works', 0, 0), grouped('at noon', 3, 2), grouped('long ago', 6, 5)] },
-      { name: 'b', windows: [grouped('just now', 2, 1), grouped('waits', 1, 0), grouped('last night', 4, 3)] },
+      { name: 'a', windows: [{ ...grouped('works', 0, 0), active_why: [] }, grouped('at noon', 3, 2), grouped('long ago', 6, 5)] },
+      { name: 'b', windows: [grouped('just now', 2, 1), { ...grouped('waits', 1, 0), active_why: ['1 child working', 'wakes at 15:40'] }, grouped('last night', 4, 3)] },
       { name: 'c', windows: [grouped('on monday', 5, 4), grouped('from a newer one', 7, 9)] },
     ]);
     p.tap('recent');
     assert.deepEqual(p.rows(), [
-      '# Active', 'works', 'waits', '# Last hour', 'just now', '# Earlier today', 'at noon',
+      '# Active', 'works', 'waits (1 child working)', '# Last hour', 'just now', '# Earlier today', 'at noon',
       '# Yesterday', 'last night', '# Last 7 days', 'on monday', '# Older', 'long ago', 'from a newer one',
     ]);
   },
@@ -943,6 +943,22 @@ tests['an unsent draft is named on its row, and the info sheet says why it stays
   // Looked at since, another reason, or an older dashboard.
   for (const kept of [{ why: 'unsent draft', seen_ms }, null, undefined]) assert.equal(text('draftMark', kept), '');
   assert.equal(text('infoCacheRows', undefined), '');
+  // Why it is active: all of it in the sheet.
+  const waits = why => vm.runInContext(`infoCacheRows({ active_why: ${JSON.stringify(why)} })`, c).replace(/<[^>]*>/g, ' ').trim();
+  assert.match(waits(['1 child working', 'wakes at 15:40']), /^Waits\s+1 child working · wakes at 15:40$/);
+  for (const none of [[], undefined]) assert.equal(waits(none), '');
+  // What a Monitor watches is free text.
+  assert.match(page, /\$\{why\.map\(esc\)\.join\(' · '\)\}/);
+  assert.match(page, /conv-detail">\$\{esc\(detail\)\}</);
+  // On its row it stands where a busy one says what it runs, and only where a list hands it over.
+  vm.runInContext('var selectedSession, selectedWindow; const extractEmoji = name => ({ emoji: "", rest: name }),'
+    + ' statusInfo = () => ({}), statusDetail = w => w.detail || "", modeMark = () => "", convTitle = () => "t", rowAge = () => "";'
+    + section('function renderConvRow(', 'function foldHead('), c);
+  const line = (w, why) => (/conv-detail">(.*?)</.exec(vm.runInContext(
+    `renderConvRow({ name: 's' }, ${JSON.stringify({ pane_id: '%1', ...w })}, 'place', ${JSON.stringify(why)})`, c)) || [])[1];
+  assert.equal(line({}, 'wakes at 15:40'), 'wakes at 15:40');
+  assert.equal(line({ detail: 'render clips' }, undefined), 'render clips');
+  assert.equal(line({}, undefined), undefined);
   // Both are drawn where the rest of the row and the sheet is.
   assert.match(page, /\$\{draftMark\(w\)\}\$\{rowAge\(w\)\}/);
   assert.equal(page.split('infoCacheRows(c.w)').length, 3);

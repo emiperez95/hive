@@ -2,22 +2,30 @@
 
 use anyhow::Result;
 
+use crate::cli::sidebar::{step, Here, Lists, Prefs, Stop};
 use crate::common::persistence::{load_skipped_sessions, save_skipped_sessions};
 use crate::common::projects::{activate_project, connect_project, ProjectRegistry};
 use crate::common::tmux::{
-    display_message_for_pane, get_current_tmux_session, get_current_tmux_session_names,
-    get_current_tmux_window, get_other_client_sessions, select_window, switch_to_session,
+    display_message_for_pane, get_current_tmux_pane, get_current_tmux_session,
+    get_current_tmux_session_names, get_current_tmux_window, get_other_client_sessions,
+    pane_places, select_window, switch_to, switch_to_session,
 };
+use crate::serve::web_types::SessionView;
 
 /// The dashboard's own list (`/api/active`), when one is running on this machine: one
 /// localhost request, no other machine contacted on a keypress. It is what the sidebar
 /// draws, remote rows included, already ranked — so a key that reads it visits what is on
 /// screen. `None` when the dashboard is down; the keys then fall back to what tmux has.
-fn dashboard_active() -> Option<Vec<crate::serve::web_types::SessionView>> {
-    let port = crate::common::config::HiveConfig::load().web.port;
-    let body =
-        crate::common::federation::http_get_quick(&format!("127.0.0.1:{port}"), "/api/active")
-            .ok()?;
+fn dashboard_active() -> Option<Vec<SessionView>> {
+    dashboard(
+        crate::common::config::HiveConfig::load().web.port,
+        "/api/active",
+    )
+}
+
+fn dashboard<T: serde::de::DeserializeOwned>(port: u16, path: &str) -> Option<T> {
+    let api = format!("127.0.0.1:{port}");
+    let body = crate::common::federation::http_get_quick(&api, path).ok()?;
     serde_json::from_str(&body).ok()
 }
 
@@ -37,6 +45,13 @@ fn shown(session: Option<String>, window: Option<String>) -> (Option<String>, Op
     }
 }
 
+/// Say why nothing moved. A key binding has no other place for it than the status line.
+fn say(what: &str) {
+    let _ = crate::common::tmux::command()
+        .args(["display-message", &format!("hive: {what}")])
+        .status();
+}
+
 /// Go to a window: a local one by switching, a remote one by opening (or finding) the
 /// window attached to it and switching to that.
 fn go_to(session: &str, window: Option<&str>, host: Option<&str>) {
@@ -44,11 +59,7 @@ fn go_to(session: &str, window: Option<&str>, host: Option<&str>) {
         Some(h) => match crate::common::remote::open_window(h, session, window.unwrap_or("0")) {
             Ok((s, w)) => (s, Some(w)),
             Err(e) => {
-                // Run from a key binding: the status line is the only place to say why
-                // nothing moved.
-                let _ = crate::common::tmux::command()
-                    .args(["display-message", &format!("hive: {e}")])
-                    .status();
+                say(&e.to_string());
                 return;
             }
         },
@@ -107,21 +118,89 @@ fn project_sort_key(session: &str, projects: &ProjectRegistry) -> (String, Strin
     }
 }
 
-/// Sessions in the order the sidebar's Live view lists them, so `cycle-next` /
-/// `cycle-prev` walk what's on screen. Stable: sessions of one project keep tmux order.
+/// Sessions by project, about as the Live view has them. Only for [`cycle_sessions`]: where the
+/// sidebar's list is known, its order is [`step`]'s. Stable: sessions of one project keep tmux order.
 fn sidebar_order(mut sessions: Vec<String>, projects: &ProjectRegistry) -> Vec<String> {
     sessions.sort_by_cached_key(|s| project_sort_key(s, projects));
     sessions
 }
 
-/// Cycle to next/prev tmux session, skipping skipped sessions.
-/// `pane` is the triggering pane (`#{pane_id}`) used to locate the current session.
+/// Go to the row below (or above) the current conversation, in the list that the sidebar
+/// shows, or showed last. Where no sidebar was ever used, or no dashboard answers, to the next
+/// session ([`cycle_sessions`]).
+/// `pane` is the triggering pane (`#{pane_id}`) used to locate the current one.
 pub fn run_cycle(forward: bool, pane: Option<&str>) -> Result<()> {
-    let skipped = load_skipped_sessions();
-    let other_clients = get_other_client_sessions();
+    let off_limits = || {
+        let mut all = load_skipped_sessions();
+        all.extend(get_other_client_sessions());
+        all
+    };
+    let Some(prefs) = Prefs::saved() else {
+        return cycle_sessions(forward, pane, dashboard_active(), &off_limits());
+    };
+    let port = crate::common::config::HiveConfig::load().web.port;
+    // All at once: a person waits for this.
+    let (active, frozen, projects, panes, off_limits) = std::thread::scope(|s| {
+        let active = s.spawn(|| dashboard(port, "/api/active"));
+        let frozen = s.spawn(|| dashboard(port, "/api/frozen"));
+        let projects = s.spawn(|| dashboard(port, "/api/projects"));
+        let panes = s.spawn(pane_places);
+        let off_limits = off_limits();
+        (
+            active.join().ok().flatten(),
+            frozen.join().ok().flatten(),
+            projects.join().ok().flatten(),
+            panes.join().unwrap_or_default(),
+            off_limits,
+        )
+    });
+    // A dashboard that has just started answers with an empty list until its first look.
+    let active = active.filter(|a: &Vec<SessionView>| !a.is_empty());
+    let pane_id = pane.map(str::to_string).or_else(get_current_tmux_pane);
+    let at = pane_id.as_ref().and_then(|p| Some((p, panes.get(p)?)));
+    let (active, projects, (pane_id, at)) = match (active, projects, at) {
+        (Some(active), Some(projects), Some(at)) => (active, projects, at),
+        (active, ..) => return cycle_sessions(forward, pane, active, &off_limits),
+    };
+    let lists = Lists {
+        active,
+        // Never a stop. Without them a child of a frozen one stands elsewhere, no more.
+        frozen: frozen.unwrap_or_default(),
+        projects,
+    };
+    let here = Here {
+        pane: pane_id,
+        at,
+        remote: (at.session == crate::common::config::REMOTE_SESSION).then(|| {
+            let windows = crate::common::remote::attach_windows();
+            crate::common::remote::shown_position(&at.session, &at.window_index, &windows)
+        }),
+        panes: &panes,
+    };
+    match step(&prefs, &lists, &here, &off_limits, forward) {
+        Some(Stop::Local(target)) => switch_to(&target),
+        Some(Stop::Remote {
+            host,
+            session,
+            window,
+        }) => go_to(&session, Some(&window), Some(&host)),
+        // All closed in the Projects view, for one. A key that does nothing looks broken.
+        None => say("no other conversation to go to in the sidebar's list"),
+    }
+    Ok(())
+}
+
+/// Cycle to next/prev tmux session, one stop each, in the order of the Live view's projects.
+/// `active`: the dashboard's list, for the sessions on other machines.
+fn cycle_sessions(
+    forward: bool,
+    pane: Option<&str>,
+    active: Option<Vec<SessionView>>,
+    off_limits: &std::collections::HashSet<String>,
+) -> Result<()> {
     let (current, _) = shown(current_session(pane), current_window(pane));
     // Sessions on other machines, from the dashboard: listed name → (host, first window).
-    let remote: std::collections::HashMap<String, (String, String)> = dashboard_active()
+    let remote: std::collections::HashMap<String, (String, String)> = active
         .unwrap_or_default()
         .into_iter()
         .filter(|s| !s.unreachable)
@@ -132,7 +211,7 @@ pub fn run_cycle(forward: bool, pane: Option<&str>) -> Result<()> {
         })
         .collect();
     let target = cycle_among(forward, current, remote.keys().cloned().collect(), |name| {
-        !skipped.contains(name) && !other_clients.contains(name)
+        !off_limits.contains(name)
     });
     if let Some(name) = target {
         match remote.get(&name) {

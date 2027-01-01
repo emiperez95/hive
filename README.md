@@ -127,8 +127,8 @@ hive conversations --list  # static listing, no TUI (also what you get when pipe
 ### Session Navigation
 
 ```bash
-hive cycle-next         # switch to next tmux session (skips skipped sessions)
-hive cycle-prev         # switch to previous tmux session
+hive cycle-next         # go to the conversation below the current one, as the sidebar lists them
+hive cycle-prev         # go to the one above (never used the sidebar, or no dashboard: next / previous session)
 hive connect <key>      # create/attach tmux session for a registered project
 hive new <key> [text]   # new conversation there, with text as its first message (also from Alfred: docs/alfred.md)
 ```
@@ -199,8 +199,8 @@ Set `HIVE_NO_NOTIFY=1` to suppress desktop notifications (useful for CI / script
 | `prefix+d` | Open hive popup (conversation detail for the current window) |
 | `prefix+a` | Open hive popup (project detail for the current window) |
 | `prefix+b` | Back to where you clicked a link to a conversation (`hive link`) |
-| `Ctrl+n` | Cycle to next session |
-| `Ctrl+p` | Cycle to previous session |
+| `Ctrl+n` | Next conversation, in the order of the sidebar's current view |
+| `Ctrl+p` | Previous conversation, in the same order |
 
 ### Keyboard Shortcuts
 
