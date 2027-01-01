@@ -335,16 +335,25 @@ fn connect_missing_key_exits_nonzero() {
 #[test]
 fn todo_add_and_done_roundtrip() {
     let session = "hive-smoke-test-session";
+    // Its own and new: an item that a stopped run left would be the next one here.
+    let home = std::env::temp_dir().join(format!("hive-todo-smoke-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".hive/cache")).unwrap();
+    let hive = || {
+        let mut c = hive_cmd();
+        c.env("HOME", &home);
+        c
+    };
 
     // Add a todo
-    let output = hive_cmd()
+    let output = hive()
         .args(["todo", "add", "smoke test item", "--session", session])
         .output()
         .unwrap();
     assert!(output.status.success());
 
     // Verify it appears in list
-    let output = hive_cmd()
+    let output = hive()
         .args(["todo", "list", "--session", session])
         .output()
         .unwrap();
@@ -357,7 +366,7 @@ fn todo_add_and_done_roundtrip() {
     );
 
     // Verify next returns it
-    let output = hive_cmd()
+    let output = hive()
         .args(["todo", "next", "--session", session])
         .output()
         .unwrap();
@@ -366,14 +375,14 @@ fn todo_add_and_done_roundtrip() {
     assert!(stdout.contains("smoke test item"));
 
     // Mark done
-    let output = hive_cmd()
+    let output = hive()
         .args(["todo", "done", "--session", session])
         .output()
         .unwrap();
     assert!(output.status.success());
 
     // Verify it moved to done list
-    let output = hive_cmd()
+    let output = hive()
         .args(["todo", "list", "--done", "--session", session])
         .output()
         .unwrap();
@@ -386,18 +395,19 @@ fn todo_add_and_done_roundtrip() {
     );
 
     // Clear completed
-    let output = hive_cmd()
+    let output = hive()
         .args(["todo", "clear", "--session", session])
         .output()
         .unwrap();
     assert!(output.status.success());
 
     // Verify next returns exit 1 (empty)
-    let output = hive_cmd()
+    let output = hive()
         .args(["todo", "next", "--session", session])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 // --- Project archive roundtrip (isolated HOME so the real registry is untouched) ---

@@ -52,7 +52,8 @@ pub fn isolated(c: Command) -> Command {
 
 /// `hive` with no way to the conversation, the tmux server or the files (`~/.hive`, `~/.claude`)
 /// of whoever runs the tests: its tmux directory is one in `target/`, where no server runs, and
-/// its home is an empty folder there.
+/// its home is a folder there. All tests share that home and it stays between runs: one that
+/// writes sets a `HOME` of its own.
 pub fn hive_cmd() -> Command {
     let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let home = tmp.join("home");
