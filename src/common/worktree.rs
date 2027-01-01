@@ -750,13 +750,8 @@ pub fn resolve_hooks_dir(config: &ProjectConfig, project_key: &str) -> PathBuf {
     if let Some(ref dir) = config.hooks_dir {
         expand_tilde(dir)
     } else {
-        dirs::home_dir()
-            .map(|p| {
-                p.join(".hive")
-                    .join("projects")
-                    .join(project_key)
-                    .join("hooks")
-            })
+        crate::common::persistence::hive_home()
+            .map(|p| p.join("projects").join(project_key).join("hooks"))
             .unwrap_or_else(|| {
                 PathBuf::from("/tmp/.hive/projects")
                     .join(project_key)
@@ -1079,8 +1074,8 @@ mod tests {
     fn test_resolve_hooks_dir_default() {
         let config = test_config("🐝");
         let hooks_dir = resolve_hooks_dir(&config, "hive");
-        let path_str = hooks_dir.to_string_lossy();
-        assert!(path_str.contains(".hive/projects/hive/hooks"));
+        let home = crate::common::persistence::hive_home().unwrap();
+        assert_eq!(hooks_dir, home.join("projects/hive/hooks"));
     }
 
     #[test]

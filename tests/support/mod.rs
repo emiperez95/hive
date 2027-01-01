@@ -50,11 +50,16 @@ pub fn isolated(c: Command) -> Command {
     c
 }
 
-/// `hive` with no way to the conversation or the tmux server of whoever runs the tests: its
-/// tmux directory is one in `target/`, where no server runs.
+/// `hive` with no way to the conversation, the tmux server or the files (`~/.hive`, `~/.claude`)
+/// of whoever runs the tests: its tmux directory is one in `target/`, where no server runs, and
+/// its home is an empty folder there.
 pub fn hive_cmd() -> Command {
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let home = tmp.join("home");
+    std::fs::create_dir_all(home.join(".hive/cache")).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_hive"));
-    c.env("TMUX_TMPDIR", env!("CARGO_TARGET_TMPDIR"))
+    c.env("TMUX_TMPDIR", tmp)
+        .env("HOME", home)
         .env_remove("TMUX")
         .env_remove("TMUX_PANE")
         .env_remove("CLAUDE_PID")
