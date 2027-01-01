@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone};
 
-use crate::common::auto_sleep::awake_here;
+use crate::common::auto_sleep::{awake_here, Done};
+use crate::common::debug::debug_log;
 use crate::common::registry::{Conversation, ConversationRegistry};
 use crate::common::run_work::{self, Kind, Stamps, Timer};
 use crate::ipc::messages::SessionStatus;
@@ -35,6 +36,7 @@ const RETRY: Duration = Duration::from_secs(60);
 type Turn = (Option<i64>, Option<String>);
 
 /// What was found about one conversation.
+#[derive(Clone)]
 struct Look {
     /// When the Claude it was found for started.
     started_ms: i64,
@@ -127,7 +129,12 @@ impl Watch {
         idle(reg)
             .filter_map(|(c, started_ms)| {
                 let look = looks.get(c.id.as_str())?;
-                let said = describe(&look.timers, now);
+                // Idle since after its time: the turn that it started is over.
+                let fired = |t: &Timer| {
+                    t.kind == Kind::Once && c.status_since_ms.is_some_and(|s| s >= t.until_ms)
+                };
+                let on: Vec<Timer> = look.timers.iter().filter(|t| !fired(t)).cloned().collect();
+                let said = describe(&on, now);
                 let on = look.started_ms == started_ms && !said.is_empty();
                 on.then(|| (c.id.as_str().to_string(), said))
             })
@@ -135,31 +142,31 @@ impl Watch {
     }
 }
 
-struct Done(Arc<AtomicBool>);
-
-impl Drop for Done {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 /// Look at one conversation, and read its files if they changed. `copies`: its transcripts, by id.
+/// What was found before stays in `looks` meanwhile, or its row would come and go.
 fn look(job: Job, looks: &Looks, copies: impl Fn(&str) -> Vec<PathBuf>) {
-    let before = lock(looks)
-        .remove(&job.id)
-        .filter(|l| l.started_ms == job.started_ms);
+    let before = lock(looks).get(&job.id).cloned();
+    let before = before.filter(|l| l.started_ms == job.started_ms);
+    // Which copy is written to can change with a turn, and only then.
     let transcript = before
         .as_ref()
+        .filter(|l| l.turn == job.turn)
         .and_then(|l| l.transcript.clone())
-        .filter(|p| p.is_file())
         .or_else(|| newest(copies(&job.id)));
+    let before = before.filter(|l| l.transcript == transcript);
+    let stamps = before.as_ref().and_then(|l| l.stamps.clone());
     let same = before.filter(|l| l.stamps.as_ref().is_some_and(Stamps::still_true));
-    let (stamps, timers) = match same {
-        Some(l) => (l.stamps, l.timers),
-        None => transcript
-            .as_deref()
-            .and_then(|t| run_work::timers(t, job.started_ms).ok())
-            .map_or((None, Vec::new()), |(timers, s)| (Some(s), timers)),
+    let (stamps, timers) = match (same, &transcript) {
+        (Some(l), _) => (l.stamps, l.timers),
+        // Not written yet: that comes with its first prompt.
+        (None, None) => (None, Vec::new()),
+        (None, Some(t)) => match run_work::timers(t, job.started_ms, stamps.as_ref()) {
+            Ok((timers, stamps)) => (Some(stamps), timers),
+            Err(e) => {
+                debug_log(&format!("timers of {}: {}: {e}", job.id, t.display()));
+                (None, Vec::new())
+            }
+        },
     };
     let look = Look {
         started_ms: job.started_ms,
@@ -321,6 +328,10 @@ mod tests {
         assert_eq!(said(&w, &reg, 20), ["wakes at 12:20"], "about to start");
         // No turn began, and the file is the same: nobody has to look.
         assert!(said(&w, &reg, 21).is_empty());
+        // Its turn took less than a minute, and the file is not read again yet.
+        change(&mut reg, |c| c.status_since_ms = Some(ms(20) + 30_000));
+        let now = noon() + chrono::Duration::seconds(20 * 60 + 31);
+        assert!(w.waiting(&reg, &now).is_empty());
         // Called off in a turn.
         d.add(5, "ScheduleWakeup", json!({"stopped": true}));
         change(&mut reg, |c| c.status_since_ms = Some(ms(5)));
@@ -354,6 +365,55 @@ mod tests {
         let soon = Instant::now() + AGAIN;
         assert_eq!(pass(&w, &reg, &d, soon), 1);
         assert_eq!(said(&w, &reg, 0), ["wakes at 12:40"]);
+    }
+
+    #[test]
+    fn what_was_found_stays_while_it_is_looked_at_again() {
+        let (d, w, mut reg) = (Dir::new("during"), Watch::default(), reg());
+        d.wakeup(0, 20);
+        pass(&w, &reg, &d, Instant::now());
+        change(&mut reg, |c| c.last_activity = Some("later".into()));
+        let jobs = w.due(&reg, Instant::now());
+        assert_eq!(jobs.len(), 1);
+        for job in jobs {
+            let during = |_: &str| {
+                assert_eq!(said(&w, &reg, 0), ["wakes at 12:20"]);
+                vec![d.file()]
+            };
+            look(job, &w.looks, during);
+        }
+        assert_eq!(said(&w, &reg, 0), ["wakes at 12:20"]);
+    }
+
+    #[test]
+    fn of_two_copies_the_one_that_is_written_to_counts_from_the_next_turn_on() {
+        let (one, two) = (Dir::new("copy1"), Dir::new("copy2"));
+        one.wakeup(0, 20);
+        two.wakeup(0, 40);
+        let set = |d: &Dir, min: u64| {
+            let f = std::fs::File::options().append(true).open(d.file());
+            let at = std::time::UNIX_EPOCH + Duration::from_secs(min * 60);
+            f.unwrap().set_modified(at).unwrap();
+        };
+        let (w, mut reg) = (Watch::default(), reg());
+        let mut next = |turn: i64, turned: bool| {
+            change(&mut reg, |c| c.status_since_ms = Some(turn));
+            for job in w.due(&reg, Instant::now()) {
+                let mut both = vec![one.file(), two.file()];
+                if turned {
+                    both.reverse();
+                }
+                look(job, &w.looks, |_| both.clone());
+            }
+            said(&w, &reg, 0)
+        };
+        for turned in [false, true] {
+            set(&one, 9);
+            set(&two, 5);
+            assert_eq!(next(turned as i64 * 2, turned), ["wakes at 12:20"]);
+            set(&two, 10);
+            assert_eq!(next(turned as i64 * 2 + 1, turned), ["wakes at 12:40"]);
+        }
     }
 
     #[test]

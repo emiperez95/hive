@@ -963,15 +963,16 @@ fn waits_for_work(w: &WindowView, busy_children: usize) -> Vec<String> {
     why
 }
 
-/// Give each window its place in the Recent view (`recent_rank`), its heading there
-/// (`recent_group`) and, when it is active without working, the reason (`active_why`): what is active first, then the last used first. One order for the sidebar and
-/// the phone page. Runs after `annotate_marks` and after `timers` is set, which it reads.
+/// Give each window its place in the Recent view (`recent_rank`) and its heading there
+/// (`recent_group`): what is active first, then the last used first. One that is active without
+/// working also gets the reason (`active_why`). One order for the sidebar and the phone page. Runs
+/// after `annotate_marks` and after `timers` is set, which it reads.
 ///
 /// Active is what works, or waits for something that is not a person ([`waits_for_work`]). Those
-/// are told apart by session and window alone: the `last_activity` of one that works moves with every
-/// tool call, and rows that trade places all the time can't be clicked. A machine that is not answering shows
-/// a state that may be over, so its rows go by their time. Unlike in the attention order they are
-/// listed: when a conversation was last used stays true.
+/// are told apart by session and window alone: the `last_activity` of one that works moves with
+/// every tool call, and rows that trade places all the time can't be clicked. A machine that is not
+/// answering shows a state that may be over, so its rows go by their time. Unlike in the attention
+/// order they are listed: when a conversation was last used stays true.
 pub(crate) fn rank_recent<Tz: chrono::TimeZone>(
     views: &mut [SessionView],
     now: &chrono::DateTime<Tz>,

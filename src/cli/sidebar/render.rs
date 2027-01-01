@@ -93,22 +93,20 @@ pub(super) fn dot(c: &model::Conv) -> &'static str {
 const TIERS: [&str; 4] = ["NEEDS YOU", "READY FOR REVIEW", "IDLE", "WORKING"];
 
 /// `place · why` for a second line of `room` cells. The reason is what the line is read for, so
-/// the place is cut for it, and goes altogether when nothing readable of it would be left.
+/// the place is cut for it, and goes when nothing readable of it would be left. A reason that is
+/// too long for the line leaves a third of it to the place, and is for the caller to cut.
 fn place_and_why(place: &str, why: Option<&str>, room: usize) -> String {
     const LEAST: usize = 6;
     let Some(why) = why else {
         return place.to_string();
     };
-    let left = room.saturating_sub(width(why) + 3);
-    match left {
-        _ if width(place) <= left => format!("{place} · {why}"),
-        LEAST.. => format!("{} · {why}", fit_cells(place, left).trim_end()),
-        // It is cut whatever is done: some of each says more than the start of it alone.
-        _ if width(why) > room && room / 3 >= LEAST => {
-            let place = fit_cells(place, room / 3);
-            format!("{} · {why}", place.trim_end())
-        }
-        _ => why.to_string(),
+    let left = match width(why) > room {
+        true => room / 3,
+        false => room.saturating_sub(width(why) + 3),
+    };
+    match width(place) <= left || left >= LEAST {
+        true => format!("{} · {why}", fit_cells(place, left).trim_end()),
+        false => why.to_string(),
     }
 }
 

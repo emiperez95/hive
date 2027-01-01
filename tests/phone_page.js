@@ -947,6 +947,9 @@ tests['an unsent draft is named on its row, and the info sheet says why it stays
   const waits = why => vm.runInContext(`infoCacheRows({ active_why: ${JSON.stringify(why)} })`, c).replace(/<[^>]*>/g, ' ').trim();
   assert.match(waits(['1 child working', 'wakes at 15:40']), /^Waits\s+1 child working · wakes at 15:40$/);
   for (const none of [[], undefined]) assert.equal(waits(none), '');
+  // What a Monitor watches is free text.
+  assert.match(page, /\$\{why\.map\(esc\)\.join\(' · '\)\}/);
+  assert.match(page, /conv-detail">\$\{esc\(detail\)\}</);
   // On its row it stands where a busy one says what it runs, and only where a list hands it over.
   vm.runInContext('var selectedSession, selectedWindow; const extractEmoji = name => ({ emoji: "", rest: name }),'
     + ' statusInfo = () => ({}), statusDetail = w => w.detail || "", modeMark = () => "", convTitle = () => "t", rowAge = () => "";'

@@ -9,9 +9,10 @@
 //! listed after it). Their launch is then in the transcript of the conversation that was
 //! cleared, which the new one names in a `derived-from` entry (`via: clear`).
 //!
-//! In doubt one is alive: a result that can't be read, a time that is only just over.
+//! [`alive`] keeps a Claude awake, so in doubt one is alive: a result that can't be read, a time
+//! that is only just over. [`timers`] tells people what is on, so in doubt it is not.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
@@ -26,9 +27,10 @@ const CRON_DAYS: i64 = 30;
 /// `/clear` after `/clear`: how many conversations back are followed.
 const MAX_CLEARED: usize = 200;
 
-/// What a turn that was stopped leaves, and (by the words in 2.1.358, never seen in a transcript)
-/// the note on a wakeup that went with it.
+/// What a turn that was stopped leaves.
 const INTERRUPTED: &str = "[Request interrupted by user";
+/// A part of the kind of note on a wakeup that went with it: by the words in 2.1.358, and never
+/// seen in a transcript.
 const WAKEUP_CANCELLED: &str = "wakeup_cancelled";
 
 /// The tools that start such work or end it.
@@ -43,13 +45,15 @@ const TOOLS: [&str; 5] = [
 /// Something the end of this run would end, in words, or `None`. `transcript`: the
 /// conversation's file. `started_ms`: when its process started (epoch ms).
 pub fn alive(transcript: &Path, started_ms: i64, now_ms: i64) -> Result<Option<String>> {
-    Ok(run(transcript, started_ms, &mut |_| {})?.alive(now_ms))
+    Ok(run(transcript, started_ms, None, &mut Stamps::default())?.alive(now_ms))
 }
 
-/// A timer that is certainly on, until `until_ms` if nothing ends it sooner.
+/// A timer that is certainly on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Timer {
     pub kind: Kind,
+    /// When it is over by itself (epoch ms): for [`Kind::Once`] the time at which it fires. Far
+    /// in the future for a Monitor without an end.
     pub until_ms: i64,
 }
 
@@ -65,61 +69,91 @@ pub enum Kind {
 }
 
 /// The timers of this run that are certainly on, or were until their time passed, and the files
-/// that say so. The opposite of [`alive`] in doubt: what can't be read is left out.
-pub fn timers(transcript: &Path, started_ms: i64) -> Result<(Vec<Timer>, Stamps)> {
+/// that say so. The opposite of [`alive`] in doubt: what can't be read is left out. `before`: the
+/// files of the last time, for the same run. A conversation can have gigabytes of subagents, and
+/// those that had nothing to tell and did not change are not read again.
+pub fn timers(
+    transcript: &Path,
+    started_ms: i64,
+    before: Option<&Stamps>,
+) -> Result<(Vec<Timer>, Stamps)> {
     let mut stamps = Stamps::default();
-    let work = run(transcript, started_ms, &mut |p| stamps.add(p))?;
+    let work = run(transcript, started_ms, before, &mut stamps)?;
     Ok((work.timers(), stamps))
 }
 
-/// Files and folders as they were when they were read.
-#[derive(Debug, Default)]
-pub struct Stamps(Vec<(PathBuf, Option<Stamp>)>);
+/// Files and folders as they were just before they were read.
+#[derive(Debug, Clone, Default)]
+pub struct Stamps(HashMap<PathBuf, Stamp>);
 
-/// When it was last changed, and its size. `None` where it is kept: not there.
-type Stamp = (std::time::SystemTime, u64);
+#[derive(Debug, Clone)]
+struct Stamp {
+    /// When it was last changed, and its size. `None`: not there.
+    was: Option<(std::time::SystemTime, u64)>,
+    /// It was read, and has nothing to do with a timer.
+    silent: bool,
+}
 
 impl Stamps {
-    fn of(path: &Path) -> Option<Stamp> {
+    fn of(path: &Path) -> Option<(std::time::SystemTime, u64)> {
         let m = std::fs::metadata(path).ok()?;
         Some((m.modified().ok()?, m.len()))
     }
 
     fn add(&mut self, path: &Path) {
-        self.0.push((path.to_path_buf(), Self::of(path)));
+        let (was, silent) = (Self::of(path), false);
+        self.0.insert(path.to_path_buf(), Stamp { was, silent });
     }
 
     /// Has nothing changed since?
     pub fn still_true(&self) -> bool {
-        self.0.iter().all(|(p, was)| Self::of(p) == *was)
+        self.0.iter().all(|(p, s)| Self::of(p) == s.was)
+    }
+
+    /// Was `path` silent, and is it now as it was then?
+    fn still_silent(&self, path: &Path, now: &Stamps) -> bool {
+        let (then, now) = (self.0.get(path), now.0.get(path));
+        then.zip(now)
+            .is_some_and(|(t, n)| t.silent && t.was == n.was)
     }
 }
 
-/// What this run started and has not ended. `looked_at` is told of each file and folder just before
-/// it is read.
-fn run(transcript: &Path, started_ms: i64, looked_at: &mut impl FnMut(&Path)) -> Result<Work> {
+/// What this run started and has not ended. `stamps` takes each file and folder before it is read;
+/// `before` are those of an earlier time.
+fn run(
+    transcript: &Path,
+    started_ms: i64,
+    before: Option<&Stamps>,
+    stamps: &mut Stamps,
+) -> Result<Work> {
     let mut chain = vec![transcript.to_path_buf()];
-    looked_at(transcript);
+    stamps.add(transcript);
     while let Some(id) = cleared_from(&chain[chain.len() - 1])? {
-        let before = transcript.with_file_name(format!("{id}.jsonl"));
-        if chain.contains(&before) {
+        let cleared = transcript.with_file_name(format!("{id}.jsonl"));
+        if chain.contains(&cleared) {
             break;
         }
-        looked_at(&before);
+        stamps.add(&cleared);
         // Not there, or not written in this run: nothing of this run is in it.
-        if !written_since(&before, started_ms)? {
+        if !written_since(&cleared, started_ms)? {
             break;
         }
         if chain.len() > MAX_CLEARED {
             bail!("it was cleared too often to follow");
         }
-        chain.push(before);
+        chain.push(cleared);
     }
     // Oldest first: what one conversation started, a later one may have ended.
     let mut work = Work::default();
     for file in chain.iter().rev() {
-        for sub in subagents(file, started_ms, looked_at)? {
-            work.read(&sub, started_ms)?;
+        for sub in subagents(file, started_ms, stamps)? {
+            work.told = false;
+            if !before.is_some_and(|b| b.still_silent(&sub, stamps)) {
+                work.read(&sub, started_ms)?;
+            }
+            if let Some(s) = stamps.0.get_mut(&sub) {
+                s.silent = !work.told;
+            }
         }
         work.read(file, started_ms)?;
     }
@@ -164,15 +198,11 @@ fn written_since(path: &Path, ms: i64) -> Result<bool> {
 
 /// The transcripts of this conversation's subagents that were written in this run: a
 /// subagent's Monitor runs in the same process.
-fn subagents(
-    transcript: &Path,
-    started_ms: i64,
-    looked_at: &mut impl FnMut(&Path),
-) -> Result<Vec<PathBuf>> {
+fn subagents(transcript: &Path, started_ms: i64, stamps: &mut Stamps) -> Result<Vec<PathBuf>> {
     let mut dirs = vec![transcript.with_extension("").join("subagents")];
     let mut out = Vec::new();
     while let Some(dir) = dirs.pop() {
-        looked_at(&dir);
+        stamps.add(&dir);
         let entries = match std::fs::read_dir(dir) {
             // Most conversations have none.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -184,7 +214,7 @@ fn subagents(
             if entry.file_type()?.is_dir() {
                 dirs.push(path);
             } else if path.extension().is_some_and(|e| e == "jsonl") {
-                looked_at(&path);
+                stamps.add(&path);
                 if written_since(&path, started_ms)? {
                     out.push(path);
                 }
@@ -201,22 +231,41 @@ const NEVER: i64 = i64::MAX / 2;
 
 #[derive(Default)]
 struct Work {
-    /// `tool_use` id → what was called, until its result is read.
-    calls: HashMap<String, (String, String)>,
+    /// `tool_use` id → the call, until its result is read.
+    calls: HashMap<String, Call>,
+    /// The calls whose result was read and doesn't say what they ended.
+    unclear: Vec<Call>,
+    /// How many calls were read.
+    count: usize,
+    /// Something was read that starts a timer, or may end one.
+    told: bool,
     wakeups: Vec<Until>,
-    /// The wakeup that is certainly to come: Claude keeps one, and a new one takes its place.
-    next: Until,
-    crons: HashMap<String, Cron>,
-    monitors: HashMap<String, (String, Until)>,
-    /// Crons and Monitors that may have been ended by a result that can't be read.
-    unsure: HashSet<String>,
+    /// The wakeup that is to come, and the number of its call: Claude keeps one, and a new one
+    /// takes its place. `None` also when it may have been called off.
+    next: Option<(i64, usize)>,
+    crons: HashMap<String, On>,
+    monitors: HashMap<String, On>,
 }
 
-struct Cron {
-    /// Its schedule in words.
-    when: Option<String>,
+struct Call {
+    name: String,
+    /// Its description.
+    what: String,
+    /// Calls are counted in the order in which they were read.
+    number: usize,
+}
+
+/// A cron or a Monitor that nothing ended.
+struct On {
+    /// The schedule, or what is watched. Empty: not said.
+    words: String,
     until: Until,
+    /// It fires once, at `until`.
     once: bool,
+    /// Its id is known, so what ends it can name it.
+    named: bool,
+    /// The number of the call that started it.
+    number: usize,
 }
 
 impl Work {
@@ -247,6 +296,7 @@ impl Work {
     fn entry(&mut self, entry: &Value, text: &str, at: Option<i64>) {
         let kind = entry["type"].as_str().unwrap_or_default();
         if called_off(entry) {
+            self.told = true;
             self.next = None;
         }
         // The end of a Monitor is told in whichever entry the notice was queued as. One that
@@ -255,6 +305,7 @@ impl Work {
             && text.contains("<task-notification>")
             && text.contains("<status>")
         {
+            self.told = true;
             self.monitors
                 .retain(|id, _| !text.contains(&format!("<task-id>{id}</task-id>")));
         }
@@ -267,15 +318,21 @@ impl Work {
                     let name = b["name"].as_str().unwrap_or_default();
                     if let (true, Some(id)) = (TOOLS.contains(&name), b["id"].as_str()) {
                         let what = b["input"]["description"].as_str().unwrap_or_default();
-                        self.calls
-                            .insert(id.into(), (name.into(), what.chars().take(60).collect()));
+                        self.told = true;
+                        self.count += 1;
+                        let call = Call {
+                            name: name.into(),
+                            what: what.chars().take(60).collect(),
+                            number: self.count,
+                        };
+                        self.calls.insert(id.into(), call);
                     }
                 }
                 ("user", Some("tool_result")) => {
                     let id = b["tool_use_id"].as_str().unwrap_or_default();
                     let call = self.calls.remove(id);
-                    if let Some((name, what)) = call.filter(|_| b["is_error"] != true) {
-                        self.result(&name, id, what, &entry["toolUseResult"], at);
+                    if let Some(call) = call.filter(|_| b["is_error"] != true) {
+                        self.result(id, call, &entry["toolUseResult"], at);
                     }
                 }
                 _ => {}
@@ -283,19 +340,26 @@ impl Work {
         }
     }
 
-    /// `call`: the id of the call. What is started under no readable id of its own goes by
-    /// that one, so nothing takes it for ended.
-    fn result(&mut self, name: &str, call: &str, what: String, r: &Value, at: Option<i64>) {
-        let id = |key: &str| r[key].as_str().unwrap_or(call).to_string();
-        match name {
+    /// `id`: that of the call. What is started under no readable id of its own goes by that one,
+    /// so nothing takes it for ended.
+    fn result(&mut self, id: &str, call: Call, r: &Value, at: Option<i64>) {
+        let number = call.number;
+        let named = |key: &str| {
+            (
+                r[key].as_str().unwrap_or(id).to_string(),
+                r[key].is_string(),
+            )
+        };
+        match call.name.as_str() {
             "ScheduleWakeup" if r["stopped"] == true => {
                 self.wakeups.clear();
                 self.next = None;
             }
             "ScheduleWakeup" => {
                 // One that can't be read may have been a cancellation.
-                self.next = r["scheduledFor"].as_i64();
-                self.wakeups.push(self.next);
+                let until = r["scheduledFor"].as_i64();
+                self.next = until.map(|t| (t, number));
+                self.wakeups.push(until);
             }
             "CronCreate" => {
                 let lives = CRON_DAYS * 24 * 3_600_000;
@@ -304,18 +368,15 @@ impl Work {
                     Some(false) => r["nextFireAt"].as_i64(),
                     None => None,
                 };
-                let cron = Cron {
-                    when: r["humanSchedule"].as_str().map(str::to_string),
+                let (id, named) = named("id");
+                let cron = On {
+                    words: r["humanSchedule"].as_str().unwrap_or_default().into(),
                     until,
                     once: r["recurring"] == false,
+                    named,
+                    number,
                 };
-                self.crons.insert(id("id"), cron);
-            }
-            "CronDelete" => {
-                if r["id"].as_str().is_none() {
-                    self.unsure.extend(self.crons.keys().cloned());
-                }
-                self.crons.remove(&id("id"));
+                self.crons.insert(id, cron);
             }
             "Monitor" => {
                 let until = match r["persistent"].as_bool() {
@@ -323,14 +384,24 @@ impl Work {
                     Some(false) => r["timeoutMs"].as_i64().zip(at).map(|(ms, t)| t + ms),
                     None => None,
                 };
-                self.monitors.insert(id("taskId"), (what, until));
+                let (id, named) = named("taskId");
+                let monitor = On {
+                    words: call.what,
+                    until,
+                    once: false,
+                    named,
+                    number,
+                };
+                self.monitors.insert(id, monitor);
             }
-            "TaskStop" => {
-                if r["task_id"].as_str().is_none() {
-                    self.unsure.extend(self.monitors.keys().cloned());
-                }
-                self.monitors.remove(&id("task_id"));
-            }
+            "CronDelete" => match r["id"].as_str() {
+                Some(id) => drop(self.crons.remove(id)),
+                None => self.unclear.push(call),
+            },
+            "TaskStop" => match r["task_id"].as_str() {
+                Some(id) => drop(self.monitors.remove(id)),
+                None => self.unclear.push(call),
+            },
             _ => {}
         }
     }
@@ -339,35 +410,54 @@ impl Work {
         let still = |until: &Until| until.is_none_or(|t| t + SLACK_MS > now_ms);
         // Asked for, and no result: it may be on.
         let starts = ["ScheduleWakeup", "CronCreate", "Monitor"];
-        if let Some((name, _)) = self.calls.values().find(|(n, _)| starts.contains(&&**n)) {
-            return Some(format!("its {name} has no result that can be read"));
+        if let Some(c) = self.calls.values().find(|c| starts.contains(&&*c.name)) {
+            return Some(format!("its {} has no result that can be read", c.name));
         }
         if self.wakeups.iter().any(still) {
             return Some("a wakeup is scheduled (a /loop, or ScheduleWakeup)".into());
         }
         if let Some(c) = self.crons.values().find(|c| still(&c.until)) {
-            let when = c.when.as_deref().unwrap_or("its schedule");
+            let when = match c.words.as_str() {
+                "" => "its schedule",
+                when => when,
+            };
             return Some(format!("a session cron or /loop is on ({when})"));
         }
-        let (what, _) = self.monitors.values().find(|(_, u)| still(u))?;
-        Some(format!("a Monitor is watching ({what})"))
+        let m = self.monitors.values().find(|m| still(&m.until))?;
+        Some(format!("a Monitor is watching ({})", m.words))
+    }
+
+    /// Nothing that came after call `number` may have ended it unseen: no `ender` without a
+    /// result, or with one that doesn't say what it ended.
+    fn certain(&self, number: usize, ender: &str) -> bool {
+        let mut open = self.calls.values().chain(&self.unclear);
+        !open.any(|c| c.name == ender && c.number > number)
     }
 
     fn timers(&self) -> Vec<Timer> {
-        let timer = |kind, until: Until| until.map(|until_ms| Timer { kind, until_ms });
-        let sure = |id: &String| !self.unsure.contains(id);
-        let crons = self.crons.iter().filter(|(id, _)| sure(id)).map(|(_, c)| {
-            let kind = match c.once {
-                true => Kind::Once,
-                false => Kind::Repeats(c.when.clone()),
-            };
-            timer(kind, c.until)
+        let next = self
+            .next
+            .filter(|(_, n)| self.certain(*n, "ScheduleWakeup"));
+        let next = next.map(|(until_ms, _)| Timer {
+            kind: Kind::Once,
+            until_ms,
         });
-        let monitors = self.monitors.iter().filter(|(id, _)| sure(id));
-        let monitors =
-            monitors.map(|(_, (what, until))| timer(Kind::Watches(what.clone()), *until));
-        let next = std::iter::once(timer(Kind::Once, self.next));
-        next.chain(crons).chain(monitors).flatten().collect()
+        let on = |all: &HashMap<String, On>, ender: &str, kind: fn(&On) -> Kind| -> Vec<Timer> {
+            all.values()
+                .filter(|o| o.named && self.certain(o.number, ender))
+                .filter_map(|o| {
+                    let kind = if o.once { Kind::Once } else { kind(o) };
+                    o.until.map(|until_ms| Timer { kind, until_ms })
+                })
+                .collect()
+        };
+        let crons = on(&self.crons, "CronDelete", |c| {
+            Kind::Repeats(Some(c.words.clone()).filter(|w| !w.is_empty()))
+        });
+        let monitors = on(&self.monitors, "TaskStop", |m| {
+            Kind::Watches(m.words.clone())
+        });
+        next.into_iter().chain(crons).chain(monitors).collect()
     }
 }
 
@@ -375,10 +465,12 @@ impl Work {
 /// that is to come when it stops the turn of an earlier one, and no tool says so.
 fn called_off(entry: &Value) -> bool {
     let starts = |t: &Value| t.as_str().is_some_and(|t| t.starts_with(INTERRUPTED));
+    // In a text, or in the result of the tool that was stopped.
+    let in_block =
+        |b: &Value| starts(&b["text"]) || (b["is_error"] == true && starts(&b["content"]));
     let content = &entry["message"]["content"];
     let blocks = content.as_array().map(Vec::as_slice).unwrap_or_default();
-    let stopped =
-        entry["type"] == "user" && (starts(content) || blocks.iter().any(|b| starts(&b["text"])));
+    let stopped = entry["type"] == "user" && (starts(content) || blocks.iter().any(in_block));
     let subtype = entry["subtype"].as_str().unwrap_or_default();
     // A subagent that was stopped says nothing of this one.
     entry["isSidechain"] != true && (stopped || subtype.contains(WAKEUP_CANCELLED))
@@ -467,7 +559,7 @@ mod tests {
     }
 
     fn on(p: &Path) -> Vec<(Kind, i64)> {
-        let found = timers(p, START).unwrap().0;
+        let found = timers(p, START, None).unwrap().0;
         let min = |ms: i64| if ms == NEVER { ms } else { (ms - START) / MIN };
         found
             .into_iter()
@@ -505,12 +597,17 @@ mod tests {
             said(json!({"message": stopped})),
             said(json!({"message": {"content": "[Request interrupted by user for tool use]"}})),
             said(json!({"type": "system", "subtype": "loop_wakeup_cancelled"})),
+            said(
+                json!({"message": {"content": [{"type": "tool_result", "is_error": true,
+                "content": "[Request interrupted by user for tool use]"}]}}),
+            ),
+            // Asked for, and no result.
+            call(2, "ScheduleWakeup", json!({}), json!({}))[..1].to_vec(),
         ] {
-            let p = p(&[wakeup(1, 20), off.clone()]);
-            assert_eq!(on(&p), [], "{off:?}");
+            assert_eq!(on(&p(&[wakeup(1, 20), off.clone()])), [], "{off:?}");
             // Set again later, it is on.
-            let p = self::Dir::write(&d, "a.jsonl", &[wakeup(1, 20), off, wakeup(4, 30)]);
-            assert_eq!(on(&p), [(Kind::Once, 30)]);
+            let again = p(&[wakeup(1, 20), off, wakeup(4, 30)]);
+            assert_eq!(on(&again), [(Kind::Once, 30)]);
         }
         // Whether a Stop took it along is not certain, so it still keeps its Claude awake.
         let p2 = p(&[wakeup(1, 20), said(json!({"message": stopped}))]);
@@ -558,20 +655,43 @@ mod tests {
             assert_eq!(on(&p), [], "{odd:?}");
             assert!(at(&p, 5).is_some(), "it keeps its Claude awake: {odd:?}");
         }
-        // One that was ended by a result that says not which; one set later is on.
+        // Ended by a call without a result, or by one that says not what it ended. What was
+        // started later is on, and so is what the call can't have ended.
         let hourly = |min, id: &str| {
             let r = json!({"id": id, "recurring": true});
             call(min, "CronCreate", json!({}), r)
         };
-        let gone = call(3, "CronDelete", json!({}), Value::Null);
-        let p1 = p(&[hourly(1, "a"), gone, hourly(5, "b")]);
-        assert_eq!(on(&p1), [(Kind::Repeats(None), 5 + CRON_DAYS * 24 * 60)]);
-        let stays = json!({"taskId": "m", "persistent": true});
-        let stop = call(3, "TaskStop", json!({}), Value::Null);
-        let p2 = p(&[watch(stays), stop]);
-        assert_eq!(on(&p2), []);
-        assert!(at(&p2, 5).is_some());
-        assert!(timers(&d.0.join("none.jsonl"), START).is_err());
+        let repeats = |min| (Kind::Repeats(None), min + CRON_DAYS * 24 * 60);
+        let stays = |min, id: &str| {
+            let r = json!({"taskId": id, "persistent": true});
+            call(min, "Monitor", json!({"description": id}), r)
+        };
+        let watches = |id: &str| (Kind::Watches(id.into()), NEVER);
+        for ended in [1, 2] {
+            let end = |tool| call(3, tool, json!({}), Value::Null)[..ended].to_vec();
+            let found = on(&p(&[
+                hourly(1, "a"),
+                stays(2, "m"),
+                end("CronDelete"),
+                hourly(5, "b"),
+            ]));
+            assert_eq!(found, [repeats(5), watches("m")]);
+            let stopped = p(&[
+                hourly(1, "a"),
+                stays(2, "m"),
+                end("TaskStop"),
+                stays(5, "n"),
+            ]);
+            assert_eq!(on(&stopped), [repeats(1), watches("n")]);
+            assert!(at(&p(&[stays(2, "m"), end("TaskStop")]), 5).is_some());
+        }
+        // Without an id, what ended it can't be told from what ended another.
+        let nameless = call(1, "CronCreate", json!({}), json!({"recurring": true}));
+        let other = call(2, "CronDelete", json!({}), json!({"id": "x"}));
+        assert_eq!(on(&p(&[nameless, other])), []);
+        let nameless = call(1, "Monitor", json!({}), json!({"persistent": true}));
+        assert_eq!(on(&p(&[nameless])), []);
+        assert!(timers(&d.0.join("none.jsonl"), START, None).is_err());
     }
 
     #[test]
@@ -587,7 +707,7 @@ mod tests {
             (p, before, sub)
         };
         // The run started before these files were written.
-        let of = |p: &Path| timers(p, MIN).unwrap();
+        let of = |p: &Path| timers(p, MIN, None).unwrap();
         let (p, before, agent) = fresh();
         let (found, stamps) = of(&p);
         assert_eq!(found.len(), 1, "made before the /clear");
@@ -605,6 +725,41 @@ mod tests {
         let (_, stamps) = of(&p);
         std::fs::remove_file(&before).unwrap();
         assert!(!stamps.still_true());
+    }
+
+    #[test]
+    fn a_subagent_that_told_nothing_is_read_again_only_after_it_changed() {
+        let d = Dir::new("silent");
+        let main = d.write("a.jsonl", &[]);
+        let r = json!({"taskId": "m", "persistent": true});
+        let monitor = call(1, "Monitor", json!({"description": "CI"}), r);
+        let text = |v: &[Value]| v.iter().map(|l| format!("{l}\n")).collect::<String>();
+        let (telling, mut silent) = (text(&monitor), text(&[json!({"type": "user"})]));
+        while silent.len() < telling.len() {
+            silent.push(' ');
+        }
+        // Each time with the same size and time: who reads the file sees what is new in it.
+        let sub = d.write("a/subagents/agent-1.jsonl", &[]);
+        let put = |text: &str, sec: u64| {
+            std::fs::write(&sub, text).unwrap();
+            let f = std::fs::File::options().append(true).open(&sub).unwrap();
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(sec);
+            f.set_modified(at).unwrap();
+        };
+        put(&silent, 500);
+        let (none, stamps) = timers(&main, 0, None).unwrap();
+        assert!(none.is_empty());
+        put(&telling, 500);
+        let (none, again) = timers(&main, 0, Some(&stamps)).unwrap();
+        assert!(none.is_empty(), "it was not read");
+        put(&telling, 501);
+        let (found, told) = timers(&main, 0, Some(&again)).unwrap();
+        assert_eq!(found.len(), 1);
+        // One that told something is read each time, or its timer would be gone.
+        assert_eq!(timers(&main, 0, Some(&told)).unwrap().0, found);
+        // What keeps a Claude awake reads everything.
+        put(&telling, 500);
+        assert!(alive(&main, 0, START).unwrap().is_some());
     }
 
     #[test]

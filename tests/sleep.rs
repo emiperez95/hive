@@ -1350,7 +1350,10 @@ fn a_conversation_nobody_uses_is_put_to_sleep_when_the_config_says_so() {
     for id in [A, B, C, E] {
         assert!(kept(&w, id).is_null(), "{id}");
     }
-    // Recent: the wakeup and the wait make theirs active, a draft doesn't.
+    // Recent: the wakeup and the wait make theirs active, a draft doesn't. Another thread finds it.
+    wait_for("the wakeup", || {
+        (row(&w, F)["recent_group"] == 0).then_some(())
+    });
     for (id, active) in [(F, true), (C, true), (D, false), (A, false)] {
         let row = row(&w, id);
         assert_eq!(row["recent_group"] == 0, active, "{row}");

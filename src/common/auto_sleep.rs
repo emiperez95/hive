@@ -419,7 +419,8 @@ impl Watch {
     }
 }
 
-struct Done(Arc<AtomicBool>);
+/// Says that a pass is over when it is dropped: also by one that panics.
+pub(crate) struct Done(pub(crate) Arc<AtomicBool>);
 
 impl Drop for Done {
     fn drop(&mut self) {

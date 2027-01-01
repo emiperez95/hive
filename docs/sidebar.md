@@ -42,7 +42,8 @@ Both answer from the server's data, so the sidebar and the phone page agree (`ra
   or `hive msg --wait` (`⧗`), a conversation it spawned works right now, or a wakeup, a cron or a Monitor is on. One that
   waits for an answer goes by its time, whatever else it has going, and so does one with only an unsent draft.
   - **A timer counts as soon as the turn that set it ended** (`common/timers.rs`), with automatic sleep off too. `hive web`
-    reads the transcript on a thread of its own, one conversation at a time, and again only after a file it read has changed.
+    reads the transcript on a thread of its own, one conversation at a time, and again only after a file it read has changed. Of the subagents' files, which can be
+    gigabytes, it then skips those that told nothing of a timer and are the same.
     The row leaves when the timer is cancelled, or a minute after its time if no turn began.
   - Only a timer that is **certainly** on counts. A result that can't be read keeps a Claude awake and makes nothing active, and
     so does a wakeup that was set before someone pressed Stop: that may cancel it, and no tool result says so.
