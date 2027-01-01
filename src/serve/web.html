@@ -5011,7 +5011,7 @@ function renderCacheRow(cache) {
 // info sheet, and a word on the row for a message that was typed in its window and not sent.
 function renderAwakeRow(k) {
   if (!k) return '';
-  return `<div class="stat-row"><span class="m" style="font-weight:400;color:var(--on-surface-variant)">Stays awake</span><span>${esc(k.why)} · seen ${relativeTime(new Date(k.seen_ms).toISOString())}</span></div>`;
+  return `<div class="stat-row"><span class="m" style="flex:none;font-weight:400;color:var(--on-surface-variant)">Stays awake</span><span style="margin-left:auto">${esc(k.why)} · seen ${relativeTime(new Date(k.seen_ms).toISOString())}</span></div>`;
 }
 const draftMark = w => w.kept_awake && w.kept_awake.draft
   ? `<span class="draft-mark" title="Seen in its input box ${relativeTime(new Date(w.kept_awake.seen_ms).toISOString())}">Unsent draft</span>` : '';
