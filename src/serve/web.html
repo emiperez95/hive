@@ -5835,7 +5835,8 @@ document.getElementById('msgInput').addEventListener('keydown', e => {
 const CONV_ID = '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}';
 const CONV_LINK = new RegExp(`^http://localhost:\\d+/c/(${CONV_ID})$`);
 const CONV_PATH = new RegExp(`^/c/(${CONV_ID})$`); // this page, opened at one
-let pendingLink = null; // {id, until}: reopened from here, shown once it has a window
+let pendingLink = null; // {id, until, from}: reopened from here, shown once it has a window
+let linkTaps = 0; // numbered, so that a slow answer never replaces what a later tap shows
 
 // What an `onclick` gives back: false keeps the browser from loading the address.
 function followLink(event, id) {
@@ -5859,20 +5860,35 @@ function showLinked(id) {
 }
 
 async function openLinked(id) {
+  const tap = ++linkTaps, at = JSON.stringify(navState());
   if (showLinked(id)) return;
   await fetchConversations();
-  if (showLinked(id)) return;
-  const c = conversations.find(c => c.id === id);
-  const again = c && !inForeman(c) && (c.frozen ? 'Thaw' : c.asleep != null ? 'Wake' : 'Resume');
-  const state = !c ? 'This dashboard knows no conversation with this id.'
+  let c = conversations.find(c => c.id === id), failed = conversationsFailed;
+  if (!c) {
+    // The lists leave out what is archived, or old and in no project.
+    try {
+      c = await (await fetch('/api/conversation?id=' + id)).json();
+      failed = failed || !!(c && !c.id);
+    } catch (e) { c = null; failed = true; }
+  }
+  if (tap !== linkTaps || JSON.stringify(navState()) !== at || showLinked(id)) return;
+  const known = c && c.id;
+  const again = known && !inForeman(c) && (c.frozen ? 'Thaw' : c.asleep != null ? 'Wake' : 'Resume');
+  const state = !known ? (failed ? 'The conversations could not be loaded.' : 'This dashboard knows no conversation with this id.')
     : inForeman(c) ? 'In foreman: go on with it there.'
     : (c.frozen ? 'Frozen' : c.asleep != null ? 'Asleep' : 'Closed')
       + (c.last_activity ? ' · last used ' + relativeTime(c.last_activity) : '') + (c.host ? ' · on ' + c.host : '');
+  const button = (label, what) => `<button class="primary-btn" id="sheetGo" onclick="${what}('${esc(id)}')">${label}</button>`;
   document.getElementById('sheetContent').innerHTML =
-    `<div class="nc-pname">${esc((c && c.title) || id.slice(0, 8))}</div><div class="nc-psub">${esc(state)}</div>
+    `<div class="nc-pname">${esc((known && c.title) || id.slice(0, 8))}</div><div class="nc-psub">${esc(state)}</div>
     <div class="form-msg" id="sheetMsg" hidden></div>`
-    + (again ? `<button class="primary-btn" id="sheetGo" onclick="resumeLinked('${esc(id)}')">${again}</button>` : '');
+    + (again ? button(again, 'resumeLinked') : !known && failed ? button('Try again', 'retryLinked') : '');
   openSheet('Conversation');
+}
+
+function retryLinked(id) {
+  document.getElementById('sheetGo').disabled = true;
+  openLinked(id);
 }
 
 async function resumeLinked(id) {
@@ -5882,7 +5898,9 @@ async function resumeLinked(id) {
   try {
     const r = await postJson('/api/resume', { id });
     if (r.error) throw new Error(r.error);
-    pendingLink = { id, until: Date.now() + 45000 };
+    // Gone elsewhere meanwhile: it runs, and nobody waits for it on the screen.
+    if (navState().view !== 'overlay') return;
+    pendingLink = { id, until: Date.now() + 45000, from: JSON.stringify(navBase(navState())) };
     closeAllOverlays();
     lastSessionsJson = ''; lastFrozenJson = '';
     fetchSessions();
@@ -5894,7 +5912,16 @@ async function resumeLinked(id) {
 
 function checkPendingLink() {
   if (!pendingLink || navState().view === 'overlay') return; // still closing the sheet
-  if (Date.now() > pendingLink.until || showLinked(pendingLink.id)) pendingLink = null;
+  const left = JSON.stringify(navState()) !== pendingLink.from; // for another conversation, or the list
+  if (left || Date.now() > pendingLink.until || showLinked(pendingLink.id)) pendingLink = null;
+}
+
+// The first read of the sessions, and the conversation that the page was opened at.
+async function startAtLink() {
+  const at = CONV_PATH.exec(location.pathname);
+  if (at) history.replaceState({ view: 'list' }, '', '/');
+  await fetchSessions();
+  if (at) await openLinked(at[1]);
 }
 
 // --- Jump to bottom button ---
@@ -5935,9 +5962,7 @@ updateAppHeight();
 
 // Start polling
 fetchAux();
-const openedAt = CONV_PATH.exec(location.pathname);
-if (openedAt) history.replaceState({ view: 'list' }, '', '/');
-fetchSessions().then(() => { if (openedAt) openLinked(openedAt[1]); });
+startAtLink();
 pollTimer = setInterval(() => { if (!waitingForList('/api/active')) fetchSessions(); }, 1500);
 // Warm the resumable set once at startup so the Resume tab paints on first tap
 // instead of opening on a spinner. It's only refetched while that tab is showing.

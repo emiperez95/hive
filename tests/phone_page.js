@@ -951,23 +951,35 @@ tests['an unsent draft is named on its row, and the info sheet says why it stays
 // Links to conversations: what is one, and what a tap on it does.
 const LINKED = '38139292-442c-47ff-8169-51a81aae73fa';
 const linkTo = id => `http://localhost:8375/c/${id}`;
-function openLinks({ sessions = [], conversations = [], host = '10.0.0.5', at = null } = {}) {
-  const calls = [], shown = [], elements = {};
+function openLinks({ sessions = [], conversations = [], host = '10.0.0.5', at = null, path = '/', alone = null, reply = { ok: true, session: 's' } } = {}) {
+  const calls = [], shown = [], said = [], elements = {};
   const entries = [at || { view: 'list' }];
+  const world = { reply, alone, clock: 1000, hold: null };
   const c = vm.createContext({
-    URL, RegExp, JSON, Date, sessions, conversations, calls, shown,
-    location: { href: `http://${host}:8375/`, hostname: host },
-    history: { state: entries[0], pushState(st) { entries.push(st); this.state = st; }, go: n => calls.push(['go', n]) },
+    URL, RegExp, JSON, Date: { now: () => world.clock }, sessions, conversations, calls, shown,
+    location: { href: `http://${host}:8375/`, hostname: host, pathname: path },
+    history: { state: entries[0], pushState(st) { entries.push(st); this.state = st; },
+      replaceState(st, _, url) { calls.push(['address', url]); this.state = st; },
+      go(n) { entries.length += n; this.state = entries[entries.length - 1]; } },
     document: { getElementById: id => (elements[id] ||= { classList: { toggle() {}, contains: () => false } }) },
     relativeTime: () => '3h ago',
     enterConversation: (name, pane) => shown.push([name, pane]),
-    openSheet: title => shown.push(['sheet', title]),
-    fetchConversations: async () => calls.push(['lists']),
-    fetchSessions: () => calls.push(['sessions']),
-    postJson: async (path, body) => { calls.push([path, body]); return { ok: true, session: 's' }; },
-    formMsg() {},
+    openSheet(title) { shown.push(['sheet', title]); c.openOverlay('sheetModal'); },
+    fetchConversations: async () => { calls.push(['lists']); if (world.hold) await world.hold; },
+    fetchSessions: async () => { calls.push(['sessions']); },
+    fetch: async url => {
+      calls.push([url]);
+      if (world.alone === 'down') throw new Error('no network');
+      return { json: async () => world.alone };
+    },
+    postJson: async (path, body) => {
+      calls.push([path, body]);
+      if (world.reply === 'down') throw new Error('no network');
+      return world.reply;
+    },
+    formMsg: (text, bad) => said.push([text, !!bad]),
   });
-  vm.runInContext('var selectedSession = null, selectedWindow = null, lastSessionsJson = "x", lastFrozenJson = "x";'
+  vm.runInContext('var selectedSession = null, selectedWindow = null, lastSessionsJson = "x", lastFrozenJson = "x", conversationsFailed = false;'
     + 'const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");'
     + section('const LOOPBACK', '// --- Tool rendering ---')
     + section('function navState()', 'function closeOverlay(id)').replace('function openOverlay', 'const OVERLAY_IDS = []; function openOverlay')
@@ -975,7 +987,7 @@ function openLinks({ sessions = [], conversations = [], host = '10.0.0.5', at = 
     + section('const inForeman', 'function renderResumeItem')
     + section('// --- Links to conversations ---', '// --- Jump to bottom button ---'), c);
   const run = js => vm.runInContext(js, c);
-  return { run, calls, shown, entries, sheet: () => (elements.sheetContent || {}).innerHTML || '' };
+  return { run, calls, shown, said, entries, world, go: n => c.history.go(n), button: () => elements.sheetGo, sheet: () => (elements.sheetContent || {}).innerHTML || '' };
 }
 
 tests['only the exact address of a conversation becomes a link to one'] = () => {
@@ -1018,17 +1030,90 @@ tests['a link to one that is in no window starts nothing until its button is tap
     const w = openLinks({ conversations });
     await w.run(`openLinked('${LINKED}')`);
     assert.deepEqual(w.shown, [['sheet', 'Conversation']]);
-    assert.deepEqual(w.calls, [['lists']]);
+    assert.deepEqual(w.calls, row ? [['lists']] : [['lists'], [`/api/conversation?id=${LINKED}`]]);
     assert.ok(w.sheet().includes(state) && !w.sheet().includes('<b>'), w.sheet());
     assert.equal((/<button[^>]*>(\w+)</.exec(w.sheet()) || [])[1] || null, button);
     if (!button) continue;
     await w.run(`resumeLinked('${LINKED}')`);
     assert.deepEqual(JSON.parse(JSON.stringify(w.calls[1])), ['/api/resume', { id: LINKED }]);
+    assert.equal(w.entries.length, 1); // the sheet is closed
     // Shown once it has a window.
     w.run('checkPendingLink()');
     assert.equal(w.shown.length, 1);
     w.run(`sessions.push({ name: 's', windows: [{ pane_id: '%3', session_id: '${LINKED}' }] }); checkPendingLink(); checkPendingLink()`);
     assert.deepEqual(w.shown.slice(1), [['s', '%3']]);
+  }
+};
+
+tests['a link to an old or archived one is looked up by its id, and a failed list is no unknown one'] = async () => {
+  const old = openLinks({ alone: { id: LINKED, title: 'Old one' } });
+  await old.run(`openLinked('${LINKED}')`);
+  assert.ok(old.sheet().includes('Old one') && old.sheet().includes('Resume'), old.sheet());
+  const down = openLinks({ alone: 'down' });
+  await down.run(`openLinked('${LINKED}')`);
+  assert.match(down.sheet(), /could not be loaded.*Try again/s);
+  down.world.alone = { id: LINKED, title: 'Old one' };
+  await down.run(`retryLinked('${LINKED}'); new Promise(r => r())`);
+  await tick();
+  assert.ok(down.sheet().includes('Old one'), down.sheet());
+};
+
+tests['a reopened one is shown only to who still waits for it'] = async () => {
+  const closed = () => openLinks({ conversations: [{ id: LINKED, title: 'x' }] });
+  const window = `sessions.push({ name: 's', windows: [{ pane_id: '%3', session_id: '${LINKED}' }] }); checkPendingLink()`;
+  const sheet = [['sheet', 'Conversation']];
+  const ask = async w => { await w.run(`openLinked('${LINKED}')`); await w.run(`resumeLinked('${LINKED}')`); };
+  // Refused, or no answer: said in the sheet, and the button works again.
+  for (const [reply, why] of [[{ error: 'in foreman' }, 'in foreman'], ['down', 'no network']]) {
+    const w = closed();
+    w.world.reply = reply;
+    await ask(w);
+    assert.deepEqual(w.said[w.said.length - 1], [why, true]);
+    assert.equal(w.button().disabled, false);
+    w.run(window);
+    assert.deepEqual(w.shown, sheet);
+  }
+  // Too late, or another conversation was opened meanwhile.
+  const late = closed();
+  await ask(late);
+  late.world.clock += 46000;
+  late.run(window);
+  assert.deepEqual(late.shown, sheet);
+  const gone = closed();
+  await ask(gone);
+  gone.run(`history.pushState({ view: 'detail', session: 'other', window: '%8' }); checkPendingLink()`);
+  gone.go(-1);
+  gone.run(window);
+  assert.deepEqual(gone.shown, sheet);
+};
+
+tests['a slow answer does not replace what a later tap shows'] = async () => {
+  const w = openLinks({ conversations: [{ id: LINKED, title: 'first' }] });
+  let free;
+  w.world.hold = new Promise(r => { free = r; });
+  const first = w.run(`openLinked('${LINKED}')`);
+  w.world.hold = null;
+  await w.run(`openLinked('${LINKED.replace('3', '4')}')`);
+  free();
+  await first;
+  assert.equal(w.shown.length, 1);
+  assert.ok(!w.sheet().includes('first'), w.sheet());
+};
+
+tests['the page opened at the address of a conversation shows it, and starts nothing'] = async () => {
+  const sessions = [{ name: 'a', windows: [{ pane_id: '%2', session_id: LINKED }] }];
+  const live = openLinks({ sessions, path: `/c/${LINKED}` });
+  await live.run('startAtLink()');
+  assert.deepEqual(live.calls, [['address', '/'], ['sessions']]);
+  assert.deepEqual(live.shown, [['a', '%2']]);
+  const closed = openLinks({ conversations: [{ id: LINKED }], path: `/c/${LINKED}` });
+  await closed.run('startAtLink()');
+  assert.deepEqual(closed.shown, [['sheet', 'Conversation']]);
+  assert.ok(!closed.calls.some(c => c[0] === '/api/resume'));
+  for (const path of ['/', '/c/38139292', `/c/${LINKED}/x`]) {
+    const w = openLinks({ sessions, path });
+    await w.run('startAtLink()');
+    assert.deepEqual([w.calls, w.shown], [[['sessions']], []]);
   }
 };
 

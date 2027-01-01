@@ -5,49 +5,61 @@
 //!   nothing. Enter there reopens it, and that is a person's key.
 //! - **The address is untrusted** (`common/links.rs`): an id comes out of it or nothing does,
 //!   and that id is looked up before anything happens.
-//! - tmux runs the hidden commands with `run-shell`, which shows what they print over the
+//! - tmux runs `link-click` and `link-back` with `run-shell`, which shows what they print over the
 //!   person's pane. So they print nothing, and say what there is to say on the status line.
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 
-use crate::common::asleep::{self, hive_program, VIEW_COMMAND};
+use crate::common::asleep::{hive_program, VIEW_COMMAND};
 use crate::common::config::{is_hidden_session, HiveConfig};
-use crate::common::conversations::{gather_conversations_since, reopen_conversation};
+use crate::common::conversations::{bring_back, gather_conversations_since, ANY_AGE};
 use crate::common::links;
 use crate::common::process::is_uuidish;
-use crate::common::registry::{ConversationRegistry, ConversationSidecar};
+use crate::common::registry::{is_plain_id, ConversationRegistry, ConversationSidecar};
 use crate::common::reports::short;
 use crate::common::tmux::{self, sh_quote, ClientInfo};
 
-/// A link may be old: a closed conversation that no project claims is listed for this long.
-const DAYS: i64 = 3650;
-
 // ── Making one ──────────────────────────────────────────────────────────────
 
-/// `hive link [id…]`: one Markdown link a line.
+/// `hive link [id…]`: one Markdown link a line, or none when one of the ids is wrong.
 pub fn run_link(ids: Vec<String>) -> Result<()> {
     let wanted = match ids.is_empty() {
-        true => vec![None],
-        false => ids.into_iter().map(Some).collect(),
+        true => vec![crate::cli::spawn::resolve_id(None, "hive link")?],
+        false => ids,
     };
-    let ids = wanted
-        .into_iter()
-        .map(|id| crate::cli::spawn::resolve_id(id, "hive link"))
-        .collect::<Result<Vec<String>>>()?;
     let port = HiveConfig::load().web.port;
-    let reg = gather_conversations_since(DAYS);
+    let reg = gather_conversations_since(ANY_AGE);
+    // A child asked on another machine has no row here, and its page here can show it.
     let overlays = ConversationSidecar::load().conversations;
-    for id in &ids {
-        let title = match reg.conversations.get(id) {
-            Some(c) => c.title.clone(),
-            // A child asked on another machine: only its page here can show it.
-            None if overlays.get(id).is_some_and(|o| o.remote.is_some()) => None,
-            None => bail!("no conversation '{id}' that hive can see"),
-        };
-        println!("{}", links::markdown(&title.unwrap_or_default(), id, port));
+    let away = overlays.iter().filter(|(_, o)| o.remote.is_some());
+    let known: std::collections::BTreeSet<&str> = (reg.conversations.keys())
+        .chain(away.map(|(id, _)| id))
+        .map(String::as_str)
+        .filter(|id| is_uuidish(id))
+        .collect();
+    let mut out = String::new();
+    for id in &wanted {
+        let id = one_of(&known, id.trim())?;
+        let title = reg.conversations.get(id).and_then(|c| c.title.as_deref());
+        out.push_str(&links::markdown(title.unwrap_or_default(), id, port));
+        out.push('\n');
     }
+    print!("{out}");
     Ok(())
+}
+
+/// The full id that `wanted`, an id or the start of one, means.
+fn one_of<'a>(known: &std::collections::BTreeSet<&'a str>, wanted: &str) -> Result<&'a str> {
+    if !is_plain_id(wanted) {
+        bail!("'{wanted}' is not a conversation id, nor the start of one");
+    }
+    let mut hits = known.iter().filter(|id| id.starts_with(wanted));
+    match (hits.next(), hits.next()) {
+        (Some(id), None) => Ok(id),
+        (Some(_), Some(_)) => bail!("'{wanted}' matches several conversations"),
+        _ => bail!("no conversation '{wanted}' that hive can see"),
+    }
 }
 
 // ── Following one ───────────────────────────────────────────────────────────
@@ -99,37 +111,30 @@ fn elsewhere(id: &str, port: u16) -> Option<String> {
     if let Some(remote) = overlay.and_then(|o| o.remote) {
         return Some(remote);
     }
-    ["/api/active", "/api/conversations"]
-        .iter()
-        .find_map(|path| {
-            let api = format!("127.0.0.1:{port}");
-            let answer = crate::common::federation::http_get_quick(&api, path).ok()?;
-            host_of(&serde_json::from_str(&answer).ok()?, id)
-        })
+    let api = format!("127.0.0.1:{port}");
+    let answer = crate::common::federation::http_get_quick(&api, "/api/conversations").ok()?;
+    let rows: Vec<Value> = serde_json::from_str(&answer).ok()?;
+    host_of(&rows, id)
 }
 
-/// The `host` on the row of `id` in a list of the dashboard.
-fn host_of(rows: &Value, id: &str) -> Option<String> {
-    match rows {
-        Value::Array(all) => all.iter().find_map(|r| host_of(r, id)),
-        Value::Object(row) => {
-            let named = |key: &str| row.get(key).and_then(Value::as_str);
-            if named("id") == Some(id) || named("session_id") == Some(id) {
-                return named("host").map(str::to_string);
-            }
-            row.get("windows").and_then(|w| host_of(w, id))
-        }
-        _ => None,
-    }
+/// The `host` on the row of `id` in the dashboard's list of conversations.
+fn host_of(rows: &[Value], id: &str) -> Option<String> {
+    let row = rows.iter().find(|r| r["id"] == id)?;
+    row["host"].as_str().map(str::to_string)
 }
 
 /// `hive link-click`: run by tmux, with the address under the mouse.
 pub fn run_link_click(client: &str, address: &str) -> Result<()> {
     let port = HiveConfig::load().web.port;
-    let (Some(id), Some(here)) = (links::parse(address, port), client_at(client)) else {
+    let Some(here) = client_at(client) else {
+        return Ok(()); // it left meanwhile, and nobody is there to be told
+    };
+    let Some(id) = links::parse(address, port) else {
+        let why = format!("hive: that is no link to a conversation of this hive (port {port})");
+        tmux::tell_client(client, &why);
         return Ok(());
     };
-    let reg = gather_conversations_since(DAYS);
+    let reg = gather_conversations_since(ANY_AGE);
     match shows(id, &reg, || elsewhere(id, port)) {
         Shows::Window(pane) if pane == here.pane_id => {
             tmux::tell_client(client, "hive: that link is to this conversation");
@@ -174,41 +179,15 @@ pub fn run_link_open(client: &str, id: &str) -> Result<()> {
         bail!("'{id}' is not a conversation id");
     }
     let here = client_at(client).ok_or_else(|| anyhow!("its terminal is gone"))?;
-    let gone = || anyhow!("no conversation {} that hive can see", short(id));
-    let asleep = |reg: &ConversationRegistry| {
-        let c = reg.conversations.get(id);
-        c.map(|c| c.is_asleep() && c.placement.is_none())
+    let at = bring_back(id, Some(here.session.clone()))?;
+    let session = &at.session_name;
+    let moved = match &at.pane_id {
+        Some(pane) => go(&here, |tty| tmux::switch_client_to_pane(tty, pane)),
+        // Its Claude was not seen yet: the window that was made last is the current one.
+        None => go(&here, |tty| tmux::switch_client_to(tty, session, None)),
     };
-    let session = if asleep(&gather_conversations_since(DAYS)).ok_or_else(gone)? {
-        // Its view is on the screen already, so Claude it is. That window is opened behind the
-        // session's current one, so it is looked up.
-        let session = asleep::wake(id)?.session().to_string();
-        let reg = gather_conversations_since(DAYS);
-        let now = reg.conversations.get(id).and_then(|c| c.placement.as_ref());
-        if let Some(pane) = now.and_then(|p| p.pane_id.as_deref()) {
-            if go(&here, |tty| tmux::switch_client_to_pane(tty, pane)) {
-                return Ok(());
-            }
-        }
-        session
-    } else {
-        // Looked at again under the lock: it may run by now, and a second Claude must not
-        // write the same transcript.
-        let _lock = asleep::locked(id)?;
-        let reg = gather_conversations_since(DAYS);
-        let c = reg.conversations.get(id).ok_or_else(gone)?;
-        match c.placement.as_ref().and_then(|p| p.pane_id.clone()) {
-            Some(pane) => {
-                if !go(&here, |tty| tmux::switch_client_to_pane(tty, &pane)) {
-                    bail!("its window is gone");
-                }
-                return Ok(());
-            }
-            None => reopen_conversation(c, Some(here.session.clone()))?,
-        }
-    };
-    if !go(&here, |tty| tmux::switch_client_to(tty, &session, None)) {
-        bail!("it runs again in '{session}', but this terminal could not be moved there");
+    if !moved {
+        bail!("it runs in '{session}', but this terminal could not be moved there");
     }
     Ok(())
 }
@@ -223,7 +202,8 @@ fn client_at(tty: &str) -> Option<ClientInfo> {
 //
 // tmux's own ways back are two: `switch-client -l` between sessions and `last-window` inside
 // one, and neither knows which of them a click was. So the pane that was left is kept, in an
-// option of the tmux server, which ends with the panes it names.
+// option of the tmux server named after the client's tty. It lasts as long as the server, so it can
+// name a pane that is closed by now, or one that an earlier client on that tty left.
 
 fn back_option(tty: &str) -> String {
     let name = tty.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
@@ -253,6 +233,8 @@ pub fn run_link_back(client: &str) -> Result<()> {
         .unwrap_or_default();
     if pane.is_empty() {
         tmux::tell_client(client, "hive: no link was followed here yet");
+    } else if pane == here.pane_id {
+        tmux::tell_client(client, "hive: you are where the link was");
     } else if !go(&here, |tty| tmux::switch_client_to_pane(tty, &pane)) {
         tmux::tell_client(client, "hive: the window you came from is closed");
     }
@@ -317,14 +299,32 @@ mod tests {
     }
 
     #[test]
-    fn the_dashboards_lists_name_the_machine() {
-        let active = json!([{"name": "x", "windows": [{"session_id": "o"}]},
-            {"name": "y", "host": "pc", "windows": [{"session_id": ID, "host": "pc"}]}]);
-        assert_eq!(host_of(&active, ID).as_deref(), Some("pc"));
-        let list = json!([{"id": ID, "host": "box"}]);
+    fn the_dashboards_list_names_the_machine() {
+        let list = [
+            json!({"id": "x", "host": "pc"}),
+            json!({"id": ID, "host": "box"}),
+        ];
         assert_eq!(host_of(&list, ID).as_deref(), Some("box"));
-        assert_eq!(host_of(&json!([{"id": ID}]), ID), None);
-        assert_eq!(host_of(&json!({"error": "x"}), ID), None);
+        assert_eq!(host_of(&[json!({"id": ID})], ID), None);
+        assert_eq!(host_of(&[], ID), None);
+    }
+
+    #[test]
+    fn the_start_of_an_id_names_one_conversation_or_fails() {
+        let other = "38139292-0000-47ff-8169-51a81aae73fa";
+        let known = [ID, other].into_iter().collect();
+        for w in [ID, "38139292-4"] {
+            assert_eq!(one_of(&known, w).unwrap(), ID);
+        }
+        for (w, why) in [
+            ("38139292", "several"),
+            ("ffff", "no conversation"),
+            ("", "not a conversation id"),
+            ("P proj#1", "not a conversation id"),
+        ] {
+            let said = one_of(&known, w).unwrap_err().to_string();
+            assert!(said.contains(why), "{w}: {said}");
+        }
     }
 
     #[test]

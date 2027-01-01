@@ -77,7 +77,7 @@ This will:
 - Add hook entries to `~/.claude/settings.json` (preserves existing hooks)
 - Install the `janus-wt-portal` agent to `~/.claude/agents/`
 - Install the `hive/create-project` slash command to `~/.claude/commands/`
-- Optionally bind `prefix+s` (list view), `prefix+d` (detail view), `prefix+a` (project detail), `Ctrl+n`/`Ctrl+p` (cycle) in tmux
+- Optionally bind `prefix+s` (list view), `prefix+d` (detail view), `prefix+a` (project detail), `Ctrl+n`/`Ctrl+p` (cycle), `prefix+b` and a click on a link to a conversation (`hive link`) in tmux
 
 > Tmux keybindings are applied to the **currently running tmux server only** — they don't persist across reboots. `hive setup` prints the `bind-key …` snippets you should paste into `~/.tmux.conf` for persistence.
 
@@ -198,6 +198,7 @@ Set `HIVE_NO_NOTIFY=1` to suppress desktop notifications (useful for CI / script
 | `prefix+s` | Open hive popup (list view) |
 | `prefix+d` | Open hive popup (conversation detail for the current window) |
 | `prefix+a` | Open hive popup (project detail for the current window) |
+| `prefix+b` | Back to where you clicked a link to a conversation (`hive link`) |
 | `Ctrl+n` | Cycle to next session |
 | `Ctrl+p` | Cycle to previous session |
 

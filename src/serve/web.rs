@@ -599,13 +599,9 @@ pub fn run_web_server(
         }
 
         match (method, url.as_str()) {
-            (Method::Get, _) if path == "/" => {
-                wire::page(request, HTML, get_html(&dev_path));
-            }
-
-            // A link to a conversation (docs/links.md): the same page, which then shows it.
+            // A link to a conversation (docs/links.md) is the same page, which then shows it.
             // Nothing is looked up or opened here.
-            (Method::Get, _) if is_link_path(path) => {
+            (Method::Get, _) if path == "/" || is_link_path(path) => {
                 wire::page(request, HTML, get_html(&dev_path));
             }
 
@@ -934,6 +930,20 @@ pub fn run_web_server(
                     .unwrap_or_default();
                 wire::json_as(request, wire::conversations_tag(&convs), || {
                     serde_json::to_string(&convs).unwrap_or_else(|_| "[]".to_string())
+                });
+            }
+
+            // One conversation by its id, for a link to one that the lists leave out: archived,
+            // or old and in no project. Read-only, and not for polling: it gathers.
+            (Method::Get, url) if path == "/api/conversation" => {
+                let id = query_param(url, "id").unwrap_or_default();
+                std::thread::spawn(move || {
+                    let reg = crate::common::conversations::gather_conversations_since(
+                        crate::common::conversations::ANY_AGE,
+                    );
+                    let view = crate::serve::server::conversation_view_of(&reg, &id);
+                    let json = serde_json::to_string(&view).unwrap_or_else(|_| "null".into());
+                    wire::json(request, json);
                 });
             }
 
@@ -2038,25 +2048,18 @@ pub fn run_web_server(
                     let json = (|| -> Option<String> {
                         let req: serde_json::Value = serde_json::from_str(&body).ok()?;
                         let id = req.get("id")?.as_str()?;
-                        // Look the conversation up from the source of truth (correct
-                        // cwd/auth/parent), never trusting client-supplied fields.
-                        let gather = crate::common::conversations::gather_conversations;
-                        let result = if gather().conversations.get(id)?.is_asleep() {
-                            crate::common::asleep::wake(id).map(|w| w.session().to_string())
-                        } else {
-                            // One after another, each looking again: a second tap, or an old
-                            // page, must not start another Claude on the same transcript.
-                            static ONE: Mutex<()> = Mutex::new(());
-                            let _one = ONE.lock();
-                            let reg = gather();
-                            let conv = reg.conversations.get(id)?;
-                            match conv.placement.as_ref().filter(|_| conv.runs_here()) {
-                                Some(p) => Ok(p.session_name.clone()),
-                                None => {
-                                    crate::common::conversations::reopen_conversation(conv, None)
-                                }
-                            }
-                        };
+                        // Looked up from the source of truth (correct cwd/auth/parent), never
+                        // trusting client-supplied fields.
+                        let reg = crate::common::conversations::gather_conversations_since(
+                            crate::common::conversations::ANY_AGE,
+                        );
+                        // One reopen after another: their commands could land in each other's
+                        // pane. A wake has a pane of its own, and takes longer.
+                        static ONE: Mutex<()> = Mutex::new(());
+                        let asleep = reg.conversations.get(id)?.is_asleep();
+                        let _one = (!asleep).then(|| ONE.lock());
+                        let result = crate::common::conversations::bring_back(id, None)
+                            .map(|p| p.session_name);
                         Some(
                             match result {
                                 Ok(session) => serde_json::json!({"ok": true, "session": session}),

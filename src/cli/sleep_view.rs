@@ -8,7 +8,8 @@
 //! - **It never starts Claude itself.** It runs `hive wake`, which ends this process with its
 //!   window's; when it is still here after that, the wake did not happen, and it says why.
 //! - **With `--peek` it is a popup** over the window of someone who followed a link to a
-//!   conversation that has none (`cli/link.rs`): Enter reopens it, Esc closes the popup.
+//!   conversation that has none (`cli/link.rs`). Enter runs `hive link-open`, and the popup
+//!   closes by itself once that is done. Esc closes it too.
 //! - What a transcript holds was written by a model, or by whatever it read: no control or
 //!   escape sequence of it reaches the terminal ([`clean`]).
 
@@ -312,7 +313,8 @@ impl View {
         format!("claude --resume {}", self.id)
     }
 
-    /// The wake ended and this process did not: it runs elsewhere, or it failed.
+    /// The wake ended and this process did not: it runs elsewhere, or it failed. In a popup that
+    /// is how it always ends, and success closes the popup.
     fn wake_ended(&mut self) {
         let Some((child, _)) = &mut self.waking else {
             return;

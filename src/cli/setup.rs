@@ -194,7 +194,17 @@ fn save_settings(path: &std::path::Path, settings: &serde_json::Value) -> Result
     Ok(())
 }
 
-/// The tmux keys of links to conversations: `(table, key, command, what it does)`.
+/// A tmux key of links to conversations.
+struct LinkKey {
+    table: &'static str,
+    key: &'static str,
+    /// The hive command it runs, which is how a binding is known as ours.
+    verb: &'static str,
+    command: String,
+    what: &'static str,
+}
+
+/// The click and the way back.
 ///
 /// **The click is the release of the button**, not the press: a drag ends in another event,
 /// so text that starts on a link is still selected, and the release never lands in the
@@ -203,32 +213,28 @@ fn save_settings(path: &std::path::Path, settings: &serde_json::Value) -> Result
 ///
 /// Only an address that matches [`TMUX_PATTERN`](crate::common::links::TMUX_PATTERN), which
 /// has no character a shell acts on, gets into the command.
-fn link_bindings(binary: &str) -> [(&'static str, &'static str, String, &'static str); 2] {
+fn link_keys(binary: &str) -> [LinkKey; 2] {
     let pattern = crate::common::links::TMUX_PATTERN;
-    let click = format!(
-        "if-shell -F '#{{m|r:{pattern},#{{mouse_hyperlink}}}}' \
-         {{ send-keys -M ; run-shell -b \"'{binary}' link-click --client '#{{client_tty}}' \
-         '#{{mouse_hyperlink}}'\" }} {{ send-keys -M }}"
-    );
-    let back = format!("run-shell -b \"'{binary}' link-back --client '#{{client_tty}}'\"");
     [
-        (
-            "root",
-            "MouseUp1Pane",
-            click,
-            "click on a link to a conversation",
-        ),
-        ("prefix", "b", back, "back to where a link was followed"),
+        LinkKey {
+            table: "root",
+            key: "MouseUp1Pane",
+            verb: "link-click",
+            command: format!(
+                "if-shell -F '#{{m|r:{pattern},#{{mouse_hyperlink}}}}' \
+                 {{ send-keys -M ; run-shell -b \"'{binary}' link-click --client \
+                 '#{{client_tty}}' '#{{mouse_hyperlink}}'\" }} {{ send-keys -M }}"
+            ),
+            what: "click on a link to a conversation",
+        },
+        LinkKey {
+            table: "prefix",
+            key: "b",
+            verb: "link-back",
+            command: format!("run-shell -b \"'{binary}' link-back --client '#{{client_tty}}'\""),
+            what: "back to where a link was followed",
+        },
     ]
-}
-
-/// One of [`link_bindings`], and what this tmux does with its key now.
-struct LinkKey {
-    table: &'static str,
-    key: &'static str,
-    command: String,
-    what: &'static str,
-    state: KeyState,
 }
 
 impl LinkKey {
@@ -238,6 +244,19 @@ impl LinkKey {
             _ => self.key.to_string(),
         }
     }
+
+    /// What `keys` (`tmux list-keys`) has on it, whatever the path of the binary in there.
+    fn state(&self, keys: &str) -> KeyState {
+        let bound = keys.lines().find(|line| {
+            let mut words = line.split_whitespace().skip_while(|w| *w != "-T").skip(1);
+            words.next() == Some(self.table) && words.next() == Some(self.key)
+        });
+        match bound {
+            None => KeyState::Free,
+            Some(line) if line.contains(self.verb) => KeyState::Ours,
+            Some(_) => KeyState::Taken,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,23 +264,6 @@ enum KeyState {
     Free,
     Ours,
     Taken,
-}
-
-/// What `keys` (`tmux list-keys`) has on `key`. Ours is told by the hive command in it,
-/// whatever the path of the binary.
-fn key_state(keys: &str, table: &str, key: &str, command: &str) -> KeyState {
-    let bound = keys.lines().find(|line| {
-        let mut words = line.split_whitespace().skip_while(|w| *w != "-T").skip(1);
-        words.next() == Some(table) && words.next() == Some(key)
-    });
-    let verb = ["link-click", "link-back"]
-        .into_iter()
-        .find(|v| command.contains(v));
-    match bound {
-        None => KeyState::Free,
-        Some(line) if verb.is_some_and(|v| line.contains(v)) => KeyState::Ours,
-        Some(_) => KeyState::Taken,
-    }
 }
 
 /// The tmux focus/blur hooks that feed the activity log. Sourced from a generated file so the
@@ -485,16 +487,7 @@ pub fn run_setup(yes: bool) -> Result<()> {
     });
 
     // Links to conversations (docs/links.md). A key that something else uses is left alone.
-    let link_keys: Vec<LinkKey> = link_bindings(&binary_str)
-        .into_iter()
-        .map(|(table, key, command, what)| LinkKey {
-            state: key_state(&tmux_keys, table, key, &command),
-            table,
-            key,
-            command,
-            what,
-        })
-        .collect();
+    let link_keys = link_keys(&binary_str).map(|k| (k.state(&tmux_keys), k));
 
     // Report status
     println!("hive setup status:");
@@ -555,8 +548,8 @@ pub fn run_setup(yes: bool) -> Result<()> {
     } else {
         println!("  [missing] tmux Ctrl+g keybinding (cycle free)");
     }
-    for k in &link_keys {
-        let (mark, more) = match k.state {
+    for (state, k) in &link_keys {
+        let (mark, more) = match state {
             KeyState::Ours => ("[ok]     ", ""),
             KeyState::Free => ("[missing]", ""),
             KeyState::Taken => ("[skipped]", ": it does something else here"),
@@ -661,7 +654,7 @@ pub fn run_setup(yes: bool) -> Result<()> {
         && tmux_cp_bound
         && tmux_wn_bound
         && tmux_cf_bound
-        && link_keys.iter().all(|k| k.state != KeyState::Free);
+        && link_keys.iter().all(|(state, _)| *state != KeyState::Free);
     let agent_needs_install = agent_status != "ok";
     let cmd_needs_install = !cmds_to_install.is_empty();
 
@@ -819,8 +812,8 @@ pub fn run_setup(yes: bool) -> Result<()> {
             ("root", "C-\\", &tmux_wn_cmd, tmux_wn_bound),
             ("root", "C-g", &tmux_cf_cmd, tmux_cf_bound),
         ];
-        for k in &link_keys {
-            bindings.push((k.table, k.key, &k.command, k.state != KeyState::Free));
+        for (state, k) in &link_keys {
+            bindings.push((k.table, k.key, &k.command, *state != KeyState::Free));
         }
 
         let missing: Vec<_> = bindings.iter().filter(|(_, _, _, bound)| !bound).collect();
@@ -1057,10 +1050,10 @@ pub fn run_uninstall(yes: bool) -> Result<()> {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
-        for (table, key, command, _) in link_bindings("hive") {
-            if key_state(&keys, table, key, &command) == KeyState::Ours {
+        for k in link_keys("hive") {
+            if k.state(&keys) == KeyState::Ours {
                 let _ = crate::common::tmux::command()
-                    .args(["unbind-key", "-T", table, key])
+                    .args(["unbind-key", "-T", k.table, k.key])
                     .stderr(std::process::Stdio::null())
                     .status();
             }
@@ -1212,13 +1205,15 @@ mod tests {
         let keys = "bind-key    -T prefix       b       send-prefix\n\
                     bind-key -r -T root         C-g     run-shell \"hive cycle-free\"\n\
                     bind-key    -T copy-mode    MouseUp1Pane  select-pane\n";
-        let [(t, k, click, _), (bt, bk, back, _)] = link_bindings("/x/hive");
-        assert_eq!(key_state(keys, t, k, &click), KeyState::Free);
-        assert_eq!(key_state(keys, bt, bk, &back), KeyState::Taken);
-        let ours = format!("bind-key    -T root    MouseUp1Pane   {click}\n");
-        assert_eq!(key_state(&ours, t, k, &click), KeyState::Ours);
-        let installed = ours.replace("/x/hive", "hive");
-        assert_eq!(key_state(&installed, t, k, &click), KeyState::Ours);
+        let [click, back] = link_keys("/x/hive");
+        assert_eq!(click.state(keys), KeyState::Free);
+        assert_eq!(back.state(keys), KeyState::Taken);
+        let ours = format!("bind-key    -T root    MouseUp1Pane   {}\n", click.command);
+        assert_eq!(click.state(&ours), KeyState::Ours);
+        assert_eq!(
+            click.state(&ours.replace("/x/hive", "hive")),
+            KeyState::Ours
+        );
     }
 
     #[test]

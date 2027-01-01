@@ -7,7 +7,7 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
 const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
 const C: &str = "cccccccc-0000-4000-8000-000000000003";
+const D: &str = "dddddddd-0000-4000-8000-000000000004";
 /// Where the client is attached: its screen is this pane, and what is typed here it reads.
 const TERM: &str = "=term:";
 const PORT: u16 = 18375;
@@ -102,11 +103,15 @@ while read -r line; do :; done"#,
 
     /// The transcript of `id`, whose directory is that of project `p`.
     fn transcript(&self, id: &str, p: &str) {
+        self.old_transcript(id, p, 0);
+    }
+
+    fn old_transcript(&self, id: &str, p: &str, days: i64) {
         let cwd = self.root.join(p);
         let slug = cwd.to_str().unwrap().replace('/', "-");
         let dir = self.root.join("home/.claude/projects").join(slug);
         std::fs::create_dir_all(&dir).unwrap();
-        let at = chrono::Utc::now().to_rfc3339();
+        let at = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339();
         let lines = [
             json!({"type": "user", "cwd": cwd, "sessionId": id, "timestamp": at,
                 "message": {"role": "user", "content": "what is it?"}}),
@@ -182,6 +187,10 @@ while read -r line; do :; done"#,
         let size = ["-x", "100", "-y", "30"];
         self.tmux(&[&["new-session", "-d", "-s", "term"][..], &size, &[&inner]].concat());
         self.goes_to(pane);
+    }
+
+    fn client(&self) -> String {
+        self.tmux(&["list-clients", "-F", "#{client_tty}"])
     }
 
     /// The pane the client shows.
@@ -270,9 +279,73 @@ while read -r line; do :; done"#,
         panes
     }
 
+    /// What hive keeps of these conversations, `{id: {…}}`.
+    fn overlays(&self, all: Value) {
+        let p = self.root.join("home/.hive/cache/conversations.json");
+        std::fs::write(p, json!({ "conversations": all }).to_string()).unwrap();
+    }
+
+    fn asleep(&self, p: &str) -> Value {
+        json!({"asleep": {"at": chrono::Utc::now().to_rfc3339(),
+            "session_name": format!("P {p}"), "cwd": self.root.join(p)}})
+    }
+
+    /// foreman holds `id`: its daemon is a process with its name and `serve`.
+    fn held(&self, id: &str) -> support::Group {
+        let home = self.root.join("home/.local/state/foreman");
+        std::fs::create_dir_all(&home).unwrap();
+        script(&self.root.join("bin/foreman"), "sleep 600");
+        let daemon = support::Group::start(self.cmd("foreman").arg("serve"));
+        let held = json!({"pid": daemon.id(), "conversations": {id: {"key": "two/lane",
+            "project": "two", "cwd": self.root.join("two"), "lane": "lane"}}});
+        std::fs::write(home.join("held.json"), held.to_string()).unwrap();
+        daemon
+    }
+
+    fn web(&self) -> Web {
+        let any = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = any.local_addr().unwrap().port();
+        drop(any);
+        let mut web = self.cmd(env!("CARGO_BIN_EXE_hive"));
+        web.args(["web", "--port", &port.to_string(), "--bind", "127.0.0.1"]);
+        let process = support::Group::start(&mut web);
+        wait_for("the dashboard", || {
+            std::net::TcpStream::connect(("127.0.0.1", port)).ok()
+        });
+        Web {
+            port,
+            _process: process,
+        }
+    }
+
     fn cache(&self, file: &str) -> Value {
         let p = self.root.join("home/.hive/cache").join(file);
         serde_json::from_str(&std::fs::read_to_string(p).unwrap_or_default()).unwrap_or_default()
+    }
+}
+
+struct Web {
+    port: u16,
+    _process: support::Group,
+}
+
+impl Web {
+    /// The status line of the answer, and its body.
+    fn ask(&self, method: &str, path: &str, body: &str) -> (String, String) {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        let len = body.len();
+        write!(
+            s,
+            "{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Length: {len}\r\n\r\n{body}"
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        let out = String::from_utf8_lossy(&out).into_owned();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        let status = head.lines().next().unwrap().to_string();
+        (status, body.to_string())
     }
 }
 
@@ -322,8 +395,12 @@ fn a_click_goes_to_the_window_and_a_key_goes_back() {
     let w = World::new("go");
     let b = w.open(B, "two");
     let c = w.open(C, "one");
-    let page = w.page("one", &[("to-two", &link(B)), ("to-one", &link(C))]);
+    let links = [("to-two", link(B)), ("to-one", link(C))];
+    let links: Vec<(&str, &str)> = links.iter().map(|(t, a)| (*t, a.as_str())).collect();
+    let page = w.page("one", &links);
     w.attach(&page);
+    w.key(&["C-b", "b"]);
+    w.sees("no link was followed here yet");
 
     // Across sessions, and inside one.
     for (text, pane) in [("to-two", &b), ("to-one", &c)] {
@@ -336,6 +413,59 @@ fn a_click_goes_to_the_window_and_a_key_goes_back() {
     w.key(&["C-b", "b"]);
     w.goes_to(&c);
     assert_eq!(w.started(), 2, "nothing was started by it");
+    // Back by another way: there is nowhere to go.
+    w.tmux(&["switch-client", "-c", &w.client(), "-t", &page]);
+    w.goes_to(&page);
+    w.key(&["C-b", "b"]);
+    w.sees("you are where the link was");
+    // The window it was in is closed.
+    w.click("to-two");
+    w.goes_to(&b);
+    w.tmux(&["kill-pane", "-t", &page]);
+    w.key(&["C-b", "b"]);
+    w.sees("the window you came from is closed");
+    assert_eq!(w.at(), b);
+}
+
+#[test]
+fn only_the_client_that_was_clicked_in_moves() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("two");
+    let b = w.open(B, "two");
+    // In a session of its own: clients of one session always show the same window.
+    std::fs::create_dir_all(w.root.join("three")).unwrap();
+    let c = w.window("three", "exec sh");
+    let page = w.page("one", &[("to-two", &link(B))]);
+    w.attach(&page);
+    let first = w.client();
+    let inner = format!("s=${{TMUX%%,*}}; unset TMUX; exec tmux -S \"$s\" attach -t '{c}'");
+    let size = ["-x", "100", "-y", "30"];
+    w.tmux(&[&["new-session", "-d", "-s", "other"][..], &size, &[&inner]].concat());
+    let clients = || -> Vec<(String, String)> {
+        let all = w.tmux(&["list-clients", "-F", "#{client_tty} #{pane_id}"]);
+        let pairs = all.lines().filter_map(|l| l.split_once(' '));
+        pairs.map(|(t, p)| (t.into(), p.into())).collect()
+    };
+    let second = wait_for("the second client", || {
+        let all = clients();
+        all.into_iter().find(|(t, _)| *t != first)
+    });
+    w.click("to-two");
+    wait_for("the first to move", || {
+        clients()
+            .contains(&(first.clone(), b.clone()))
+            .then_some(())
+    });
+    assert!(clients().contains(&second), "the other one stayed");
+    // And it has no way back of its own yet.
+    w.tmux(&["send-keys", "-t", "=other:", "C-b", "b"]);
+    wait_for("its message", || {
+        let s = w.screen("=other:");
+        s.contains("no link was followed here yet").then_some(())
+    });
+    assert!(clients().contains(&second));
 }
 
 #[test]
@@ -383,10 +513,7 @@ fn a_sleeping_one_is_shown_and_not_woken() {
     let w = World::new("slp");
     // What `hive sleep` leaves: the record, and the view in a window.
     w.transcript(B, "two");
-    let asleep = json!({"conversations": {B: {"asleep": {"at": chrono::Utc::now().to_rfc3339(),
-        "session_name": "P two", "cwd": w.root.join("two")}}}});
-    let file = w.root.join("home/.hive/cache/conversations.json");
-    std::fs::write(file, asleep.to_string()).unwrap();
+    w.overlays(json!({ B: w.asleep("two") }));
     let view = format!("'{}' sleep-view {B}; exec sh", env!("CARGO_BIN_EXE_hive"));
     let b = w.window("two", &view);
     let page = w.page("one", &[("to-two", &link(B))]);
@@ -413,7 +540,7 @@ fn a_closed_one_is_shown_in_a_popup_and_enter_reopens_it() {
     w.sees("The answer is 42");
     w.sees("closed · last used");
     w.sees("Enter reopens it");
-    // A click in it does nothing, and neither does a second one on the link.
+    // A click in it does nothing.
     w.raw("\x1b[<0;50;15M\x1b[<0;50;15m");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!((w.panes(), w.started(), w.at()), (panes, 0, page.clone()));
@@ -434,6 +561,152 @@ fn a_closed_one_is_shown_in_a_popup_and_enter_reopens_it() {
     w.click("to-two");
     w.sees(&format!("Claude runs {B}"));
     assert_eq!(w.started(), 1);
+}
+
+#[test]
+fn enter_goes_to_one_that_was_opened_meanwhile() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("mean");
+    w.transcript(B, "two");
+    let page = w.page("one", &[("to-two", &link(B))]);
+    w.attach(&page);
+    w.click("to-two");
+    w.sees("Enter reopens it");
+    let b = w.open(B, "two");
+    w.key(&["Enter"]);
+    w.goes_to(&b);
+    w.sees(&format!("Claude runs {B}"));
+    assert_eq!(w.started(), 1, "only the one that was opened by hand");
+}
+
+/// A popup and the page ask for the same closed conversation at the same time.
+#[test]
+fn two_that_reopen_it_at_once_start_one_claude() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("race");
+    w.transcript(B, "two");
+    // A Claude that is slow to start is not seen by the next look.
+    let fake = w.root.join("bin/claude");
+    let slow = std::fs::read_to_string(&fake)
+        .unwrap()
+        .replace("while [ $# -gt 0 ]", "sleep 1\nwhile [ $# -gt 0 ]");
+    std::fs::write(&fake, slow).unwrap();
+    let page = w.page("one", &[]);
+    w.attach(&page);
+    let web = w.web();
+    let client = w.client();
+    let body = json!({ "id": B }).to_string();
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| assert!(w.hive(&["link-open", "--client", &client, B]).0));
+            s.spawn(|| {
+                let (_, said) = web.ask("POST", "/api/resume", &body);
+                assert!(said.contains(r#""ok":true"#), "{said}");
+            });
+        }
+    });
+    assert_eq!(w.started(), 1);
+    w.sees(&format!("Claude runs {B}"));
+}
+
+#[test]
+fn a_reopen_that_fails_is_said_in_the_popup() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("fail");
+    w.transcript(B, "two");
+    let page = w.page("one", &[("to-two", &link(B))]);
+    w.attach(&page);
+    w.click("to-two");
+    w.sees("Enter reopens it");
+    let _daemon = w.held(B);
+    w.key(&["Enter"]);
+    w.sees("is in foreman (two/lane)");
+    w.sees("Enter reopens it");
+    assert_eq!((w.started(), w.at()), (0, page.clone()));
+    w.key(&["Escape"]);
+    wait_for("the popup to close", || {
+        (!w.seen().contains("Enter reopens it")).then_some(())
+    });
+}
+
+/// After a reboot, say: it sleeps and no window shows it.
+#[test]
+fn enter_wakes_a_sleeping_one_that_has_no_window() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("wake");
+    w.transcript(B, "two");
+    w.overlays(json!({ B: w.asleep("two") }));
+    let current = w.window("two", "exec sh");
+    let page = w.page("one", &[("to-two", &link(B))]);
+    w.attach(&page);
+    w.click("to-two");
+    w.sees("● asleep");
+    assert_eq!(w.started(), 0);
+    w.key(&["Enter"]);
+    w.sees(&format!("Claude runs {B}"));
+    assert_ne!(w.at(), current);
+    assert_eq!(w.started(), 1);
+    assert!(w.cache("conversations.json")["conversations"][B]["asleep"].is_null());
+}
+
+/// Lists leave it out: it is old, and no project claims its folder.
+#[test]
+fn an_old_one_is_found_by_every_way() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("old");
+    std::fs::create_dir_all(w.root.join("away")).unwrap();
+    w.old_transcript(D, "away", 90);
+    let printed = format!("[Td]({})\n", link(D));
+    assert_eq!(w.hive(&["link", &D[..8]]), (true, printed));
+    let web = w.web();
+    let (_, list) = web.ask("GET", "/api/conversations", "");
+    assert!(!list.contains(D), "{list}");
+    let (_, one) = web.ask("GET", &format!("/api/conversation?id={D}"), "");
+    assert!(one.contains(D) && one.contains("closed"), "{one}");
+    let (_, none) = web.ask("GET", &format!("/api/conversation?id={A}"), "");
+    assert_eq!(none, "null");
+    let page = w.page("one", &[("to-old", &link(D))]);
+    w.attach(&page);
+    w.click("to-old");
+    w.sees("closed · last used");
+    assert_eq!(w.started(), 0);
+}
+
+#[test]
+fn setup_knows_its_keys_again_and_leaves_another_ones_alone() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("keys");
+    w.window("one", "exec sh");
+    w.tmux(&["bind-key", "b", "display-message", "mine"]);
+    let setup = |click: &str, back: &str| {
+        let (ok, said) = w.hive(&["setup", "-y"]);
+        assert!(ok, "{said}");
+        assert!(
+            said.contains(&format!("{click} tmux MouseUp1Pane")),
+            "{said}"
+        );
+        assert!(said.contains(&format!("{back} tmux prefix+b")), "{said}");
+    };
+    let keys = || w.tmux(&["list-keys"]);
+    setup("[missing]", "[skipped]");
+    assert!(keys().contains("link-click") && !keys().contains("link-back"));
+    w.tmux(&["unbind-key", "b"]);
+    setup("[ok]     ", "[missing]");
+    setup("[ok]     ", "[ok]     ");
+    assert!(w.hive(&["uninstall", "-y"]).0);
+    assert!(!keys().contains("link-click") && !keys().contains("link-back"));
 }
 
 #[test]
@@ -466,19 +739,11 @@ fn a_link_that_is_not_to_a_conversation_here_opens_nothing() {
         return;
     }
     let w = World::new("bad");
-    // Held by foreman: its daemon is a process with its name and `serve`.
     w.transcript(B, "two");
-    let home = w.root.join("home/.local/state/foreman");
-    std::fs::create_dir_all(&home).unwrap();
-    script(&w.root.join("bin/foreman"), "sleep 600");
-    let daemon = support::Group::start(w.cmd("foreman").arg("serve"));
-    let held = json!({"pid": daemon.id(), "conversations": {B: {"key": "two/lane", "project": "two",
-        "cwd": w.root.join("two"), "lane": "lane"}}});
-    std::fs::write(home.join("held.json"), held.to_string()).unwrap();
+    w.transcript(D, "two");
+    let _daemon = w.held(B);
     // A child that runs on another machine.
-    let away = json!({"conversations": {C: {"remote": "pc"}}});
-    let file = w.root.join("home/.hive/cache/conversations.json");
-    std::fs::write(file, away.to_string()).unwrap();
+    w.overlays(json!({C: {"remote": "pc"}}));
 
     let trap = w.root.join("trap");
     let t = trap.display();
@@ -488,15 +753,16 @@ fn a_link_that_is_not_to_a_conversation_here_opens_nothing() {
         format!("{}#(touch {t})", link(A)),
         format!("{}\" ; run-shell \"touch {t}", link(A)),
         format!("http://localhost:{PORT}/c/`touch {t}`"),
-        format!("http://localhost:1/c/{B}"),
-        format!("http://localhost:{PORT}/c/{}", &B[..8]),
+        format!("http://localhost:1/c/{D}"),
+        format!("http://localhost:{PORT}/c/{}", &D[..8]),
     ];
     let names: Vec<String> = (0..hostile.len()).map(|i| format!("bad-{i}")).collect();
-    let (unknown, held, away) = (link(A), link(B), link(C));
+    let (unknown, held, away, good) = (link(A), link(B), link(C), link(D));
     let mut links = vec![
         ("unknown", unknown.as_str()),
         ("held", &held),
         ("away", &away),
+        ("good", &good),
     ];
     links.extend(
         names
@@ -515,9 +781,19 @@ fn a_link_that_is_not_to_a_conversation_here_opens_nothing() {
         w.click(text);
         w.sees(says);
     }
+    // The one that the last two name does open, by its own link. So long is waited for theirs.
+    let took = Instant::now();
+    w.click("good");
+    w.sees("The answer is 42");
+    let took = took.elapsed() + Duration::from_millis(200);
+    w.key(&["Escape"]);
+    wait_for("the popup to close", || {
+        (!w.seen().contains("The answer is 42")).then_some(())
+    });
     for name in &names {
         w.click(name);
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(took);
+        assert!(!w.seen().contains("The answer is 42"), "{name} opened it");
         assert!(!trap.exists(), "{name} ran a command");
     }
     assert_eq!((w.panes(), w.started(), w.at()), (panes, 0, page.clone()));
@@ -531,40 +807,33 @@ fn a_link_is_printed_and_the_dashboard_has_its_page() {
     }
     let w = World::new("web");
     w.transcript(B, "two");
+    w.transcript(D, "one");
+    w.overlays(json!({C: {"remote": "pc"}}));
     let printed = format!("[Tb]({})\n", link(B));
     for id in [B, &B[..8]] {
         assert_eq!(w.hive(&["link", id]), (true, printed.clone()));
     }
-    let (ok, said) = w.hive(&["link", A]);
-    assert!(!ok && said.contains("no conversation"), "{said}");
+    let more = format!("[Td]({})\n[cccccccc]({})\n", link(D), link(C));
+    assert_eq!(w.hive(&["link", D, "cccc"]), (true, more));
+    // Nothing is printed of a list with a wrong one.
+    let (ok, said) = w.hive(&["link", B, A]);
+    assert!(
+        !ok && said.contains("no conversation") && !said.contains("http"),
+        "{said}"
+    );
+    let mut own = w.cmd(env!("CARGO_BIN_EXE_hive"));
+    let own = own.arg("link").env("CLAUDE_CODE_SESSION_ID", B).output();
+    assert_eq!(String::from_utf8_lossy(&own.unwrap().stdout), printed);
 
-    let port = {
-        let any = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        any.local_addr().unwrap().port()
-    };
-    let mut web = w.cmd(env!("CARGO_BIN_EXE_hive"));
-    web.args(["web", "--port", &port.to_string(), "--bind", "127.0.0.1"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let _web = support::Group::start(&mut web);
-    wait_for("the dashboard", || {
-        std::net::TcpStream::connect(("127.0.0.1", port)).ok()
-    });
-    let get = |path: &str| {
-        use std::io::{Read, Write};
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(s, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n").unwrap();
-        let mut out = Vec::new();
-        let _ = s.read_to_end(&mut out);
-        String::from_utf8_lossy(&out).into_owned()
-    };
-    let page = get(&format!("/c/{B}"));
-    assert!(page.contains("200") && page.contains("CONV_PATH"));
+    let web = w.web();
+    let (status, page) = web.ask("GET", &format!("/c/{B}"), "");
+    assert!(
+        status.contains(" 200 ") && page.contains("startAtLink"),
+        "{status}"
+    );
     for no in ["/c/".to_string(), "/c/bbbbbbbb".into(), format!("/c/{B}/x")] {
-        assert!(
-            get(&no).starts_with("HTTP/1.0 404") || get(&no).contains(" 404 "),
-            "{no}"
-        );
+        let (status, _) = web.ask("GET", &no, "");
+        assert!(status.contains(" 404 "), "{no}: {status}");
     }
     assert_eq!(w.started(), 0);
     assert!(w.panes().is_empty(), "a page opens no window");

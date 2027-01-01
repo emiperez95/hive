@@ -78,6 +78,15 @@ fn aggregate_status(windows: &[WindowView]) -> Option<SessionStatus> {
 /// gathered registry (live + closed + frozen, UUID-keyed) so the web dashboard
 /// sees the same model as the TUI. The caller gathers the registry once and feeds
 /// both this and [`gather_active_views`].
+/// The view of one conversation, also of an archived one.
+pub(crate) fn conversation_view_of(
+    reg: &ConversationRegistry,
+    id: &str,
+) -> Option<ConversationView> {
+    let c = reg.conversations.get(id)?;
+    Some(build_conversation_view(c, &ProjectRegistry::load()))
+}
+
 pub(crate) fn build_conversation_views(reg: &ConversationRegistry) -> Vec<ConversationView> {
     let projects = ProjectRegistry::load();
     let mut views: Vec<ConversationView> = reg

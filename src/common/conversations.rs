@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use sysinfo::System;
 
 use crate::common::activity::{self, WindowSeen};
@@ -33,6 +33,8 @@ use crate::ipc::messages::{HookState, SessionStatus};
 
 /// How long a closed conversation that no project claims, and nobody pinned, stays listed.
 const CLOSED_DAYS: i64 = 14;
+/// For one that was named by its id, however old it is: [`gather_conversations_since`].
+pub const ANY_AGE: i64 = 3650;
 
 /// Build the conversation registry from live state (READ-ONLY): hook status +
 /// disk existence + live placements + overlay, with parents resolved, live
@@ -1013,6 +1015,56 @@ pub fn target_session(c: &Conversation) -> Option<String> {
     let projects = ProjectRegistry::load();
     let config = projects.projects.get(parent)?;
     Some(ProjectRegistry::session_name(parent, config))
+}
+
+/// How long a reopened Claude is waited for, under the lock that keeps a second one away.
+const SEEN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Bring conversation `id` back from wherever it is: woken, thawed or resumed, or found in the
+/// window it has. Where it runs now. Moves no tmux client.
+///
+/// **One Claude, never two**: a link's popup and a page can ask for the same one at once, and a
+/// click can be older than the conversation's state. So the lock of a wake is held around one
+/// look and what follows from it, until the new Claude is seen or [`SEEN_WAIT`] is over.
+pub fn bring_back(id: &str, fallback_session: Option<String>) -> Result<TmuxPlacement> {
+    use crate::common::asleep;
+    let _lock = asleep::locked(id)?;
+    let short = crate::common::reports::short(id);
+    let found = |reg: &ConversationRegistry| {
+        let c = reg.conversations.get(id)?;
+        c.placement.clone().filter(|_| !c.is_remote())
+    };
+    let reg = gather_conversations_since(ANY_AGE);
+    let c = reg
+        .conversations
+        .get(id)
+        .ok_or_else(|| anyhow!("conversation not found"))?;
+    let session = if c.is_asleep() {
+        asleep::wake_locked(id, &reg)?.session().to_string()
+    } else if let Some(p) = found(&reg) {
+        return Ok(p);
+    } else {
+        crate::common::foreman::check(id)?;
+        if let Some(pid) = asleep::running_claude(id) {
+            bail!("{short} runs already, in process {pid}, which is in no window of this tmux");
+        }
+        if !c.cwd.is_empty() && !std::path::Path::new(&c.cwd).is_dir() {
+            bail!("{short} can't be reopened: its folder {} is gone", c.cwd);
+        }
+        let session = reopen_conversation(c, fallback_session)?;
+        let since = std::time::Instant::now();
+        while asleep::running_claude(id).is_none() && since.elapsed() < SEEN_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        session
+    };
+    // The session's current window may be another one by now.
+    Ok(
+        found(&gather_conversations_since(ANY_AGE)).unwrap_or(TmuxPlacement {
+            session_name: session,
+            ..Default::default()
+        }),
+    )
 }
 
 /// Reopen a closed conversation: resume it (`claude --resume <id>`) in its

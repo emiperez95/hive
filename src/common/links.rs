@@ -33,6 +33,9 @@ pub fn markdown(title: &str, id: &str, port: u16) -> String {
     let words: Vec<&str> = title.split_whitespace().collect();
     let text: String = words
         .join(" ")
+        // An address in a title would be a link inside the link.
+        .replace("https://", "")
+        .replace("http://", "")
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, '\\' | '*' | '~'))
         .take(LONGEST)
@@ -103,12 +106,10 @@ mod tests {
             text.to_string()
         };
         assert_eq!(of("Fix the sidebar"), "Fix the sidebar");
-        assert_eq!(
-            of("a](http://evil.example) [b"),
-            "a)(http://evil.example) (b"
-        );
+        assert_eq!(of("a](http://evil.example) [b"), "a)(evil.example) (b");
         assert_eq!(of("use `x|y`\nnow \u{1b}[31m"), "use 'x/y' now (31m");
         assert_eq!(of("snake_case **bold**"), "snake-case bold");
+        assert_eq!(of("read https://x.example/a now"), "read x.example/a now");
         assert_eq!(of("  "), "38139292");
         assert_eq!(of("[]").len(), 2);
     }
