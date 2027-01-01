@@ -28,9 +28,13 @@ impl World {
     /// Two projects, and a fake `claude` that keeps a record and a transcript like the real one.
     fn new(tag: &str) -> World {
         // Canonical and short: see tests/sleep.rs.
+        // Its own also when two tests give the same tag: one that removed the other's tmux
+        // directory would send what still runs there to the server of whoever runs the tests.
+        static WORLDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = WORLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::fs::canonicalize("/tmp")
             .unwrap()
-            .join(format!("hive-lnk-{tag}-{}", std::process::id()));
+            .join(format!("hive-lnk-{tag}{n}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for d in ["bin", "home/.hive/cache", "home/.claude/sessions", "tmux"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
@@ -241,8 +245,9 @@ while read -r line; do :; done"#,
         }
     }
 
-    /// Press the button on `text`, and let it go `right` cells further on.
-    fn drag(&self, text: &str, right: usize) {
+    /// Press the button on `text`, and let it go `right` cells further on, with the modifiers
+    /// of a mouse report: 4 Shift, 8 Option, 16 Ctrl.
+    fn mouse(&self, text: &str, right: usize, modifiers: usize) {
         self.sees(text);
         let seen = self.seen();
         let (y, line) = seen
@@ -251,19 +256,23 @@ while read -r line; do :; done"#,
             .find(|(_, l)| l.contains(text))
             .unwrap();
         let x = line.find(text).unwrap() + 2;
+        let (y, to) = (y + 1, x + right);
         // Two presses within 300 ms are a double click to tmux, also on two links. It sends that
         // as a key of its own a moment later, and any key takes a message off the status line.
         std::thread::sleep(Duration::from_millis(350));
-        let y = y + 1;
-        self.raw(&format!("\x1b[<0;{x};{y}M"));
+        self.raw(&format!("\x1b[<{modifiers};{x};{y}M"));
         if right > 0 {
-            self.raw(&format!("\x1b[<32;{};{y}M", x + right));
+            self.raw(&format!("\x1b[<{};{to};{y}M", 32 + modifiers));
         }
-        self.raw(&format!("\x1b[<0;{};{y}m", x + right));
+        self.raw(&format!("\x1b[<{modifiers};{to};{y}m"));
+    }
+
+    fn drag(&self, text: &str, right: usize) {
+        self.mouse(text, right, 0);
     }
 
     fn click(&self, text: &str) {
-        self.drag(text, 0);
+        self.mouse(text, 0, 0);
     }
 
     fn raw(&self, bytes: &str) {
@@ -509,12 +518,81 @@ fn every_other_click_is_what_it_was() {
     w.drag("to-two", 3);
     std::thread::sleep(Duration::from_millis(700));
     assert_eq!(w.at(), page);
-    // The program gets the click on a link as well, and the window it opens gets none of it.
+    // Of a click on a link the program gets the press alone, and the window it opens nothing.
+    let count = || {
+        let s = w.screen(&page);
+        (s.matches('M').count(), s.matches('m').count())
+    };
+    let (presses, releases) = count();
     let before = w.screen(&b);
     w.click("to-two");
     w.goes_to(&b);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(w.screen(&b), before);
+    assert_eq!(count(), (presses + 1, releases));
+}
+
+/// Claude does in Ghostty what the program of this test does: it opens a link that is clicked.
+#[test]
+fn a_program_that_opens_links_itself_does_not_open_ours() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("opens");
+    let b = w.open(B, "two");
+    let text = format!(
+        "\x1b]8;;{}\x1b\\to-two\x1b]8;;\x1b\\\n\x1b]8;;https://example.com/x\x1b\\web-link\x1b]8;;\x1b\\\n",
+        link(B)
+    );
+    // Of another program on this machine, or no full id: not ours, so its own.
+    let near = [
+        ("other-port", format!("http://localhost:3000/c/{B}")),
+        ("short-id", format!("http://localhost:{PORT}/c/abc")),
+        ("more-path", format!("{}/x", link(B))),
+    ];
+    let more = near
+        .iter()
+        .map(|(n, a)| format!("\x1b]8;;{a}\x1b\\{n}\x1b]8;;\x1b\\\n"));
+    let text = text + &more.collect::<String>();
+    std::fs::write(w.root.join("links"), text).unwrap();
+    // It notes each release, by what a mouse report of one ends with: an `m`.
+    script(
+        &w.root.join("bin/opener"),
+        &format!(
+            r#"cat '{root}/links'; stty raw -echo; printf '\033[?1003h\033[?1006h'
+while c=$(dd bs=1 count=1 2>/dev/null); do [ "$c" = m ] && echo open >> '{root}/opened'; done"#,
+            root = w.root.display()
+        ),
+    );
+    let page = w.window("one", "opener");
+    wait_for("the program", || {
+        let on = w.tmux(&["display-message", "-p", "-t", &page, "#{mouse_any_flag}"]);
+        (on == "1").then_some(())
+    });
+    w.attach(&page);
+    let opened = || {
+        let log = std::fs::read_to_string(w.root.join("opened")).unwrap_or_default();
+        log.lines().count()
+    };
+    for modifiers in [0, 4, 8, 12, 16, 20, 24, 28] {
+        w.mouse("to-two", 0, modifiers);
+        w.goes_to(&b);
+        w.key(&["C-b", "b"]);
+        w.goes_to(&page);
+    }
+    assert_eq!(opened(), 0);
+    // Any other link is the program's, also right after ours.
+    for (n, modifiers) in [0, 8, 16].into_iter().enumerate() {
+        w.mouse("web-link", 0, modifiers);
+        wait_for("the program to open it", || {
+            (opened() == n + 1).then_some(())
+        });
+    }
+    for (n, (name, _)) in near.iter().enumerate() {
+        w.click(name);
+        wait_for(name, || (opened() == n + 4).then_some(()));
+    }
+    assert_eq!(w.at(), page);
 }
 
 #[test]
@@ -701,24 +779,143 @@ fn setup_knows_its_keys_again_and_leaves_another_ones_alone() {
     }
     let w = World::new("keys");
     w.window("one", "exec sh");
-    w.tmux(&["bind-key", "b", "display-message", "mine"]);
-    let setup = |click: &str, back: &str| {
+    let own = "set -g mouse on\nbind-key B run-shell \"hive link-back --client x\"\n";
+    let conf = w.root.join("home/.tmux.conf");
+    std::fs::write(&conf, own).unwrap();
+    let setup = |says: &[&str]| {
         let (ok, said) = w.hive(&["setup", "-y"]);
-        assert!(ok, "{said}");
-        assert!(
-            said.contains(&format!("{click} tmux MouseUp1Pane")),
-            "{said}"
-        );
-        assert!(said.contains(&format!("{back} tmux prefix+b")), "{said}");
+        for s in says {
+            assert!(ok && said.contains(s), "no {s:?} in {said}");
+        }
     };
-    let keys = || w.tmux(&["list-keys"]);
-    setup("[missing]", "[skipped]");
-    assert!(keys().contains("link-click") && !keys().contains("link-back"));
+    let has = |verb: &str| w.tmux(&["list-keys"]).matches(verb).count();
+    let keys = || (has(" link-click "), has(" link-back "));
+    let text = || std::fs::read_to_string(&conf).unwrap();
+    let all_set = "[ok]      tmux keys of links";
+    // Each key of the person's own, the second time too.
+    w.tmux(&["bind-key", "b", "display-message", "mine"]);
+    w.tmux(&["bind-key", "-n", "MouseUp1Pane", "display-message", "mine"]);
+    let skipped = ["[skipped] tmux prefix+b", "[skipped] tmux MouseUp1Pane"];
+    setup(&skipped);
+    assert_eq!((keys(), has("mine")), ((7, 0), 2));
+    let before = text();
+    setup(&[&skipped[..], &[all_set]].concat());
+    assert_eq!((keys(), has("mine"), text()), ((7, 0), 2, before));
+
     w.tmux(&["unbind-key", "b"]);
-    setup("[ok]     ", "[missing]");
-    setup("[ok]     ", "[ok]     ");
+    w.tmux(&["unbind-key", "-n", "MouseUp1Pane"]);
+    setup(&["their file is not up to date"]);
+    assert_eq!(keys(), (8, 1));
+    setup(&[all_set]);
+    // The address has the port in it.
+    let config = w.root.join("home/.hive/config.toml");
+    std::fs::write(config, "[web]\nport = 1234\n").unwrap();
+    setup(&["their file is not up to date"]);
+    assert_eq!((keys(), has("localhost:1234/c/")), ((8, 1), 8));
+    setup(&[all_set]);
+
+    let file = w.root.join("home/.hive/link-keys.tmux");
+    assert!(file.exists() && text().starts_with(own));
     assert!(w.hive(&["uninstall", "-y"]).0);
-    assert!(!keys().contains("link-click") && !keys().contains("link-back"));
+    assert_eq!((keys(), file.exists()), ((0, 0), false));
+    assert_eq!(text().trim_end(), own.trim_end());
+}
+
+/// Nothing is written that would lose the person's config, or bind a key they use.
+#[test]
+fn setup_leaves_the_config_alone_when_it_cant_tell() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("cant");
+    let conf = w.root.join("home/.tmux.conf");
+    let file = w.root.join("home/.hive/link-keys.tmux");
+    // No tmux runs: the one that it starts to list the keys knows those of the config.
+    std::fs::write(&conf, "bind-key b display mine\n").unwrap();
+    let (ok, said) = w.hive(&["setup", "-y"]);
+    assert!(ok && said.contains("from the next tmux start"), "{said}");
+    assert!(said.contains("[skipped] tmux prefix+b"), "{said}");
+    let keys = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        keys.contains("link-click") && !keys.contains("link-back"),
+        "{keys}"
+    );
+    w.window("one", "exec sh");
+    let list = w.tmux(&["list-keys"]);
+    assert_eq!(
+        (
+            list.matches(" link-click ").count(),
+            list.matches("mine").count()
+        ),
+        (8, 1)
+    );
+
+    // A config that is no text is not written over.
+    std::fs::remove_file(&file).unwrap();
+    let text = b"set -g status-left \"\xff\"\nbind-key b display mine\n";
+    std::fs::write(&conf, text).unwrap();
+    let (_, said) = w.hive(&["setup", "-y"]);
+    assert!(
+        said.contains("The link keys are not all installed") && said.contains("can't be read"),
+        "{said}"
+    );
+    assert_eq!(
+        (std::fs::read(&conf).unwrap(), file.exists()),
+        (text.to_vec(), false)
+    );
+}
+
+/// The first version passed the release on, and its lines were pasted into `~/.tmux.conf`.
+#[test]
+fn setup_replaces_the_older_click() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("old");
+    w.window("one", "exec sh");
+    let click = "bind-key -n MouseUp1Pane if-shell -F \
+        '#{m|r:^http://localhost:[0-9]+/c/[0-9a-fA-F-]+$,#{mouse_hyperlink}}' { send-keys -M ; \
+        run-shell -b \"'/x/hive' link-click --client '#{client_tty}' '#{mouse_hyperlink}'\" } \
+        { send-keys -M }";
+    let back = "bind-key b run-shell -b \"'/x/hive' link-back --client '#{client_tty}'\"";
+    let conf = w.root.join("home/.tmux.conf");
+    let text = format!("set -g mouse on\n# Links\n{click}\n{back}\nset -g base-index 1\n");
+    std::fs::write(&conf, text).unwrap();
+    w.tmux(&["source-file", conf.to_str().unwrap()]);
+    assert!(
+        w.tmux(&["list-keys"]).contains("/x/hive' link-click"),
+        "the old form is bound"
+    );
+
+    let (ok, said) = w.hive(&["setup", "-y"]);
+    assert!(
+        ok && said.contains("an older version of them to replace"),
+        "{said}"
+    );
+    let now = std::fs::read_to_string(&conf).unwrap();
+    let source = w.root.join("home/.hive/link-keys.tmux");
+    let want = format!(
+        "set -g mouse on\n# Links\nsource-file '{}'\nset -g base-index 1\n",
+        source.display()
+    );
+    assert!(now.starts_with(&want), "{now}");
+    assert!(
+        !now.contains("link-click") && !now.contains("link-back"),
+        "{now}"
+    );
+    let keys = w.tmux(&["list-keys"]);
+    assert!(!keys.contains("/x/hive"), "{keys}");
+    assert_eq!(keys.matches(" link-click ").count(), 8);
+    let line = keys.lines().find(|l| l.contains(" MouseUp1Pane ")).unwrap();
+    let before = line.split("link-click").next().unwrap();
+    assert!(
+        !before.contains("send-keys"),
+        "the program would get the release: {line}"
+    );
+    // A tmux that starts anew reads the same.
+    w.tmux(&["unbind-key", "-n", "MouseUp1Pane"]);
+    w.tmux(&["source-file", conf.to_str().unwrap()]);
+    assert_eq!(w.tmux(&["list-keys"]).matches(" link-click ").count(), 8);
 }
 
 #[test]

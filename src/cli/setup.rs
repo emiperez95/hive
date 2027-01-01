@@ -1,7 +1,7 @@
 //! Setup and uninstall commands.
 
 use crate::common::ghostty;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 /// Bundled janus-wt-portal agent definition, embedded at compile time.
 const JANUS_AGENT_CONTENT: &str = include_str!("../../.claude/agents/janus-wt-portal.md");
@@ -197,64 +197,62 @@ fn save_settings(path: &std::path::Path, settings: &serde_json::Value) -> Result
 /// A tmux key of links to conversations.
 struct LinkKey {
     table: &'static str,
-    key: &'static str,
+    key: String,
     /// The hive command it runs, which is how a binding is known as ours.
     verb: &'static str,
     command: String,
-    what: &'static str,
 }
 
-/// The click and the way back.
+/// The click, with and without modifiers, and the way back (docs/links.md).
 ///
 /// **The click is the release of the button**, not the press: a drag ends in another event,
 /// so text that starts on a link is still selected, and the release never lands in the
-/// window that the click opens. The press keeps what it does (it selects the pane and goes to
-/// the program), and so does the release, for every click: Claude gets both as before.
+/// window that the click opens.
 ///
-/// Only an address that matches [`TMUX_PATTERN`](crate::common::links::TMUX_PATTERN), which
+/// **The program in the pane doesn't get that release.** In Ghostty, Claude opens a link that is
+/// clicked, and with Option or Ctrl in any terminal: the click would do two things. It still gets
+/// the press, which a selection needs, and both halves of every other click.
+///
+/// Only an address that matches [`tmux_pattern`](crate::common::links::tmux_pattern), which
 /// has no character a shell acts on, gets into the command.
-fn link_keys(binary: &str) -> [LinkKey; 2] {
-    let pattern = crate::common::links::TMUX_PATTERN;
-    [
-        LinkKey {
-            table: "root",
-            key: "MouseUp1Pane",
-            verb: "link-click",
-            command: format!(
-                "if-shell -F '#{{m|r:{pattern},#{{mouse_hyperlink}}}}' \
-                 {{ send-keys -M ; run-shell -b \"'{binary}' link-click --client \
-                 '#{{client_tty}}' '#{{mouse_hyperlink}}'\" }} {{ send-keys -M }}"
-            ),
-            what: "click on a link to a conversation",
-        },
-        LinkKey {
-            table: "prefix",
-            key: "b",
-            verb: "link-back",
-            command: format!("run-shell -b \"'{binary}' link-back --client '#{{client_tty}}'\""),
-            what: "back to where a link was followed",
-        },
-    ]
+fn link_keys(binary: &str, port: u16) -> Vec<LinkKey> {
+    let pattern = crate::common::links::tmux_pattern(port);
+    let click = |modifiers: &str| LinkKey {
+        table: "root",
+        key: format!("{modifiers}MouseUp1Pane"),
+        verb: "link-click",
+        command: format!(
+            "if-shell -F '#{{m|r:{pattern},#{{mouse_hyperlink}}}}' \
+             {{ run-shell -b \"'{binary}' link-click --client '#{{client_tty}}' \
+             '#{{mouse_hyperlink}}'\" }} {{ send-keys -M }}"
+        ),
+    };
+    let modifiers = ["", "C-", "M-", "S-", "C-M-", "C-S-", "M-S-", "C-M-S-"];
+    let mut keys: Vec<LinkKey> = modifiers.into_iter().map(click).collect();
+    keys.push(LinkKey {
+        table: "prefix",
+        key: "b".into(),
+        verb: "link-back",
+        command: format!("run-shell -b \"'{binary}' link-back --client '#{{client_tty}}'\""),
+    });
+    keys
 }
 
 impl LinkKey {
-    fn label(&self) -> String {
-        match self.table {
-            "prefix" => format!("prefix+{}", self.key),
-            _ => self.key.to_string(),
-        }
-    }
-
     /// What `keys` (`tmux list-keys`) has on it, whatever the path of the binary in there.
     fn state(&self, keys: &str) -> KeyState {
         let bound = keys.lines().find(|line| {
             let mut words = line.split_whitespace().skip_while(|w| *w != "-T").skip(1);
-            words.next() == Some(self.table) && words.next() == Some(self.key)
+            words.next() == Some(self.table) && words.next() == Some(&self.key)
         });
-        match bound {
-            None => KeyState::Free,
-            Some(line) if line.contains(self.verb) => KeyState::Ours,
-            Some(_) => KeyState::Taken,
+        let Some(line) = bound else {
+            return KeyState::Free;
+        };
+        match line.split_once(self.verb) {
+            // The first form of the click passed the release on before it ran hive.
+            Some((before, _)) if before.contains("send-keys") => KeyState::Old,
+            Some(_) => KeyState::Ours,
+            None => KeyState::Taken,
         }
     }
 }
@@ -263,7 +261,193 @@ impl LinkKey {
 enum KeyState {
     Free,
     Ours,
+    Old,
     Taken,
+}
+
+/// The link keys as `hive setup` leaves them: in a file of its own, which `~/.tmux.conf` reads, so
+/// that a later version can change them. The first version had the person paste them there.
+struct LinkSetup {
+    file: std::path::PathBuf,
+    text: String,
+    tmux_conf: std::path::PathBuf,
+    /// What is wrong, for the status; empty when all is in place.
+    todo: Vec<&'static str>,
+    /// Keys that do something else here, and keep doing it.
+    taken: Vec<String>,
+}
+
+impl LinkSetup {
+    /// `live`: what `tmux list-keys` says. Without a server tmux starts one to answer, which reads
+    /// `~/.tmux.conf`, so the person's own keys are in it either way.
+    fn look(binary: &str, port: u16, home: &std::path::Path, live: &str) -> LinkSetup {
+        let file = links_file(home);
+        let tmux_conf = home.join(".tmux.conf");
+        let mut text = String::from(
+            "# Links to conversations (hive, docs/links.md): a click goes there, prefix+b comes\n\
+             # back. Written by `hive setup`.\n",
+        );
+        let (mut old, mut free) = (false, false);
+        let mut taken = Vec::new();
+        for k in link_keys(binary, port) {
+            match k.state(live) {
+                KeyState::Taken => {
+                    let prefix = if k.table == "prefix" { "prefix+" } else { "" };
+                    taken.push(format!("{prefix}{}", k.key));
+                    continue;
+                }
+                KeyState::Old => old = true,
+                KeyState::Free => free = true,
+                KeyState::Ours => {}
+            }
+            text.push_str(&format!(
+                "bind-key -T {} {} {}\n",
+                k.table, k.key, k.command
+            ));
+        }
+        // One that can't be read is an error where it would be changed.
+        let conf = std::fs::read_to_string(&tmux_conf).unwrap_or_default();
+        let mut todo = Vec::new();
+        if old || conf.lines().any(is_pasted_link_key) {
+            todo.push("an older version of them to replace");
+        } else if free {
+            todo.push("not in the running tmux");
+        }
+        if !conf.lines().any(|l| reads_links(l, &file)) {
+            todo.push("not in ~/.tmux.conf");
+        }
+        if std::fs::read_to_string(&file).ok().as_deref() != Some(&text) {
+            todo.push("their file is not up to date");
+        }
+        LinkSetup {
+            file,
+            text,
+            tmux_conf,
+            todo,
+            taken,
+        }
+    }
+
+    fn apply(&self) -> Result<()> {
+        use std::fs;
+        // First of all: one that can't be read is left as it is, and so is everything else.
+        let conf = read_conf(&self.tmux_conf)?;
+        if let Some(dir) = self.file.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(&self.file, &self.text)
+            .with_context(|| format!("{} can't be written", self.file.display()))?;
+        let with = conf_with_links(&conf, &self.file);
+        if with != conf {
+            // Written through, not renamed over: it may be a link into a folder of dotfiles.
+            fs::write(&self.tmux_conf, with)
+                .with_context(|| format!("{} can't be written", self.tmux_conf.display()))?;
+        }
+        let out = crate::common::tmux::command()
+            .arg("source-file")
+            .arg(&self.file)
+            .output()?;
+        let why = String::from_utf8_lossy(&out.stderr);
+        let no_server = ["no server running", "error connecting"];
+        let when = if out.status.success() {
+            "active now"
+        } else if no_server.iter().any(|w| why.contains(w)) {
+            "from the next tmux start"
+        } else {
+            bail!("the running tmux did not take them: {}", why.trim());
+        };
+        println!(
+            "Link keys installed: {when}, and {} reads {}.",
+            self.tmux_conf.display(),
+            self.file.display()
+        );
+        Ok(())
+    }
+}
+
+fn links_file(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".hive").join("link-keys.tmux")
+}
+
+/// The text of `~/.tmux.conf`, empty when there is none. An error for one that can't be read,
+/// or isn't text: saved over, its content would be lost.
+fn read_conf(path: &std::path::Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => bail!("{} can't be read: {e}", path.display()),
+    }
+}
+
+/// Is this line of `~/.tmux.conf` the one that reads the link keys? A comment is not, nor is a
+/// file of that name elsewhere.
+fn reads_links(line: &str, file: &std::path::Path) -> bool {
+    let Some((command, path)) = line.trim().split_once(char::is_whitespace) else {
+        return false;
+    };
+    let path = path.trim().trim_matches(['\'', '"']);
+    let ours = [
+        file.display().to_string(),
+        "~/.hive/link-keys.tmux".to_string(),
+        "$HOME/.hive/link-keys.tmux".to_string(),
+    ];
+    matches!(command, "source-file" | "source") && ours.iter().any(|o| o == path)
+}
+
+/// A line of `~/.tmux.conf` that is one of the two that the first version had pasted there, as it
+/// printed them. One with another key or more in it is the person's own.
+fn is_pasted_link_key(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let line = words.join(" ");
+    let is = |start: &str, verb: &str, end: &str| {
+        let verb = format!("hive' {verb} --client '#{{client_tty}}'");
+        line.starts_with(start) && line.contains(&verb) && line.ends_with(end)
+    };
+    is(
+        "bind-key -n MouseUp1Pane if-shell -F '#{m|r:^http://localhost:",
+        "link-click",
+        "'#{mouse_hyperlink}'\" } { send-keys -M }",
+    ) || is(
+        "bind-key b run-shell -b \"'",
+        "link-back",
+        "link-back --client '#{client_tty}'\"",
+    )
+}
+
+/// What stands above the line that reads the link keys, where setup adds it.
+const LINKS_COMMENT: &str = "# hive links to conversations (managed by `hive setup`)";
+
+/// `conf` with one line that reads `file`, in the place of the pasted keys when there are some.
+fn conf_with_links(conf: &str, file: &std::path::Path) -> String {
+    let source = format!(
+        "source-file {}\n",
+        crate::common::tmux::sh_quote(&file.to_string_lossy())
+    );
+    let mut there = conf.lines().any(|l| reads_links(l, file));
+    let mut out = String::with_capacity(conf.len() + source.len() + 80);
+    for line in conf.split_inclusive('\n') {
+        if !is_pasted_link_key(line) {
+            out.push_str(line);
+        } else if !there {
+            there = true;
+            out.push_str(&source);
+        }
+    }
+    if !there {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("\n{LINKS_COMMENT}\n{source}"));
+    }
+    out
+}
+
+/// `conf` without what setup, or the first version's advice, put there for the links.
+fn conf_without_links(conf: &str, file: &std::path::Path) -> String {
+    conf.replace(&format!("\n{LINKS_COMMENT}\n"), "")
+        .split_inclusive('\n')
+        .filter(|l| !is_pasted_link_key(l) && !reads_links(l, file))
+        .collect()
 }
 
 /// The tmux focus/blur hooks that feed the activity log. Sourced from a generated file so the
@@ -297,7 +481,10 @@ enum ConfStatus {
 /// the file if absent. Preserves existing content.
 fn ensure_line_in_file(path: &std::path::Path, marker: &str, block: &str) -> ConfStatus {
     use std::fs;
-    let existing = fs::read_to_string(path).unwrap_or_default();
+    // One that can't be read, or isn't text, is not an empty one to write anew.
+    let Ok(existing) = read_conf(path) else {
+        return ConfStatus::Failed;
+    };
     if existing.contains(marker) {
         return ConfStatus::Present;
     }
@@ -487,7 +674,14 @@ pub fn run_setup(yes: bool) -> Result<()> {
     });
 
     // Links to conversations (docs/links.md). A key that something else uses is left alone.
-    let link_keys = link_keys(&binary_str).map(|k| (k.state(&tmux_keys), k));
+    let live = crate::common::tmux::command().arg("list-keys").output();
+    let live = live.ok().filter(|o| o.status.success());
+    let links = live.map(|o| {
+        let port = crate::common::config::HiveConfig::load().web.port;
+        let keys = String::from_utf8_lossy(&o.stdout);
+        LinkSetup::look(&binary_str, port, &home, &keys)
+    });
+    let links_todo = links.as_ref().filter(|l| !l.todo.is_empty());
 
     // Report status
     println!("hive setup status:");
@@ -548,13 +742,19 @@ pub fn run_setup(yes: bool) -> Result<()> {
     } else {
         println!("  [missing] tmux Ctrl+g keybinding (cycle free)");
     }
-    for (state, k) in &link_keys {
-        let (mark, more) = match state {
-            KeyState::Ours => ("[ok]     ", ""),
-            KeyState::Free => ("[missing]", ""),
-            KeyState::Taken => ("[skipped]", ": it does something else here"),
-        };
-        println!("  {mark} tmux {} ({}){more}", k.label(), k.what);
+    match (&links, links_todo) {
+        (None, _) => println!(
+            "  [skipped] tmux keys of links to conversations: tmux can't list its keys, so which \
+             are free is not known"
+        ),
+        (_, None) => println!("  [ok]      tmux keys of links to conversations (click, prefix+b)"),
+        (_, Some(l)) => println!(
+            "  [missing] tmux keys of links to conversations (click, prefix+b): {}",
+            l.todo.join(", ")
+        ),
+    }
+    for key in links.iter().flat_map(|l| &l.taken) {
+        println!("  [skipped] tmux {key}: it does something else here, not links");
     }
 
     // Ghostty: read, never written (see common::ghostty). The sidebar workflow is optional, so
@@ -653,12 +853,16 @@ pub fn run_setup(yes: bool) -> Result<()> {
         && tmux_cn_bound
         && tmux_cp_bound
         && tmux_wn_bound
-        && tmux_cf_bound
-        && link_keys.iter().all(|(state, _)| *state != KeyState::Free);
+        && tmux_cf_bound;
     let agent_needs_install = agent_status != "ok";
     let cmd_needs_install = !cmds_to_install.is_empty();
 
-    if !needs_hook_changes && all_tmux_bound && !agent_needs_install && !cmd_needs_install {
+    if !needs_hook_changes
+        && all_tmux_bound
+        && links_todo.is_none()
+        && !agent_needs_install
+        && !cmd_needs_install
+    {
         println!();
         println!("Everything is already set up!");
         return Ok(());
@@ -803,7 +1007,7 @@ pub fn run_setup(yes: bool) -> Result<()> {
             binary_str
         );
 
-        let mut bindings: Vec<(&str, &str, &str, bool)> = vec![
+        let bindings: Vec<(&str, &str, &str, bool)> = vec![
             ("prefix", "s", &tmux_s_cmd, tmux_s_bound),
             ("prefix", "d", &tmux_d_cmd, tmux_d_bound),
             ("prefix", "a", &tmux_a_cmd, tmux_a_bound),
@@ -812,9 +1016,6 @@ pub fn run_setup(yes: bool) -> Result<()> {
             ("root", "C-\\", &tmux_wn_cmd, tmux_wn_bound),
             ("root", "C-g", &tmux_cf_cmd, tmux_cf_bound),
         ];
-        for (state, k) in &link_keys {
-            bindings.push((k.table, k.key, &k.command, *state != KeyState::Free));
-        }
 
         let missing: Vec<_> = bindings.iter().filter(|(_, _, _, bound)| !bound).collect();
 
@@ -880,6 +1081,20 @@ pub fn run_setup(yes: bool) -> Result<()> {
             }
         } else {
             println!("Skipped tmux keybindings.");
+        }
+    }
+
+    if let Some(links) = links_todo {
+        println!();
+        print!(
+            "Install the tmux keys of links to conversations (click, prefix+b)? ~/.tmux.conf gets a \
+             line that reads them, in place of older ones. [Y/n] "
+        );
+        std::io::Write::flush(&mut std::io::stdout()).ok();
+        if !read_yn(yes)? {
+            println!("Skipped the link keys.");
+        } else if let Err(e) = links.apply() {
+            println!("The link keys are not all installed: {e:#}");
         }
     }
 
@@ -1050,16 +1265,33 @@ pub fn run_uninstall(yes: bool) -> Result<()> {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
-        for k in link_keys("hive") {
-            if k.state(&keys) == KeyState::Ours {
+        for k in link_keys("hive", 0) {
+            if matches!(k.state(&keys), KeyState::Ours | KeyState::Old) {
                 let _ = crate::common::tmux::command()
-                    .args(["unbind-key", "-T", k.table, k.key])
+                    .args(["unbind-key", "-T", k.table, &k.key])
                     .stderr(std::process::Stdio::null())
                     .status();
             }
         }
+        let (file, tmux_conf) = (links_file(&home), home.join(".tmux.conf"));
+        let cleaned = read_conf(&tmux_conf).and_then(|conf| {
+            let kept = conf_without_links(&conf, &file);
+            if kept != conf {
+                fs::write(&tmux_conf, kept)?;
+            }
+            Ok(())
+        });
+        match cleaned {
+            // Nothing reads it any more.
+            Ok(()) => drop(fs::remove_file(&file)),
+            Err(e) => println!(
+                "The link keys stay in {}, and so does {}: {e}",
+                tmux_conf.display(),
+                file.display()
+            ),
+        }
         println!("Tmux keybindings unbound (current session only).");
-        println!("Remove from ~/.tmux.conf manually if present.");
+        println!("Remove the others from ~/.tmux.conf manually if present.");
     } else {
         println!("Skipped tmux keybinding removal.");
     }
@@ -1201,19 +1433,86 @@ mod tests {
     }
 
     #[test]
-    fn a_key_that_does_something_else_is_left_alone() {
-        let keys = "bind-key    -T prefix       b       send-prefix\n\
+    fn a_key_is_known_as_ours_older_or_someone_elses() {
+        let keys = link_keys("/x/hive", 8375);
+        let (click, back) = (&keys[0], keys.last().unwrap());
+        let list = "bind-key    -T prefix       b       send-prefix\n\
                     bind-key -r -T root         C-g     run-shell \"hive cycle-free\"\n\
                     bind-key    -T copy-mode    MouseUp1Pane  select-pane\n";
-        let [click, back] = link_keys("/x/hive");
-        assert_eq!(click.state(keys), KeyState::Free);
-        assert_eq!(back.state(keys), KeyState::Taken);
+        assert_eq!(click.state(list), KeyState::Free);
+        assert_eq!(back.state(list), KeyState::Taken);
         let ours = format!("bind-key    -T root    MouseUp1Pane   {}\n", click.command);
         assert_eq!(click.state(&ours), KeyState::Ours);
         assert_eq!(
-            click.state(&ours.replace("/x/hive", "hive")),
-            KeyState::Ours
+            keys[1].state(&ours),
+            KeyState::Free,
+            "C- is a key of its own"
         );
+        let old = ours.replace("{ run-shell", "{ send-keys -M ; run-shell");
+        assert_eq!(click.state(&old), KeyState::Old);
+    }
+
+    /// The two lines as the first version printed them.
+    const PASTED: &str = "bind-key -n MouseUp1Pane if-shell -F '#{m|r:^http://localhost:[0-9]+/c/[0-9a-fA-F-]+$,#{mouse_hyperlink}}' { send-keys -M ; run-shell -b \"'/x/hive' link-click --client '#{client_tty}' '#{mouse_hyperlink}'\" } { send-keys -M }\n\
+        bind-key b run-shell -b \"'/x/hive' link-back --client '#{client_tty}'\"\n";
+
+    #[test]
+    fn pasted_link_keys_give_way_to_one_line() {
+        let file = std::path::Path::new("/h o/.hive/link-keys.tmux");
+        let source = "source-file '/h o/.hive/link-keys.tmux'\n";
+        let want = format!("set -g mouse on\n# Links\n{source}bind r x\n");
+        let with = |conf: &str| conf_with_links(conf, file);
+        assert_eq!(
+            with(&format!("set -g mouse on\n# Links\n{PASTED}bind r x\n")),
+            want
+        );
+        assert_eq!(with(&want), want, "a second time changes nothing");
+        let added = with("bind r x");
+        assert_eq!(added, format!("bind r x\n\n{LINKS_COMMENT}\n{source}"));
+        assert_eq!(with(&added), added);
+        // And back.
+        assert_eq!(conf_without_links(&added, file), "bind r x\n");
+        assert_eq!(
+            conf_without_links(&want, file),
+            "set -g mouse on\n# Links\nbind r x\n"
+        );
+        assert_eq!(
+            conf_without_links(&format!("a\n{PASTED}b\n"), file),
+            "a\nb\n"
+        );
+    }
+
+    #[test]
+    fn a_persons_own_lines_are_not_taken_for_hives() {
+        let file = std::path::Path::new("/h/.hive/link-keys.tmux");
+        let own = [
+            // Another key, more in the command, a comment.
+            "bind-key B run-shell -b \"'/x/hive' link-back --client '#{client_tty}'\"",
+            "bind-key b run-shell -b \"'/x/hive' link-back --client '#{client_tty}'\" \\; refresh",
+            "bind-key -n F5 display \"link-click me\"",
+            "# source-file /h/.hive/link-keys.tmux",
+            "source-file /old/.hive/link-keys.tmux",
+            "source-file /h/mine/link-keys.tmux",
+        ];
+        for line in own {
+            assert!(
+                !is_pasted_link_key(line) && !reads_links(line, file),
+                "{line}"
+            );
+            let conf = format!("{line}\n");
+            assert!(conf_with_links(&conf, file).starts_with(&conf), "{line}");
+            assert!(
+                conf_with_links(&conf, file).contains("\nsource-file '/h/"),
+                "{line}"
+            );
+            assert_eq!(conf_without_links(&conf, file), conf, "{line}");
+        }
+        for line in [
+            "source-file ~/.hive/link-keys.tmux",
+            "  source \"/h/.hive/link-keys.tmux\"",
+        ] {
+            assert!(reads_links(line, file), "{line}");
+        }
     }
 
     #[test]

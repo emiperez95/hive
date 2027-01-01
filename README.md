@@ -79,7 +79,7 @@ This will:
 - Install the `hive/create-project` slash command to `~/.claude/commands/`
 - Optionally bind `prefix+s` (list view), `prefix+d` (detail view), `prefix+a` (project detail), `Ctrl+n`/`Ctrl+p` (cycle), `prefix+b` and a click on a link to a conversation (`hive link`) in tmux
 
-> Tmux keybindings are applied to the **currently running tmux server only** — they don't persist across reboots. `hive setup` prints the `bind-key …` snippets you should paste into `~/.tmux.conf` for persistence.
+> Tmux keybindings are applied to the **currently running tmux server only** — they don't persist across reboots. `hive setup` prints the `bind-key …` snippets you should paste into `~/.tmux.conf` for persistence. The keys of links (`prefix+b`, the click) are the exception: setup keeps them in `~/.hive/link-keys.tmux` and adds the line that reads it.
 
 Running `hive setup` again shows what's already installed and only offers to add what's missing. Pass `--yes` (`-y`) to auto-accept every prompt — useful for scripted installs.
 

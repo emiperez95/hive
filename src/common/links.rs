@@ -22,9 +22,15 @@ pub fn parse(address: &str, port: u16) -> Option<&str> {
     is_uuidish(id).then_some(id)
 }
 
-/// What tmux asks of the address under the mouse before it runs hive: nothing that a shell
-/// or tmux reads as more than text gets past it. hive then checks the address itself.
-pub const TMUX_PATTERN: &str = "^http://localhost:[0-9]+/c/[0-9a-fA-F-]+$";
+/// What tmux asks of the address under the mouse: the form that [`parse`] takes, and no more. A
+/// click that matches is hive's alone, so the program in the pane must lose no other link by it;
+/// and nothing that a shell or tmux reads as more than text gets into the command. Spelled
+/// out: a `}` of a `{8}` would end tmux's format.
+pub fn tmux_pattern(port: u16) -> String {
+    let hex = |n: usize| "[0-9a-fA-F]".repeat(n);
+    let id = [8, 4, 4, 4, 12].map(hex).join("-");
+    format!("^http://localhost:{port}/c/{id}$")
+}
 
 /// A Markdown link with the title as its text.
 pub fn markdown(title: &str, id: &str, port: u16) -> String {
