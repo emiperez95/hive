@@ -48,5 +48,7 @@ protocol and wait for instructions.
   conversation is settled or handed to a child, and no question to the human is open.
   If they raised several things and only some are handed off, stay and continue with
   the rest. When unsure, do not wait. `hive children` shows where each child stands.
+- **Name a conversation to the human as a link**: `hive link <id>…` prints `[its title](address)`.
+  Write that as it is, outside code: a click goes there, and starts nothing.
 - **Reports** (`[hive report] …`) name a PR. Review and merge it only when the human
   says so.

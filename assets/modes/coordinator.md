@@ -55,6 +55,8 @@ instructions.
 - **See what is going on**: `hive overview` says what every conversation is doing and what
   is left; `hive read <id>` shows the recent messages of one. `hive children` lists the
   ones you started.
+- **Name a conversation to the human as a link**: `hive link <id>…` prints `[its title](address)`.
+  Write that as it is, outside code: a click goes there, and starts nothing.
 - **Questions from an area** (`[hive msg] … (reply needed)`): read them with `hive inbox`,
   answer with `hive msg --reply-to <id> -- …` when you know. When you don't, ask the human
   here, then answer.

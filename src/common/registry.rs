@@ -62,7 +62,7 @@ impl Lifecycle {
 
 /// Invariant #4: "where it runs" — ephemeral, host-local, NULLABLE. None ⇒
 /// closed/detached/remote.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TmuxPlacement {
     pub session_name: String,
     #[serde(default)]

@@ -7,6 +7,9 @@
 //!   scrolls there: a transcript is tens of MB and there can be 30 of these views.
 //! - **It never starts Claude itself.** It runs `hive wake`, which ends this process with its
 //!   window's; when it is still here after that, the wake did not happen, and it says why.
+//! - **With `--peek` it is a popup** over the window of someone who followed a link to a
+//!   conversation that has none (`cli/link.rs`). Enter runs `hive link-open`, and the popup
+//!   closes by itself once that is done. Esc closes it too.
 //! - What a transcript holds was written by a model, or by whatever it read: no control or
 //!   escape sequence of it reaches the terminal ([`clean`]).
 
@@ -45,11 +48,17 @@ const TICK: Duration = Duration::from_secs(2);
 /// The longest line read is easy on the eyes; a wide window leaves the rest empty.
 const WIDEST: usize = 110;
 
-pub fn run_sleep_view(id: &str, ended: bool) -> Result<()> {
+/// `peek`: the tmux client whose popup this is.
+pub fn run_sleep_view(id: &str, ended: bool, peek: Option<String>) -> Result<()> {
     if ended {
         return say_ended(id);
     }
     let mut view = View::load(id);
+    view.peek = peek.map(|client| Peek {
+        client,
+        state: not_open(id),
+        done: false,
+    });
     let mut terminal = ratatui::init();
     let _ = crossterm::execute!(
         std::io::stdout(),
@@ -98,10 +107,35 @@ fn asleep_since(id: &str) -> Result<(Option<String>, Option<&'static str>)> {
     Ok((o.asleep.map(|a| a.at), waits))
 }
 
+/// How a conversation that is in no window stands, for the popup. An asleep one says it itself.
+fn not_open(id: &str) -> String {
+    let frozen = crate::common::frozen::FrozenState::load();
+    if let Some(f) = frozen.get(id) {
+        let note = one_line(&clean(&f.note), 100);
+        let note = Some(note).filter(|n| !n.is_empty());
+        let note = note.map(|n| format!(": {n}")).unwrap_or_default();
+        return format!("frozen {}{note}", relative_time(&f.frozen_at));
+    }
+    let last = jsonl::latest_transcript(id).and_then(|(_, c)| Some(c.last_activity()?.to_string()));
+    match last {
+        Some(at) => format!("closed · last used {}", relative_time(&at)),
+        None => "closed".into(),
+    }
+}
+
 // ── State ───────────────────────────────────────────────────────────────────
+
+/// The view as a popup.
+struct Peek {
+    client: String,
+    state: String,
+    /// It was closed, or the conversation was reopened.
+    done: bool,
+}
 
 struct View {
     id: String,
+    peek: Option<Peek>,
     title: String,
     place: String,
     transcript: Option<PathBuf>,
@@ -133,6 +167,7 @@ impl View {
         let cwd = conv.and_then(|c| c.cwd.clone()).unwrap_or_default();
         let mut view = View {
             id: id.to_string(),
+            peek: None,
             title: one_line(&clean(title.as_deref().unwrap_or("(untitled)")), 200),
             place: one_line(&clean(&crate::common::projects::abbrev_home(&cwd)), 200),
             transcript: found.map(|(p, _)| p),
@@ -249,8 +284,11 @@ impl View {
             return;
         }
         let mut c = Command::new(hive_program());
-        c.args(["wake", &self.id])
-            .stdin(Stdio::null())
+        match &self.peek {
+            Some(p) => c.args(["link-open", "--client", &p.client, &self.id]),
+            None => c.args(["wake", &self.id]),
+        };
+        c.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // Out of this terminal: it goes on when the window's processes are ended.
@@ -275,7 +313,8 @@ impl View {
         format!("claude --resume {}", self.id)
     }
 
-    /// The wake ended and this process did not: it runs elsewhere, or it failed.
+    /// The wake ended and this process did not: it runs elsewhere, or it failed. In a popup that
+    /// is how it always ends, and success closes the popup.
     fn wake_ended(&mut self) {
         let Some((child, _)) = &mut self.waking else {
             return;
@@ -283,6 +322,10 @@ impl View {
         let Ok(Some(status)) = child.try_wait() else {
             return;
         };
+        if let Some(p) = self.peek.as_mut().filter(|_| status.success()) {
+            p.done = true;
+            return;
+        }
         let mut said = String::new();
         let from: Option<&mut dyn Read> = match (&mut child.stdout, &mut child.stderr) {
             (Some(out), _) if status.success() => Some(out),
@@ -306,7 +349,7 @@ impl View {
 
     fn run(&mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
         let mut looked = Instant::now();
-        loop {
+        while !self.peek.as_ref().is_some_and(|p| p.done) {
             terminal.draw(|f| self.draw(f))?;
             let wait = if self.waking.is_some() {
                 Duration::from_millis(150)
@@ -334,6 +377,7 @@ impl View {
                 self.look();
             }
         }
+        Ok(())
     }
 
     fn key(&mut self, code: KeyCode, with: KeyModifiers) {
@@ -343,6 +387,14 @@ impl View {
         }
         let page = self.height.saturating_sub(2).max(1) as isize;
         let ctrl = with.contains(KeyModifiers::CONTROL);
+        if let Some(p) = &mut self.peek {
+            if matches!(code, KeyCode::Esc | KeyCode::Char('q'))
+                || (ctrl && code == KeyCode::Char('c'))
+            {
+                p.done = true;
+                return;
+            }
+        }
         match code {
             KeyCode::Enter => self.wake(),
             KeyCode::Up | KeyCode::Char('k') => self.scroll(-1),
@@ -386,7 +438,10 @@ impl View {
                 Some(t) => format!("asleep for {t}"),
                 None => "asleep".to_string(),
             },
-            None => "not asleep any more: it was woken, closed or frozen elsewhere".into(),
+            None => match &self.peek {
+                Some(p) => p.state.clone(),
+                None => "not asleep any more: it was woken, closed or frozen elsewhere".into(),
+            },
         };
         if let Some(waits) = self.waits {
             state.push_str(&format!(" · {waits}"));
@@ -441,7 +496,10 @@ impl View {
                         .fg(Color::Green)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(" loads Claude"),
+                Span::raw(match self.peek {
+                    Some(_) => " reopens it  ·  Esc closes this",
+                    None => " loads Claude",
+                }),
                 Span::styled("  ·  ↑↓ PgUp PgDn scroll  g answer  G end", dim),
                 Span::styled(format!("{above}{below}"), dim),
             ]),
@@ -652,6 +710,7 @@ mod tests {
     fn view(messages: Vec<ConversationMessage>) -> View {
         View {
             id: "5288e0bc-4a76-4601-b749-ff96f483417a".into(),
+            peek: None,
             title: "Fix the parser".into(),
             place: "~/p".into(),
             transcript: None,
@@ -773,6 +832,29 @@ mod tests {
         let mut v = view(vec![message("assistant", "yes")]);
         v.key(KeyCode::Char('h'), KeyModifiers::NONE);
         assert!(v.waking.is_none() && v.notice.as_deref() == Some(TYPE_AFTER));
+    }
+
+    #[test]
+    fn only_the_popup_closes_by_a_key_and_it_says_how_the_conversation_stands() {
+        let mut v = view(vec![message("assistant", "done")]);
+        v.key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(v.peek.is_none());
+        v.since = None; // not one that sleeps
+        v.peek = Some(Peek {
+            client: "/dev/ttys001".into(),
+            state: "frozen 2d ago: after the release".into(),
+            done: false,
+        });
+        let text = screen(&mut v, 90, 12).join("\n");
+        assert!(text.contains("frozen 2d ago: after the release"), "{text}");
+        assert!(
+            text.contains("Enter reopens it") && text.contains("Esc closes this"),
+            "{text}"
+        );
+        v.key(KeyCode::Down, KeyModifiers::NONE);
+        assert!(!v.peek.as_ref().unwrap().done);
+        v.key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(v.peek.as_ref().unwrap().done && v.waking.is_none());
     }
 
     #[test]

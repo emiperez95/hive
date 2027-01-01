@@ -7,6 +7,7 @@ pub mod conversations;
 pub mod fork;
 pub mod greeting;
 pub mod hook;
+pub mod link;
 pub mod mode_picker;
 pub mod msg;
 pub mod new;
@@ -489,6 +490,37 @@ pub enum Command {
         /// Say what this window was: the view ended by itself
         #[arg(long)]
         ended: bool,
+        /// Shown in a popup to the person at this tmux client, who followed a link to it: Esc
+        /// closes it, Enter reopens the conversation and goes there
+        #[arg(long, conflicts_with = "ended")]
+        peek: Option<String>,
+    },
+    /// Print a Markdown link to a conversation: a click on it in tmux, or a tap on the phone
+    /// page, goes there (no id: this conversation)
+    Link {
+        /// Conversation ids, full or a prefix
+        ids: Vec<String>,
+    },
+    /// Follow the link under the mouse (the tmux binding of a click runs this)
+    #[command(hide = true)]
+    LinkClick {
+        /// The tmux client (its tty) where the click was
+        #[arg(long)]
+        client: String,
+        address: String,
+    },
+    /// Reopen a conversation and bring a client there (Enter in the popup runs this)
+    #[command(hide = true)]
+    LinkOpen {
+        #[arg(long)]
+        client: String,
+        id: String,
+    },
+    /// Go back to where the last link was followed (prefix+b runs this)
+    #[command(hide = true)]
+    LinkBack {
+        #[arg(long)]
+        client: String,
     },
     /// Block until Claude process <pid> ends its turn (used by deferred freeze/close)
     #[command(hide = true)]
