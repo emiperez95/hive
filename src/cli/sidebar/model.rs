@@ -86,6 +86,8 @@ pub struct Conv {
     pub host: Option<String>,
     /// Mode, spawn parent and message mark (`/api/active`); `None` = nothing to draw.
     pub marks: Option<crate::common::reports::ConvMarks>,
+    /// Why automatic sleep leaves it alone, when something is in the way.
+    pub kept: Option<crate::common::auto_sleep::KeptAwake>,
 }
 
 impl Conv {
@@ -236,6 +238,7 @@ pub fn conv_rows(
                 skipped: s.skipped,
                 host: s.host.clone(),
                 marks: None,
+                kept: None,
             });
             continue;
         }
@@ -288,6 +291,7 @@ pub fn conv_rows(
                 skipped: s.skipped,
                 host: s.host.clone(),
                 marks: w.marks.clone(),
+                kept: w.kept_awake.clone(),
             });
         }
     }

@@ -172,7 +172,16 @@ after_minutes = 60   # not used for at least this long
   way, so sleeping costs no tokens), and neither it was used nor its Claude loaded for `after_minutes`. Not when it is pinned, or was
   on a screen in the last 10 minutes. Then the conditions below decide, as for one put to sleep by hand.
 - `log` only writes what it would do to `cache/auto-sleep.log`; `on` writes what it did. `hive sleep --dry-run` says it for every
-  conversation now, with the reason why the others stay awake.
+  conversation now, with the reason why the others stay awake. Who was on a screen in the last 10 minutes is only in the
+  memory of `hive web`, so it asks that (`GET /api/auto-sleep`), and says that it is not known when none answers.
+- **The lists say why one that is due stays awake** (`WindowView::kept_awake`): what the last look found in the way, such as
+  "unsent draft", a wakeup, background work, or a record or screen that can't be read. Nothing for one that is in use, working,
+  warm or pinned, and nothing while automatic sleep is off. In `log` mode too, since the look is the same.
+  - It is **as old as the look**, which comes every 10 minutes and not while the conversation is on a screen. So it goes with its
+    time ("seen 12m ago"), and is dropped when the conversation is used, sleeps or closes.
+  - An unsent or stashed draft also marks the row until someone looks at the conversation. The input box is the last thing checked, so
+    when something else is in the way it is looked at once more for that. **What a draft says is never kept**: not in the log, the
+    API or a file.
 - A value that is not understood turns it off; `--dry-run` and the log say which. The config is read before each pass, once a minute. Five conversations a pass, the longest unused first.
 
 **It stays awake, with the reason**, unless all of this is certain (`asleep::ready`):

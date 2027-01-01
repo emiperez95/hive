@@ -289,8 +289,11 @@ done
         self.start_web();
     }
 
+    /// Port 1 while there is no dashboard: nothing answers there. The default port may be that
+    /// of the dashboard of whoever runs the tests.
     fn auto_sleep(&self, auto: &str) {
-        let text = format!("[sleep]\nauto = \"{auto}\"\nafter_minutes = 0\n");
+        let port = self.web.as_ref().map_or(1, |w| w.1);
+        let text = format!("[web]\nport = {port}\n[sleep]\nauto = \"{auto}\"\nafter_minutes = 0\n");
         std::fs::write(self.root.join("home/.hive/config.toml"), text).unwrap();
     }
 
@@ -1296,6 +1299,8 @@ fn a_conversation_nobody_uses_is_put_to_sleep_when_the_config_says_so() {
     ] {
         assert!(awake.contains(why), "{why}: {dry}");
     }
+    let unknown = "Not known: who was on your screen";
+    assert!(dry.contains(unknown), "{dry}");
     w.start_web();
     let would = format!("{} would sleep", &A[..8]);
     wait_for("the log", || {
@@ -1303,6 +1308,35 @@ fn a_conversation_nobody_uses_is_put_to_sleep_when_the_config_says_so() {
     });
     assert!(!w.asleep(A));
     assert_eq!(w.records(A).len(), 1);
+
+    // The lists say what holds D back, and nothing of the others: warm, pinned, on a screen,
+    // or about to sleep.
+    let kept = |w: &World, id: &str| -> Value {
+        let list: Value = serde_json::from_str(&w.http("GET", "/api/active", "")).unwrap();
+        let sessions = list.as_array().unwrap().iter();
+        let mut windows = sessions.flat_map(|s| s["windows"].as_array().unwrap().clone());
+        windows.find(|x| x["session_id"] == id).unwrap()["kept_awake"].clone()
+    };
+    wait_for("the mark", || (kept(&w, D)["draft"] == true).then_some(()));
+    assert_eq!(kept(&w, D)["why"], "unsent draft");
+    for id in [A, B, C, E] {
+        assert!(kept(&w, id).is_null(), "{id}");
+    }
+    // Someone looks at D instead: the mark goes, the reason stays. E was on the screen.
+    w.auto_sleep("log");
+    w.tmux(&["select-window", "-t", &panes[3]]);
+    wait_for("the mark to go", || {
+        kept(&w, D)["draft"].is_null().then_some(())
+    });
+    assert_eq!(kept(&w, D)["why"], "unsent draft");
+    let dry = w.ok(&["sleep", "--dry-run"]);
+    assert!(dry.contains("it was on your screen 0m ago"), "{dry}");
+    assert!(!dry.contains(unknown), "{dry}");
+    // What the draft says is nowhere.
+    for said in [w.http("GET", "/api/active", ""), log(&w), dry] {
+        assert!(!said.contains("half a thought"), "{said}");
+    }
+    w.tmux(&["select-window", "-t", &panes[4]]);
 
     // Turned on. A pass comes once a minute, so the dashboard is started again.
     w.auto_sleep("on");
@@ -1316,6 +1350,14 @@ fn a_conversation_nobody_uses_is_put_to_sleep_when_the_config_says_so() {
         assert!(!w.asleep(id), "{id}: {}", log(&w));
         assert_eq!(w.records(id).len(), 1);
     }
+    // Used again: what was seen is over.
+    wait_for("the mark", || (kept(&w, D)["draft"] == true).then_some(()));
+    let now = chrono::Utc::now().to_rfc3339();
+    w.add(
+        D,
+        &[json!({"type": "user", "timestamp": now, "message": {"role": "user", "content": "go"}})],
+    );
+    wait_for("it to go", || kept(&w, D).is_null().then_some(()));
 }
 
 /// Its manager waits for all it spawned, and the child went quiet: nothing would wake either.

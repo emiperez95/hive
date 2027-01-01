@@ -1960,6 +1960,7 @@
     border: 2px solid var(--surface-container-lowest);
   }
   .conv-row .meta { justify-content: space-between; }
+  .conv-row .meta .draft-mark { margin-left: auto; color: var(--tertiary); }
   .conv-row .meta span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .fold-row {
     display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px;
@@ -4933,7 +4934,7 @@ function tickCache() {
 setInterval(tickCache, 5000);
 setInterval(() => {
   const el = document.getElementById('infoCache'), c = el && infoConv();
-  if (c) el.innerHTML = renderCacheRow(c.w.cache);
+  if (c) el.innerHTML = infoCacheRows(c.w);
 }, 5000);
 // The hive mode of a conversation, as the server's marks say (`/api/active`, `/api/frozen`).
 // The table is `common/modes.rs`'s list, copied here and in board.html; a test there compares them.
@@ -5006,6 +5007,15 @@ function renderCacheRow(cache) {
     : `warm, ${Math.ceil((cache.expires_ms - Date.now()) / 60000)}m left`;
   return `<div class="stat-row"><span class="m" style="font-weight:400;color:var(--on-surface-variant)">Prompt cache</span><span class="cache-age" data-cache="${state}">${text}</span></div>`;
 }
+// Why automatic sleep leaves it alone, as the server last saw it (`KeptAwake`): a line in the
+// info sheet, and a word on the row for a message that was typed in its window and not sent.
+function renderAwakeRow(k) {
+  if (!k) return '';
+  return `<div class="stat-row"><span class="m" style="font-weight:400;color:var(--on-surface-variant)">Stays awake</span><span>${esc(k.why)} · seen ${relativeTime(new Date(k.seen_ms).toISOString())}</span></div>`;
+}
+const draftMark = w => w.kept_awake && w.kept_awake.draft
+  ? `<span class="draft-mark" title="Seen in its input box ${relativeTime(new Date(w.kept_awake.seen_ms).toISOString())}">Unsent draft</span>` : '';
+const infoCacheRows = w => renderCacheRow(w.cache) + renderAwakeRow(w.kept_awake);
 function renderConvRow(s, w, place) {
   const si = (w.attention === 1 && w.asleep == null)
     ? { label: 'Review', color: 'var(--primary)', dotColor: 'var(--primary)' }
@@ -5025,7 +5035,7 @@ function renderConvRow(s, w, place) {
             <span class="status-label" style="color:${si.color}">${si.label}</span>
           </div>
         </div>
-        <div class="meta"><span>${esc(place)}</span>${rowAge(w)}</div>
+        <div class="meta"><span>${esc(place)}</span>${draftMark(w)}${rowAge(w)}</div>
         ${detail ? `<div class="conv-detail">${esc(detail)}</div>` : ''}
       </div>
     </div>
@@ -5494,7 +5504,7 @@ function renderConvExtras() {
   const c = infoConv();
   if (!c) return '';
   const card = boardById[c.id];
-  let h = '<div class="info-section"><div class="info-section-title">Spend</div><div id="infoSpend"><div class="stat-note">Loading…</div></div><div id="infoCache">' + renderCacheRow(c.w.cache) + '</div></div>';
+  let h = '<div class="info-section"><div class="info-section-title">Spend</div><div id="infoSpend"><div class="stat-note">Loading…</div></div><div id="infoCache">' + infoCacheRows(c.w) + '</div></div>';
   h += '<div class="info-section"><div class="info-section-title">Work in the tree</div><div id="infoTree"><div class="stat-note">Loading…</div></div>';
   if (card) {
     const stage = { now: 'Now', waiting: 'Waiting', later: 'Later', done: 'Done' }[card.stage] || 'Now';

@@ -65,6 +65,8 @@ Both answer from the server's data, so the sidebar and the phone page agree (`ra
   pointer being over the list is held, so rows don't move under it. What is hidden is not worked out anew then either:
   a click moves the focus, and the sleeping row it leaves would go at once.
 - A sleeping conversation keeps its row, place and rank; its dot is gray. A row without a Claude has a gray ring, `○`. A click goes to its window, which shows the view.
+- **`❯` on a row is an unsent draft** (`kept_awake.draft`), in the column of `?` and `✉`, which go first. Not on the row that is on screen.
+  The details say what keeps the focused conversation awake, and when that was seen: see [conversations.md](conversations.md#asleep).
 - A mode's icon is dimmed while Claude has not been told of it, or that it is off (`mode_untold` in the marks).
 - The mode selector keeps the **id** it was opened on, and the todo dialog its session and pane: a switch
   behind them must not change the target.

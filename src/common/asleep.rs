@@ -177,6 +177,42 @@ pub fn locked(id: &str) -> Result<InboxLock> {
     })
 }
 
+/// Why a conversation stays awake, as an error.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stays {
+    id: String,
+    pub because: Because,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Because {
+    /// Something goes on in it, or comes for it right now: that is normal.
+    InUse,
+    /// A message was typed and not sent.
+    Draft,
+    /// Something else would be lost, or can't be told for certain.
+    Held,
+}
+
+impl Stays {
+    pub fn new(id: &str, because: Because, why: impl Into<String>) -> Self {
+        Stays {
+            id: short(id).to_string(),
+            because,
+            why: why.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Stays {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} stays awake: {}", self.id, self.why)
+    }
+}
+
+impl std::error::Error for Stays {}
+
 /// Put conversation `id` to sleep. An error says why it stays awake, and then nothing was
 /// done to it.
 pub fn put_to_sleep(id: &str) -> Result<()> {
@@ -210,7 +246,11 @@ pub fn check(id: &str, reg: &ConversationRegistry) -> Result<()> {
 fn may_sleep(id: &str, reg: &ConversationRegistry) -> Result<Ready> {
     let ready = ready(id, reg)?;
     if Inbox::of(id)?.unannounced() > 0 {
-        bail!("{} stays awake: a message for it is on its way", short(id));
+        bail!(Stays::new(
+            id,
+            Because::InUse,
+            "a message for it is on its way"
+        ));
     }
     Ok(ready)
 }
@@ -226,7 +266,7 @@ fn end_claude(id: &str, ready: Ready, waits: bool) -> Result<()> {
         }
     })?;
     // Again, as the last thing before: the gather above took a moment.
-    let ended = still_quiet(&ready).and_then(|()| {
+    let ended = still_quiet(id, &ready).and_then(|()| {
         name_window(&ready);
         respawn(
             &ready.pane,
@@ -235,11 +275,12 @@ fn end_claude(id: &str, ready: Ready, waits: bool) -> Result<()> {
             &view_command(id),
             None,
         )
+        .map_err(|e| Stays::new(id, Because::Held, e.to_string()).into())
     });
     if let Err(e) = ended {
         // Left behind, the record says nothing while its Claude runs.
         let _ = forget(id);
-        bail!("{} stays awake: {e}", short(id));
+        return Err(e);
     }
     end_process(ready.claude);
     // Its hook, on a prompt sent in that same moment, takes the record away.
@@ -257,7 +298,7 @@ fn end_claude(id: &str, ready: Ready, waits: bool) -> Result<()> {
 
 /// Every condition for going to sleep. The reason of a refusal names what would be lost.
 fn ready(id: &str, reg: &ConversationRegistry) -> Result<Ready> {
-    let stays = |why: &str| anyhow!("{} stays awake: {why}", short(id));
+    let stays = |why: &str| anyhow::Error::from(Stays::new(id, Because::Held, why));
     let c = reg
         .conversations
         .get(id)
@@ -303,7 +344,7 @@ fn ready(id: &str, reg: &ConversationRegistry) -> Result<Ready> {
     if record.session_id.as_deref() != Some(id) {
         return Err(stays("its window runs another conversation now"));
     }
-    quiet(record.status).map_err(|why| stays(&why))?;
+    quiet(record.status).map_err(|(because, why)| Stays::new(id, because, why))?;
 
     let of_session = frozen::capture_config_dir(&p.session_name);
     let config_dir = frozen::transcript_profile(id, of_session.clone()).unwrap_or(of_session);
@@ -337,38 +378,51 @@ fn ready(id: &str, reg: &ConversationRegistry) -> Result<Ready> {
     if !Path::new(&ready.cwd).is_dir() {
         return Err(stays(&format!("its folder {} is gone", ready.cwd)));
     }
-    box_empty(&ready.pane).map_err(|why| stays(&why))?;
+    box_empty(&ready.pane).map_err(|(because, why)| Stays::new(id, because, why))?;
     Ok(ready)
 }
 
 /// Only Claude's own `idle` will do.
-fn quiet(status: Option<ClaudeSessionStatus>) -> std::result::Result<(), String> {
-    Err(match status {
+fn quiet(status: Option<ClaudeSessionStatus>) -> std::result::Result<(), (Because, String)> {
+    let (because, why) = match status {
         Some(ClaudeSessionStatus::Idle) => return Ok(()),
-        Some(ClaudeSessionStatus::Busy) => "it is working".into(),
-        Some(ClaudeSessionStatus::Waiting) => "it waits for an answer from you".into(),
-        Some(ClaudeSessionStatus::Shell) => {
-            "it has work running in the background, and it would end".into()
-        }
-        None => "what it is doing is not known for certain".into(),
-    })
+        Some(ClaudeSessionStatus::Busy) => (Because::InUse, "it is working"),
+        Some(ClaudeSessionStatus::Waiting) => (Because::InUse, "it waits for an answer from you"),
+        Some(ClaudeSessionStatus::Shell) => (
+            Because::Held,
+            "it has work running in the background, and it would end",
+        ),
+        None => (Because::Held, "what it is doing is not known for certain"),
+    };
+    Err((because, why.to_string()))
 }
 
-fn box_empty(pane: &str) -> std::result::Result<(), String> {
+/// Was a message typed in `c`'s window and not sent? One look at its screen.
+pub fn holds_draft(c: &Conversation) -> bool {
+    let pane = c.placement.as_ref().and_then(|p| p.pane_id.as_deref());
+    pane.is_some_and(|p| matches!(box_empty(p), Err((Because::Draft, _))))
+}
+
+fn box_empty(pane: &str) -> std::result::Result<(), (Because, String)> {
+    use crate::common::input_box::{check_empty, DRAFT, STASHED};
     let out = tmux::command()
         .args(["capture-pane", "-e", "-p", "-t", pane])
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .ok_or("its screen can't be read")?;
-    crate::common::input_box::check_empty(&String::from_utf8_lossy(&out.stdout))
+        .ok_or((Because::Held, "its screen can't be read".to_string()))?;
+    check_empty(&String::from_utf8_lossy(&out.stdout)).map_err(|why| {
+        let draft = why == DRAFT || why == STASHED;
+        let because = if draft { Because::Draft } else { Because::Held };
+        (because, why)
+    })
 }
 
-fn still_quiet(r: &Ready) -> Result<()> {
+fn still_quiet(id: &str, r: &Ready) -> Result<()> {
     let status = claude_sessions::for_pid(r.claude).and_then(|c| c.status);
     quiet(status)
         .and_then(|()| box_empty(&r.pane))
-        .map_err(|why| anyhow!(why))
+        .map_err(|(because, why)| Stays::new(id, because, why).into())
 }
 
 /// The effort Claude wrote on its last reply.

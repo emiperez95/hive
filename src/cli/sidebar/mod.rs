@@ -2005,6 +2005,58 @@ mod tests {
     }
 
     #[test]
+    fn an_unsent_draft_marks_its_row_until_it_is_on_screen_and_the_details_say_why() {
+        use crate::common::auto_sleep::KeptAwake;
+        let mut a = app();
+        let w = &mut a.sessions[0].windows[0];
+        w.kept_awake = Some(KeptAwake {
+            why: "unsent draft".into(),
+            seen_ms: chrono::Utc::now().timestamp_millis() - 12 * 60_000,
+            draft: true,
+        });
+        a.rebuild();
+        let s = screen(&mut a, 40, 40);
+        assert!(s.contains("Awake  unsent draft · seen 12m ago"), "{s}");
+        assert!(
+            !s.contains('❯'),
+            "on screen: the draft is there to see\n{s}"
+        );
+        a.focus.window_index = Some("9".into());
+        let s = screen(&mut a, 40, 40);
+        let row = s.lines().find(|l| l.contains("fix the bug")).unwrap();
+        assert!(row.contains("❯ "), "{s}");
+        assert!(!s.contains("unsent draft"), "{s}");
+        // A reply it owes goes first. A reason that is no draft leaves no mark.
+        let owes = crate::common::reports::ConvMarks {
+            mark: Some(crate::common::reports::MsgMark::Owes),
+            ..Default::default()
+        };
+        a.sessions[0].windows[0].marks = Some(owes);
+        a.rebuild();
+        let s = screen(&mut a, 40, 40);
+        assert!(s.contains("? ") && !s.contains('❯'), "{s}");
+        let w = &mut a.sessions[0].windows[0];
+        w.marks = None;
+        w.kept_awake.as_mut().unwrap().draft = false;
+        a.rebuild();
+        assert!(!screen(&mut a, 40, 40).contains('❯'));
+        // A long reason is wrapped, and a narrow split takes it.
+        a.focus.window_index = Some("1".into());
+        let why = "a Monitor is watching (the deploy of the staging server, and then the next)";
+        a.sessions[0].windows[0].kept_awake.as_mut().unwrap().why = why.into();
+        a.rebuild();
+        a.prefs.details_h = 14;
+        let s = screen(&mut a, 40, 50);
+        assert!(
+            s.contains("a Monitor is watching") && s.contains("seen 12m"),
+            "{s}"
+        );
+        for w in [4, 12, 20] {
+            screen(&mut a, w, 20);
+        }
+    }
+
+    #[test]
     fn the_header_keeps_its_buttons_and_what_needs_you_in_a_narrow_split() {
         let mut a = sleepy();
         let mut asks = a.sessions[0].windows[0].clone();

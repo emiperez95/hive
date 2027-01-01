@@ -36,8 +36,9 @@ pub fn run_sleep(id: Option<String>, now: bool) -> Result<()> {
 /// `hive sleep --dry-run`: what automatic sleep would do now, whatever the config says.
 pub fn run_dry_run() -> Result<()> {
     use crate::common::config::{AutoSleep, HiveConfig};
-    let sleep = HiveConfig::load().sleep;
-    let all = crate::common::auto_sleep::dry_run(sleep.min_idle());
+    let HiveConfig { sleep, web, .. } = HiveConfig::load();
+    let shown = shown_lately(web.port);
+    let all = crate::common::auto_sleep::dry_run(sleep.min_idle(), shown.as_ref());
     let sleepers = all.iter().filter(|(_, why)| why.is_none()).count();
     println!(
         "{sleepers} of {} would sleep: their cache has expired and they were not used for {}m.",
@@ -55,6 +56,13 @@ pub fn run_dry_run() -> Result<()> {
             println!("  {line}\n            {why}");
         }
     }
+    if shown.is_none() {
+        println!(
+            "Not known: who was on your screen in the last 10 minutes. Automatic sleep leaves those\n\
+             awake, and only `hive web` knows; none of this version answers on port {}.",
+            web.port
+        );
+    }
     if let Some(problem) = &sleep.problem {
         println!("In ~/.hive/config.toml, `[sleep]`: {problem}.");
     }
@@ -68,6 +76,15 @@ pub fn run_dry_run() -> Result<()> {
         }
     );
     Ok(())
+}
+
+/// Who was on a screen a moment ago, and how many seconds ago, from the running `hive web`.
+/// `None`: none answers, or an older one that can't say.
+fn shown_lately(port: u16) -> Option<std::collections::HashMap<String, u64>> {
+    let api = format!("127.0.0.1:{port}");
+    let answer = crate::common::federation::http_get_quick(&api, "/api/auto-sleep").ok()?;
+    let answer: serde_json::Value = serde_json::from_str(&answer).ok()?;
+    serde_json::from_value(answer.get("shown")?.clone()).ok()
 }
 
 pub fn run_wake(id: &str) -> Result<()> {

@@ -147,7 +147,8 @@ fn lead_marks(
 }
 
 /// The message column, two cells before the age: `?` owes a reply (yellow), `✉`
-/// unread, `⧗` frozen by its own wait (dim); blank otherwise.
+/// unread, `⧗` frozen by its own wait (dim); blank otherwise. A live row without one may show
+/// `❯` there, an unsent draft.
 fn msg_mark(
     marks: Option<&crate::common::reports::ConvMarks>,
     card: Style,
@@ -612,7 +613,13 @@ impl App {
                     &c.age
                 };
                 let age_fg = t.age(c.cache.filter(|_| !c.busy), chrono::Utc::now());
-                let mark = msg_mark(marks, card, &t);
+                // `❯`, the sign of the input box: a message was typed there and not sent.
+                // Messages go first; on the screen the draft is there to see.
+                let drafted = !current && c.kept.as_ref().is_some_and(|k| k.draft);
+                let mark = match marks.and_then(|m| m.mark) {
+                    None if drafted => Span::styled("❯ ", card.fg(t.attention)),
+                    _ => msg_mark(marks, card, &t),
+                };
                 let place_fg = if current { t.on_current } else { t.faint };
                 let mut spans = vec![
                     Span::raw(gutter.clone()),
@@ -891,6 +898,28 @@ impl App {
         ]))
     }
 
+    /// `Awake  unsent draft · seen 12m ago`: what automatic sleep found in its way. With the
+    /// time, since it is not looked at again while it is on a screen.
+    fn awake_lines(&self, conv: &Conv, w: usize) -> Vec<Line<'static>> {
+        let Some(k) = &conv.kept else {
+            return Vec::new();
+        };
+        let ago = (chrono::Utc::now().timestamp_millis() - k.seen_ms).max(0) / 1000;
+        let seen = match model::dur(ago as u64) {
+            d if d == "now" => "seen just now".to_string(),
+            d => format!("seen {d} ago"),
+        };
+        let text = format!("{} · {seen}", k.why);
+        wrap_words(&text, w.saturating_sub(9))
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let head = if i == 0 { " Awake  " } else { "        " };
+                Line::styled(format!("{head}{line}"), self.theme.dim())
+            })
+            .collect()
+    }
+
     /// `Mode ◆ orchestrator [change]` (`◆ orchestrator · not told yet` until Claude is
     /// told, `◆ orchestrator off · not told yet` after turning it off), then what it owes, what is unread, who it
     /// waits on, and its children — each line only when there is something to say.
@@ -1024,6 +1053,7 @@ impl App {
         ));
         lines.extend(self.column_lines(conv.session_id.as_deref(), w));
         lines.extend(self.cache_line(&conv));
+        lines.extend(self.awake_lines(&conv, w));
         // Mode, messages and children. The mode line is clickable: it opens the selector.
         let mode_row = lines.len();
         lines.extend(self.mode_lines(&conv, w));

@@ -916,6 +916,23 @@ tests['a card that is moved on the board takes its window along'] = async () => 
   assert.equal(await did({ kind: 'closed' }, 'now'), 'resume');
 };
 
+// Why automatic sleep leaves one alone: a line in the info sheet, and a word on its row.
+tests['an unsent draft is named on its row, and the info sheet says why it stays awake'] = () => {
+  const c = vm.createContext({ Date, JSON });
+  vm.runInContext(section('function relativeTime(ts)', '\n}\n') + '\n}\n' + 'const esc = s => s, renderCacheRow = () => "";'
+    + section('// Why automatic sleep leaves it alone', 'function renderConvRow('), c);
+  const text = (f, kept) => vm.runInContext(`${f}({ kept_awake: ${JSON.stringify(kept)} })`, c).replace(/<[^>]*>/g, ' ').trim();
+  const seen_ms = Date.now() - 12 * 60000;
+  assert.equal(text('draftMark', { why: 'unsent draft', seen_ms, draft: true }), 'Unsent draft');
+  assert.match(text('infoCacheRows', { why: 'unsent draft', seen_ms }), /^Stays awake\s+unsent draft · seen 12m ago$/);
+  // Looked at since, another reason, or an older dashboard.
+  for (const kept of [{ why: 'unsent draft', seen_ms }, null, undefined]) assert.equal(text('draftMark', kept), '');
+  assert.equal(text('infoCacheRows', undefined), '');
+  // Both are drawn where the rest of the row and the sheet is.
+  assert.match(page, /\$\{draftMark\(w\)\}\$\{rowAge\(w\)\}/);
+  assert.equal(page.split('infoCacheRows(c.w)').length, 3);
+};
+
 (async () => {
   let failed = 0;
   for (const [name, test] of Object.entries(tests)) {
