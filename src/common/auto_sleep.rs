@@ -83,6 +83,21 @@ pub fn due(
     Ok(())
 }
 
+/// Is `c` left alone right now: [`due`], and on no screen? For one that is closed by hive.
+pub fn left_alone(c: &Conversation, min_idle: Duration) -> Result<()> {
+    let started = started().get(c.id.as_str()).copied();
+    due(c, started, min_idle, Utc::now()).map_err(|why| anyhow!(why))?;
+    off_screen(c)
+}
+
+/// An error when `c` is in front of a person, or that can't be told.
+pub fn off_screen(c: &Conversation) -> Result<()> {
+    if on_screen(c, &crate::common::tmux::list_clients_checked()?) {
+        bail!("it is on a screen");
+    }
+    Ok(())
+}
+
 /// The conversations here with a Claude in a window: the ones there is something to say about.
 fn awake_here(reg: &ConversationRegistry) -> impl Iterator<Item = &Conversation> {
     reg.conversations.values().filter(|c| {
@@ -469,10 +484,8 @@ fn pass(due: Vec<Conversation>, sleep: &SleepConfig, memory: &Mutex<Memory>) {
 /// Nobody used it, pinned it or looked at it since the pass began.
 fn still_due(c: &Conversation, sleep: &SleepConfig, memory: &Mutex<Memory>) -> Result<()> {
     let id = c.id.as_str();
-    let started = started().get(id).copied();
-    due(c, started, sleep.min_idle(), Utc::now()).map_err(|why| anyhow!(why))?;
-    let clients = crate::common::tmux::list_clients_checked()?;
-    if on_screen(c, &clients) || lock(memory).just_shown(id, Instant::now()) {
+    left_alone(c, sleep.min_idle())?;
+    if lock(memory).just_shown(id, Instant::now()) {
         bail!("it is on a screen");
     }
     Ok(())
@@ -480,16 +493,7 @@ fn still_due(c: &Conversation, sleep: &SleepConfig, memory: &Mutex<Memory>) -> R
 
 /// One line in `cache/auto-sleep.log`. Best effort: it is there to be read, nothing reads it.
 fn log(line: &str) {
-    use std::io::Write;
-    let path = crate::common::persistence::cache_dir().map(|d| d.join("auto-sleep.log"));
-    let file = path.and_then(|p| {
-        let mut o = std::fs::OpenOptions::new();
-        o.append(true).create(true).open(p).ok()
-    });
-    if let Some(mut f) = file {
-        let now = chrono::Local::now().format("%F %T");
-        let _ = f.write_all(format!("{now} {line}\n").as_bytes());
-    }
+    crate::common::persistence::append_log("auto-sleep.log", line);
 }
 
 /// [`log`], once: what is wrong now is wrong in the next pass too.

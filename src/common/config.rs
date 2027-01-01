@@ -254,6 +254,131 @@ impl Default for SleepConfig {
     }
 }
 
+/// The efforts `claude --effort` takes.
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Could `m` be a model's name or id? A leading `-` would be read by `claude` as an option.
+pub fn is_model_name(m: &str) -> bool {
+    !m.is_empty()
+        && !m.starts_with('-')
+        && m.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._[]:@/".contains(c))
+}
+
+/// A `[[greeting]]` of `config.toml`: a conversation that hive opens once a day in a project
+/// (`cli::greeting`). One with a value that is not understood is off, and says so in `problem`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GreetingConfig {
+    /// The key of a registered project.
+    pub project: String,
+    /// What the conversation is told: a file of that project, by its path from there.
+    pub prompt_file: String,
+    /// From when on, by the local clock.
+    pub after: chrono::NaiveTime,
+    pub model: String,
+    pub effort: String,
+    pub problem: Option<String>,
+}
+
+impl GreetingConfig {
+    /// What its problems go by.
+    pub fn name(&self) -> &str {
+        match &*self.project {
+            "" => "(no project)",
+            p => p,
+        }
+    }
+
+    fn read(value: &toml::Value) -> Self {
+        let mut g = GreetingConfig {
+            project: String::new(),
+            prompt_file: String::new(),
+            after: chrono::NaiveTime::from_hms_opt(5, 0, 0).unwrap_or_default(),
+            model: "sonnet".into(),
+            effort: "medium".into(),
+            problem: None,
+        };
+        if let Err(problem) = g.fill(value) {
+            g.problem = Some(problem);
+        }
+        g
+    }
+
+    fn fill(&mut self, value: &toml::Value) -> Result<(), String> {
+        let table = value
+            .as_table()
+            .ok_or_else(|| format!("greeting = {value} is not a table"))?;
+        // First: the others are then told under its name.
+        if let Some(p) = table.get("project").and_then(|v| v.as_str()) {
+            self.project = p.trim().to_string();
+        }
+        for (key, v) in table {
+            let odd = |what: &str| format!("{key} = {v} is not {what}");
+            let text = v.as_str().map(str::trim).filter(|t| !t.is_empty());
+            match key.as_str() {
+                "project" => drop(text.ok_or_else(|| odd("a project's key"))?),
+                "prompt_file" => {
+                    let inside = |p: &&str| {
+                        let mut parts = std::path::Path::new(p).components();
+                        parts.all(|c| matches!(c, std::path::Component::Normal(_)))
+                    };
+                    self.prompt_file = text
+                        .filter(inside)
+                        .ok_or_else(|| odd("the path of a file inside the project"))?
+                        .to_string();
+                }
+                "after" => {
+                    self.after = text
+                        .and_then(|t| chrono::NaiveTime::parse_from_str(t, "%H:%M").ok())
+                        .ok_or_else(|| odd("a time like \"05:00\""))?;
+                }
+                "model" => {
+                    self.model = text
+                        .filter(|m| is_model_name(m))
+                        .ok_or_else(|| odd("a model's name or id"))?
+                        .to_string();
+                }
+                "effort" => {
+                    self.effort = text
+                        .filter(|e| EFFORTS.contains(e))
+                        .ok_or_else(|| odd(&format!("one of {}", EFFORTS.join(", "))))?
+                        .to_string();
+                }
+                // `affter = "07:00"` would otherwise open it at five, and nothing would say so.
+                _ => return Err(format!("{key} is not a setting of it")),
+            }
+        }
+        for (key, value) in [
+            ("project", &self.project),
+            ("prompt_file", &self.prompt_file),
+        ] {
+            if value.is_empty() {
+                return Err(format!("{key} is missing"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `[greeting]`, or `[[greeting]]` for several. Never an error: that would cost the rest of the
+/// file.
+fn read_greetings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<GreetingConfig>, D::Error> {
+    let value = toml::Value::deserialize(d)?;
+    let mut all: Vec<GreetingConfig> = match &value {
+        toml::Value::Array(all) => all.iter().map(GreetingConfig::read).collect(),
+        one => vec![GreetingConfig::read(one)],
+    };
+    // What was opened is on record by project, so there is one for each.
+    for i in 1..all.len() {
+        let (before, rest) = all.split_at_mut(i);
+        let g = &mut rest[0];
+        if !g.project.is_empty() && before.iter().any(|b| b.project == g.project) {
+            g.problem = Some("it is the second one for this project".into());
+        }
+    }
+    Ok(all)
+}
+
 /// The parsed `config.toml`. Unknown tables (e.g. a legacy `[defaults]`) are
 /// ignored, so this can grow without disturbing what's already on disk.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -262,6 +387,9 @@ pub struct HiveConfig {
     pub web: WebConfig,
     #[serde(default)]
     pub sleep: SleepConfig,
+    /// None unless it is there.
+    #[serde(default, rename = "greeting", deserialize_with = "read_greetings")]
+    pub greetings: Vec<GreetingConfig>,
     /// `[[remotes]]` — the other machines whose conversations are listed here.
     #[serde(default)]
     pub remotes: Vec<RemoteConfig>,
@@ -488,6 +616,82 @@ hive_path = "/Users/me/.local/bin/hive-boxes"
             assert_eq!((c.sleep.auto, c.web.port), (AutoSleep::Off, 9), "{odd}");
             assert!(c.sleep.problem.unwrap().contains(odd), "{odd}");
         }
+    }
+
+    #[test]
+    fn a_greeting_is_off_unless_it_is_there_and_every_value_is_understood() {
+        let read = |text: &str| -> Vec<GreetingConfig> {
+            let c: HiveConfig = toml::from_str(&format!("{text}\n[web]\nport = 9")).unwrap();
+            // The rest of the file is still read.
+            assert_eq!(c.web.port, 9, "{text}");
+            c.greetings
+        };
+        assert!(read("").is_empty());
+        let least = "[greeting]\nproject = \"secretary\"\nprompt_file = \"docs/greeting.md\"";
+        let g = read(least).remove(0);
+        assert_eq!(
+            (&*g.project, &*g.prompt_file, &*g.model, &*g.effort),
+            ("secretary", "docs/greeting.md", "sonnet", "medium")
+        );
+        assert_eq!(
+            (g.after.to_string().as_str(), g.problem),
+            ("05:00:00", None)
+        );
+        let all = format!("{least}\nafter = \"6:30\"\nmodel = \"opus[1m]\"\neffort = \"high\"");
+        let g = read(&all).remove(0);
+        assert_eq!(
+            (&*g.after.to_string(), &*g.model, &*g.effort, g.problem),
+            ("06:30:00", "opus[1m]", "high", None)
+        );
+
+        for odd in [
+            "after = \"25:00\"",
+            "after = 5",
+            "after = 05:00:00",
+            "model = \"-x\"",
+            "model = \"a b\"",
+            "effort = \"lots\"",
+            "affter = \"07:00\"",
+        ] {
+            let g = read(&format!("{least}\n{odd}")).remove(0);
+            let key = odd.split(' ').next().unwrap();
+            assert!(g.problem.unwrap().contains(key), "{odd}");
+            assert_eq!(g.project, "secretary");
+        }
+        for odd in [
+            "/etc/passwd",
+            "../x.md",
+            "docs/../../x",
+            "~/x/../y",
+            "",
+            ".",
+        ] {
+            let text = format!("[greeting]\nproject = \"p\"\nprompt_file = \"{odd}\"");
+            let problem = read(&text).remove(0).problem.unwrap();
+            assert!(problem.contains("prompt_file"), "{odd}: {problem}");
+        }
+        assert!(read("[greeting]")
+            .remove(0)
+            .problem
+            .unwrap()
+            .contains("project"));
+        assert!(read("greeting = true").remove(0).problem.is_some());
+    }
+
+    #[test]
+    fn several_greetings_are_one_for_each_project_and_a_wrong_one_stops_no_other() {
+        let one = |p: &str| format!("[[greeting]]\nproject = \"{p}\"\nprompt_file = \"g.md\"\n");
+        let text = [
+            one("a"),
+            one("b"),
+            one("a"),
+            one("c") + "after = 1\n",
+            one("d"),
+        ]
+        .concat();
+        let c: HiveConfig = toml::from_str(&text).unwrap();
+        let off: Vec<bool> = c.greetings.iter().map(|g| g.problem.is_some()).collect();
+        assert_eq!(off, [false, false, true, true, false]);
     }
 
     #[test]

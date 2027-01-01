@@ -242,6 +242,7 @@ fixes the file, or moves it away to start empty.
 | `projects.toml`, `conversations.json`, `frozen.json`, `worktrees.json` | nothing is saved: `edit` fails |
 | `todos.txt`, `todos-done.txt` | the same, also for a line without a tab: `edit_todos` |
 | `open-windows.json` | nothing is recorded, silently: its writers are hooks and refreshes |
+| `greetings.json` | no [greeting](greeting.md) opens, by itself or by hand |
 | `state.json` | written anew: every hook writes it and its entries live ten minutes, so refusing would stop every status until someone noticed |
 | `favorites.txt`, `muted*.txt`, `skipped.txt`, `auto-approve.txt` | any text is a list of names; a line that is not text ends it, and the next change drops the rest |
 | scan and usage caches, `inbox/*.json` (counters and relay cursors; messages are told apart by id), `sidebar.json` (pane sizes) | start again from nothing |

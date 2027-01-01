@@ -52,6 +52,18 @@ pub(crate) fn lock_cache_file(name: &str, max: std::time::Duration) -> Option<st
     lock_file(&dir.join(name), max)
 }
 
+/// One line with the time in `<cache>/<name>`. Best effort: a log is there to be read by a person.
+pub(crate) fn append_log(name: &str, line: &str) {
+    let file = cache_dir().and_then(|d| {
+        let mut o = fs::OpenOptions::new();
+        o.append(true).create(true).open(d.join(name)).ok()
+    });
+    if let Some(mut f) = file {
+        let now = chrono::Local::now().format("%F %T");
+        let _ = f.write_all(format!("{now} {line}\n").as_bytes());
+    }
+}
+
 /// The lock of a state file, held across a load-modify-save of it (`conversations.lock`,
 /// `frozen.lock`, `worktrees.lock`, `projects.lock`). Never across a tmux call or a hook:
 /// others wait for it. `None` after 2s, and the caller writes all the same: what it just

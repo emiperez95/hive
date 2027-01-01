@@ -136,12 +136,7 @@ pub(crate) fn check_tier(
     if m.is_empty() {
         bail!("--model is empty — name a model `claude --model` takes (sonnet, opus, a full id)");
     }
-    // A leading `-` would be read by `claude` as another option.
-    if m.starts_with('-')
-        || !m
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-._[]:@/".contains(c))
-    {
+    if !crate::common::config::is_model_name(m) {
         bail!("--model '{m}' is not a model name or id");
     }
     if floored(mode) && below_ship_floor(m) {
@@ -297,7 +292,7 @@ fn resolve_manager(from: Option<String>) -> Result<String> {
 }
 
 /// Nothing was started under this minted id: drop what was recorded for it.
-fn forget(id: &str) {
+pub(crate) fn forget(id: &str) {
     let _ = ConversationSidecar::edit(id, |o| *o = Default::default());
 }
 
@@ -791,12 +786,7 @@ fn start_in(child: NewChild) -> Result<Option<String>> {
         child.permission,
         child.tier,
     );
-    let command = if dst.env.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR") {
-        launch_cmd.command.clone()
-    } else {
-        let undo = crate::common::frozen::default_profile_prefix(&dst.session);
-        format!("{undo}{}", launch_cmd.command)
-    };
+    let command = under_profile(dst, &launch_cmd.command);
     for flag in launch_cmd
         .tier
         .project_wins
@@ -805,15 +795,7 @@ fn start_in(child: NewChild) -> Result<Option<String>> {
     {
         println!("  the project's startup command sets {flag}: kept the project's, not the one asked for");
     }
-    // Measured on the command itself — startup flags, id and all — not on the prompt
-    // plus a guess: past the limit the line is cut and nothing runs.
-    if command.len() > TYPED_COMMAND_MAX {
-        bail!(
-            "the command to start the conversation is {} bytes, more than can be typed \
-             ({TYPED_COMMAND_MAX}) — the brief could not be parked in a prompt file",
-            command.len()
-        );
-    }
+    check_typable(&command)?;
 
     // Its launch dir's owner, known now: `child:<project>` and the report's heading work
     // before any gather has cached it.
@@ -842,6 +824,64 @@ fn start_in(child: NewChild) -> Result<Option<String>> {
         o.permission_mode = launch_cmd.permission_mode.clone();
     })?;
     launch(dst, &command)
+}
+
+/// A conversation that nobody asked for and that reports to nobody, in a project's own checkout.
+pub(crate) struct Fresh<'a> {
+    pub id: &'a str,
+    pub dst: &'a ForkTarget,
+    pub startup: Option<&'a str>,
+    /// Its title (`claude --name`), which no later title of Claude's replaces.
+    pub name: &'a str,
+    /// Must not start with `-`: Claude would read an option.
+    pub prompt: &'a str,
+    pub model: &'a str,
+    pub effort: Effort,
+}
+
+/// Start it in a window of its project's session, where no client moves, in permission mode
+/// `auto`. The id of its pane. An error: nothing was started, and nothing is on record.
+pub(crate) fn start_fresh(c: Fresh) -> Result<String> {
+    let Fresh { id, dst, .. } = c;
+    let tier = Tier {
+        model: Some(c.model),
+        effort: Some(c.effort),
+    };
+    let words = format!("--name {} {}", sh_quote(c.name), park_prompt(id, c.prompt));
+    let launch_cmd = spawn_command(c.startup, id, &words, Permission::Auto, tier);
+    let command = under_profile(dst, &launch_cmd.command);
+    check_typable(&command)?;
+    // What a thaw or a wake gives it again.
+    ConversationSidecar::edit(id, |o| {
+        o.parent = dst.parent.clone();
+        o.model = launch_cmd.tier.model.clone();
+        o.effort = launch_cmd.tier.effort.clone();
+        o.permission_mode = launch_cmd.permission_mode.clone();
+    })?;
+    crate::common::conversations::type_in_new_window(&dst.session, || command, false)
+        .inspect_err(|_| forget(id))
+}
+
+/// `command`, made to run under the default profile where the session has another one.
+fn under_profile(dst: &ForkTarget, command: &str) -> String {
+    if dst.env.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR") {
+        return command.to_string();
+    }
+    let undo = crate::common::frozen::default_profile_prefix(&dst.session);
+    format!("{undo}{command}")
+}
+
+/// Measured on the command itself — startup flags, id and all — not on the prompt plus a
+/// guess: past the limit the line is cut and nothing runs.
+fn check_typable(command: &str) -> Result<()> {
+    if command.len() > TYPED_COMMAND_MAX {
+        bail!(
+            "the command to start the conversation is {} bytes, more than can be typed \
+             ({TYPED_COMMAND_MAX}) — the brief could not be parked in a prompt file",
+            command.len()
+        );
+    }
+    Ok(())
 }
 
 /// The prompt as one shell word: read back from `prompts/<id>.txt` (typed input is cut
