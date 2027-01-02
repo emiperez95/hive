@@ -202,7 +202,7 @@ function openList(sessions, stored = new Map(), { loaded = true, storage = true 
     setAttribute(name, value) { this.attributes[name] = value; },
     classList: { toggle() {} },
   });
-  const elements = Object.fromEntries(['sessionList', 'attentionTab', 'attentionArrow', 'asleepBtn', 'asleepLine']
+  const elements = Object.fromEntries(['sessionList', 'attentionTab', 'attentionArrow', 'asleepBtn', 'asleepLine', 'silentLine']
     .map(id => [id, element()]));
   const context = vm.createContext({
     document: { getElementById: id => elements[id], querySelectorAll: () => [] },
@@ -336,11 +336,11 @@ const tests = {
     const text = p => p.list.innerHTML.replace(/<div class="section-header">(.*?)<\/div>/g, '# $1;')
       .replace(/<button.*?>(.*?)<\/button>/g, '$1;').split(';').filter(Boolean);
     const p = openList(list());
-    assert.deepEqual(text(p), ['# Idle · 2', 'boss', '▸ 2 finished', 'beside']);
+    assert.deepEqual(text(p), ['# Idle · 2', 'boss', '▸ 3 finished', 'beside']);
     p.tap('recent');
-    assert.deepEqual(text(p), ['# Today', 'boss', '▸ 2 finished', 'beside']);
+    assert.deepEqual(text(p), ['# Today', 'boss', '▸ 3 finished', 'beside']);
     p.run("toggleFinished('id%20boss')");
-    assert.deepEqual(text(p), ['# Today', 'boss', '▾ 1 finished', 'done', '▸ 1 finished', 'beside']);
+    assert.deepEqual(text(p), ['# Today', 'boss', '▾ 2 finished', 'done', '▸ 1 finished', 'ended', 'beside']);
     p.run("toggleFinished('id%20done')");
     assert.deepEqual(text(p).slice(3, 6), ['done', '▾ 1 finished', 'leaf']);
     // Live has a card for a session without a Claude too.
@@ -352,7 +352,7 @@ const tests = {
     // The one that is open here keeps its row.
     p.tap('attention');
     p.run("selectedSession = 'wt'; renderList()");
-    assert.deepEqual(text(p), ['# Idle · 3', 'boss', 'beside', 'done', '▾ 1 finished', 'leaf']);
+    assert.deepEqual(text(p), ['# Idle · 3', 'boss', '▸ 1 finished', 'beside', 'done', '▾ 1 finished', 'leaf']);
   },
 
   async 'without a row for their manager they end its project, or the list'() {
@@ -475,13 +475,15 @@ const tests = {
       r === '# Idle · 3' ? ['# Idle · 4', 'idle newest'] : [r]));
   },
 
-  async 'a row the server left unranked stays at the end in both orders'() {
+  async 'the rows of a machine that does not answer get no rank, and Attention leaves them out'() {
     const silent = { name: 'away', windows: [row('gone one', 0, null), row('gone two', 0)] };
     const p = openList([silent, ...live()]);
-    const needsYou = () => p.rows().slice(1, 5);
-    assert.deepEqual(needsYou(), ['blocked old', 'blocked new', 'gone one', 'gone two']);
-    p.tap('attention');
-    assert.deepEqual(needsYou(), ['blocked new', 'blocked old', 'gone one', 'gone two']);
+    assert.deepEqual(p.rows(), oldestFirst);
+    const line = down => p.run(`ambient.remotes_down = ${JSON.stringify(down)}; renderSilentLine(); document.getElementById('silentLine')`);
+    assert.equal(line(['attic']).textContent, "attic doesn't answer");
+    assert.equal(line(['attic', 'mini']).textContent, "attic, mini don't answer");
+    assert.equal(line([]).hidden, true);
+    assert.equal(line(undefined).hidden, true);
   },
 
   async 'a tap before the first answer keeps the loading text and still counts'() {
@@ -999,18 +1001,18 @@ tests['an unsent draft is named on its row, and the info sheet says why it stays
   for (const none of [[], undefined]) assert.equal(waits(none), '');
   // What a Monitor watches is free text.
   assert.match(page, /\$\{why\.map\(esc\)\.join\(' · '\)\}/);
-  assert.match(page, /conv-detail">\$\{esc\(detail\)\}</);
+  assert.match(page, /conv-detail\$\{.*?\}">\$\{esc\(detail\)\}</);
   // On its row it stands where a busy one says what it runs, and only where a list hands it over.
-  vm.runInContext('var selectedSession, selectedWindow, listTab; const msgMark = () => "", extractEmoji = name => ({ emoji: "", rest: name }),'
+  vm.runInContext('var selectedSession, selectedWindow, listTab; const msgMark = () => "", placeOf = () => ({ emoji: "" }),'
     + ' statusInfo = () => ({}), statusDetail = w => w.detail || "", modeMark = () => "", convTitle = () => "t", rowAge = () => "";'
     + section('function renderConvRow(', 'function foldHead('), c);
-  const line = (w, why) => (/conv-detail">(.*?)</.exec(vm.runInContext(
+  const line = (w, why) => (/conv-detail[^"]*">(.*?)</.exec(vm.runInContext(
     `renderConvRow({ name: 's' }, ${JSON.stringify({ pane_id: '%1', ...w })}, 'place', ${JSON.stringify(why)})`, c)) || [])[1];
   assert.equal(line({}, 'wakes at 15:40'), 'wakes at 15:40');
   assert.equal(line({ detail: 'render clips' }, undefined), 'render clips');
   assert.equal(line({}, undefined), undefined);
   // Both are drawn where the rest of the row and the sheet is.
-  assert.match(page, /\$\{draftMark\(w\)\}\$\{rowAge\(w\)\}/);
+  assert.match(page, /\$\{draftMark\(w\)\}\$\{rowAge\(w, s\.unreachable\)\}/);
   assert.equal(page.split('infoCacheRows(c.w)').length, 3);
 };
 
@@ -1018,7 +1020,7 @@ tests['an unsent draft is named on its row, and the info sheet says why it stays
 function drawRow(w, { tab = 'recent', sessions = [], cards = {} } = {}) {
   const c = vm.createContext({ sessions, boardById: cards, listTab: tab, w, selectedSession: null, selectedWindow: null });
   vm.runInContext('const esc = s => s.replace(/</g, "&lt;"), rowAge = () => "<i>5m ago</i>", statusInfo = () => ({}), statusDetail = () => "",'
-    + ' modeMark = () => "", extractEmoji = name => ({ emoji: "", rest: name }), windowLabel = () => "w", relativeTime = () => "now";'
+    + ' modeMark = () => "", placeOf = () => ({ emoji: "" }), extractEmoji = name => ({ rest: name }), windowLabel = () => "w", relativeTime = () => "now";'
     + section('// What is open between it', '// Blocked and working rows show') + section('const draftMark', '// Why one is active')
     + section('function renderConvRow(', 'function foldHead('), c);
   return vm.runInContext('renderConvRow({ name: "s" }, w, "Hive")', c).split('<div class="meta">')[1].split('</div>')[0];

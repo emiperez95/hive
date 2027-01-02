@@ -2020,6 +2020,7 @@
     font-family: inherit; font-size: 12px; color: var(--on-surface-variant);
   }
   .asleep-line[hidden] { display: none; }
+  .silent-line { margin: 8px 16px 0; padding: 0 4px; font-size: 12px; color: var(--on-surface-variant); }
   .asleep-line.done { width: calc(100% - 32px); min-height: 40px; opacity: 0.75; }
   .asleep-line b { margin-left: auto; color: var(--primary); }
   .update-line {
@@ -2184,6 +2185,7 @@
     </div>
     <button class="update-line" onclick="reloadNow()" hidden>New version · <b>Reload</b></button>
     <button class="asleep-line" id="asleepLine" onclick="toggleHideAsleep()" hidden></button>
+    <div class="silent-line" id="silentLine" role="status" hidden></div>
     <div class="session-list" id="sessionList">
       <div class="loading"><span class="dot-pulse">Loading sessions...</span></div>
     </div>
@@ -5045,8 +5047,9 @@ function convTitle(s, w) {
 }
 // Blocked and working rows show how long they have HELD that state: their
 // last_activity is stamped by every tool call and would always read "now".
-function rowAge(w) {
-  const held = w.attention === 0 || w.attention === 3;
+// Not on a machine that doesn't answer: that state may be over.
+function rowAge(w, silent) {
+  const held = !silent && (w.attention === 0 || w.attention === 3);
   if (held && w.state_secs != null) {
     const word = w.attention === 0 ? 'waiting' : 'for', since = sessionsAt - w.state_secs * 1000;
     return `<span data-held="${word}" data-since="${since}">${heldFor(word, since)}</span>`;
@@ -5080,7 +5083,7 @@ function renderConvRow(s, w, place, why) {
   const si = (w.attention === 1 && w.asleep == null)
     ? { label: 'Review', color: 'var(--primary)', dotColor: 'var(--primary)' }
     : statusInfo(w);
-  const { emoji } = extractEmoji(s.name);
+  const { emoji } = placeOf(s);
   const sel = (s.name === selectedSession && w.pane_id === selectedWindow) ? ' selected' : '';
   const ping = w.unseen ? '<span class="ping-dot" role="img" aria-label="Unseen change"></span>' : '';
   // One that has a status to detail works or asks, and then there is no `why`.
@@ -5088,7 +5091,7 @@ function renderConvRow(s, w, place, why) {
   // Where nothing above the row says whose child it is.
   const by = listTab === 'attention' || listTab === 'recent' ? startedBy(w) : '';
   return `<div class="conv-row-wrap">
-    <div class="session-item conv-row${sel}" onclick="selectWindow('${encodeURIComponent(s.name)}','${encodeURIComponent(w.pane_id)}')">
+    <div class="session-item conv-row${sel}" onclick="${w.pane_id ? `selectWindow('${encodeURIComponent(s.name)}','${encodeURIComponent(w.pane_id)}')` : `selectSession('${encodeURIComponent(s.name)}')`}">
       <div class="emoji-box">${emoji || '\u{1F4BB}'}${ping}</div>
       <div class="info">
         <div class="name-row">
@@ -5098,8 +5101,8 @@ function renderConvRow(s, w, place, why) {
             <span class="status-label" style="color:${si.color}">${si.label}</span>
           </div>
         </div>
-        <div class="meta"><span>${esc(place)}</span>${by ? `<span class="started-by"><i role="img" aria-label="started by">↰</i> ${esc(by)}</span>` : ''}${msgMark(w)}${draftMark(w)}${rowAge(w)}</div>
-        ${detail ? `<div class="conv-detail">${esc(detail)}</div>` : ''}
+        <div class="meta"><span>${esc(place)}</span>${by ? `<span class="started-by"><i role="img" aria-label="started by">↰</i> ${esc(by)}</span>` : ''}${msgMark(w)}${draftMark(w)}${rowAge(w, s.unreachable)}</div>
+        ${detail ? `<div class="conv-detail${detail === why ? ' why' : ''}">${esc(detail)}</div>` : ''}
       </div>
     </div>
   </div>`;
@@ -5152,24 +5155,54 @@ function renderAttentionList() {
   const rows = [];
   for (const s of sessions) {
     if (s.skipped) continue;
-    for (const w of awake(s)) rows.push({ s, w });
+    // No rank: on a machine that doesn't answer, where "needs you" may be over for days.
+    for (const w of awake(s)) if (w.attention_rank != null) rows.push({ s, w });
   }
-  rows.sort((a, b) => (a.w.attention_rank ?? 1e9) - (b.w.attention_rank ?? 1e9));
+  rows.sort((a, b) => a.w.attention_rank - b.w.attention_rank);
   const names = ['Needs you', 'Ready for review', 'Idle', 'Working'];
   let html = '';
   for (let t = 0; t < 4; t++) {
     const mine = rows.filter(r => (r.w.attention || 0) === t);
     if (!mine.length) continue;
-    // The server's ranked rows mirrored, not a second ranking. A row it left unranked (a machine
-    // that stopped answering) stays at the end in both orders.
-    const ranked = mine.filter(r => r.w.attention_rank != null);
-    if (newestFirst) ranked.reverse();
-    const shown = ranked.concat(mine.filter(r => r.w.attention_rank == null));
+    // The server's order mirrored, not a second ranking.
+    if (newestFirst) mine.reverse();
     html += `<div class="section-header">${names[t]} · ${mine.length}</div>`;
-    html += shown.map(r => finishedRow(r) + finishedUnder(r.w.session_id)).join('');
+    html += mine.map(r => finishedRow(r) + finishedUnder(r.w.session_id)).join('');
   }
   if (!rows.length) html = noneLive();
   el.innerHTML = html + finishedRest() + renderFolds();
+}
+
+// --- Where a conversation lives ---
+// The project and the worktree of a session, from its name, as `place_of` in cli/sidebar/model.rs
+// reads it: `📊 [avateen] live-avatar`, `📊 Avateen`. Another machine's are a group of their own.
+function placeOf(s) {
+  const known = f => (projectsData || []).find(f);
+  const at = s.host ? ' @' + s.host : '';
+  const name = at && s.name.endsWith(at) ? s.name.slice(0, -at.length) : s.name;
+  const open = name.indexOf('['), close = name.indexOf(']');
+  let place;
+  if (open >= 0 && open < close) {
+    const key = name.slice(open + 1, close), p = known(p => p.key === key) || {};
+    place = { key, label: p.display_name || key, emoji: p.emoji || name.slice(0, open).trim(), branch: name.slice(close + 1).trim() || '(worktree)' };
+  } else {
+    const p = known(p => p.session_name === name), { emoji, rest } = extractEmoji(name);
+    place = p ? { key: p.key, label: p.display_name, emoji: p.emoji || '' } : { key: name, label: rest || name, emoji };
+  }
+  place.key += at;
+  // ✗: it doesn't answer, and what is shown is how it was last seen.
+  place.label += at + (s.unreachable ? ' ✗' : '');
+  place.env = ((known(p => p.key === place.key) || {}).auth_profile || '').toLowerCase();
+  return place;
+}
+const placeLine = p => p.label + (p.branch ? ' · ' + p.branch : '');
+// The row of a session that holds no Claude.
+const bareRow = s => ({ title: extractEmoji(s.name).rest || s.name, status: s.status, attention: 2, last_activity: s.last_activity });
+// A silent machine's rows are not in Attention, so the page says that it is silent.
+function renderSilentLine() {
+  const down = ambient.remotes_down || [], line = document.getElementById('silentLine');
+  line.hidden = !down.length;
+  line.textContent = down.length ? `${down.join(', ')} ${down.length === 1 ? "doesn't" : "don't"} answer` : '';
 }
 
 // --- Recent, and hiding what sleeps ---
@@ -5188,7 +5221,7 @@ function renderRecentList() {
   let html = '', heading = null;
   for (const { s, w } of rows) {
     if (recentHeading(w) !== heading) html += `<div class="section-header">${heading = recentHeading(w)}</div>`;
-    html += renderConvRow(s, w, extractEmoji(s.name).rest || s.name, (w.active_why || [])[0]) + finishedUnder(w.session_id);
+    html += renderConvRow(s, w, placeLine(placeOf(s)), (w.active_why || [])[0]) + finishedUnder(w.session_id);
   }
   document.getElementById('sessionList').innerHTML = (html || noneLive()) + finishedRest() + renderFolds();
 }
@@ -5249,11 +5282,11 @@ function collectFinished() {
     if (isFinished(s, x)) finishedBy.set(x.finished.manager, (finishedBy.get(x.finished.manager) || []).concat(r));
   };
   for (const s of sessions) {
-    if (listTab === 'active') add(s, s, { s, f: s.finished }); // its Claude ended: only Live has a row for it
+    add(s, s, { s, f: s.finished }); // its Claude ended
     for (const w of s.windows || []) add(s, w, { s, w, f: w.finished });
   }
 }
-const finishedRow = ({ s, w }) => renderConvRow(s, w, extractEmoji(s.name).rest || s.name);
+const finishedRow = ({ s, w }) => renderConvRow(s, w || bareRow(s), placeLine(placeOf(s)));
 const finishedIdOf = r => r.w && r.w.session_id;
 function takeFinished(id, deep) {
   const mine = finishedBy.get(id) || [];
@@ -5295,7 +5328,8 @@ async function fetchProjects() {
     if (j === lastProjectsJson) return;
     lastProjectsJson = j;
     projectsData = JSON.parse(j);
-    if (listTab === 'projects') renderList();
+    // Every list names a conversation's project.
+    if (lastSyncAt && listTab !== 'resume') renderList();
   } catch (e) { /* keep last */ }
 }
 function projectInfo() {
@@ -5395,7 +5429,7 @@ async function toggleProjectMute(k) {
   renderList();
 }
 async function fetchAmbient() {
-  try { ambient = await (await fetch('/api/ambient')).json(); renderMuteBtn(); } catch (e) { /* keep last */ }
+  try { ambient = await (await fetch('/api/ambient')).json(); renderMuteBtn(); renderSilentLine(); } catch (e) { /* keep last */ }
 }
 // Slower-moving data the list decorates itself with: mute flags, board titles, projects.
 async function fetchAux() {
@@ -5411,7 +5445,7 @@ async function fetchAux() {
       if (listTab !== 'resume') renderList();
     }
   } catch (e) { /* keep last */ }
-  if (listTab === 'projects' || !projectsData) fetchProjects();
+  if (listTab === 'projects' || !projectsData || auxTick % 30 === 1) fetchProjects();
 }
 
 // After starting a conversation, open it as soon as its window shows up.

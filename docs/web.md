@@ -114,8 +114,7 @@ into some other program. Starting a todo never completes it.
 - `web.html` is the phone page. **The history entry is the state**: every overlay is in `OVERLAY_IDS` and
   opens through `openOverlay`, or closing it leaves the conversation.
 - **The Attention tab, tapped while it is open, turns its order around**: newest first inside each tier,
-  the tiers unmoved. It is the server's rank mirrored, never a second ranking, and only this page does it. A row
-  with no rank stays last in both orders.
+  the tiers unmoved. It is the server's rank mirrored, never a second ranking, and only this page does it.
   The choice stays on the device (`hive.attentionNewestFirst`); the tab's arrow shows it.
 - **The Recent tab and the moon in the header** draw what the server says (`recent_rank`, `recent_group`, `hideable`):
   the rules are in [sidebar.md](sidebar.md#recent-and-hiding-what-sleeps). Lists take their rows through `awake(s)`,
@@ -129,6 +128,11 @@ into some other program. Starting a todo never completes it.
 - **Message marks** (`msgMark`): `?`, `✉` or `⧗`, the one the server names, on the rows of every list, before "Unsent draft". The sidebar has one
   column for the two and shows the mark alone. A test holds `MSG_MARKS` to `MsgMark`.
 - In the flat lists (Attention, Recent) a child's row says who started it (`↰ <title>`), cut like the place. It is no link.
+- **The lists are the sidebar's.** `cli/sidebar/parity.rs` draws one set of data in both (the page in node, through
+  `tests/phone_lists.js`) and compares rows, order, headings, marks and folds, with and without hide sleeping. A change to one list fails
+  there until the other has it. A place is named as there, by `placeOf`.
+- A machine that doesn't answer has no rows in Attention, a `✗` after its name elsewhere, and a line above the lists. Its rows show
+  when they were last used, never "for 40m": that state may be over.
 - "Unsent draft" on a row, and "Stays awake" in the info sheet, are `kept_awake` ([conversations.md](conversations.md#asleep)).
 - The mic button and the gear in the header show only inside the iPhone app, which fills the message
   box and never sends: see [ios-app.md](ios-app.md).
