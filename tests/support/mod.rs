@@ -6,6 +6,9 @@
 //! a command is checked before it is handed out ([`isolated`]), and a server is ended by
 //! the path of its socket ([`kill_server`]), which has no fallback, after the same check of
 //! its directory ([`own_dir`]).
+//!
+//! And what keeps one test from hanging another: a command from [`isolated`] passes on none
+//! of the descriptors that other threads have open ([`keep_descriptors`]).
 
 #![allow(dead_code)] // each test binary uses its own part
 
@@ -35,7 +38,7 @@ fn own_dir(dir: &Path) -> Option<PathBuf> {
 /// `c`, after a check that it cannot reach a shared tmux server: `$TMUX` is removed and
 /// `TMUX_TMPDIR` is a directory of the test's own that exists. Panics otherwise. Comes last:
 /// a variable set after it is not checked.
-pub fn isolated(c: Command) -> Command {
+pub fn isolated(mut c: Command) -> Command {
     let env = |name: &str| c.get_envs().find(|(k, _)| *k == OsStr::new(name));
     assert!(
         matches!(env("TMUX"), Some((_, None))),
@@ -47,7 +50,32 @@ pub fn isolated(c: Command) -> Command {
         "TMUX_TMPDIR must be an existing directory of the test's own, not {dir:?}: tmux \
          would use the shared one in /tmp"
     );
+    keep_descriptors(&mut c);
     c
+}
+
+/// Let the program of `c` have its stdin, stdout and stderr and no other open descriptor.
+///
+/// macOS has no `pipe2`: the standard library makes a pipe and marks it close-on-exec a
+/// moment later. A program that another thread starts in between gets a copy. When that is a
+/// `hive` that starts the tmux server, the server holds the copy until it is killed, and the
+/// test that reads the pipe to its end waits for that: CI hung for an hour on it.
+fn keep_descriptors(c: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: no arguments that can be wrong, cannot fail. A test has far fewer open than the
+    // cap, and a limit of a million would cost a million calls per command.
+    let end = unsafe { libc::getdtablesize() }.min(4096);
+    let mark = move || {
+        for fd in 3..end {
+            // SAFETY: `fcntl` is async-signal-safe, and one that is not open is an error that
+            // changes nothing. Marked, not closed: the standard library still uses one of
+            // them to report a program that could not be started.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        Ok(())
+    };
+    // SAFETY: between fork and exec `mark` only calls `fcntl`; it allocates and locks nothing.
+    unsafe { c.pre_exec(mark) };
 }
 
 /// `hive` with no way to the conversation, the tmux server or the files (`~/.hive`, `~/.claude`)

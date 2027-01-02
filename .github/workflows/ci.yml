@@ -10,7 +10,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Each job has a limit with room over its usual time (test: 5 minutes, clippy: 1, fmt:
+  # under 1). Without one, a test that hangs runs for GitHub's 6 hours.
   test:
+    timeout-minutes: 20
     strategy:
       matrix:
         os: [macos-latest, ubuntu-latest]
@@ -34,6 +37,7 @@ jobs:
         run: cargo test
 
   clippy:
+    timeout-minutes: 10
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
@@ -45,6 +49,7 @@ jobs:
         run: cargo clippy -- -D warnings
 
   fmt:
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

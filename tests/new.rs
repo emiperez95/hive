@@ -373,6 +373,36 @@ fn messages_sent_at_once_all_start() {
     assert_eq!(w.windows(FRONT), 4);
 }
 
+/// A pipe that is not close-on-exec, as every new one is for a moment on macOS: the tmux
+/// server that `hive` starts must not hold it, or whoever reads it waits for the server's end.
+#[test]
+fn a_server_started_by_a_test_holds_no_pipe_of_another_one() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("i");
+    let mut fds = [0; 2];
+    // SAFETY: room for the two descriptors it makes, which nothing else owns.
+    let (read, write) = unsafe {
+        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+    };
+    w.started(|| {
+        ok(w.hive(&["front", "--no-switch"], ""));
+    });
+    drop(write);
+    let mut end = libc::pollfd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(&read),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid entry. Another test's command may have the pipe for a moment.
+    let ready = unsafe { libc::poll(&mut end, 1, 10_000) };
+    assert_eq!(w.windows(FRONT), 1, "the server runs");
+    assert_eq!(ready, 1, "the server holds the pipe open");
+}
+
 #[test]
 fn the_client_moves_to_it_and_no_switch_leaves_it_alone() {
     if no_tmux() {

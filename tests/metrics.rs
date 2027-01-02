@@ -4,6 +4,8 @@
 //! server is involved.
 #![cfg(target_os = "macos")]
 
+mod support;
+
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -47,8 +49,8 @@ impl World {
             .local_addr()
             .unwrap()
             .port();
-        let web = Command::new(env!("CARGO_BIN_EXE_hive"))
-            .args(["web", "--bind", "127.0.0.1", "--port", &port.to_string()])
+        let mut web = Command::new(env!("CARGO_BIN_EXE_hive"));
+        web.args(["web", "--bind", "127.0.0.1", "--port", &port.to_string()])
             .env("HOME", root.join("home"))
             .env("TMUX_TMPDIR", root.join("tmux"))
             .env(
@@ -61,9 +63,8 @@ impl World {
             .env_remove("CLAUDE_PID")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        let web = support::isolated(web).spawn().unwrap();
         World { root, port, web }
     }
 
