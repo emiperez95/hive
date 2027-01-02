@@ -125,6 +125,10 @@ into some other program. Starting a todo never completes it.
   The choice stays on the device (`hive.hideAsleep`). Resume hides nothing: it lists closed conversations.
 - Finished children ([sidebar.md](sidebar.md#finished-children)) are drawn by `finishedUnder`, below the row of their manager. Each list
   starts from `collectFinished`, takes them out as it draws, and puts what is left at its end (`finishedRest`).
+  Which ones are open stays on the device (`hive.finishedOpen`).
+- **Message marks** (`msgMark`): `?`, `✉` or `⧗`, the one the server names, on the rows of every list, before "Unsent draft". The sidebar has one
+  column for the two and shows the mark alone. A test holds `MSG_MARKS` to `MsgMark`.
+- In the flat lists (Attention, Recent) a child's row says who started it (`↰ <title>`), cut like the place. It is no link.
 - "Unsent draft" on a row, and "Stays awake" in the info sheet, are `kept_awake` ([conversations.md](conversations.md#asleep)).
 - The mic button and the gear in the header show only inside the iPhone app, which fills the message
   box and never sends: see [ios-app.md](ios-app.md).

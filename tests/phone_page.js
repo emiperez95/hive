@@ -377,7 +377,7 @@ const tests = {
   // The page's own accordion: `openList` draws a session with a stand-in.
   async 'an open session lists only its awake windows and counts the others'() {
     const p = openList(mixed());
-    p.run('var expandedSessions = new Set(), windowLabel = w => w.title, modeMark = () => "", statusInfo = () => ({});'
+    p.run('var expandedSessions = new Set(), windowLabel = w => w.title, modeMark = () => "", msgMark = () => "", statusInfo = () => ({});'
       + 'var renderWindowRow = (s, w) => "[" + w.title + "]";'
       + section('function renderSessionItem(', '// One row inside an expanded accordion').replace('function renderSessionItem', 'var drawSession = function'));
     const drawn = () => {
@@ -1001,7 +1001,7 @@ tests['an unsent draft is named on its row, and the info sheet says why it stays
   assert.match(page, /\$\{why\.map\(esc\)\.join\(' · '\)\}/);
   assert.match(page, /conv-detail">\$\{esc\(detail\)\}</);
   // On its row it stands where a busy one says what it runs, and only where a list hands it over.
-  vm.runInContext('var selectedSession, selectedWindow; const extractEmoji = name => ({ emoji: "", rest: name }),'
+  vm.runInContext('var selectedSession, selectedWindow, listTab; const msgMark = () => "", extractEmoji = name => ({ emoji: "", rest: name }),'
     + ' statusInfo = () => ({}), statusDetail = w => w.detail || "", modeMark = () => "", convTitle = () => "t", rowAge = () => "";'
     + section('function renderConvRow(', 'function foldHead('), c);
   const line = (w, why) => (/conv-detail">(.*?)</.exec(vm.runInContext(
@@ -1012,6 +1012,62 @@ tests['an unsent draft is named on its row, and the info sheet says why it stays
   // Both are drawn where the rest of the row and the sheet is.
   assert.match(page, /\$\{draftMark\(w\)\}\$\{rowAge\(w\)\}/);
   assert.equal(page.split('infoCacheRows(c.w)').length, 3);
+};
+
+// A row as its list draws it, for a page that holds `sessions` and, on the board, `cards`.
+function drawRow(w, { tab = 'recent', sessions = [], cards = {} } = {}) {
+  const c = vm.createContext({ sessions, boardById: cards, listTab: tab, w, selectedSession: null, selectedWindow: null });
+  vm.runInContext('const esc = s => s.replace(/</g, "&lt;"), rowAge = () => "<i>5m ago</i>", statusInfo = () => ({}), statusDetail = () => "",'
+    + ' modeMark = () => "", extractEmoji = name => ({ emoji: "", rest: name }), windowLabel = () => "w", relativeTime = () => "now";'
+    + section('// What is open between it', '// Blocked and working rows show') + section('const draftMark', '// Why one is active')
+    + section('function renderConvRow(', 'function foldHead('), c);
+  return vm.runInContext('renderConvRow({ name: "s" }, w, "Hive")', c).split('<div class="meta">')[1].split('</div>')[0];
+}
+
+tests['a message mark stands before the draft and the time, and says what it is'] = () => {
+  const marked = (mark, more) => drawRow({ pane_id: '%1', marks: { mark, ...more }, kept_awake: { draft: true, seen_ms: 1 } });
+  const said = html => [...html.matchAll(/class="msg-mark (\w+)" role="img" title="(.*?)" aria-label="(.*?)">(.)/g)].map(m => m.slice(1));
+  for (const [mark, more, label, glyph] of [
+    ['owes', {}, 'Owes an answer', '?'], ['unread', {}, 'Unread message', '✉'],
+    ['waiting_reply', { waiting: 'reply' }, 'Waits for an answer', '⧗'], ['waiting_reply', { waiting: 'all' }, 'Waits for a report', '⧗'],
+  ]) {
+    const html = marked(mark, more);
+    assert.deepEqual(said(html), [[mark, label, label, glyph]]);
+    assert.ok(html.indexOf('msg-mark') < html.indexOf('draft-mark') && html.indexOf('draft-mark') < html.indexOf('5m ago'), html);
+  }
+  // None, one that only a newer dashboard knows, and an older dashboard.
+  for (const w of [{ marks: { mode: 'ship' } }, { marks: { mark: 'shouts' } }, {}]) assert.deepEqual(said(drawRow(w)), []);
+  // Every other kind of row: a session, a window of it, a frozen one.
+  for (const use of ['${windows.map(msgMark).join(\'\')}', '${msgMark(w)}', '${msgMark(f)}']) assert.ok(page.includes(use), use);
+};
+
+tests['a child says who started it in the flat lists, by a title, and opens nothing for it'] = () => {
+  const child = { pane_id: '%2', marks: { reports_to: 'b055b055-1111' } };
+  const sessions = [{ name: 'hive', windows: [{ session_id: 'b055b055-1111', title: 'The <boss>' }] }];
+  const by = (w, o) => drawRow(w, o).split('</span>').slice(0, 2).join(' · ').replace(/<.*?>/g, '').trim();
+  assert.equal(by(child, { sessions }), 'Hive · ↰ The &lt;boss>');
+  assert.equal(by(child, { sessions, tab: 'attention' }), 'Hive · ↰ The &lt;boss>');
+  // In no list: as the board knows it, else by its id.
+  assert.equal(by(child, { cards: { 'b055b055-1111': { title: 'Boss, closed' } } }), 'Hive · ↰ Boss, closed');
+  assert.equal(by(child), 'Hive · ↰ b055b055');
+  for (const [w, tab] of [[child, 'active'], [child, 'projects'], [{ marks: {} }, 'recent']]) assert.ok(!drawRow(w, { tab, sessions }).includes('↰'));
+  const html = drawRow(child, { sessions });
+  assert.ok(!html.includes('onclick') && html.includes('aria-label="started by"'));
+};
+
+tests['an open fold of finished children is open after a reload, until its children are gone'] = () => {
+  const list = manager => [{ name: 'hive', windows: [{ ...used('boss', 0, 0), session_id: 'boss' }] },
+    { name: 'wt', windows: [{ ...used('done', 1, 0), session_id: 'kid', finished: { manager, project: 'hive' } }] }];
+  const stored = new Map();
+  openList(list('boss'), stored).run("toggleFinished('boss'); toggleFinished('p%3Ahive')");
+  assert.match(openList(list('boss'), stored).list.innerHTML, /▾ 1 finished.*done;/);
+  // Another manager's now. That of a project stays.
+  openList(list('other'), stored).run("toggleFinished('other')");
+  assert.deepEqual(JSON.parse(stored.get('hive.finishedOpen')), ['p:hive', 'other']);
+  for (const bad of ['{', '7']) assert.match(openList(list('boss'), new Map([['hive.finishedOpen', bad]])).list.innerHTML, /▸ 1 finished/);
+  const off = openList(list('boss'), new Map(), { storage: false });
+  off.run("toggleFinished('boss')");
+  assert.match(off.list.innerHTML, /▾ 1 finished/);
 };
 
 // An open page and the dashboard's newer one. `mine` and `theirs` are their ids; `tab` is what the

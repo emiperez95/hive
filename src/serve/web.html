@@ -1960,8 +1960,18 @@
     border: 2px solid var(--surface-container-lowest);
   }
   .conv-row .meta { justify-content: space-between; }
-  .conv-row .meta .draft-mark { margin-left: auto; color: var(--tertiary); }
-  .conv-row .meta span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .conv-row .meta .msg-mark, .conv-row .meta .draft-mark { margin-left: auto; }
+  .conv-row .meta .msg-mark + .draft-mark { margin-left: 0; }
+  .draft-mark { color: var(--tertiary); }
+  .msg-mark { font-size: 13px; line-height: 1; color: var(--on-surface); }
+  .msg-mark.unread { font-size: 16px; line-height: 12px; }
+  .session-item .meta > span { white-space: nowrap; }
+  .msg-mark.owes { font-weight: 800; color: var(--tertiary); }
+  .msg-mark.waiting_reply { color: var(--outline); }
+  .conv-row .meta span:first-child, .conv-row .meta .started-by { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  /* The place and who started it are cut alike, and the time never is. */
+  .conv-row .meta .started-by { flex-shrink: 1; margin-left: -4px; margin-right: auto; font-weight: 600; letter-spacing: 0; text-transform: none; font-size: 11px; }
+  .started-by i { font-style: normal; }
   .fold-row {
     display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px;
     margin-top: 6px; padding: 0 4px; border: none; background: none; cursor: pointer;
@@ -2973,7 +2983,7 @@ function renderSessionItem(s, isSkipped) {
               <span class="material-symbols-outlined chevron">expand_more</span>
             </div>
           </div>
-          <div class="meta"><span class="window-count"><span class="material-symbols-outlined" style="font-size:14px">grid_view</span>${asleepIn(s) ? `${asleepIn(s)} of ${total} asleep` : `${total} window${total === 1 ? '' : 's'}`}</span>${[cpu, mem].filter(Boolean).map(m => '<span>' + esc(m) + '</span>').join('')}${todoBadge}</div>
+          <div class="meta"><span class="window-count"><span class="material-symbols-outlined" style="font-size:14px">grid_view</span>${asleepIn(s) ? `${asleepIn(s)} of ${total} asleep` : `${total} window${total === 1 ? '' : 's'}`}</span>${[cpu, mem].filter(Boolean).map(m => '<span>' + esc(m) + '</span>').join('')}${todoBadge}${windows.map(msgMark).join('')}</div>
         </div>
       </div>
       <div class="accordion-windows">${windowRows}</div>
@@ -2992,7 +3002,7 @@ function renderSessionItem(s, isSkipped) {
             <span class="status-label" style="color:${si.color}">${si.label}</span>
           </div>` : '<span class="status-label" style="color:var(--on-surface-variant);font-size:10px;font-weight:700;text-transform:uppercase">INACTIVE</span>'}
         </div>
-        <div class="meta">${[cpu, mem].filter(Boolean).map(m => '<span>' + esc(m) + '</span>').join('')}${todoBadge}</div>
+        <div class="meta">${[cpu, mem].filter(Boolean).map(m => '<span>' + esc(m) + '</span>').join('')}${todoBadge}${windows.map(msgMark).join('')}</div>
       </div>
     </div>
   </div>`;
@@ -3009,6 +3019,7 @@ function renderWindowRow(s, w) {
   return `<div class="window-item" onclick="selectWindow('${encodeURIComponent(s.name)}','${encodeURIComponent(w.pane_id)}')">
     <span class="w-dot" style="background:${si.dotColor}"></span>
     <span class="w-name">${modeMark(w)}${esc(label)}</span>
+    ${msgMark(w)}
     ${meta ? `<span class="w-meta">${esc(meta)}</span>` : ''}
     <span class="w-status" style="color:${si.color}">${si.label}</span>
   </div>`;
@@ -3059,6 +3070,7 @@ function renderFrozenItem(f) {
       <div class="frozen-name">${modeMark(f)}${esc(rest || f.session_name)}${win}</div>
       <div class="frozen-note">${note}</div>
     </div>
+    ${msgMark(f)}
     <div class="frozen-time">${cacheAge(f.relative, f.cache, 'cache-age')}</div>
     <button class="frozen-discard" onclick="event.stopPropagation();discardFrozen('${key}')"><span class="material-symbols-outlined">delete</span></button>
   </div>`;
@@ -5007,6 +5019,23 @@ function modeMark(x) {
   const says = 'Mode: ' + modeText(x);
   return `<span class="mode-ic ${m.key}${untoldOf(x) ? ' untold' : ''}" title="${says}" aria-label="${says}">${m.icon}</span>`;
 }
+// What is open between it and another conversation, as the sidebar marks it (`MsgMark` in
+// common/reports.rs; a test there compares them): it owes an answer, has something unread, or waits.
+// The server names one, the most pressing. U+FE0E: as text, where a phone would draw an emoji.
+const MSG_MARKS = { owes: ['?', 'Owes an answer'], unread: ['✉', 'Unread message'], waiting_reply: ['⧗', 'Waits'] };
+function msgMark(x) {
+  const marks = (x && x.marks) || {}, [glyph, label] = MSG_MARKS[marks.mark] || [];
+  if (!glyph) return '';
+  const says = label + (marks.mark !== 'waiting_reply' ? '' : marks.waiting === 'reply' ? ' for an answer' : ' for a report');
+  return `<span class="msg-mark ${marks.mark}" role="img" title="${says}" aria-label="${says}">${glyph}\uFE0E</span>`;
+}
+// The title of the conversation that started this one, '' when none did. It may be in no list any more.
+function startedBy(w) {
+  const id = w.marks && w.marks.reports_to;
+  if (!id) return '';
+  for (const s of sessions) for (const m of s.windows || []) if (m.session_id === id) return convTitle(s, m);
+  return (boardById[id] && boardById[id].title) || id.slice(0, 8);
+}
 function convTitle(s, w) {
   const card = w.session_id && boardById[w.session_id];
   if (card && card.title) return card.title;
@@ -5056,6 +5085,8 @@ function renderConvRow(s, w, place, why) {
   const ping = w.unseen ? '<span class="ping-dot" role="img" aria-label="Unseen change"></span>' : '';
   // One that has a status to detail works or asks, and then there is no `why`.
   const detail = statusDetail(w) || why;
+  // Where nothing above the row says whose child it is.
+  const by = listTab === 'attention' || listTab === 'recent' ? startedBy(w) : '';
   return `<div class="conv-row-wrap">
     <div class="session-item conv-row${sel}" onclick="selectWindow('${encodeURIComponent(s.name)}','${encodeURIComponent(w.pane_id)}')">
       <div class="emoji-box">${emoji || '\u{1F4BB}'}${ping}</div>
@@ -5067,7 +5098,7 @@ function renderConvRow(s, w, place, why) {
             <span class="status-label" style="color:${si.color}">${si.label}</span>
           </div>
         </div>
-        <div class="meta"><span>${esc(place)}</span>${draftMark(w)}${rowAge(w)}</div>
+        <div class="meta"><span>${esc(place)}</span>${by ? `<span class="started-by"><i role="img" aria-label="started by">↰</i> ${esc(by)}</span>` : ''}${msgMark(w)}${draftMark(w)}${rowAge(w)}</div>
         ${detail ? `<div class="conv-detail">${esc(detail)}</div>` : ''}
       </div>
     </div>
@@ -5207,7 +5238,9 @@ paintAsleepBtn();
 // Rows that the server marks `finished` are left out of the lists. Below the conversation that
 // started them stands one quiet line, which opens and closes them. Without a row for that one the
 // line is in its project, or at the end of the list with that project's name.
-const openFinished = new Set();
+const FINISHED_OPEN_KEY = 'hive.finishedOpen';
+let openFinished = new Set(); // by manager, or `p:` and its project; kept on this device
+try { openFinished = new Set(JSON.parse(localStorage.getItem(FINISHED_OPEN_KEY) || '[]')); } catch (e) {}
 let finishedBy = new Map(); // by manager: what the render that runs has not drawn yet
 const isFinished = (s, x) => !!x.finished && !s.skipped && !isOpenHere(s, x);
 function collectFinished() {
@@ -5249,6 +5282,10 @@ function finishedRest(row) {
 function toggleFinished(k) {
   k = decodeURIComponent(k);
   if (!openFinished.delete(k)) openFinished.add(k);
+  // Not for ever: one whose children are gone has no line that could close it. As in the sidebar.
+  const managers = new Set(sessions.flatMap(s => [s, ...(s.windows || [])]).map(x => x.finished && x.finished.manager));
+  openFinished = new Set([...openFinished].filter(o => o === k || o.startsWith('p:') || managers.has(o)));
+  try { localStorage.setItem(FINISHED_OPEN_KEY, JSON.stringify([...openFinished])); } catch (e) {}
   renderList();
 }
 

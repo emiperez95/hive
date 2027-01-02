@@ -1563,6 +1563,20 @@ mod tests {
     use crate::ipc::messages::SessionStatus;
 
     #[test]
+    fn the_phone_page_has_the_same_message_marks() {
+        let page = include_str!("../serve/web.html");
+        let list = page.split_once("const MSG_MARKS = {").unwrap().1;
+        let list = list.split_once("};").unwrap().0;
+        let marks = [MsgMark::Owes, MsgMark::Unread, MsgMark::Waiting];
+        for m in marks {
+            let name = serde_json::to_value(m).unwrap();
+            let entry = format!("{}: ['{}', '", name.as_str().unwrap(), m.glyph());
+            assert!(list.contains(&entry), "{entry} is not in {list}");
+        }
+        assert_eq!(list.matches(": [").count(), marks.len());
+    }
+
+    #[test]
     fn only_an_armed_wait_marks_a_conversation_as_waiting() {
         use crate::common::registry::{ConversationOverlay, ConversationSidecar};
         let overlay = |mode, armed| ConversationOverlay {
