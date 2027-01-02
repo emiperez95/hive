@@ -74,13 +74,12 @@ pub struct SessionView {
     pub windows: Vec<WindowView>,
 }
 
-/// The headings of the Recent view, by `WindowView::recent_group`. Not "this week": on a Monday
-/// that would hold nothing. `web.html` has the same list.
-pub const RECENT_GROUPS: [&str; 6] = [
+/// The headings of the Recent view, by `WindowView::recent_group`. Not "yesterday" or "this week":
+/// after midnight, or on a Monday, those say nothing. `web.html` has the same list.
+pub const RECENT_GROUPS: [&str; 5] = [
     "ACTIVE",
     "LAST HOUR",
-    "EARLIER TODAY",
-    "YESTERDAY",
+    "LAST 24 HOURS",
     "LAST 7 DAYS",
     "OLDER",
 ];

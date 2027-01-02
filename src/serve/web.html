@@ -5126,7 +5126,7 @@ function renderAttentionList() {
 // Both by the server's word: the place (`recent_rank`) and the heading (`recent_group`, or only
 // the day from an older dashboard), and which sleeping conversations want nothing of anyone
 // (`hideable`). The terminal sidebar draws the same.
-const RECENT_GROUPS = ['Active', 'Last hour', 'Earlier today', 'Yesterday', 'Last 7 days', 'Older'];
+const RECENT_GROUPS = ['Active', 'Last hour', 'Last 24 hours', 'Last 7 days', 'Older'];
 const DAYS = ['Today', 'Yesterday', 'Last 7 days', 'Older'];
 const recentHeading = w => (w.recent_group != null ? RECENT_GROUPS[w.recent_group] : DAYS[w.recent_day]) || 'Older';
 function renderRecentList() {

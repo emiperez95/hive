@@ -2159,8 +2159,8 @@ mod tests {
         let line = |s: &str, what: &str| s.lines().position(|l| l.contains(what));
         let at = |what| line(&s, what).unwrap_or_else(|| panic!("no {what}: {s}"));
         assert!(at(" ACTIVE") < at("fix the bug"), "{s}");
-        assert!(at("fix the bug") < at("EARLIER TODAY"), "{s}");
-        assert!(at("EARLIER TODAY") < at("the other one"), "{s}");
+        assert!(at("fix the bug") < at("LAST 24 HOURS"), "{s}");
+        assert!(at("LAST 24 HOURS") < at("the other one"), "{s}");
         let row = s.lines().nth(at("fix the bug")).unwrap();
         assert!(row.contains("now") && !row.contains("40m"), "{s}");
         a.on_key(KeyEvent::from(KeyCode::Char('z')));

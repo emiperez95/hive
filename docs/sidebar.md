@@ -36,8 +36,9 @@ rule computed in the client would drift from `Ctrl+g` and the pages. It needs `h
 Both answer from the server's data, so the sidebar and the phone page agree (`rank_recent`, `mark_hideable`).
 
 - **Recent** (`R` in the header, `r`) lists one row per conversation under ACTIVE, LAST HOUR (used under 60 minutes ago,
-  also when that was before midnight), EARLIER TODAY, YESTERDAY, LAST 7 DAYS and OLDER, the last used first.
-  `recent_rank` is the place and `recent_group` the heading (`RECENT_GROUPS`), by the dashboard machine's calendar.
+  also when that was before midnight), LAST 24 HOURS, LAST 7 DAYS and OLDER, the last used first.
+  `recent_rank` is the place and `recent_group` the heading (`RECENT_GROUPS`), by the time that
+  passed: midnight moves nothing between the first three. LAST 7 DAYS ends by the dashboard machine's calendar.
 - **Active is what works, or waits for something that is not a person** (`waits_for_work`): it sleeps in a `hive wait`
   or `hive msg --wait` (`⧗`), a conversation it spawned works right now, or a wakeup, a cron or a Monitor is on. One that
   waits for an answer goes by its time, whatever else it has going, and so does one with only an unsent draft.
