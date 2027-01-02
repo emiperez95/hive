@@ -5,7 +5,7 @@
 //! live view, `/api/active`) and [`build_conversation_views`] (the closed/frozen
 //! set, `/api/conversations`). A single tmux session can host several Claude
 //! windows; each becomes a [`WindowView`] and they aggregate into a
-//! [`SessionView`], which the dashboard renders as an accordion.
+//! [`SessionView`]. The lists have a row for each window.
 
 use crate::common::frozen::FreezeTarget;
 use crate::common::persistence::{load_session_todos, load_skipped_sessions};

@@ -29,10 +29,14 @@ struct World {
     path: String,
     webs: Vec<Child>,
     port: u16,
-    /// What answers when hive asks for a network: nobody looks at it.
+    /// Where hive asks for a network.
     net: std::net::SocketAddr,
-    _net: Option<std::net::TcpListener>,
 }
+
+/// What answers there. One for all tests: each more could get the port that another test has
+/// just picked for its dashboard.
+static NET: std::sync::LazyLock<std::net::TcpListener> =
+    std::sync::LazyLock::new(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
 
 impl World {
     fn new(tag: &str) -> World {
@@ -144,14 +148,12 @@ while read -r line; do [ -e "$root/deaf" ] || turn "$line" typed; idle; done
         );
         let any = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = any.local_addr().unwrap().port();
-        let net = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let w = World {
             root,
             path,
             webs: Vec::new(),
             port,
-            net: net.local_addr().unwrap(),
-            _net: Some(net),
+            net: NET.local_addr().unwrap(),
         };
         w.trust(&["proj"], "home/.claude.json");
         w.trust(&["work"], "home/.claude-work/.claude.json");
@@ -1043,7 +1045,9 @@ fn without_a_network_it_waits_for_one() {
         return;
     }
     let mut w = World::new("net");
-    w._net = None;
+    let none = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    w.net = none.local_addr().unwrap();
+    drop(none);
     w.web();
     wait_for("the log", || {
         w.log().contains("there is no network").then_some(())
@@ -1058,7 +1062,7 @@ fn without_a_network_it_waits_for_one() {
     w.web();
     std::thread::sleep(Duration::from_secs(2));
     assert!(w.started().is_empty());
-    w._net = Some(std::net::TcpListener::bind(w.net).unwrap());
+    let _net = std::net::TcpListener::bind(w.net).unwrap();
     w.opened("proj");
 }
 
@@ -1174,8 +1178,10 @@ fn one_that_was_closed_while_it_worked_gets_a_new_one() {
     w.put("works", "");
     w.web();
     let id = w.opened("proj");
+    let held = wait_for("the Mac to be kept awake", || {
+        Some(w.read("awake")).filter(|a| !a.is_empty())
+    });
     w.long_ago(false);
-    let held = w.read("awake");
     w.web();
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(w.read("awake"), held);

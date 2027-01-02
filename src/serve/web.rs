@@ -212,6 +212,25 @@ fn get_html(dev_path: &Option<PathBuf>) -> String {
     get_page(dev_path, WEB_HTML)
 }
 
+/// Where `web.html` holds its own id. An open page compares it with the one on `/api/active`.
+const PAGE_ID_MARK: &str = "__HIVE_PAGE__";
+
+/// The phone page as it goes out, with its id in it.
+fn phone_page(dev_path: &Option<PathBuf>) -> String {
+    let html = get_html(dev_path);
+    html.replacen(PAGE_ID_MARK, &wire::content_id(&html), 1)
+}
+
+/// The id of the page that [`phone_page`] gives now: of its content, so that a build which left it
+/// alone reloads no open page.
+fn phone_page_id(dev_path: &Option<PathBuf>) -> String {
+    static BUILT_IN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    match dev_path {
+        Some(_) => wire::content_id(&get_html(dev_path)),
+        None => BUILT_IN.get_or_init(|| wire::content_id(WEB_HTML)).clone(),
+    }
+}
+
 /// `/c/<full id>`, the path of a link to a conversation (`common/links.rs`).
 fn is_link_path(path: &str) -> bool {
     path.strip_prefix("/c/")
@@ -617,7 +636,7 @@ pub fn run_web_server(
             // A link to a conversation (docs/links.md) is the same page, which then shows it.
             // Nothing is looked up or opened here.
             (Method::Get, _) if path == "/" || is_link_path(path) => {
-                wire::page(request, HTML, get_html(&dev_path));
+                wire::page(request, HTML, phone_page(&dev_path));
             }
 
             // The styles and script /board and /tasks/* share.
@@ -931,7 +950,8 @@ pub fn run_web_server(
                 // by tmux session + bare/startable sessions). SessionView shape — each
                 // window carries a stable conversation id and registry-resolved status.
                 let sessions = shared_active.lock().map(|d| d.clone()).unwrap_or_default();
-                wire::json_as(request, wire::sessions_tag(&sessions), || {
+                let (tag, page) = (wire::sessions_tag(&sessions), phone_page_id(&dev_path));
+                wire::json_beside_page(request, tag, page, || {
                     serde_json::to_string(&sessions).unwrap_or_else(|_| "[]".to_string())
                 });
             }
@@ -2533,6 +2553,28 @@ fn get_all_ips(_port: u16) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn the_phone_page_carries_the_id_of_its_own_content() {
+        let id = phone_page_id(&None);
+        assert_eq!(WEB_HTML.matches(PAGE_ID_MARK).count(), 1);
+        let sent = phone_page(&None);
+        assert!(sent.contains(&format!("const PAGE_ID = '{id}';")), "{id}");
+        // The page takes nothing else for an id (`PAGE_ID` in its script).
+        assert!(id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let dir = std::env::temp_dir().join(format!("hive-page-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("web.html");
+        let dev = Some(file.clone());
+        std::fs::write(&file, WEB_HTML).unwrap();
+        assert_eq!(phone_page_id(&dev), id, "the same page from another place");
+        std::fs::write(&file, format!("{WEB_HTML}<!-- -->")).unwrap();
+        let other = phone_page_id(&dev);
+        assert_ne!(other, id);
+        assert!(phone_page(&dev).contains(&other));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The iPhone app (`ios/`, docs/ios-app.md) and the phone page talk over two names.
     /// Neither side fails loudly when they differ: the mic button just never shows.

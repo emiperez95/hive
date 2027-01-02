@@ -17,6 +17,8 @@
 mod api;
 mod editor;
 mod model;
+#[cfg(test)]
+mod parity;
 mod render;
 mod step;
 mod theme;

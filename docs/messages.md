@@ -374,10 +374,9 @@ returned the **same session_id**, answered "kiwi", and appended to the **same .j
   (its marks are computed there, and `/api/board` gives a remote card none). The board card's menu has `Mode ▸`, which opens the choices in
   place of the menu, the current one checked. `/api/board` cards carry `mode`.
 - **The mode icon** (`◆` / `✎` / `⇡`) is drawn before the title on every surface but the TUI:
-  the sidebar, the board card, and the phone's Attention, Live (session and window
-  rows, frozen items) and Projects rows. The other marks (`↳`, `? ✉ ⧗`) are still
-  sidebar-only; `/api/active` and `/api/frozen` carry them (`marks`) for whoever draws
-  them next.
+  the sidebar, the board card, and the phone's Attention, Live (conversation
+  rows, frozen items) and Projects rows. The other marks (`↳`, `? ✉ ⧗`) come with `/api/active` and
+  `/api/frozen` too (`marks`): the sidebar and the phone page draw them ([web.md](web.md#the-pages)), the board doesn't.
 - **Sidebar**: children nest in the Live view (frozen children pulled out of the Frozen
   fold); the Projects view does not nest, and a child in another project is drawn under
   its manager without `↰ <parent>` on its own project's list.
