@@ -32,6 +32,8 @@ use tiny_http::{Header, Method, Request, Response};
 const HAVE: &str = "X-Hive-Have";
 /// The body starts at this message; the client keeps the ones before it.
 const FROM: &str = "X-Hive-From";
+/// The phone page that this server has now ([`content_id`]), on the list that the page polls.
+const PAGE: &str = "X-Hive-Page";
 
 /// Below this, compression saves less than a packet.
 const GZIP_MIN: usize = 1024;
@@ -164,6 +166,20 @@ pub fn json_as(request: Request, tag: String, body: impl FnOnce() -> String) {
     write(request, r);
 }
 
+/// [`json_as`], which also says what phone page this server has (`page`, its [`content_id`]): an
+/// open page that is another one then loads itself anew. A header, so that an answer with nothing
+/// new (`304`) says it too.
+pub fn json_beside_page(
+    request: Request,
+    tag: String,
+    page: String,
+    body: impl FnOnce() -> String,
+) {
+    let mut r = reply(&Asked::of(&request), JSON, "no-store", tag, body);
+    r.headers.push((PAGE, page));
+    write(request, r);
+}
+
 /// A page, its styles or its script. `no-cache`: the browser may keep it, but asks each time
 /// whether it is still the one, so a new build is never masked by an old copy.
 ///
@@ -206,6 +222,12 @@ fn sum(bytes: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
     h.write(bytes);
     h.finish()
+}
+
+/// Tells one text from another, and says nothing of this machine or build: `/api/active` gives the
+/// phone page's to anyone who asks.
+pub fn content_id(text: &str) -> String {
+    format!("{:016x}", sum(text.as_bytes()))
 }
 
 fn exact_tag(body: &str) -> String {

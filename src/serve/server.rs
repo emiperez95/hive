@@ -5,7 +5,7 @@
 //! live view, `/api/active`) and [`build_conversation_views`] (the closed/frozen
 //! set, `/api/conversations`). A single tmux session can host several Claude
 //! windows; each becomes a [`WindowView`] and they aggregate into a
-//! [`SessionView`], which the dashboard renders as an accordion.
+//! [`SessionView`]. The lists have a row for each window.
 
 use crate::common::frozen::FreezeTarget;
 use crate::common::persistence::{load_session_todos, load_skipped_sessions};
@@ -1024,7 +1024,7 @@ pub(crate) fn rank_recent<Tz: chrono::TimeZone>(
             // `group`: by `RECENT_GROUPS`.
             let (day, group, at) = match used {
                 _ if active => (0, 0, i64::MAX),
-                None => (3, 5, i64::MIN),
+                None => (3, 4, i64::MIN),
                 Some(t) => {
                     let date = t.with_timezone(&now.timezone()).date_naive();
                     let day = match (today - date).num_days() {
@@ -1033,10 +1033,14 @@ pub(crate) fn rank_recent<Tz: chrono::TimeZone>(
                         2..=6 => 2,
                         _ => 3,
                     };
-                    // The last hour may have begun before midnight.
+                    // By the time that passed, so midnight changes nothing for these.
                     let ago = now.clone().signed_duration_since(t);
-                    let this_hour = ago < chrono::TimeDelta::hours(1);
-                    let group = if this_hour { 1 } else { day + 2 };
+                    let group = match day {
+                        _ if ago < chrono::TimeDelta::hours(1) => 1,
+                        _ if ago < chrono::TimeDelta::hours(24) => 2,
+                        ..=2 => 3,
+                        _ => 4,
+                    };
                     (day, group, t.timestamp_millis())
                 }
             };
@@ -1934,7 +1938,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_splits_today_at_one_hour_and_the_last_hour_may_begin_yesterday() {
+    fn recent_goes_by_the_time_that_passed_and_not_by_midnight() {
         let row = |id: &str, at: &str| used(id, Some(SessionStatus::Waiting), at);
         let rows = || {
             [session(
@@ -1946,6 +1950,8 @@ mod tests {
                     row("ahead", "2026-12-31T12:00:09-03:00"),
                     row("midnight", "2026-12-31T00:00:00-03:00"),
                     row("late", "2026-12-30T23:50:00-03:00"),
+                    row("almost a day", "2026-12-30T12:00:00.001-03:00"),
+                    row("a day", "2026-12-30T12:00:00-03:00"),
                     row("week", "2026-12-25T12:00:00-03:00"),
                     row("never", ""),
                 ],
@@ -1956,19 +1962,22 @@ mod tests {
             headings(&mut rows(), "2026-12-31T12:00:00-03:00"),
             [
                 ("LAST HOUR", ids(&["ahead", "inside"])),
-                ("EARLIER TODAY", ids(&["edge", "midnight"])),
-                ("YESTERDAY", ids(&["late"])),
-                ("LAST 7 DAYS", ids(&["week"])),
+                (
+                    "LAST 24 HOURS",
+                    ids(&["edge", "midnight", "late", "almost a day"])
+                ),
+                ("LAST 7 DAYS", ids(&["a day", "week"])),
                 ("OLDER", ids(&["never"])),
             ]
         );
         // Ten past midnight: twenty minutes ago is the last hour, whatever the date.
         let mut night = rows();
         night[0].windows.drain(..3);
-        assert_eq!(
-            headings(&mut night, "2026-12-31T00:10:00-03:00")[0],
-            ("LAST HOUR", ids(&["midnight", "late"]))
-        );
+        let at_night = headings(&mut night, "2026-12-31T00:10:00-03:00");
+        assert_eq!(at_night[0], ("LAST HOUR", ids(&["midnight", "late"])));
+        // And what was used in the day before is not pushed down by the new date.
+        let day = ids(&["almost a day", "a day"]);
+        assert_eq!(at_night[1], ("LAST 24 HOURS", day));
         // A sidebar from before the groups still gets the day.
         assert_eq!(night[0].windows[1].recent_day, 1);
     }

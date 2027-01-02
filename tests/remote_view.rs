@@ -638,9 +638,14 @@ fn two_homes_see_each_others_conversations_and_cannot_act_on_them() {
     assert_eq!(z["content-encoding"], "gzip");
     assert!(small.len() < plain.len() / 2);
     assert_eq!(ask(pa, "/", &[("If-None-Match", &h["etag"])]).0, 304);
+    // The page knows which one it is, and the list it polls says which one the server has.
+    let id = ask(pa, "/api/active", &[]).1["x-hive-page"].clone();
+    let page = String::from_utf8_lossy(&plain);
+    assert!(page.contains(&format!("const PAGE_ID = '{id}';")), "{id}");
     wait_for("the list stands still between two polls", || {
         let (_, h, _) = ask(pa, "/api/active", &[]);
-        (ask(pa, "/api/active", &[("If-None-Match", &h["etag"])]).0 == 304).then_some(())
+        let (status, same, _) = ask(pa, "/api/active", &[("If-None-Match", &h["etag"])]);
+        (status == 304 && same["x-hive-page"] == id).then_some(())
     });
 
     // The command line on A: a one-shot never sees a remote row, and says where it is.

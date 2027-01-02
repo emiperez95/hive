@@ -2263,7 +2263,7 @@ mod tests {
             (w.recent_group, w.recent_day) = (group, day);
             recent_heading(&w)
         };
-        let all: Vec<_> = (0..6).map(|g| heading(Some(g), 0)).collect();
+        let all: Vec<_> = (0..5).map(|g| heading(Some(g), 0)).collect();
         assert_eq!(all, RECENT_GROUPS);
         let days: Vec<_> = (0..4).map(|d| heading(None, d)).collect();
         assert_eq!(days, ["TODAY", "YESTERDAY", "LAST 7 DAYS", "OLDER"]);

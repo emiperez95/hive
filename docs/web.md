@@ -114,8 +114,7 @@ into some other program. Starting a todo never completes it.
 - `web.html` is the phone page. **The history entry is the state**: every overlay is in `OVERLAY_IDS` and
   opens through `openOverlay`, or closing it leaves the conversation.
 - **The Attention tab, tapped while it is open, turns its order around**: newest first inside each tier,
-  the tiers unmoved. It is the server's rank mirrored, never a second ranking, and only this page does it. A row
-  with no rank stays last in both orders.
+  the tiers unmoved. It is the server's rank mirrored, never a second ranking, and only this page does it.
   The choice stays on the device (`hive.attentionNewestFirst`); the tab's arrow shows it.
 - **The Recent tab and the moon in the header** draw what the server says (`recent_rank`, `recent_group`, `hideable`):
   the rules are in [sidebar.md](sidebar.md#recent-and-hiding-what-sleeps). Lists take their rows through `awake(s)`,
@@ -125,6 +124,26 @@ into some other program. Starting a todo never completes it.
   The choice stays on the device (`hive.hideAsleep`). Resume hides nothing: it lists closed conversations.
 - Finished children ([sidebar.md](sidebar.md#finished-children)) are drawn by `finishedUnder`, below the row of their manager. Each list
   starts from `collectFinished`, takes them out as it draws, and puts what is left at its end (`finishedRest`).
+  Which ones are open stays on the device (`hive.finishedOpen`).
+- **Message marks** (`msgMark`): `?`, `✉` or `⧗`, the one the server names, on the rows of every list, before "Unsent draft". The sidebar has one
+  column for the two and shows the mark alone. A test holds `MSG_MARKS` to `MsgMark`.
+- In the flat lists (Attention, Recent) a child's row says who started it (`↰ <title>`), cut like the place. It is no link.
+- **The lists are the sidebar's.** `cli/sidebar/parity.rs` draws one set of data in both (the page in node, through
+  `tests/phone_lists.js`) and compares rows, order, headings, marks and folds, with and without hide sleeping. A change to one list fails
+  there until the other has it. Groups and nesting of Live and Projects are built here as well (`renderLiveList`, `projectInfo`), from `placeOf`.
+  **Different on purpose:**
+  - A row that works reads "for 40m" in Recent, and a blocked one "waiting 8m", where the sidebar has the age of the last use.
+  - The Attention order can be turned around. Several projects can be open, and a tap on the moon or an arrow is this device's own.
+  - Titles are the conversations' own, also in Live, where the sidebar names a worktree's only row by its branch and takes other names from the tmux window.
+    The branch is on the second line.
+  - A message mark and "Unsent draft" both show. A draft is marked on the open conversation too: the page doesn't show that input box.
+  - In Live a swipe skips the session, and its first row has its count of todos. Muting a project is in Projects.
+  - Projects lists the worktrees where nothing runs, for starting a conversation there. What runs outside of a project has no bell and no buttons.
+  - Skipped is one row per session, for the swipe that brings it back, and Frozen is not grouped by project: each row names its session.
+  - A refresh is drawn at once. The sidebar holds one back while the pointer is over the list.
+  - How many need you, which the sidebar has in its header, is the first heading of Attention.
+- A machine that doesn't answer has no rows in Attention, a `✗` after its name elsewhere, and a line above the lists. Its rows show
+  when they were last used, never "for 40m": that state may be over.
 - "Unsent draft" on a row, and "Stays awake" in the info sheet, are `kept_awake` ([conversations.md](conversations.md#asleep)).
 - The mic button and the gear in the header show only inside the iPhone app, which fills the message
   box and never sends: see [ios-app.md](ios-app.md).
@@ -137,6 +156,15 @@ into some other program. Starting a todo never completes it.
 - The message box is a `textarea` of one to five lines. Write it with `setBox`, which resizes it: a
   write from a script fires no `input` event. Enter sends, also with Shift; line breaks, which only a
   paste or dictation can put there, are turned to spaces on send.
+- **An open page follows the build** ("The page follows the build"). The server puts an id of the page's own content into it
+  (`PAGE_ID`, `phone_page`) and sends the one it has now with every `/api/active`, as `X-Hive-Page`, a `304` too. So a build that left the
+  page alone reloads nothing, and the id says nothing of the machine. When they differ the page reads `/` and loads itself anew, then shows the same tab,
+  conversation and place (`viewNow`, `startPage`). The conversation is found by its id, and waited for: a hive that has just started lists nothing at first.
+  - **It waits while something would be lost** (`wouldLose`): text in the message box, a message that is not in the chat yet or failed,
+    the microphone, reading aloud, an open overlay, notes that are not saved, a conversation that is being started. Meanwhile a line reads "New version · Reload".
+    **What can be lost by a reload and is in no overlay goes into `wouldLose`.**
+  - Not within 10 s of a touch or a key, and not while hidden. Coming back to the page asks at once.
+  - **Once per id and tab** (`sessionStorage`), also when the old page comes again. Without storage it never does it by itself. An older server sends no id, and nothing happens.
 - The logic of these, and of the polling, is run in node by `tests/phone_page.rs`, which takes the page's script from the
   section comments: keep them (`// --- … ---`). The test names one that is gone.
 - A link to a conversation (`/c/<id>`) opens it in place: see [links.md](links.md).

@@ -15,6 +15,8 @@ your own iPhone with a free Apple account. It is not in the App Store.
   natively. `alert`, `confirm`, `prompt` and links that open a new tab are handled by the app, because a
   web view shows none of them by itself. A link that leaves hive opens in Safari. Its cache never answers
   for hive: the page is `no-cache` and the data `no-store` ([web.md](web.md)).
+- **A new version of the page needs no new install**: an open page loads it by itself, best on coming back to the app
+  ([web.md](web.md#the-pages)).
 - **Finding hive.** A list of addresses, tried in order: all are asked at once (`GET /api/config`,
   2.5 s) and the first in the list that answers is shown. Back in the foreground the app asks again,
   and loads the page anew only when a different address won (home Wi-Fi ↔ VPN). When none answers
