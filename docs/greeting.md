@@ -68,7 +68,7 @@ record say (`greeting::judge`).
 
 - **The Mac is kept awake for it** (`caffeinate -i`), until its turn ends, at most 10 minutes from its start, and not longer than
   that `hive web` runs. A lid that closes still puts the Mac to sleep.
-- **Done** (`done`): the turn ended with an answer, or a person wrote in it or stopped it. hive does nothing more for it, whatever
+- **Done** (`done`): the turn ended with an answer, or a person wrote in it or stopped it (Esc, with its window still open). hive does nothing more for it, whatever
   comes after. One that was closed after its answer stays closed.
 - **No answer** (`broke`): the turn ended in an error (`isApiErrorMessage`) or without a word, or its Claude is gone. It is run
   again once it is due like a start: after the same pauses, at most 3 runs a day together with the starts that failed, only with
@@ -77,12 +77,13 @@ record say (`greeting::judge`).
     input box of its idle Claude, with the time, and that everything is to be looked up anew. A message that was typed and not
     sent is left alone, and the person is told.
   - It was closed or frozen: it gets a new one of the same name.
-- The pause counts from the start of the run when the computer slept, as that is over when the Mac is awake, and else from the error.
+- The pause counts from the error, and from the start of the run when there was none, or when the computer slept: that is over
+  once the Mac is awake.
 - **After a usage limit or a login that expired** the pauses are 1 and 4 hours, and the notification comes at once, with what
   Claude said. `hive greeting` tries again right away.
 - Only today's is run again: after midnight the one of the day before stays as it is.
 - An older hive that saves `greetings.json` drops `again`, `done` and `broke`. The next look reads the last two again from the
-  transcript; `id`, `at` and `opened` mean what they always did.
+  transcript, and the count of the runs that started over begins anew; `id`, `at` and `opened` mean what they always did.
 - `cache/greeting.log` has a line, with its time, for each wait, run, end without an answer, and for giving up.
 
 ## The conversation

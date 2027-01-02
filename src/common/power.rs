@@ -6,33 +6,36 @@
 //!   `pmset -g log` every dark wake is without video and audio (`[CDNP]`), every full one has
 //!   both (`[CDNVA]`).
 //! - Through Apple's commands and not IOKit: the call that `pmset` makes is not a public one, and
-//!   a test can put a program of its own in their place. Without them, as on Linux, nothing is
-//!   known: then the machine counts as awake, and is not kept so.
+//!   a test can put a program of its own in their place. Without them, as on Linux, the machine
+//!   counts as awake, and is not kept so.
 //! - For a step that is rare and due. Nothing here belongs on a refresh loop.
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Child, Stdio};
 use std::time::Duration;
 
+use anyhow::{anyhow, Result};
+
 use crate::common::process::{command, find_on_path};
 
-/// Is this a dark wake: does it run with its screen off, to sleep again in a moment? False when
-/// that can't be told.
-pub fn is_dark_wake() -> bool {
-    if find_on_path("pmset").is_none() {
-        return false;
+/// Is this a dark wake: does it run with its screen off, to sleep again in a moment? An error:
+/// that can't be told. Never one on a system that has no such wakes.
+pub fn is_dark_wake() -> Result<bool> {
+    if find_on_path("pmset").is_none() && !cfg!(target_os = "macos") {
+        return Ok(false);
     }
-    let out = command("pmset").args(["-g", "systemstate"]).output();
-    out.is_ok_and(|o| says_dark(&String::from_utf8_lossy(&o.stdout)))
+    let out = command("pmset").args(["-g", "systemstate"]).output()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    says_dark(&said).ok_or_else(|| anyhow!("`pmset -g systemstate` said: {}", said.trim()))
 }
 
-fn says_dark(said: &str) -> bool {
-    let can = said
+fn says_dark(said: &str) -> Option<bool> {
+    let (_, can) = said
         .lines()
-        .find_map(|l| l.split_once("Capabilities are:"))
-        .map(|(_, can)| can.split_whitespace().collect::<Vec<_>>());
+        .find_map(|l| l.split_once("Capabilities are:"))?;
+    let can: Vec<&str> = can.split_whitespace().collect();
     // A list without even the processor is not the one that is meant here.
-    can.is_some_and(|can| can.contains(&"CPU") && !can.contains(&"Graphics"))
+    can.contains(&"CPU").then(|| !can.contains(&"Graphics"))
 }
 
 /// Can Claude be reached? One connection, without a word sent. Takes some seconds without a
@@ -51,7 +54,6 @@ pub struct KeepAwake(Child);
 impl KeepAwake {
     /// For `max` at the most, and not longer than this process lives. `None`: it can't be done.
     pub fn start(max: Duration) -> Option<Self> {
-        find_on_path("caffeinate")?;
         let child = command("caffeinate")
             .args(["-i", "-t", &max.as_secs().max(1).to_string()])
             .args(["-w", &std::process::id().to_string()])
@@ -81,9 +83,11 @@ mod tests {
                 "Current System Capabilities are: {can}\nCurrent Power State: 4\n"
             ))
         };
-        assert!(!says("CPU Graphics Audio Network "));
-        assert!(says("CPU Network ") && says("CPU "));
-        // Not known is not dark.
-        assert!(!says("") && !says_dark("") && !says_dark("pmset: no such option"));
+        assert_eq!(says("CPU Graphics Audio Network "), Some(false));
+        assert_eq!(
+            (says("CPU Network "), says("CPU ")),
+            (Some(true), Some(true))
+        );
+        assert_eq!((says(""), says_dark("pmset: no such option")), (None, None));
     }
 }

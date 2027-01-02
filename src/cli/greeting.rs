@@ -59,6 +59,7 @@ const STAYS: Duration = Duration::from_secs(20);
 /// A longer file is no prompt: an argument has a limit too (128 KB on Linux).
 const PROMPT_MAX: u64 = 100 * 1024;
 const LOG: &str = "greeting.log";
+const NO_NETWORK: &str = "there is no network: it opens once there is one, or after 10 minutes";
 
 // ── Opening one ─────────────────────────────────────────────────────────────
 
@@ -214,6 +215,10 @@ fn open_today(g: &GreetingConfig, by: By) -> Result<Outcome> {
         if let Some(c) = c.filter(|c| c.placement.is_some() || c.is_asleep()) {
             return start_over(g, t, c, &mut all, &lock);
         }
+        // The gather takes a list that can't be read for an empty one.
+        if asleep::running_claude(&t.id).is_some() {
+            bail!("its conversation runs, and its window can't be found");
+        }
     }
 
     let ready = prepare(g)?;
@@ -319,32 +324,40 @@ fn last_lines(pane: &str) -> Option<String> {
 /// How the last run of `t` stands now.
 fn look_at(t: &Try) -> Run {
     let live = live(&t.id);
+    let judge = |lines: &[u8], unchanged| {
+        let lines = lines.split(|b| *b == b'\n');
+        let lines = lines.filter_map(|l| serde_json::from_slice(l).ok());
+        greeting::judge(lines, live, unchanged, t.began())
+    };
     // After its Claude: what that one wrote until then is in it.
     let found = crate::common::jsonl::transcripts_of(&t.id);
     let changed = |p: &std::path::PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let Some(path) = found.iter().max_by_key(|p| changed(p)) else {
-        return greeting::judge(std::iter::empty(), live, Duration::ZERO);
+        let began = DateTime::parse_from_rfc3339(t.began()).ok();
+        let ago = began.and_then(|b| Utc::now().signed_duration_since(b).to_std().ok());
+        return judge(&[], ago.unwrap_or_default());
     };
     let unchanged = changed(path).and_then(|t| t.elapsed().ok());
-    let Ok(bytes) = std::fs::read(path) else {
-        return Run::Works;
-    };
-    let lines = bytes.split(|b| *b == b'\n');
-    let lines = lines.filter_map(|l| serde_json::from_slice(l).ok());
-    greeting::judge(lines, live, unchanged.unwrap_or_default())
+    match std::fs::read(path) {
+        Ok(text) => judge(&text, unchanged.unwrap_or_default()),
+        // Nothing new is known.
+        Err(_) => t.broke.clone().map_or(Run::Works, Run::Broke),
+    }
 }
 
 fn live(id: &str) -> Live {
-    use crate::common::claude_sessions::{load_all, ClaudeSessionStatus as Status};
-    if asleep::running_claude(id).is_none() {
-        return match starts(id) {
-            true => Live::Unknown,
-            false => Live::Gone,
+    use crate::common::claude_sessions::{for_pid, ClaudeSessionStatus as Status};
+    let Some(pid) = asleep::running_claude(id) else {
+        // Without a list of the processes none of them is there.
+        let listed = !crate::common::process::build_cmdline_map().is_empty();
+        return match listed && !starts(id) {
+            true => Live::Gone,
+            false => Live::Unknown,
         };
-    }
-    let all = load_all();
-    let mine = all.iter().find(|r| r.session_id.as_deref() == Some(id));
-    match mine.and_then(|r| r.status) {
+    };
+    // Of that process: one that was killed leaves its record behind.
+    let record = for_pid(pid).filter(|r| r.session_id.as_deref() == Some(id));
+    match record.and_then(|r| r.status) {
         Some(Status::Idle) => Live::Idle,
         Some(_) => Live::Works,
         None => Live::Unknown,
@@ -358,18 +371,20 @@ fn note_run(g: &GreetingConfig, record: &mut Record, today: NaiveDate, id: Optio
     let Some(id) = id.map(str::to_string) else {
         return false;
     };
-    let t = record.tries.iter_mut().find(|t| t.id == id && !t.done);
-    let Some(t) = t else {
+    let Some(t) = record.find_mut(&id).filter(|t| !t.done) else {
         return false;
     };
     let run = look_at(t);
     if !t.note(&run) {
         return false;
     }
+    let why = t.broke.as_ref().map_or("", |b| b.why.as_str());
     let how = match &run {
         Run::Done => "is done: it has its answer, or a person wrote in it".to_string(),
         Run::Works => "works again".to_string(),
-        Run::Broke(b) => format!("began at {} and has no answer: {}", clock(t.began()), b.why),
+        Run::Broke(_) | Run::Untold => {
+            format!("began at {} and has no answer: {why}", clock(t.began()))
+        }
     };
     append_log(
         LOG,
@@ -416,29 +431,21 @@ fn start_over(
     }
     let now = Local::now();
     let message = once_more(t, &now);
-    let change = |all: &mut Greetings, f: &dyn Fn(&mut Try)| {
-        let tries = &mut all.of_mut(&g.project).tries;
-        let t = tries.iter_mut().find(|x| x.id == t.id);
-        t.map(|t| {
-            f(t);
-            t.clone()
-        })
-    };
+    let missing = || anyhow!("{} is not on record", t.id);
     // On disk first, as for a start. A hive that ends from here on leaves a run without an
-    // answer behind, and the next look finds that in the transcript.
+    // answer behind, and the next look sees that it was not told.
+    let now_on = all.of_mut(&g.project).find_mut(&t.id).ok_or_else(missing)?;
     let at = now.to_utc().to_rfc3339_opts(SecondsFormat::Secs, true);
-    change(all, &|t| {
-        t.again.push(at.clone());
-        t.broke = None;
-    });
+    now_on.again.push(at);
+    now_on.broke = None;
+    let now_on = now_on.clone();
     all.save(lock)?;
-    if let Err(e) = tell(&t.id, &message) {
+    if let Err(e) = tell(&now_on, &message) {
         let why = format!("it could not be told to start over: {e:#}");
-        change(all, &|t| {
-            t.broke = Some(Broke {
-                why: why.clone(),
-                ..Broke::default()
-            })
+        let t = all.of_mut(&g.project).find_mut(&t.id).ok_or_else(missing)?;
+        t.broke = Some(Broke {
+            why: why.clone(),
+            ..Broke::default()
         });
         all.save(lock)?;
         bail!(why);
@@ -453,14 +460,13 @@ fn start_over(
             which(&all.of(&g.project), now.date_naive())
         ),
     );
-    let t = change(all, &|_| ());
-    t.map(Outcome::Again)
-        .ok_or_else(|| anyhow!("it is not on record"))
+    Ok(Outcome::Again(now_on))
 }
 
-/// Type `message` into conversation `id`, which is woken first when it sleeps. Only into the
+/// Type `message` into the conversation of `t`, which is woken first when it sleeps. Only into the
 /// empty input box of a Claude that says it is idle.
-fn tell(id: &str, message: &str) -> Result<()> {
+fn tell(t: &Try, message: &str) -> Result<()> {
+    let id = t.id.as_str();
     let _lock = asleep::locked(id)?;
     let reg = gather_conversations();
     if reg.conversations.get(id).is_some_and(|c| c.is_asleep()) {
@@ -484,6 +490,11 @@ fn tell(id: &str, message: &str) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(500));
     };
+    // Again: the wake and the wait for its box took a while.
+    crate::common::foreman::check(id)?;
+    if look_at(t) == Run::Done {
+        bail!("a person wrote in it meanwhile");
+    }
     match announce(id, &pane, message, false)? {
         Announced::Submitted => Ok(()),
         Announced::PromptOpened => bail!("a question opened in its window"),
@@ -544,10 +555,26 @@ pub struct Watch {
 struct Seen {
     /// What the log was told already: what is wrong now is wrong in the next pass too.
     said: HashSet<String>,
-    /// Since when there is no network. This clock stands still while the Mac sleeps.
-    offline: Option<Instant>,
+    offline: Offline,
     /// The run of each project that is at work.
     at_work: HashMap<String, AtWork>,
+}
+
+/// How long a start has been waiting for a network.
+#[derive(Default)]
+struct Offline(Option<(Instant, Instant)>);
+
+impl Offline {
+    /// Another look at `now` found none: is the wait over? Looks that are further apart than two
+    /// passes are not one wait. This clock stands still while the Mac sleeps.
+    fn is_over(&mut self, now: Instant) -> bool {
+        let wait = self
+            .0
+            .filter(|(_, last)| now.duration_since(*last) < 3 * EVERY);
+        let first = wait.map_or(now, |(first, _)| first);
+        self.0 = Some((first, now));
+        now.duration_since(first) >= OFFLINE_MAX
+    }
 }
 
 struct AtWork {
@@ -594,6 +621,9 @@ impl Watch {
             );
             return;
         };
+        // One that was taken out of the file is not followed any more.
+        let set_up = |project: &String| config.greetings.iter().any(|g| g.project == *project);
+        open_up(&self.seen).at_work.retain(|p, _| set_up(p));
         if config.greetings.is_empty() {
             return;
         }
@@ -612,7 +642,7 @@ impl Watch {
         });
     }
 
-    /// Once a minute, and not while a pass runs.
+    /// Once a minute, or every [`FOLLOW`] while one is at work, and not while a pass runs.
     fn is_time(&mut self, now: Instant) -> bool {
         let every = match self.follows.load(Ordering::Acquire) {
             true => FOLLOW,
@@ -641,7 +671,7 @@ fn is_news(seen: &Mutex<Seen>, what: &str) -> bool {
 }
 
 /// Look at the run that is at work, and keep the Mac awake for it. One from before midnight is
-/// followed to its end too.
+/// followed for as long as the Mac is kept awake for it.
 fn follow(g: &GreetingConfig, seen: &Mutex<Seen>) -> Result<()> {
     let today = Local::now().date_naive();
     let followed = open_up(seen).at_work.get(&g.project).map(|w| w.id.clone());
@@ -679,10 +709,20 @@ fn follow(g: &GreetingConfig, seen: &Mutex<Seen>) -> Result<()> {
             let began = t.began().to_string();
             let known = seen.at_work.get(&g.project);
             if known.is_none_or(|w| w.id != t.id || w.began != began) {
+                let awake = KeepAwake::start(left);
+                if awake.is_none() && cfg!(target_os = "macos") {
+                    append_log(
+                        LOG,
+                        &format!(
+                            "{}: `caffeinate` did not start: the Mac may sleep",
+                            g.project
+                        ),
+                    );
+                }
                 let work = AtWork {
                     id: t.id,
                     began,
-                    _awake: KeepAwake::start(left),
+                    _awake: awake,
                 };
                 seen.at_work.insert(g.project.clone(), work);
             }
@@ -706,11 +746,19 @@ fn pass(
             seen,
             &format!("{}: off: in config.toml, {problem}", g.name()),
         );
+        open_up(seen).at_work.remove(&g.project);
         return false;
     }
-    let held = || held(open).or_else(|| offline(seen));
+    let held = || {
+        if let Err(e) = power::is_dark_wake() {
+            let what = "whether the Mac is fully awake can't be told, so it counts as awake";
+            say(seen, &format!("{}: {today}: {what}: {e:#}", g.project));
+        }
+        held(open).or_else(|| offline(seen))
+    };
     let outcome = follow(g, seen).and_then(|()| open_today(g, By::Itself { held: &held }));
     match outcome {
+        // An error of `follow` comes again in the next pass, and is told there.
         Ok(Outcome::Started(_)) => {
             let _ = follow(g, seen);
             let shown = screens.ago().into_keys().collect();
@@ -738,10 +786,12 @@ fn pass(
             why,
             ..
         })) => {
-            let why = format!(
-                "{why}. The next try comes at {}, and `hive greeting` tries at once",
-                at.format("%H:%M")
-            );
+            // Only today's is tried again.
+            let next = match at > Local::now().time() {
+                true => format!("The next try comes at {}", at.format("%H:%M")),
+                false => "It is not tried again today".to_string(),
+            };
+            let why = format!("{why}. {next}, and `hive greeting` tries at once");
             no_greeting(g, today, &why, seen);
         }
         Ok(Outcome::Not(_) | Outcome::Busy) => {}
@@ -766,23 +816,19 @@ fn pass(
 /// things up with (its connectors) is only loaded when it starts.
 fn offline(seen: &Mutex<Seen>) -> Option<String> {
     let start = Instant::now();
-    loop {
-        if power::is_online() {
-            open_up(seen).offline = None;
+    while !power::is_online() {
+        if start.elapsed() < ONLINE_WAIT {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        if open_up(seen).offline.is_over(Instant::now()) {
+            append_log(LOG, "there is still no network, and it opens without one");
             return None;
         }
-        if start.elapsed() >= ONLINE_WAIT {
-            break;
-        }
-        std::thread::sleep(Duration::from_secs(1));
+        return Some(NO_NETWORK.into());
     }
-    let since = *open_up(seen).offline.get_or_insert(start);
-    (since.elapsed() < OFFLINE_MAX).then(|| {
-        format!(
-            "there is no network: it opens once there is one, or after {} minutes",
-            OFFLINE_MAX.as_secs() / 60
-        )
-    })
+    open_up(seen).offline = Offline::default();
+    None
 }
 
 /// Why nothing opens by itself now, though it is due.
@@ -790,7 +836,10 @@ fn held(open: bool) -> Option<String> {
     let listed = || OpenWindowsState::load_strict().map(|s| s.windows.len());
     let asleep = || {
         let why = "the Mac is asleep with its screen off: it opens once it is awake";
-        power::is_dark_wake().then(|| why.to_string())
+        // In doubt it opens.
+        power::is_dark_wake()
+            .unwrap_or(false)
+            .then(|| why.to_string())
     };
     greeting::held_after_reboot(open, listed()).or_else(asleep)
 }
@@ -846,14 +895,15 @@ pub fn run_greeting(project: Option<String>, no_switch: bool) -> Result<()> {
     let config = read_config()?;
     let g = choose(&config.greetings, project.as_deref())?;
     let today = Local::now().date_naive();
-    let mut gone = None;
+    let (mut gone, mut broken) = (None, None);
     if let Some(t) = Greetings::load()?.of(&g.project).opened(today) {
         // One whose run has no answer is run again, whatever the pause.
         let broke = !t.done && matches!(look_at(t), Run::Broke(_));
-        if !broke {
-            if go_to(t, no_switch)? {
-                return Ok(());
-            }
+        if broke {
+            broken = Some(t.clone());
+        } else if go_to(t, no_switch)? {
+            return Ok(());
+        } else {
             gone = Some(t.id.clone());
         }
     }
@@ -865,7 +915,19 @@ pub fn run_greeting(project: Option<String>, no_switch: bool) -> Result<()> {
             .unwrap_or_default()
             .into_keys(),
     );
-    match open_today(g, By::Hand { gone })? {
+    let outcome = open_today(g, By::Hand { gone }).or_else(|e| {
+        // They want to see it, also when it can't be run again. One without a window stays so.
+        let t = broken.filter(|t| {
+            let reg = gather_conversations();
+            let c = reg.conversations.get(&t.id);
+            c.is_some_and(|c| c.placement.is_some())
+        });
+        if let Some(t) = t {
+            go_to(&t, no_switch)?;
+        }
+        Err(e)
+    })?;
+    match outcome {
         Outcome::Started(t) => {
             println!("Opened {} in '{}'", title(t.day), g.project);
             if !go_to(&t, no_switch)? {
@@ -972,19 +1034,21 @@ pub fn run_dry_run(project: Option<String>) -> Result<()> {
         let mut record = all.of(&g.project);
         // As it is now. Only the passes write that down.
         let today = now.date_naive();
-        let last = record.opened(today).filter(|t| !t.done).cloned();
-        if let Some(mut t) = last {
-            t.note(&look_at(&t));
-            if let Some(old) = record.tries.iter_mut().find(|o| o.id == t.id) {
-                *old = t;
-            }
+        let last = record.opened(today).map(|t| t.id.clone());
+        let last = last.and_then(|id| record.find_mut(&id));
+        if let Some(t) = last.filter(|t| !t.done) {
+            t.note(&look_at(t));
         }
         let stands = greeting::standing(&record, g.after, &now);
         println!("{}", g.name());
         if let Some(b) = record.broken(today).and_then(|t| t.broke.as_ref()) {
             println!("  its last run has no answer: {}", b.why);
         }
-        for line in explain(g, &stands, now.date_naive(), cannot, held.clone()) {
+        let mut held = held.clone();
+        if stands == Standing::Due && held.is_none() && !power::is_online() {
+            held = Some(NO_NETWORK.into());
+        }
+        for line in explain(g, &stands, today, cannot, held) {
             println!("  {line}");
         }
     }
@@ -1087,6 +1151,19 @@ mod tests {
         });
         assert!(pass.join().is_err());
         assert!(w.is_time(at(201)));
+    }
+
+    #[test]
+    fn a_wait_for_a_network_is_over_after_ten_minutes_and_the_next_one_is_a_new_one() {
+        let t = Instant::now();
+        let at = |m: u64| t + Duration::from_secs(60 * m);
+        let mut o = Offline::default();
+        for m in 0..10 {
+            assert!(!o.is_over(at(m)), "{m}");
+        }
+        assert!(o.is_over(at(10)));
+        // The next run of that day, or the next day: nobody looked in between.
+        assert!(!o.is_over(at(16)) && !o.is_over(at(17)));
     }
 
     #[test]

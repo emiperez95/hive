@@ -1488,6 +1488,10 @@ pub(crate) enum Announced {
 /// message, or a `queue-operation` when mid-turn), so that is the receipt: no receipt,
 /// press Enter again — unless a prompt has opened meanwhile, where Enter is an answer.
 /// `already_typed`: an earlier pass left the text in the box; only Enter is needed.
+///
+/// `manager` is the conversation that is typed into. `text` is one line that starts with a
+/// `[hive …]` tag, which the receipt is looked up by. The caller has checked that this is a
+/// moment to type: the text is typed before the first look at the status here.
 pub(crate) fn announce(
     manager: &str,
     target: &str,

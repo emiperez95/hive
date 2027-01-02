@@ -54,7 +54,7 @@ impl World {
         let fake = root.join("bin/claude");
         // A turn takes two seconds, then it is idle. With a file `dies` it ends right after its
         // start, with `works` a turn lasts until that file goes, and with `errs` (fields of the
-        // entry, and its text) it ends in that error.
+        // entry, and its text) it ends in that error. With `deaf` it takes no message.
         std::fs::write(
             &fake,
             format!(
@@ -97,7 +97,7 @@ trap 'exit 0' HUP TERM
 [ -z "$said" ] || turn "$said"
 [ -n "$name" ] && printf '{{"type":"ai-title","aiTitle":"Something else"}}\n' >> "$t"
 idle
-while read -r line; do turn "$line" typed; idle; done
+while read -r line; do [ -e "$root/deaf" ] || turn "$line" typed; idle; done
 "#,
                 root = root.display(),
             ),
@@ -125,7 +125,6 @@ while read -r line; do turn "$line" typed; idle; done
                 .status()
                 .unwrap();
         }
-        let r = root.display();
         std::fs::write(
             root.join("home/.hive/projects.toml"),
             format!(
@@ -994,7 +993,7 @@ fn in_a_dark_wake_it_waits_and_a_mac_that_is_awake_stays_so_for_its_run() {
     }
     let mut w = World::new("dark");
     w.put("power", DARK);
-    // Yesterday's broke just before midnight: nothing is made up for it.
+    // Yesterday's never answered: nothing is made up for it.
     let yesterday = (chrono::Local::now() - chrono::Duration::days(1)).format("%F");
     w.write_tries(&[a_try(&yesterday.to_string(), A, true)]);
     let gone = "the Mac is asleep with its screen off: it opens once it is awake";
@@ -1024,7 +1023,7 @@ fn in_a_dark_wake_it_waits_and_a_mac_that_is_awake_stays_so_for_its_run() {
         (w.kept_awake() == 0).then_some(())
     });
     assert_eq!((w.started().len(), w.tries("proj").len()), (1, 2));
-    assert!(w.tries("proj")[0]["again"].is_null());
+    assert!(w.tries("proj")[1]["again"].is_null());
     assert!(w.log().contains("is done"), "{}", w.log());
 }
 
@@ -1050,6 +1049,11 @@ fn without_a_network_it_waits_for_one() {
         w.log().contains("there is no network").then_some(())
     });
     assert!(w.started().is_empty() && w.tries("proj").is_empty());
+    assert!(
+        w.dry().contains("due, but there is no network"),
+        "{}",
+        w.dry()
+    );
     // It comes while a pass waits for it.
     w.web();
     std::thread::sleep(Duration::from_secs(2));
@@ -1093,6 +1097,9 @@ fn a_run_that_ends_in_an_error_starts_over_in_its_conversation() {
     w.long_ago(false);
     w.started_long_ago();
     w.ok(&["sleep", &id]);
+    // A Claude that was killed leaves its record behind: process 1 is none.
+    let old = json!({"pid": 1, "sessionId": id, "status": "busy", "startedAt": 1});
+    w.put("home/.claude/sessions/1.json", &old.to_string());
     w.remove("errs");
     w.web();
     assert_eq!(w.done(), id);
@@ -1154,6 +1161,59 @@ fn one_that_was_closed_on_an_error_gets_a_new_one_of_the_same_name() {
         tries.len() == 2 && tries.iter().all(|t| t["opened"] == true),
         "{tries:?}"
     );
+}
+
+/// And nobody keeps the Mac awake for a run that takes longer than ten minutes.
+#[test]
+fn one_that_was_closed_while_it_worked_gets_a_new_one() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("midrun");
+    w.open(A);
+    w.put("works", "");
+    w.web();
+    let id = w.opened("proj");
+    w.long_ago(false);
+    let held = w.read("awake");
+    w.web();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(w.read("awake"), held);
+    assert!(w.dry().contains("is at work"), "{}", w.dry());
+    w.close(&id);
+    w.remove("works");
+    w.web();
+    assert_ne!(w.done(), id);
+    assert!(
+        w.log().contains("its Claude ended without an answer"),
+        "{}",
+        w.log()
+    );
+    assert_eq!((w.started().len(), w.tries("proj").len()), (2, 2));
+}
+
+/// The error at the end of its transcript is still the one of the run before.
+#[test]
+fn one_that_does_not_take_the_message_waits_for_its_next_pause() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("deaf");
+    w.put("errs", SLEPT);
+    w.web();
+    w.opened("proj");
+    w.broke(1);
+    w.long_ago(false);
+    w.put("deaf", "");
+    w.web();
+    let t = w.broke(2);
+    let why = t["broke"]["why"].as_str().unwrap();
+    assert!(why.contains("could not be told to start over"), "{why}");
+    // A new dashboard looks again, and keeps to that.
+    w.web();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(w.tries("proj"), [t]);
+    assert!(w.dry().contains("the next try comes in"), "{}", w.dry());
 }
 
 #[test]

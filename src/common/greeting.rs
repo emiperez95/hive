@@ -7,8 +7,8 @@
 //!   two is settled by whether its Claude is there, so a hive that ends in the middle neither
 //!   loses a greeting nor opens a second one.
 //! - **Opened is not done.** How its first turn went is read off its transcript ([`judge`]), and
-//!   what is on record about that is only what was read: an older hive that saves the file
-//!   drops it, and the next look finds it again.
+//!   the next look finds that again when an older hive saved the file and dropped it. Not how
+//!   often it started over (`again`): that count then begins anew.
 //! - **One lock** ([`lock`]) is held from the look at the file to the outcome. Without it nothing
 //!   is started: two `hive web` at once must not open two.
 
@@ -28,7 +28,7 @@ const SLOW_PAUSES: [Duration; 2] = [
     Duration::from_secs(60 * 60),
     Duration::from_secs(4 * 60 * 60),
 ];
-/// How many runs there are in a day at the most.
+/// How many runs a day hive starts by itself, as [`standing`] has it. A person can add more.
 pub const MOST: usize = PAUSES.len() + 1;
 /// A Claude that is idle without an answer for this long has ended its turn, and is not about to
 /// begin it.
@@ -91,6 +91,18 @@ impl Try {
     pub fn note(&mut self, run: &Run) -> bool {
         let (done, broke) = match run {
             Run::Works => (false, None),
+            // What hive wrote down when it could not tell it says more.
+            Run::Untold if self.broke.is_some() => return false,
+            Run::Untold => {
+                let why = "hive ended before it could tell it to start over".into();
+                (
+                    false,
+                    Some(Broke {
+                        why,
+                        ..Broke::default()
+                    }),
+                )
+            }
             Run::Done => (true, None),
             Run::Broke(b) => (false, Some(b.clone())),
         };
@@ -186,6 +198,10 @@ impl Record {
         self.opened(today).filter(|t| !t.done && t.broke.is_some())
     }
 
+    pub fn find_mut(&mut self, id: &str) -> Option<&mut Try> {
+        self.tries.iter_mut().find(|t| t.id == id)
+    }
+
     /// How many runs `today` had, also those that did not start.
     pub fn runs(&self, today: NaiveDate) -> usize {
         self.of_day(today).map(|t| 1 + t.again.len()).sum()
@@ -208,7 +224,7 @@ impl Record {
     }
 
     pub fn settle(&mut self, id: &str, outcome: std::result::Result<(), String>) {
-        if let Some(t) = self.tries.iter_mut().find(|t| t.id == id) {
+        if let Some(t) = self.find_mut(id) {
             t.opened = outcome.is_ok();
             t.failed = outcome.err();
         }
@@ -310,6 +326,9 @@ pub enum Run {
     /// It gave an answer, or a person wrote in it.
     Done,
     Broke(Broke),
+    /// It was to start over, and nothing of that is in its transcript: the error at its end is
+    /// that of the run before.
+    Untold,
 }
 
 /// What its Claude does now.
@@ -328,14 +347,26 @@ enum Last {
     Open,
     Answer,
     Error(Broke),
+    /// An error of the run before the last one.
+    Before,
     /// A person pressed Esc, or its window was closed while it worked.
     Stopped,
 }
 
 /// How a greeting went, by the lines of its transcript from the first one on, what its Claude
-/// does, and how long ago the transcript changed. hive's own messages all start with `[hive`.
-pub fn judge(lines: impl Iterator<Item = Value>, live: Live, unchanged: Duration) -> Run {
+/// does, and how long ago the transcript changed. `began`: when its last run did, by the record.
+/// hive's own messages all start with `[hive`.
+pub fn judge(
+    lines: impl Iterator<Item = Value>,
+    live: Live,
+    unchanged: Duration,
+    began: &str,
+) -> Run {
+    let time = |t: &str| DateTime::parse_from_rfc3339(t).ok();
+    let began = time(began);
+    let before = |v: &Value| v["timestamp"].as_str().and_then(time) < began;
     let mut last = Last::Open;
+    let mut answered = false;
     // A slash command may start a turn (`/brief`) or not (`/login`).
     let mut commanded = false;
     for v in lines {
@@ -353,11 +384,13 @@ pub fn judge(lines: impl Iterator<Item = Value>, live: Live, unchanged: Duration
                     return Run::Done;
                 }
                 last = match text_of(&v["message"]["content"]) {
+                    _ if error && before(&v) => Last::Before,
                     Some(said) if error => Last::Error(error_of(&v, &said)),
                     None if error => Last::Error(error_of(&v, "an error")),
                     Some(_) if v["message"]["stop_reason"] != "tool_use" => Last::Answer,
                     _ => Last::Open,
                 };
+                answered |= matches!(last, Last::Answer);
                 continue;
             }
             Some("user") => {
@@ -387,6 +420,8 @@ pub fn judge(lines: impl Iterator<Item = Value>, live: Live, unchanged: Duration
         } else if asked.starts_with("[Request interrupted") {
             last = Last::Stopped;
         } else if by != "human" || asked.starts_with("<task-notification>") {
+            // Something in the background ended, and Claude goes on. An error from here on counts:
+            // what it said before may have been that it waits for this.
             last = Last::Open;
         } else if !asked.starts_with("[hive") || matches!(last, Last::Answer) {
             return Run::Done;
@@ -404,6 +439,8 @@ pub fn judge(lines: impl Iterator<Item = Value>, live: Live, unchanged: Duration
         (_, Live::Works) => Run::Works,
         (Last::Answer, _) => Run::Done,
         (Last::Error(b), _) => Run::Broke(b),
+        (Last::Before, _) => Run::Untold,
+        (Last::Open, Live::Gone | Live::Idle) if answered => Run::Done,
         (Last::Stopped, live) if live != Live::Gone => Run::Done,
         (Last::Open | Last::Stopped, Live::Gone) => broke("its Claude ended without an answer"),
         (Last::Open, Live::Idle) if unchanged >= QUIET => broke("its turn ended without an answer"),
@@ -681,7 +718,7 @@ mod tests {
         };
         let slept = || error("server_error", "computer_slept", "API Error: Your computer");
         let long = Duration::from_secs(600);
-        let run = |lines: &[Value], live| judge(lines.iter().cloned(), live, long);
+        let run = |lines: &[Value], live| judge(lines.iter().cloned(), live, long, "");
         let why = |r: Run| match r {
             Run::Broke(b) => b.why,
             other => format!("{other:?}"),
@@ -702,7 +739,7 @@ mod tests {
             assert!(why(run(open, Live::Idle)).contains("its turn ended"));
             assert_eq!(run(open, Live::Unknown), Run::Works);
             // It may be about to begin.
-            let just_now = judge(open.iter().cloned(), Live::Idle, Duration::ZERO);
+            let just_now = judge(open.iter().cloned(), Live::Idle, Duration::ZERO, "");
             assert_eq!(just_now, Run::Works);
         }
         // As on 2 January 2027: an `end_turn` that only holds thoughts, then the error.
@@ -726,6 +763,17 @@ mod tests {
             panic!("not broken");
         };
         assert!(b.slow && b.at.is_some() && b.why == "You've hit your limit");
+        let login_over = [hive(), error("authentication_failed", "", "Login expired")];
+        assert!(matches!(run(&login_over, Live::Idle), Run::Broke(b) if b.slow));
+        // An error from before the run that is asked about says nothing of that one.
+        let since = |began: &str| {
+            let lines = [hive(), slept()];
+            judge(lines.into_iter(), Live::Idle, long, began)
+        };
+        assert!(why(since("2027-01-02T08:08:52Z")).contains("Your computer"));
+        assert_eq!(since("2027-01-02T10:56:00Z"), Run::Untold);
+        let mut t = Try::default();
+        assert!(t.note(&Run::Untold) && t.broke.is_some() && !t.note(&Run::Untold));
         // Started over by hive.
         assert_eq!(run(&[hive(), slept(), hive()], Live::Works), Run::Works);
         assert_eq!(
@@ -755,6 +803,10 @@ mod tests {
         for other in [queued, notice, msg] {
             assert!(why(run(&[hive(), slept(), other, slept()], Live::Idle)).contains("API"));
         }
+        // It answered, and was closed when something in the background had just ended.
+        let mut notice = user("x");
+        notice["origin"] = json!({"kind": "task-notification"});
+        assert_eq!(run(&[hive(), answer(), notice], Live::Gone), Run::Done);
         // A login or an exit is no message; a command that Claude answers is one.
         let login = user("<command-name>/login</command-name>");
         let said = user("<local-command-stdout>Login successful</local-command-stdout>");
