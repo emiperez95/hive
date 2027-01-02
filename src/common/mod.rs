@@ -43,6 +43,7 @@ pub mod machine;
 pub mod modes;
 pub mod persistence;
 pub mod ports;
+pub mod power;
 pub mod process;
 pub mod projects;
 // Leftover Workflow agent worktrees/branches and the rules for removing them.

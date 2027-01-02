@@ -403,7 +403,8 @@ pub fn holds_draft(c: &Conversation) -> bool {
     pane.is_some_and(|p| matches!(box_empty(p), Err((Because::Draft, _))))
 }
 
-fn box_empty(pane: &str) -> std::result::Result<(), (Because, String)> {
+/// Is the input box in `pane` on the screen, and empty?
+pub fn box_empty(pane: &str) -> std::result::Result<(), (Because, String)> {
     use crate::common::input_box::{check_empty, DRAFT, STASHED};
     let out = tmux::command()
         .args(["capture-pane", "-e", "-p", "-t", pane])
