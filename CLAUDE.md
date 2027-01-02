@@ -202,6 +202,8 @@ Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. Those with 
   `CLAUDE_CODE_SESSION_ID`, `TMUX` and `TMUX_PANE`: run from a conversation, it would otherwise act on that
   conversation and write into a real profile. Copy `World::cmd` in `tests/ask.rs`, and end its
   server with `support::kill_server`; the older smoke tests don't do all of this.
+- A test command that can start something that stays (a tmux server, `hive web`) goes through
+  `support::isolated`. On macOS it can otherwise hold another test's pipe, and that test never ends.
 - The temp root of the tmux tests is `/tmp` **canonicalized** (`/private/tmp` on macOS): transcripts are filed under
   the resolved path, so with `/tmp` a window reads as not running Claude. Keep it short too: a tmux
   socket path is limited to about 104 bytes.
