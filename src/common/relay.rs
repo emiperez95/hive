@@ -157,6 +157,11 @@ pub struct Feed {
     /// Whether the manager waits for them is known on its own machine only.
     #[serde(default)]
     pub quiet: BTreeMap<String, String>,
+    /// Those of them that are finished and sleep (`common/finished.rs`), and so not in `alive`.
+    /// One writes again after a message, whose post starts the relay, or when a person there
+    /// wakes it: so it is asked for now and then (`RESTING_EVERY`), and not all the time.
+    #[serde(default)]
+    pub resting: Vec<String>,
 }
 
 pub fn feed(manager: &str, after: usize) -> Result<Feed> {
@@ -170,7 +175,7 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
         .filter(|(_, o)| o.reports_to.as_deref() == Some(manager))
         .map(|(id, _)| id.clone())
         .collect();
-    let mut alive = Vec::new();
+    let (mut alive, mut resting) = (Vec::new(), Vec::new());
     let mut quiet = BTreeMap::new();
     if !children.is_empty() {
         let reg = crate::common::conversations::gather_conversations();
@@ -182,14 +187,30 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
                 reports::file_ended(&c.id, "no window");
             }
         }
+        let mut turns = crate::common::finished::Turns::default();
+        // Again, after the look at the windows: one that went to sleep meanwhile had neither a
+        // Claude nor a record of its sleep, and would be taken for closed.
+        let now = ConversationSidecar::load_strict()?;
+        let asleep = |id: &str| {
+            let o = now.conversations.get(id);
+            let seen = reg.conversations.get(id).is_some_and(|c| c.is_asleep());
+            seen || o.is_some_and(|o| o.asleep.is_some())
+        };
+        resting = children
+            .iter()
+            .filter(|id| {
+                let o = now.conversations.get(id.as_str());
+                asleep(id)
+                    && o.is_some_and(|o| crate::common::finished::handed_in(id, o, &mut turns))
+            })
+            .cloned()
+            .collect();
         alive = children
             .iter()
             .filter(|id| {
+                let c = reg.conversations.get(id.as_str());
                 frozen.get(id).is_some()
-                    || reg
-                        .conversations
-                        .get(id.as_str())
-                        .is_some_and(|c| c.runs_here() || c.is_asleep())
+                    || ((asleep(id) || c.is_some_and(|c| c.runs_here())) && !resting.contains(id))
             })
             .cloned()
             .collect();
@@ -211,6 +232,7 @@ pub fn feed(manager: &str, after: usize) -> Result<Feed> {
         children,
         alive,
         quiet,
+        resting,
     })
 }
 
@@ -238,12 +260,20 @@ pub fn post(input: &str) -> PostAnswer {
             answer.unreadable += 1;
             continue;
         };
+        let to = m.to.clone().unwrap_or_default();
         let outcome = match &sidecar {
             Ok(sc) => post_one(&id, m, sc),
             Err(e) => Err(anyhow!("{e}")),
         };
         match outcome {
-            Ok(None) => answer.posted.push(id),
+            Ok(None) => {
+                let note = reports::only_filed(&to);
+                answer.notes.extend(note.map(|why| Refusal {
+                    id: id.clone(),
+                    why,
+                }));
+                answer.posted.push(id)
+            }
             Ok(Some(why)) => answer.refused.push(Refusal { id, why }),
             Err(e) => answer.failed.push(Refusal {
                 id,
@@ -570,6 +600,12 @@ struct RelayState {
     /// The ones that slept there without a report ([`Feed::quiet`]).
     #[serde(default)]
     quiet: BTreeMap<String, String>,
+    /// The finished ones that slept there ([`Feed::resting`]).
+    #[serde(default)]
+    resting: Vec<String>,
+    /// When the sweep last asked for those (epoch seconds).
+    #[serde(default)]
+    swept: i64,
 }
 
 /// Since when child `id` of `manager` sleeps on `remote` without a report, as of the last pass.
@@ -676,6 +712,13 @@ fn post_pending(r: &RemoteConfig, manager: &str, state: &mut RelayState) -> Resu
         }
     }
     for id in &acked.posted {
+        // It may write again now, also one that was finished: the next feed says so.
+        let to = out.iter().find(|m| m.id.as_ref() == Some(id));
+        if let Some(to) = to.and_then(|m| m.to.clone()) {
+            if !state.alive.contains(&to) {
+                state.alive.push(to);
+            }
+        }
         if !state.posted.contains(id) {
             state.posted.push(id.clone());
         }
@@ -755,6 +798,9 @@ pub struct PostAnswer {
     /// Lines it could not read at all (no id to answer for).
     #[serde(default)]
     pub unreadable: usize,
+    /// Posted ones that nobody reads for now, and why (`reports::only_filed`).
+    #[serde(default)]
+    pub notes: Vec<Refusal>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -864,6 +910,7 @@ pub fn pass(r: &RemoteConfig, manager: &str) -> Result<usize> {
     state.pulled = feed.total;
     state.alive = feed.alive.clone();
     state.quiet = feed.quiet.clone();
+    state.resting = feed.resting.clone();
     save_state(manager, &r.name, &state)?;
     n += never_started(manager, &r.name, &feed.children);
     // Said, not returned: the lines brought in must still be announced (the caller starts
@@ -967,6 +1014,31 @@ pub fn ensure(manager: &str) {
     }
 }
 
+/// How often a child that is finished and sleeps on another machine is asked for.
+const RESTING_EVERY: i64 = 10 * 60;
+
+/// One pass to each remote where nothing but finished children of `manager` sleep, if it is time.
+/// A person there can wake one, and it reports again.
+fn look_at_resting(manager: &str) {
+    let now = chrono::Utc::now().timestamp();
+    for remote in remotes_of(manager) {
+        let mut state = load_state(manager, &remote);
+        let due = !state.resting.is_empty() && now - state.swept >= RESTING_EVERY;
+        if !due || running(manager, &remote) || needed(manager, &remote) {
+            continue;
+        }
+        // Before the pass, and also when it fails: the next one has its time too.
+        let noted = lock(manager, &remote).and_then(|_l| {
+            state = load_state(manager, &remote);
+            state.swept = now;
+            save_state(manager, &remote, &state)
+        });
+        if noted.is_ok() {
+            let _ = reports::spawn_detached(&["relay", "pull", &remote, manager]);
+        }
+    }
+}
+
 /// Restart the relays that died with nobody to notice: a reboot, a tmux server restart (a
 /// relay runs under `run-shell -b`), the week's limit. A manager frozen by `hive wait` runs
 /// nothing that would start one, and its remote child counts as out until a report comes,
@@ -984,6 +1056,7 @@ pub fn sweep() {
     managers.dedup();
     for m in managers {
         ensure(m);
+        look_at_resting(m);
         // Frozen by its own wait: a delivery that died after the lines came in would leave
         // it asleep for good. `deliver` checks the wake and does nothing when it is not due.
         let waits = sidecar
@@ -1001,7 +1074,8 @@ pub fn sweep() {
 /// stderr) which did not answer; their lines come with a later pass.
 pub fn pull_now(manager: &str) {
     for remote in remotes_of(manager) {
-        if !needed(manager, &remote) {
+        let resting = || !load_state(manager, &remote).resting.is_empty();
+        if !needed(manager, &remote) && !resting() {
             continue;
         }
         let r = match crate::common::remote::find_remote(&remote) {

@@ -39,6 +39,8 @@ todos, `post-delete` hook.
 - `--force` skips the question and drops uncommitted changes and unpushed commits. Automatic callers check
   first (`hive close --delete-worktree`, `why_kept`): the registered branch, `HEAD`, uncommitted changes,
   submodules (their commits are not checked, so they keep it), and other Claudes in that session or directory.
+- `hive wt delete` removes the registered branch only. `hive close --delete-worktree` also removes merged branches that were
+  made there ([children.md](children.md#acting-on-yourself)).
 
 ## Prune (`hive wt prune`)
 

@@ -242,8 +242,9 @@ pub enum Command {
         /// Switch the tmux client to the new conversation (default: stay)
         #[arg(long)]
         switch: bool,
-        /// Ship mode: the child builds, tests, opens and reviews a PR, reports and
-        /// removes itself, asking only for product / irreversible / costly decisions.
+        /// Ship mode: the child builds, tests, opens and reviews a PR, reports and sleeps in its
+        /// window, asking only for product / irreversible / costly decisions. After the merge:
+        /// `hive close --id <child> --delete-worktree`.
         /// Started with `--permission-mode auto`. Needs --model and --effort.
         #[arg(long, conflicts_with = "discuss")]
         ship: bool,
@@ -315,7 +316,8 @@ pub enum Command {
     },
     /// Report finished work back to the manager that spawned this conversation. hive
     /// attaches the branch, commits ahead and whether the tree is clean (not after
-    /// `hive ask`, whose checkout is shared).
+    /// `hive ask`, whose checkout is shared). At the end of that turn the conversation goes to
+    /// sleep in its window, if nothing would be lost; a message wakes it, and it reports again.
     Report {
         /// Reporting conversation (default: the Claude conversation running this command)
         #[arg(long)]
@@ -326,7 +328,8 @@ pub enum Command {
     },
     /// Send a message to another conversation: its id (or 8-char prefix), `parent`
     /// or `child:<branch>`. It lands in that conversation's inbox and a pointer is
-    /// typed into its window when that is safe. Prints the message id.
+    /// typed into its window when that is safe; a sleeping one is woken. Prints the message id,
+    /// and says so when it is closed or frozen and nobody reads the message for now.
     Msg {
         /// Who to: a conversation id, `parent` or `child:<branch>` (not with --reply-to)
         to: Option<String>,
@@ -459,7 +462,9 @@ pub enum Command {
         now: bool,
         /// Then `hive wt delete` its worktree — only when every commit, on its branch and
         /// on what is checked out, is on a remote, nothing is uncommitted and no other
-        /// Claude runs there. Refused while it has children out.
+        /// Claude runs there. Refused while it has children out. Merged branches that were
+        /// made in the worktree go too. With the --id of another conversation nothing is
+        /// closed when the worktree has to stay (--now closes it in any case).
         #[arg(long)]
         delete_worktree: bool,
     },
@@ -480,6 +485,9 @@ pub enum Command {
         /// others stay awake (`[sleep]` in ~/.hive/config.toml: auto = "off", "log" or "on")
         #[arg(long, conflicts_with_all = ["id", "now"])]
         dry_run: bool,
+        /// The step `hive report` leaves for the end of its turn: not one on a screen or pinned
+        #[arg(long, hide = true, requires = "now")]
+        reported: bool,
     },
     /// Load Claude for a sleeping conversation, in its window (nobody's screen moves)
     Wake { id: String },

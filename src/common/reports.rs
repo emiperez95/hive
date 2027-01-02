@@ -361,6 +361,17 @@ impl Inbox {
         read_lines(&self.file())
     }
 
+    /// [`load`](Self::load), for what acts on a message *not* being there. No file is an empty
+    /// inbox; one that can't be read, or a line that can't, is an error.
+    pub fn load_strict(&self) -> Result<Vec<Report>> {
+        match std::fs::read_to_string(self.file()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            text => text.map(drop)?,
+        }
+        let lines = self.load().into_iter().collect::<Option<Vec<_>>>();
+        lines.ok_or_else(|| anyhow!("a line in the inbox of {} can't be read", self.manager))
+    }
+
     pub fn state(&self) -> InboxState {
         std::fs::read_to_string(self.state_file())
             .ok()
@@ -704,18 +715,22 @@ pub fn brief(
          see it, read ~/.hive/modes/ship.md). In short: build it, decide reversible \
          technical questions yourself, ask your manager only for product decisions, \
          irreversible steps or costs (`hive msg parent --wait -- '<question>'`), test, \
-         commit, push, open a PR, review it, then run `hive report -- 'PR #<n>: …'` \
-         ONCE and `hive close --delete-worktree` last. If you are blocked and cannot \
-         finish, report with a summary that starts with BLOCKED: and says what you need."
+         commit, push, open a PR, review it, then run `hive report -- 'PR #<n>: …'` and \
+         end your turn. You then sleep in your window; don't close it or remove the \
+         worktree, which the manager does after the merge. A message with more work wakes \
+         you: do it and report again. If you are blocked and cannot finish, report with a \
+         summary that starts with BLOCKED: and says what you need."
     } else {
         "When the work is finished: commit it on this branch (do not merge or push \
-         unless the brief says so), then run this ONCE and end your turn:\n\n    \
+         unless the brief says so), then run this and end your turn:\n\n    \
          hive report -- '<what you did, how you verified it, anything the manager must \
          know before merging>'\n\n\
          That command is the only way the manager learns you are done — going idle \
          tells it nothing. If you are blocked and cannot finish, run it with a summary \
          that starts with BLOCKED: and says what you need. To ask the manager something \
-         on the way: `hive msg parent --wait -- '<question>'`."
+         on the way: `hive msg parent --wait -- '<question>'`.\n\n\
+         After the report you sleep in your window. Don't close it. A message with more \
+         work wakes you: do it, and report again."
     };
     format!("{head}{tail}")
 }
@@ -771,8 +786,8 @@ pub fn plan_rules(via: PlanVia, session: &str) -> String {
              exactly (which files, what is sent, what is bought, what is deleted). The human \
              answers in THIS window, not the manager. So {} Approved: do exactly what the plan lists, deletions and the like included, \
              without asking again through the manager; anything else that needs a yes still \
-             does. Plan mode does not stop you from running `hive msg`, `hive inbox`, `hive \
-             report` and `hive close`: use them when you have a question, or when there is \
+             does. Plan mode does not stop you from running `hive msg`, `hive inbox` and \
+             `hive report`: use them when you have a question, or when there is \
              nothing to approve or the human says to drop it.",
             plan_waiting_rule(session)
         ),
@@ -803,8 +818,9 @@ pub fn ask_brief(
          the brief, and save what is worth keeping in the project's own files the way they \
          ask for. Ask the manager before anything that leaves the machine, spends money or \
          deletes something (`hive msg parent --wait -- '<question>'`). Then run `hive report \
-         -- '<the answer itself>'` ONCE — it is all the manager gets, so it must stand alone \
-         — and `hive close` last. If you are blocked, report with a summary that starts with \
+         -- '<the answer itself>'` — it is all the manager gets, so it must stand alone — and \
+         end your turn. You then sleep in your window; don't close it. A follow-up wakes you: \
+         answer it with another report. If you are blocked, report with a summary that starts with \
          BLOCKED: and says what you need.{plan}",
         m = short(manager),
         task = task.trim(),
@@ -862,6 +878,30 @@ pub fn deliver_after_reopen(id: &str) {
     }
 }
 
+/// Why a message that was just filed for `to` is read by nobody for now: it is closed, or set
+/// aside. `None` when it runs, starts, or sleeps, which the message ends.
+pub fn only_filed(to: &str) -> Option<String> {
+    let sidecar = crate::common::registry::ConversationSidecar::load();
+    let o = sidecar.conversations.get(to);
+    if o.is_some_and(starting) {
+        return None;
+    }
+    let reg = crate::common::conversations::gather_conversations();
+    let c = reg.conversations.get(to);
+    if c.is_some_and(|c| c.runs_here() || c.is_asleep()) {
+        return None;
+    }
+    if !c.is_some_and(|c| c.is_frozen()) {
+        let why = "it is CLOSED, so this was only filed: it reads it once someone opens it again";
+        return Some(why.into());
+    }
+    // It may be this message that it was frozen for, by an older hive.
+    if o.and_then(armed_wait).is_some() {
+        return None;
+    }
+    Some("it is FROZEN, so this was only filed: it reads it once someone thaws it".into())
+}
+
 // ── Waiting: a manager that freezes itself until its children are done ──────────────
 
 /// What a waiting manager wakes on.
@@ -905,6 +945,13 @@ pub struct Wait {
     /// `Reply`: the message whose reply it waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msg: Option<String>,
+}
+
+impl Wait {
+    /// It was asked for in a turn that is ending: its own step is about to act on it.
+    pub fn is_coming(&self) -> bool {
+        !self.armed && secs_since(&self.at).is_some_and(|s| s < UNARMED_HOLD_SECS)
+    }
 }
 
 /// How long an unarmed wait holds a pointer back: the deferred freeze gives up after
@@ -2018,7 +2065,7 @@ mod tests {
     }
 
     #[test]
-    fn an_asked_conversation_is_told_it_has_no_branch_and_to_answer_and_close() {
+    fn an_asked_conversation_is_told_it_has_no_branch_and_to_answer_and_sleep() {
         let b = ask_brief(
             "0123456789abcdef",
             "/p/net",
@@ -2032,7 +2079,8 @@ mod tests {
         assert!(b.contains("Your brief:\nIs the NAS up?\n- why\n\nYou run in TASK MODE"));
         for s in [
             "hive report",
-            "hive close",
+            "You then sleep in your window; don't close it",
+            "A follow-up wakes you",
             "hive msg parent --wait",
             "BLOCKED:",
         ] {
@@ -2320,7 +2368,8 @@ mod tests {
         assert!(b.contains("only on an explicit yes run `hive mode ship`"));
         assert!(!b.contains("hive close --delete-worktree"));
         let s = brief("0123456789abcdef", "/wt/x", "x", "seed", Some(Mode::Ship));
-        assert!(s.contains("SHIP MODE") && s.contains("hive close --delete-worktree"));
+        assert!(s.contains("SHIP MODE") && s.contains("don't close it or remove the worktree"));
+        assert!(s.contains("do it and report again") && !s.contains("hive close"));
         // Another mode on a spawned child is a plain child.
         let o = brief(
             "0123456789abcdef",

@@ -63,6 +63,10 @@ pub struct SessionView {
     /// `host` is not answering: this is the last state that was seen of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreachable: bool,
+    /// No Claude runs in it, and it is the worktree of a child that is finished
+    /// (`WindowView::finished`): its Claude ended, the window is still there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<crate::common::finished::Finished>,
     /// One entry per Claude instance running in this tmux session. When more than
     /// one window is present the web dashboard renders the session as an accordion
     /// so a specific window can be selected. Empty when no Claude is running.
@@ -176,6 +180,15 @@ pub struct WindowView {
     /// (`mark_hideable`). False from an older dashboard: then nothing is hidden.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hideable: bool,
+    /// It is a finished child (`common/finished.rs`) and wants nothing of a person, so the lists
+    /// fold it away, and under what (`mark_finished`). The client keeps the one on its screen.
+    /// Absent from an older dashboard: then nothing is folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<crate::common::finished::Finished>,
+    /// It reported, and nothing came to it since (`finished::handed_in`). False while it works:
+    /// its transcript is not read then. For `mark_pings` and `mark_finished`, so it is not sent.
+    #[serde(skip)]
+    pub handed_in: bool,
     /// Automatic sleep would end this Claude, and something is in the way: what, as of its last
     /// look. Absent for one in use, and when automatic sleep is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]

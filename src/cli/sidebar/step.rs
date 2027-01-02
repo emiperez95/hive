@@ -83,7 +83,9 @@ pub fn step(
         c.skipped = false;
     }
     let hidden = prefs.hidden(&convs, |c| here.is_on(c));
-    let items = model::build_items(&prefs.list(&hidden), &convs, &lists.frozen, &projects);
+    let shown = model::finished_on_screen(&convs, |c| here.is_on(c));
+    let list = prefs.list(&hidden, &shown);
+    let items = model::build_items(&list, &convs, &lists.frozen, &projects);
 
     let row = |i: usize| match items[i] {
         Item::Conv { idx, .. } => Some(&convs[idx]),
@@ -359,6 +361,35 @@ mod tests {
             assert_eq!(w.round("%1", true), "%1 %4", "{view:?}");
             // The one on screen keeps its row, so a step starts there.
             assert_eq!((w.next("%2"), w.prev("%3")), ("%4".into(), "%1".into()));
+        }
+    }
+
+    #[test]
+    fn finished_children_are_passed_over_and_visited_while_their_fold_is_open() {
+        for view in [View::Live, View::Attention, View::Recent, View::Projects] {
+            let done = |pane: &str, index: &str, ranks| {
+                let mut w = asleep(win(pane, index, ranks));
+                w["marks"] = json!({ "reports_to": "id%1" });
+                w["finished"] = json!({ "manager": "id%1", "project": "ant" });
+                w
+            };
+            let all = [session(
+                "ant",
+                &[
+                    win("%1", "1", (0, 0)),
+                    win("%2", "2", (1, 1)),
+                    done("%3", "3", (2, 2)),
+                    done("%4", "4", (3, 3)),
+                ],
+            )];
+            let mut w = world(view, &all);
+            w.prefs.expanded.insert("ant".into());
+            assert_eq!(w.round("%1", true), "%1 %2", "{view:?}");
+            // From one of them, which has its row while it is on the screen.
+            assert_ne!(w.next("%3"), "%4", "{view:?}");
+            w.prefs.finished_open.insert("id%1".into());
+            assert_eq!(w.round("%1", true), "%1 %3 %4 %2", "{view:?}");
+            assert_eq!(w.round("%1", false), "%1 %2 %4 %3", "{view:?}");
         }
     }
 

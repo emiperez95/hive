@@ -74,6 +74,29 @@ Both answer from the server's data, so the sidebar and the phone page agree (`ra
 - A sidebar newer than the running dashboard gets no `recent_rank` and says to restart `hive web`; until then
   nothing is hidden either.
 
+## Finished children
+
+A child that reported and sleeps ([children.md](children.md#after-the-report)) is left out of every view. Under the conversation that
+started it stands one dim line, `▸ 2 finished`, and a click opens and closes it.
+
+- **The dashboard decides who is finished** (`mark_finished`, sent as `finished`: the manager's id, and its project). Not one with an
+  unread message, an owed reply, a ping nobody saw or a wait, nor one that started a listed conversation that isn't finished itself. Another
+  machine's rows never are: their messages and reports are not on the wire.
+- **The end of the turn that reported is no ping** (`handed_in` in `mark_pings`): it is the manager's news. With a ping, no such
+  row would ever be folded.
+- The client keeps the one on the screen in its usual place while the fold is closed. In an open fold it stays there: a visit must
+  move no row under `Ctrl+n`.
+- **Where the line goes** (`model::fold_finished`): after the manager's other children. Without a row for the manager, at the end of its
+  project; without that either, at the end of the list, with the project's name. A finished child of a finished child is counted
+  where the line can be seen.
+- The counts of live ones, tiers, projects and `N children` leave them out. "Hide sleeping" doesn't count or hide them: their fold says
+  whether they show.
+- What is open is in `sidebar.json` (`finished_open`), so `Ctrl+n` / `Ctrl+p` pass a closed fold and visit an open one.
+- **A worktree session whose Claude ended** is folded too (`SessionView::finished`), when that child was the last conversation there.
+- With an older dashboard nothing is folded. An older sidebar lists them all, as before.
+- The phone page does the same in all its lists. There an open fold is not remembered, and the line for a manager without a card ends the
+  Live list.
+
 ## The list
 
 - Counts of "one conversation in this worktree" are per list, by what that list draws: such a row sits

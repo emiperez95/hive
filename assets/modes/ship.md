@@ -36,8 +36,12 @@ ship`, and injects this text again after a compact or resume. If you are told
    you agree with, say why in the PR for what you don't, and push.
 6. **Report**: `hive report -- 'PR #<n>: <one line> — <how it was verified, what the
    reviewer should look at>'`.
-7. **Remove yourself**: `hive close --delete-worktree` as the LAST command, then end
-   your turn. hive deletes the worktree only when every commit is on the remote.
+7. **Then end your turn.** hive puts you to sleep in your window; don't close it and don't
+   remove your worktree: your manager does both after the merge. (Unless the brief says
+   otherwise.) Leave nothing running in the background, or you stay awake.
+8. **More work can come**: a message wakes you, with all you know. Do it, push it to the
+   same PR (to a new one when that is merged), and **report again** (6). Until you do, your
+   manager doesn't know that it is done.
 
 - **Delegate down.** Mechanical work — renames, file moves, collecting screenshots,
   running the tests and summarising their output — goes to subagents on an explicit
@@ -45,7 +49,7 @@ ship`, and injects this text again after a compact or resume. If you are told
   already held to this by the tiering hook; on a plain Agent call, set `model`
   yourself, or it runs on yours.
 - Spawn children (`hive spawn … --ship`, with `--model` / `--effort`) only for truly independent parts; merge them
-  into your branch yourself; one PR per feature. Never close yourself while children
-  are still out (`hive children`); `hive wait --all` waits for them.
+  into your branch yourself; one PR per feature. Don't report while children are still out
+  (`hive children`); `hive wait --all` waits for them.
 - Messages that arrive (`[hive msg] …`) are read with `hive inbox`. Answer the ones
   that need a reply with `hive msg --reply-to <id> -- …`.

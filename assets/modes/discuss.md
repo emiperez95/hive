@@ -31,11 +31,10 @@ protocol and wait for instructions.
    ```
 
    It prints the ship protocol: follow it from there (build, test, PR, review,
-   `hive report`, `hive close --delete-worktree`). The plan agreed here is your
-   brief, and the human is still in this window for a product question. Keep the
-   plan file out of the commits, and delete it before `hive close
-   --delete-worktree`: an untracked file makes the worktree dirty, and a dirty
-   worktree is not removed.
+   `hive report`). The plan agreed here is your brief, and the human is still in this
+   window for a product question. Keep the plan file out of the commits, and delete it
+   before you report: an untracked file makes the worktree dirty, and a dirty
+   worktree is not removed after the merge.
    - Never switch on your own judgment that the discussion is over, and never take
      silence, "sounds good" about one detail, or a new question as the yes.
    - On a no, stay in discuss mode and carry on. Offer again only when something

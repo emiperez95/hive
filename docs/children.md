@@ -63,6 +63,41 @@ detached `hive deliver` types one pointer line. Losing the pointer loses nothing
 - Known gaps: a draft in the manager's input box gets the pointer appended, and a prompt that opens in
   the moment between the check and the keys is answered by them.
 
+## After the report
+
+Four of six children got more work after their first report, so a child stays, and sleeps.
+
+- **The end of the report's turn puts it to sleep**, after every report, `hive ask` and `hive spawn` alike
+  (`hive sleep --now --reported`, deferred like `hive wait`; `finished::sleep_after_report`). Only when `hive report`
+  runs inside the child: with `--id` from elsewhere there is no turn to wait for.
+- By the conditions of `hive sleep` ([conversations.md](conversations.md#asleep)), and not while it is pinned or its
+  window is on a screen. Then it stays awake, the reason is in `after-turn.log`, and automatic sleep takes it later.
+- A `hive msg --wait` or `hive wait` of the same turn goes first: its own step puts it to sleep, with what wakes it.
+- A message wakes it, in its window and with its context. So does Enter.
+- It needs no `hive close` any more. A brief can still ask for one: both steps run at the end of that turn, in any order, and
+  the window goes (`close_unused::close_asked` waits for a view that is just coming up, `run_wait_turn` takes "put to sleep" as
+  the end of the turn).
+
+**Finished** (`common/finished.rs`) = it reported, nothing came to it since, and it sleeps. Lists fold such rows away
+([sidebar.md](sidebar.md#finished-children)).
+
+- "Nothing since" is read from its inbox (no line later than `reported_at`) and its transcript (no prompt later than that: a
+  typed one, a message's pointer, a notice of background work), never recorded. So it also holds for a child that an older hive
+  started. What can't be read counts as something that came.
+- The transcript is read from its end back to the report, and again only after it changed (`finished::Turns`).
+- A wake and a sleep without a turn change nothing. A turn does, until the next report.
+
+**How they go:**
+
+| Child | Goes |
+|---|---|
+| with a worktree | when its manager runs `hive close --id <child> --delete-worktree`, in the step that merges. The human's approval of the merge covers it (`orchestrator.md`, `coordinator.md`) |
+| without one (`hive ask`) | by itself, 24 h after its last turn and its last sleep (`finished::Watch`, in `hive web`, every 5 minutes; `cache/finished.log`) |
+
+- Only a window closes by itself: never a worktree, a branch or a file. By the rules of an earlier greeting (`close_unused::close_one`):
+  it stays when it is pinned, its window is split, it was on a screen in the last 10 minutes, a message is on its way, or a child of its own is
+  out. The transcript stays, and a link opens it again.
+
 ## Ask
 
 - Session, directory, startup flags and profile are the **target** project's.
@@ -138,7 +173,7 @@ its Claude again when the wait is met. (Until 0.1.186 it froze it. One frozen th
 
 | Child (`reports::standing`) | For `--all` |
 |---|---|
-| reported, or seen ending | done |
+| reported (also while it sleeps, or works on something since), or seen ending | done |
 | running, or spawned under 3 minutes ago | still out |
 | **frozen** | **still out**: set aside, not finished |
 | asleep, with or without its view | **still out** |
@@ -166,3 +201,11 @@ mid-turn. If the end can't be seen, nothing is killed.
 `hive close --delete-worktree` refuses while children are out, and deletes only when every commit is
 pushed, on its branch and on whatever is checked out there, the tree is clean, and no other Claude runs in
 its session or directory.
+
+- **Run on another conversation** (`--id`, without `--now`) it is all or nothing: those checks come before the close, and it
+  refuses while that one works, waits for an answer or has work in the background. It also takes one that sleeps without a view, or was closed before.
+- **Run on itself** it closes in any case, and the worktree stays when something would be lost.
+- **Other branches that were made in the worktree go too, once merged** (`prune::branches_made_in`, `Merged`). Made there =
+  by the worktree's own reflog, its first checkout is the moment it was created. Merged = every commit is on a remote, and a
+  remote's base or main branch has them all; it fetches once when that isn't so yet. One that is only pushed, squash-merged or local stays,
+  and the output names it.

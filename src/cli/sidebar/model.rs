@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::api::{FrozenItem, ProjectItem};
+use crate::common::finished::Finished;
 use crate::common::registry::Stage;
 use crate::ipc::messages::SessionStatus;
 use crate::serve::web_types::{BoardCard, SessionView, WindowView, RECENT_GROUPS};
@@ -87,6 +88,8 @@ pub struct Conv {
     pub host: Option<String>,
     /// Mode, spawn parent and message mark (`/api/active`); `None` = nothing to draw.
     pub marks: Option<crate::common::reports::ConvMarks>,
+    /// A finished child, by the dashboard's word: where the fold that holds its row goes.
+    pub finished: Option<Finished>,
     /// Why automatic sleep leaves it alone, when something is in the way.
     pub kept: Option<crate::common::auto_sleep::KeptAwake>,
     /// Why it is active though it doesn't work, in the dashboard's words (`WindowView::active_why`).
@@ -96,6 +99,20 @@ pub struct Conv {
 impl Conv {
     pub fn blocks(&self) -> bool {
         self.status.as_ref().is_some_and(|s| s.blocks_human())
+    }
+
+    /// May its row be folded away? A skipped one has a fold of its own.
+    pub fn folds(&self) -> bool {
+        self.finished.is_some() && !self.skipped
+    }
+
+    /// What tells its row from the others, also one of a session without a Claude.
+    fn row(&self) -> String {
+        format!(
+            "{}:{}",
+            self.session,
+            self.window_index.as_deref().unwrap_or("")
+        )
     }
 }
 
@@ -241,6 +258,7 @@ pub fn conv_rows(
                 skipped: s.skipped,
                 host: s.host.clone(),
                 marks: None,
+                finished: s.finished.clone(),
                 kept: None,
                 why: Vec::new(),
             });
@@ -295,6 +313,7 @@ pub fn conv_rows(
                 skipped: s.skipped,
                 host: s.host.clone(),
                 marks: w.marks.clone(),
+                finished: w.finished.clone(),
                 kept: w.kept_awake.clone(),
                 why: w.active_why.clone(),
             });
@@ -400,6 +419,16 @@ pub enum Item {
     /// Which of them it left out here: projects with nothing else to show, or an open
     /// project's own. A click shows them too.
     AsleepHere(String),
+    /// The finished children of one conversation, which stand below it when `open`. `key` is
+    /// what is remembered of an open one ([`ListState::finished_open`]). `of`: their manager's
+    /// project, where nothing above the line says it.
+    Finished {
+        key: String,
+        n: usize,
+        open: bool,
+        indent: u8,
+        of: Option<String>,
+    },
     /// A heading of the Recent view.
     When(&'static str),
     /// An attention tier heading.
@@ -459,6 +488,7 @@ impl Item {
                 | Item::Section { .. }
                 | Item::ProjectHead { .. }
                 | Item::Asleep(_)
+                | Item::Finished { .. }
         )
     }
 
@@ -466,17 +496,12 @@ impl Item {
     /// when the list under it is refreshed.
     pub fn key(&self, convs: &[Conv], frozen: &[FrozenItem]) -> Option<String> {
         match self {
-            Item::Conv { idx, .. } => convs.get(*idx).map(|c| {
-                format!(
-                    "c:{}:{}",
-                    c.session,
-                    c.window_index.as_deref().unwrap_or("")
-                )
-            }),
+            Item::Conv { idx, .. } => convs.get(*idx).map(|c| format!("c:{}", c.row())),
             Item::Frozen { idx, .. } => frozen.get(*idx).map(|f| format!("f:{}", f.key)),
             Item::Section { sect, .. } => Some(format!("s:{sect:?}")),
             Item::ProjectHead { key, .. } => Some(format!("p:{key}")),
             Item::Asleep(_) => Some("asleep".into()),
+            Item::Finished { key, .. } => Some(format!("done:{key}")),
             _ => None,
         }
     }
@@ -492,6 +517,11 @@ pub struct ListState<'a> {
     /// The sleeping conversations left out of every view, by id ([`to_hide`]). Empty when
     /// "hide sleeping" is off.
     pub hidden: &'a HashSet<String>,
+    /// The folds of finished children that are open, by [`Item::Finished`]'s `key`.
+    pub finished_open: &'a HashSet<String>,
+    /// The finished ones on the person's screen ([`finished_on_screen`]): each has its row, in
+    /// the place it would have otherwise, while its fold is closed.
+    pub finished_shown: &'a HashSet<String>,
 }
 
 impl ListState<'_> {
@@ -502,12 +532,18 @@ impl ListState<'_> {
     }
 }
 
+/// The rows of finished children that are on the person's screen.
+pub fn finished_on_screen(convs: &[Conv], on_screen: impl Fn(&Conv) -> bool) -> HashSet<String> {
+    let shown = convs.iter().filter(|c| c.folds() && on_screen(c));
+    shown.map(Conv::row).collect()
+}
+
 /// What "hide sleeping" leaves out: what the dashboard says may go, but for the conversation
-/// that is on the person's screen.
+/// that is on the person's screen, and the finished children, which have folds of their own.
 pub fn to_hide(convs: &[Conv], on_screen: impl Fn(&Conv) -> bool) -> HashSet<String> {
     convs
         .iter()
-        .filter(|c| c.hideable && !on_screen(c))
+        .filter(|c| c.hideable && !c.folds() && !on_screen(c))
         .filter_map(|c| c.session_id.clone())
         .collect()
 }
@@ -535,6 +571,31 @@ pub fn build_items(
     frozen: &[FrozenItem],
     projects: &Projects,
 ) -> Vec<Item> {
+    let mut away: HashSet<usize> = (0..convs.len()).filter(|&i| convs[i].folds()).collect();
+    let (items, folds) = build_without(st, convs, frozen, projects, &away);
+    // The one on the screen stays listed where its fold is closed. In an open one it is there
+    // already, and moving it out would move the rows under the keys that walk the list.
+    let closed = |f: &&Fold| !st.finished_open.contains(&f.key);
+    let shown: Vec<usize> = (folds.iter().filter(closed).flat_map(|f| &f.rows))
+        .copied()
+        .filter(|&i| st.finished_shown.contains(&convs[i].row()))
+        .collect();
+    if shown.is_empty() {
+        return items;
+    }
+    away.retain(|i| !shown.contains(i));
+    build_without(st, convs, frozen, projects, &away).0
+}
+
+/// [`build_items`] with the rows in `away` only in the folds of finished children, which are
+/// returned as well.
+fn build_without(
+    st: &ListState,
+    convs: &[Conv],
+    frozen: &[FrozenItem],
+    projects: &Projects,
+    away: &HashSet<usize>,
+) -> (Vec<Item>, Vec<Fold>) {
     let mut items = Vec::new();
     // Skipped rows have their own fold, which hides them already. Only the Projects view
     // lists them with the others.
@@ -542,7 +603,7 @@ pub fn build_items(
         .iter()
         .filter(|c| st.hides(c) && (st.view == View::Projects || !c.skipped))
         .count();
-    let nothing = if asleep > 0 {
+    let nothing = if asleep > 0 || !away.is_empty() {
         "Nothing awake"
     } else {
         "No live conversations"
@@ -561,12 +622,14 @@ pub fn build_items(
             if asleep > 0 {
                 items.push(Item::Asleep(asleep));
             }
-            projects_view(&mut items, st, convs, frozen, projects);
-            return items;
+            projects_view(&mut items, st, convs, frozen, projects, away);
+            let folds = fold_finished(&mut items, st, convs, frozen, away, projects);
+            return (items, folds);
         }
         View::Attention => {
             let mut ranked: Vec<usize> = (0..convs.len())
-                .filter(|&i| !convs[i].skipped && convs[i].rank.is_some() && !st.hides(&convs[i]))
+                .filter(|&i| !convs[i].skipped && convs[i].rank.is_some())
+                .filter(|&i| !st.hides(&convs[i]) && !away.contains(&i))
                 .collect();
             ranked.sort_by_key(|&i| convs[i].rank);
             if ranked.is_empty() {
@@ -595,7 +658,7 @@ pub fn build_items(
             let listed = |c: &Conv| !c.skipped && c.window_index.is_some();
             let mut ranked: Vec<usize> = (0..convs.len())
                 .filter(|&i| listed(&convs[i]) && convs[i].recent.is_some())
-                .filter(|&i| !st.hides(&convs[i]))
+                .filter(|&i| !st.hides(&convs[i]) && !away.contains(&i))
                 .collect();
             ranked.sort_by_key(|&i| convs[i].recent);
             if ranked.is_empty() {
@@ -659,7 +722,7 @@ pub fn build_items(
                 },
             };
             let mut live: Vec<Row> = (0..convs.len())
-                .filter(|&i| !convs[i].skipped && !st.hides(&convs[i]))
+                .filter(|&i| !convs[i].skipped && !st.hides(&convs[i]) && !away.contains(&i))
                 .map(Row::Live)
                 .collect();
             live.extend((0..waiting.len()).map(Row::Waiting));
@@ -754,10 +817,9 @@ pub fn build_items(
     // pulled out of the Frozen fold below and nested in the Live list. The parent may
     // itself be a waiting manager, already placed above.
     if st.view == View::Live {
-        let mut listed: HashSet<&str> = convs
-            .iter()
-            .filter(|c| !c.skipped && !st.hides(c))
-            .filter_map(|c| c.session_id.as_deref())
+        let mut listed: HashSet<&str> = (0..convs.len())
+            .filter(|i| !convs[*i].skipped && !st.hides(&convs[*i]) && !away.contains(i))
+            .filter_map(|i| convs[i].session_id.as_deref())
             .collect();
         listed.extend(
             frozen
@@ -783,6 +845,7 @@ pub fn build_items(
             items.push(Item::AsleepHere(gone));
         }
     }
+    let folds = fold_finished(&mut items, st, convs, frozen, away, projects);
     if asleep > 0 {
         items.insert(0, Item::Asleep(asleep));
         if st.view == View::Live {
@@ -850,7 +913,180 @@ pub fn build_items(
             nested(&mut items, entries, projects);
         }
     }
-    items
+    (items, folds)
+}
+
+/// The finished children under one line.
+struct Fold {
+    /// Their manager's id, or `p:<its project>` when that has no row.
+    key: String,
+    rows: Vec<usize>,
+}
+
+/// Put the lines of the finished children (`away`) into the list, and the rows of the open ones
+/// below each. A line stands under the conversation that started them, after its other
+/// children. Without a row for that one it ends its project, or the list when the project isn't
+/// there either, and then says which one it is.
+fn fold_finished(
+    items: &mut Vec<Item>,
+    st: &ListState,
+    convs: &[Conv],
+    frozen: &[FrozenItem],
+    away: &HashSet<usize>,
+    projects: &Projects,
+) -> Vec<Fold> {
+    let mut rows: Vec<usize> = away.iter().copied().collect();
+    rows.sort_unstable();
+    let tree = Finishes {
+        st,
+        convs,
+        listed: items
+            .iter()
+            .filter_map(|it| ids_of(it, convs, frozen).0)
+            .collect(),
+        by_id: rows
+            .iter()
+            .filter_map(|&i| Some((convs[i].session_id.as_deref()?, i)))
+            .collect(),
+    };
+    let mut folds: Vec<Fold> = Vec::new();
+    for &i in &rows {
+        let key = tree.fold_of(i, 0);
+        match folds.iter_mut().find(|f| f.key == key) {
+            Some(f) => f.rows.push(i),
+            None => folds.push(Fold { key, rows: vec![i] }),
+        }
+    }
+    let level = |it: &Item| match it {
+        Item::Conv { tree, .. } | Item::Frozen { tree, .. } => Some(*tree),
+        _ => None,
+    };
+    // The manager nearest to the top first: its line goes below all of its children, and theirs
+    // are not in between yet.
+    folds.sort_by_cached_key(|f| {
+        let is = |it: &&Item| ids_of(it, convs, frozen).0.as_ref() == Some(&f.key);
+        items.iter().find(is).and_then(level)
+    });
+    let mut at_end = false;
+    for f in &folds {
+        if tree.by_id.contains_key(f.key.as_str()) {
+            continue; // it comes with its manager's row, inside another fold
+        }
+        let Some(project) = f.key.strip_prefix("p:") else {
+            let is = |it: &Item| ids_of(it, convs, frozen).0.as_ref() == Some(&f.key);
+            let Some(at) = items.iter().position(is) else {
+                continue;
+            };
+            let mine = level(&items[at]).unwrap_or(0);
+            let below = items[at + 1..].iter();
+            let below = below.take_while(|it| level(it).is_some_and(|l| l > mine));
+            let end = at + 1 + below.count();
+            let lines = tree.lines(f, &folds, mine + 1, None);
+            items.splice(end..end, lines);
+            continue;
+        };
+        let head = items.iter().position(|it| {
+            matches!(it, Item::Group { key, .. } | Item::ProjectHead { key, .. } if key == project)
+        });
+        let Some(head) = head else {
+            if !std::mem::replace(&mut at_end, true) && !items.is_empty() {
+                items.push(Item::Blank);
+            }
+            let name = projects.key(project);
+            let name = name.map_or_else(|| project.to_string(), |p| p.display_name.clone());
+            items.extend(tree.lines(f, &folds, 0, Some(name)));
+            continue;
+        };
+        if matches!(items[head], Item::ProjectHead { open: false, .. }) {
+            continue; // in a closed project there is nothing to see
+        }
+        let over = |it: &Item| {
+            let next = matches!(it, Item::Group { .. } | Item::ProjectHead { .. });
+            next || matches!(it, Item::Blank | Item::AsleepHere(_))
+        };
+        let rest = items[head + 1..].iter();
+        let mut end = head + 1 + rest.take_while(|it| !over(it)).count();
+        if matches!(&items[end - 1], Item::Note(_)) {
+            items.remove(end - 1); // "No conversations"
+            end -= 1;
+        }
+        items.splice(end..end, tree.lines(f, &folds, 0, None));
+    }
+    folds
+}
+
+/// The finished children of a list, as [`fold_finished`] asks about them.
+struct Finishes<'a> {
+    st: &'a ListState<'a>,
+    convs: &'a [Conv],
+    /// The ids that have a row outside of the folds.
+    listed: HashSet<String>,
+    /// The finished ones, by id.
+    by_id: HashMap<&'a str, usize>,
+}
+
+impl Finishes<'_> {
+    /// The fold that row `i` is in: that of its manager. When that one is folded away itself and
+    /// can't be seen, the fold that it is in. `hops`: hand-edited data can go in a circle.
+    fn fold_of(&self, i: usize, hops: usize) -> String {
+        let c = &self.convs[i];
+        let in_project = |key: &str| format!("p:{key}");
+        let Some(f) = c.finished.as_ref().filter(|_| hops < 16) else {
+            return in_project(&c.place.key);
+        };
+        if self.listed.contains(&f.manager) {
+            return f.manager.clone();
+        }
+        match self.by_id.get(f.manager.as_str()) {
+            Some(&up) if up != i => {
+                let above = self.fold_of(up, hops + 1);
+                match self.st.finished_open.contains(&above) {
+                    true => f.manager.clone(),
+                    false => above,
+                }
+            }
+            _ => in_project(f.project.as_deref().unwrap_or(&c.place.key)),
+        }
+    }
+
+    /// The line of fold `f`, and its rows when it is open, each with the fold of its own below.
+    /// `level`: how deep they are nested under their manager, 0 = not at all, as in a flat view.
+    fn lines(&self, f: &Fold, all: &[Fold], level: u8, of: Option<String>) -> Vec<Item> {
+        let flat = matches!(self.st.view, View::Attention | View::Recent);
+        let tree = if flat { 0 } else { level.min(2) };
+        // As the rows beside them: see `nest_children` and `projects_view`.
+        let indent = match self.st.view {
+            _ if flat => 0,
+            View::Projects => 2,
+            _ => 1 + 2 * tree.saturating_sub(1),
+        };
+        let open = self.st.finished_open.contains(&f.key);
+        let mut out = vec![Item::Finished {
+            key: f.key.clone(),
+            n: f.rows.len(),
+            open,
+            indent,
+            of,
+        }];
+        if !open {
+            return out;
+        }
+        for &idx in &f.rows {
+            let c = &self.convs[idx];
+            out.push(Item::Conv {
+                idx,
+                flat,
+                indent,
+                branch: c.place.branch.clone().filter(|_| !flat && tree == 0),
+                tree,
+            });
+            let own = all.iter().find(|o| Some(&o.key) == c.session_id.as_ref());
+            if let Some(own) = own {
+                out.extend(self.lines(own, all, level + 1, None));
+            }
+        }
+        out
+    }
 }
 
 /// The projects with no row in the Live list because all of theirs sleep and are hidden, with
@@ -1118,6 +1354,7 @@ fn projects_view(
     convs: &[Conv],
     frozen: &[FrozenItem],
     projects: &Projects,
+    away: &HashSet<usize>,
 ) {
     // Counted per project, and a project with only those stays among the busy ones.
     let mut asleep: HashMap<&str, usize> = HashMap::new();
@@ -1127,7 +1364,7 @@ fn projects_view(
     let mut entries: Vec<(Place, Item)> = convs
         .iter()
         .enumerate()
-        .filter(|(_, c)| !st.hides(c))
+        .filter(|(i, c)| !st.hides(c) && !away.contains(i))
         .map(|(i, c)| {
             (
                 c.place.clone(),
@@ -1409,6 +1646,8 @@ mod tests {
             show_archived: false,
             expanded: &HashSet::new(),
             hidden: &HashSet::new(),
+            finished_open: no_ids(),
+            finished_shown: no_ids(),
         };
         let mut fz = frozen("🐝 [hive] old", "Waiting: reply to m_1");
         fz.key = "frozen-child".into();
@@ -1467,6 +1706,8 @@ mod tests {
             show_archived: false,
             expanded: no_ids(),
             hidden: no_ids(),
+            finished_open: no_ids(),
+            finished_shown: no_ids(),
         }
     }
 
@@ -1679,6 +1920,8 @@ mod tests {
             show_archived: false,
             expanded,
             hidden: no_ids(),
+            finished_open: no_ids(),
+            finished_shown: no_ids(),
         }
     }
 
@@ -1943,6 +2186,10 @@ mod tests {
                     ),
                     Item::Asleep(n) => format!("({n} asleep)"),
                     Item::AsleepHere(s) => format!("({s})"),
+                    Item::Finished { n, open, of, .. } => {
+                        let of = of.as_ref().map(|p| format!(" · {p}")).unwrap_or_default();
+                        format!("{} {n} finished{of}", if *open { "▾" } else { "▸" })
+                    }
                     Item::When(s) => format!("[{s}]"),
                     Item::Tier { tier, n } => format!("tier {tier} {n}"),
                     Item::Group { label, .. } => format!("# {label}"),
@@ -2151,6 +2398,281 @@ mod tests {
         };
         assert!(!folded(no_ids()), "nested under its manager");
         assert!(folded(&to_hide(&convs, |_| false)));
+    }
+
+    /// [`rows`], of which those in `done` are finished children of the one they name, in the
+    /// project `hive`.
+    fn with_finished(from: &[(&str, &[Row])], done: &[&str]) -> Vec<Conv> {
+        let mut convs = rows(from);
+        for c in &mut convs {
+            if done.contains(&&*c.title) {
+                let m = c.marks.as_ref().and_then(|m| m.reports_to.clone()).unwrap();
+                c.finished = Some(Finished {
+                    manager: m,
+                    project: Some("hive".into()),
+                });
+            }
+        }
+        convs
+    }
+
+    /// The list with the folds in `open` open and `on_screen` on the screen. Every project is open.
+    fn folded(
+        view: View,
+        convs: &[Conv],
+        open: &[&str],
+        on_screen: &str,
+        hide: bool,
+    ) -> Vec<String> {
+        let here = |c: &Conv| c.session_id.as_deref() == Some(on_screen);
+        let hidden = if hide {
+            to_hide(convs, here)
+        } else {
+            HashSet::new()
+        };
+        let projects: HashSet<String> = convs.iter().map(|c| c.place.key.clone()).collect();
+        let st = ListState {
+            hidden: &hidden,
+            finished_open: &open.iter().map(|k| k.to_string()).collect(),
+            finished_shown: &finished_on_screen(convs, here),
+            ..state(view, &projects)
+        };
+        drawn(&build_items(&st, convs, &[], &hive()), convs)
+    }
+
+    /// A manager with a child that works, one that is finished in a worktree, and one that was
+    /// asked in another project.
+    fn family() -> Vec<Conv> {
+        with_finished(
+            &[
+                ("📁 hive", &[("mgr", 0, false, None), ("x", 1, false, None)]),
+                ("🐝 [hive] kid", &[("kid", 2, false, Some("mgr"))]),
+                ("🐝 [hive] old", &[("old", 3, true, Some("mgr"))]),
+                (
+                    "📊 Ava",
+                    &[("asked", 4, true, Some("mgr")), ("y", 5, false, None)],
+                ),
+            ],
+            &["old", "asked"],
+        )
+    }
+
+    #[test]
+    fn finished_children_are_one_line_under_their_manager_in_every_view() {
+        let c = family();
+        let list = |v, open: &[&str]| folded(v, &c, open, "", false);
+        let live = ["# Ava", "y", "# hive", "mgr", "↳kid", "▸ 2 finished", "x"];
+        assert_eq!(list(View::Live, &[]), live);
+        assert_eq!(
+            list(View::Live, &["mgr"]),
+            [
+                "# Ava",
+                "y",
+                "# hive",
+                "mgr",
+                "↳kid",
+                "▾ 2 finished",
+                "↳old",
+                "↳asked",
+                "x"
+            ]
+        );
+        // The tier counts what it lists.
+        let attention = ["tier 2 4", "mgr", "▸ 2 finished", "x", "kid", "y"];
+        assert_eq!(list(View::Attention, &[]), attention);
+        let recent = [
+            "[TODAY]",
+            "mgr",
+            "▾ 2 finished",
+            "old",
+            "asked",
+            "x",
+            "kid",
+            "y",
+        ];
+        assert_eq!(list(View::Recent, &["mgr"]), recent);
+        let projects = list(View::Projects, &[]);
+        let at = projects.iter().position(|r| r == "mgr").unwrap();
+        assert_eq!(projects[at + 1], "▸ 2 finished", "{projects:?}");
+        assert!(projects.contains(&"# Ava 1+0".to_string()), "{projects:?}");
+    }
+
+    #[test]
+    fn the_finished_one_on_the_screen_keeps_its_row_and_an_open_fold_keeps_its_rows() {
+        let c = family();
+        assert_eq!(
+            folded(View::Live, &c, &[], "old", false),
+            [
+                "# Ava",
+                "y",
+                "# hive",
+                "mgr",
+                "↳kid",
+                "↳old",
+                "▸ 1 finished",
+                "x"
+            ]
+        );
+        // In an open fold nothing moves with the screen.
+        for v in [View::Live, View::Attention, View::Recent, View::Projects] {
+            let open = |on: &str| folded(v, &c, &["mgr"], on, false);
+            assert_eq!(open("old"), open(""), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_row_for_the_manager_the_line_ends_its_project_or_the_list() {
+        let from = [
+            ("📁 hive", &[("x", 0, false, None)][..]),
+            ("🐝 [hive] old", &[("old", 1, true, Some("gone"))]),
+            ("📊 Ava", &[("y", 2, false, None)]),
+        ];
+        let c = with_finished(&from, &["old"]);
+        let list = |v, open: &[&str]| folded(v, &c, open, "", false);
+        let live = ["# Ava", "y", "# hive", "x", "▸ 1 finished"];
+        assert_eq!(list(View::Live, &[]), live);
+        let live = ["# Ava", "y", "# hive", "x", "▾ 1 finished", "old ⎇old"];
+        assert_eq!(list(View::Live, &["p:hive"]), live);
+        // These name the project on each row, and so does the line.
+        let recent = ["[TODAY]", "x", "y", "▸ 1 finished · hive"];
+        assert_eq!(list(View::Recent, &[]), recent);
+        // Nothing else of that project is listed.
+        let c = with_finished(&from[1..], &["old"]);
+        let live = ["# Ava", "y", "▸ 1 finished · hive"];
+        assert_eq!(folded(View::Live, &c, &[], "", false), live);
+        let projects = folded(View::Projects, &c, &[], "", false);
+        let n = projects.len();
+        assert_eq!(
+            projects[n - 2..],
+            ["# hive 0+0", "▸ 1 finished"],
+            "{projects:?}"
+        );
+        let c = with_finished(&from[1..2], &["old"]);
+        let live = ["Nothing awake", "▸ 1 finished · hive"];
+        assert_eq!(folded(View::Live, &c, &[], "", false), live);
+    }
+
+    #[test]
+    fn a_finished_child_of_a_finished_child_is_counted_where_it_can_be_seen() {
+        let c = with_finished(
+            &[
+                ("📁 hive", &[("mgr", 0, false, None)]),
+                ("🐝 [hive] kid", &[("kid", 1, true, Some("mgr"))]),
+                ("🐝 [hive] leaf", &[("leaf", 2, true, Some("kid"))]),
+            ],
+            &["kid", "leaf"],
+        );
+        let list = |open: &[&str]| folded(View::Live, &c, open, "", false);
+        assert_eq!(list(&[]), ["# hive", "mgr", "▸ 2 finished"]);
+        // Open further down alone, it can't be seen.
+        assert_eq!(list(&["kid"]), list(&[]));
+        assert_eq!(
+            list(&["mgr"]),
+            ["# hive", "mgr", "▾ 1 finished", "↳kid", "▸ 1 finished"]
+        );
+        let all = [
+            "# hive",
+            "mgr",
+            "▾ 1 finished",
+            "↳kid",
+            "▾ 1 finished",
+            "↳↳leaf",
+        ];
+        assert_eq!(list(&["mgr", "kid"]), all);
+        // Two that name each other, in data edited by hand, are still listed.
+        let c = with_finished(
+            &[(
+                "📁 hive",
+                &[("a", 0, true, Some("b")), ("b", 1, true, Some("a"))],
+            )],
+            &["a", "b"],
+        );
+        assert_eq!(
+            folded(View::Live, &c, &[], "", false),
+            ["Nothing awake", "▸ 2 finished · hive"]
+        );
+    }
+
+    #[test]
+    fn the_line_of_a_manager_stands_below_all_of_its_children_and_their_lines() {
+        // Listed in an order in which the inner fold comes first.
+        let c = with_finished(
+            &[
+                ("📁 hive", &[("mgr", 0, false, None)]),
+                ("🐝 [hive] a", &[("a", 1, true, Some("kid"))]),
+                ("🐝 [hive] b", &[("b", 2, true, Some("mgr"))]),
+                ("🐝 [hive] kid", &[("kid", 3, false, Some("mgr"))]),
+                ("🐝 [hive] other", &[("other", 4, false, Some("mgr"))]),
+            ],
+            &["a", "b"],
+        );
+        assert_eq!(
+            folded(View::Live, &c, &[], "", false),
+            [
+                "# hive",
+                "mgr",
+                "↳kid",
+                "▸ 1 finished",
+                "↳other",
+                "▸ 1 finished"
+            ]
+        );
+    }
+
+    #[test]
+    fn hide_sleeping_leaves_the_finished_ones_to_their_folds() {
+        let mut c = family();
+        c[1].asleep = true;
+        c[1].hideable = true;
+        let list = |open: &[&str]| folded(View::Live, &c, open, "", true);
+        let closed = [
+            "(1 asleep)",
+            "# Ava",
+            "y",
+            "# hive",
+            "mgr",
+            "↳kid",
+            "▸ 2 finished",
+        ];
+        assert_eq!(list(&[]), closed);
+        // Opened, they are there: a click that shows nothing would be a riddle.
+        assert!(list(&["mgr"]).contains(&"↳old".to_string()));
+    }
+
+    #[test]
+    fn a_skipped_one_and_any_from_an_older_dashboard_is_not_folded() {
+        let mut c = family();
+        c.iter_mut().for_each(|c| c.finished = None);
+        let plain = folded(View::Live, &c, &[], "", false);
+        assert!(!plain.iter().any(|r| r.contains("finished")), "{plain:?}");
+        let mut c = family();
+        let old = c.iter_mut().find(|c| c.title == "old").unwrap();
+        old.skipped = true;
+        let list = folded(View::Live, &c, &[], "", false);
+        assert!(list.contains(&"▸ 1 finished".to_string()), "{list:?}");
+    }
+
+    #[test]
+    fn a_worktree_whose_claude_ended_folds_by_its_session() {
+        let mut ended = session("🐝 [hive] old", false, vec![]);
+        ended.finished = Some(Finished {
+            manager: "mgr".into(),
+            project: Some("hive".into()),
+        });
+        let mut all = vec![session(
+            "📁 hive",
+            false,
+            vec![win("1", "mgr", 2, Some(0), SessionStatus::Waiting)],
+        )];
+        all[0].windows[0].session_id = Some("mgr".into());
+        all.push(ended);
+        let c = conv_rows(&all, &hive(), now());
+        let list = |open: &[&str]| folded(View::Live, &c, open, "", false);
+        assert_eq!(list(&[]), ["# hive", "mgr", "▸ 1 finished"]);
+        assert_eq!(
+            list(&["mgr"]),
+            ["# hive", "mgr", "▾ 1 finished", "↳[hive] old"]
+        );
     }
 
     #[test]

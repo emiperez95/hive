@@ -324,6 +324,56 @@ const tests = {
     assert.equal(p.rows().length, 8);
   },
 
+  async 'finished children are one line under their manager, which a tap opens and closes'() {
+    const child = (title, rank, manager) => ({ ...used(title, rank, 0), session_id: 'id ' + title,
+      finished: { manager: 'id ' + manager, project: 'hive' } });
+    const list = () => [
+      { name: 'hive', windows: [{ ...used('boss', 0, 0), session_id: 'id boss' }, used('beside', 1, 0)] },
+      { name: 'wt', windows: [child('done', 2, 'boss')] },
+      { name: 'wt2', windows: [child('leaf', 3, 'done')] },
+      { name: 'ended', windows: [], finished: { manager: 'id boss', project: 'hive' } },
+    ];
+    const text = p => p.list.innerHTML.replace(/<div class="section-header">(.*?)<\/div>/g, '# $1;')
+      .replace(/<button.*?>(.*?)<\/button>/g, '$1;').split(';').filter(Boolean);
+    const p = openList(list());
+    assert.deepEqual(text(p), ['# Idle · 2', 'boss', '▸ 2 finished', 'beside']);
+    p.tap('recent');
+    assert.deepEqual(text(p), ['# Today', 'boss', '▸ 2 finished', 'beside']);
+    p.run("toggleFinished('id%20boss')");
+    assert.deepEqual(text(p), ['# Today', 'boss', '▾ 1 finished', 'done', '▸ 1 finished', 'beside']);
+    p.run("toggleFinished('id%20done')");
+    assert.deepEqual(text(p).slice(3, 6), ['done', '▾ 1 finished', 'leaf']);
+    // Live has a card for a session without a Claude too.
+    p.tap('active');
+    assert.deepEqual(text(p), ['# ACTIVE SESSIONS', 'session hive: boss, beside', '▾ 2 finished',
+      'done', '▾ 1 finished', 'leaf', 'session ended: ']);
+    p.run("toggleFinished('id%20boss')");
+    assert.deepEqual(text(p), ['# ACTIVE SESSIONS', 'session hive: boss, beside', '▸ 3 finished']);
+    // The one that is open here keeps its row.
+    p.tap('attention');
+    p.run("selectedSession = 'wt'; renderList()");
+    assert.deepEqual(text(p), ['# Idle · 3', 'boss', 'beside', 'done', '▾ 1 finished', 'leaf']);
+  },
+
+  async 'without a row for their manager they end its project, or the list'() {
+    const text = p => p.list.innerHTML.replace(/<button class="asleep-line.*?>(.*?)<\/button>/g, '[$1]');
+    const gone = { ...used('done', 2, 0), hideable: true, session_id: 'x', finished: { manager: 'gone', project: 'hv' } };
+    const p = openList([{ name: 'hive', windows: [used('a', 0, 0)] }, { name: 'wt', windows: [gone] }],
+      new Map([['hive.hideAsleep', '1']]));
+    assert.equal(p.quiet(), null, 'not counted as hidden');
+    assert.match(text(p), /a;\[▸ 1 finished · hv\]$/);
+    p.run("projectsData = [{ key: 'hv', display_name: 'Hive', session_name: 'hive', worktrees: [{ branch: 'b', session_name: 'wt' }] }];");
+    p.tap('recent');
+    assert.match(text(p), /\[▸ 1 finished · Hive\]$/);
+    p.tap('projects');
+    assert.doesNotMatch(text(p), /finished/, 'the project is closed');
+    p.run("expandedProjects.add('hv'); renderList()");
+    assert.match(text(p), /\[▸ 1 finished\]/);
+    assert.doesNotMatch(text(p), /done|No conversations/);
+    p.run("toggleFinished('p%3Ahv')");
+    assert.match(text(p), /\[▾ 1 finished\]done;/);
+  },
+
   // The page's own accordion: `openList` draws a session with a stand-in.
   async 'an open session lists only its awake windows and counts the others'() {
     const p = openList(mixed());

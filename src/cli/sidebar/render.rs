@@ -255,7 +255,7 @@ impl App {
         let live: Vec<_> = self
             .convs
             .iter()
-            .filter(|c| !c.skipped && c.window_index.is_some())
+            .filter(|c| !c.skipped && c.window_index.is_some() && !c.folds())
             .collect();
         let need = live.iter().filter(|c| c.blocks()).count();
         // `@pc ✗`: a machine listed here is not answering; its rows are as last seen.
@@ -458,6 +458,23 @@ impl App {
                 for line in wrap_words(text, w.saturating_sub(gutter.len() + 1)) {
                     out.push(Line::styled(format!("{gutter}{line}"), t.dim()), whole(w));
                 }
+            }
+            Item::Finished {
+                n,
+                open,
+                indent,
+                of,
+                ..
+            } => {
+                let caret = if *open { "▾" } else { "▸" };
+                let of = of.as_ref().map(|p| format!(" · {p}")).unwrap_or_default();
+                // The caret stands where the rows beside it have their title.
+                let text = format!(
+                    "{}{caret} {n} finished{of}",
+                    " ".repeat(*indent as usize + 2)
+                );
+                let fg = if hovered { t.muted } else { t.faint };
+                out.push(Line::styled(fit_cells(&text, w), base.fg(fg)), whole(w));
             }
             Item::When(label) => {
                 out.push(Line::styled(format!(" {label}"), t.label()), vec![]);

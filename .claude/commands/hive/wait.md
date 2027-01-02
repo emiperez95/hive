@@ -24,6 +24,7 @@ hive wait --reply <m_id>   # wake when the reply to a message you sent arrives
 
 No argument, or anything that doesn't say "any" → `--all`.
 
+- A child that reported is done, also while it sleeps in its window.
 - A child that ends without reporting (closed, exited, discarded, killed) counts as
   done; the inbox says it ended WITHOUT a report. A FROZEN child counts as still out.
 - `--all` also wakes when a child asks something and waits for the answer: answer it, then

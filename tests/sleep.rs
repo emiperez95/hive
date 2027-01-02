@@ -20,6 +20,8 @@ struct World {
     root: PathBuf,
     path: String,
     web: Option<(std::process::Child, u16)>,
+    /// After how many seconds the dashboard closes finished children; `None`: a day.
+    unused: Option<u32>,
 }
 
 impl World {
@@ -97,6 +99,7 @@ done
             root,
             path,
             web: None,
+            unused: None,
         }
     }
 
@@ -304,6 +307,10 @@ done
         let child = self
             .cmd(env!("CARGO_BIN_EXE_hive"))
             .args(["web", "--port", &port.to_string(), "--bind", "127.0.0.1"])
+            .envs(
+                self.unused
+                    .map(|s| ("HIVE_CLOSE_FINISHED_SECS", s.to_string())),
+            )
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -358,6 +365,41 @@ done
         let out = out.unwrap();
         assert!(out.status.success(), "{args:?}: {out:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// The same in the pane of `id`, in a turn of its own: hive can see where it is, and when that
+    /// turn ends (`set` its status to idle).
+    fn in_its_turn(&self, id: &str, pane: &str, args: &[&str]) -> String {
+        self.set(id, "status", json!("busy"));
+        let record = self.record(id);
+        let socket = [
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{socket_path},#{pid},0",
+        ];
+        let mut c = self.cmd(env!("CARGO_BIN_EXE_hive"));
+        c.args(args)
+            .env("TMUX", self.tmux(&socket))
+            .env("TMUX_PANE", pane)
+            .env("CLAUDE_PID", record.file_stem().unwrap())
+            .env("CLAUDE_CODE_SESSION_ID", id);
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn log(&self) -> String {
+        self.read("home/.hive/cache/after-turn.log")
+    }
+
+    /// The row of `id` on the dashboard.
+    fn row(&self, id: &str) -> Value {
+        let all: Value = serde_json::from_str(&self.http("GET", "/api/active", "")).unwrap();
+        let all = all.as_array().unwrap().iter();
+        let mut rows = all.flat_map(|s| s["windows"].as_array().cloned().unwrap_or_default());
+        rows.find(|w| w["session_id"] == id).unwrap_or_default()
     }
 
     /// How many pointers to a message `id` was given.
@@ -1661,4 +1703,346 @@ fn a_waiting_manager_is_told_once_of_a_child_that_sleeps_without_a_report() {
     w.restart_web();
     wait_for("the manager to wake", || (!w.asleep(A)).then_some(()));
     assert_eq!(told(&w), 2);
+}
+
+/// Claude's prompts are in its transcript to the millisecond, the fake's to the second.
+fn next_second() {
+    std::thread::sleep(Duration::from_millis(1100));
+}
+
+/// Report, sleep, more work, report, sleep: and its row is folded away whenever it is finished.
+#[test]
+fn a_child_sleeps_after_each_report_and_a_follow_up_wakes_it() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("fin");
+    w.open(A);
+    let pane = w.open(B);
+    w.spawned(&[B]);
+    w.start_web();
+    wait_for("its row", || (!w.row(B).is_null()).then_some(()));
+    next_second();
+    let said = w.in_its_turn(B, &pane, &["report", "--", "PR #7: done"]);
+    assert!(said.contains("You sleep once it ends"), "{said}");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!w.asleep(B), "its turn is still running");
+    assert!(w.row(B)["finished"].is_null());
+    w.set(B, "status", json!("idle"));
+    wait_for("it to sleep", || w.asleep(B).then_some(()));
+    let fold = json!({"manager": A, "project": "proj"});
+    wait_for("the fold", || (w.row(B)["finished"] == fold).then_some(()));
+    // The end of that turn is no ping, or it would never be folded.
+    assert_eq!(w.row(B)["unseen"], false);
+    assert!(w.row(A)["finished"].is_null());
+    let kids = w.ok(&["children", "--id", A]);
+    assert!(
+        kids.contains("asleep (a message wakes it)") && kids.contains("reported"),
+        "{kids}"
+    );
+    // Done for a manager that waits for all.
+    w.as_conversation(A, &["inbox"]);
+    let done = w.ok(&["wait", "--all", "--id", A, "--now"]);
+    assert!(done.contains("already reported or ended"), "{done}");
+
+    // More work: with its context, in the same window.
+    next_second();
+    w.msg(A, B, "one more thing");
+    wait_for("the pointer", || (w.pointers(B) == 1).then_some(()));
+    assert!(!w.asleep(B));
+    assert_eq!(w.resumed(B).len(), 1);
+    wait_for("its row to be back", || {
+        let r = w.row(B);
+        (r["asleep"].is_null() && r["finished"].is_null()).then_some(())
+    });
+    assert!(w.as_conversation(B, &["inbox"]).contains("one more thing"));
+    // Asleep without another report it stays a row: it was given something.
+    w.ok(&["sleep", B]);
+    wait_for("its view", || (!w.row(B)["asleep"].is_null()).then_some(()));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(w.row(B)["finished"].is_null(), "{}", w.row(B));
+    w.ok(&["wake", B]);
+    next_second();
+    w.in_its_turn(B, &pane, &["report", "--", "that too"]);
+    w.set(B, "status", json!("idle"));
+    wait_for("it to sleep again", || w.asleep(B).then_some(()));
+    wait_for("the fold", || (w.row(B)["finished"] == fold).then_some(()));
+    let news = w.as_conversation(A, &["inbox", "--all"]);
+    assert!(
+        news.contains("PR #7: done") && news.contains("that too"),
+        "{news}"
+    );
+    // A look at it changes nothing: Enter, and asleep again without a word.
+    w.ok(&["wake", B]);
+    wait_for("its row", || w.row(B)["asleep"].is_null().then_some(()));
+    assert!(w.row(B)["finished"].is_null());
+    w.ok(&["sleep", B]);
+    wait_for("the fold", || (w.row(B)["finished"] == fold).then_some(()));
+}
+
+/// What keeps it awake at the end of that turn, and that it is not in anyone's way.
+#[test]
+fn a_child_that_reported_stays_awake_when_something_would_be_lost() {
+    if no_tmux() {
+        return;
+    }
+    const C: &str = "cccccccc-0000-4000-8000-000000000003";
+    const D: &str = "dddddddd-0000-4000-8000-000000000004";
+    const E: &str = "eeeeeeee-0000-4000-8000-000000000005";
+    let w = World::new("finst");
+    w.open(A);
+    let panes = [B, C, D, E].map(|id| w.open(id));
+    w.spawned(&[B, C, D, E]);
+    w.edit_overlay(C, |o| o["pinned"] = json!(true));
+    // Someone looks at D. E asks something in the same turn, and waits for the answer.
+    w.tmux(&["select-window", "-t", &panes[2]]);
+    let client = "env -u TMUX tmux attach -t '=P proj'";
+    w.tmux(&["new-session", "-d", "-s", "person", client]);
+    wait_for("the client", || {
+        let on = w.tmux(&["list-clients", "-F", "#{session_name}"]);
+        on.contains("P proj").then_some(())
+    });
+    for (id, pane) in [B, C, D, E].iter().zip(&panes) {
+        w.in_its_turn(id, pane, &["report", "--", "done"]);
+    }
+    w.in_its_turn(E, &panes[3], &["msg", "parent", "--wait", "--", "and now?"]);
+    // B's work goes on in the background.
+    w.set(B, "status", json!("shell"));
+    for id in [C, D, E] {
+        w.set(id, "status", json!("idle"));
+    }
+    for (id, why) in [
+        (B, "stays awake: it has work running in the background"),
+        (C, "stays awake: it is pinned"),
+        (D, "stays awake"),
+    ] {
+        let line = format!("{} {why}", &id[..8]);
+        wait_for(&line, || w.log().contains(&line).then_some(()));
+        assert!(!w.asleep(id), "{}", w.log());
+    }
+    assert!(w.log().contains("it is on a screen"), "{}", w.log());
+    wait_for("the wait", || w.asleep(E).then_some(()));
+    let wait = &w.overlays()["conversations"][E]["wait"];
+    assert_eq!(
+        (&wait["mode"], &wait["armed"]),
+        (&json!("reply"), &json!(true)),
+        "{}",
+        w.log()
+    );
+    // From elsewhere, no turn of its own ends.
+    let said = w.as_conversation(A, &["report", "--id", B, "--", "for it"]);
+    assert!(!said.contains("You sleep"), "{said}");
+}
+
+/// A brief can still say that it closes: both steps run at the end of the same turn.
+#[test]
+fn a_child_that_reports_and_closes_itself_is_closed() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("fincl");
+    w.open(A);
+    let pane = w.open(B);
+    w.spawned(&[B]);
+    w.in_its_turn(B, &pane, &["report", "--", "done"]);
+    w.in_its_turn(B, &pane, &["close"]);
+    w.set(B, "status", json!("idle"));
+    wait_for("both steps", || {
+        (w.log().matches("turn ended").count() == 2).then_some(())
+    });
+    let t = Instant::now();
+    let there = || w.tmux(&["list-panes", "-a", "-F", "#{pane_id}"]);
+    while there().lines().any(|p| p == pane) {
+        assert!(t.elapsed() < Duration::from_secs(20), "{}", w.log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!w.asleep(B), "{}", w.log());
+    assert!(w.records(B).is_empty());
+
+    // A message to it is kept, and that is said. So for one that is set aside.
+    let to = |id: &str| w.as_conversation(A, &["msg", id, "--", "one more thing"]);
+    let said = to(B);
+    assert!(
+        said.contains("CLOSED") && said.contains("only filed"),
+        "{said}"
+    );
+    assert!(said.contains(&format!("hive link {}", &B[..8])), "{said}");
+    assert!(w.resumed(B).is_empty());
+    const C: &str = "cccccccc-0000-4000-8000-000000000003";
+    w.open(C);
+    assert!(!to(C).contains("only filed"));
+    w.ok(&["sleep", C]);
+    assert!(!to(C).contains("only filed"), "a message wakes it");
+    wait_for("it to wake", || (!w.asleep(C)).then_some(()));
+    w.ok(&["freeze", "--id", C]);
+    let said = to(C);
+    let state =
+        || w.read("home/.hive/cache/frozen.json") + &w.overlays()["conversations"][C].to_string();
+    assert!(said.contains("FROZEN"), "{said}\n{}\n{}", w.log(), state());
+}
+
+/// A report to a manager that sleeps too wakes that one, and only that one.
+#[test]
+fn a_child_sleeps_while_its_report_wakes_its_manager() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("finmg");
+    w.open(A);
+    let pane = w.open(B);
+    w.spawned(&[B]);
+    assert!(w
+        .ok(&["wait", "--all", "--id", A, "--now"])
+        .contains("sleeps — waiting"));
+    w.in_its_turn(B, &pane, &["report", "--", "all done"]);
+    w.set(B, "status", json!("idle"));
+    wait_for("the child to sleep", || w.asleep(B).then_some(()));
+    wait_for("the manager to wake", || (!w.asleep(A)).then_some(()));
+    wait_for("the pointer", || {
+        let t = std::fs::read_to_string(w.transcript(A)).unwrap();
+        t.contains("[hive report]").then_some(())
+    });
+    assert!(w.as_conversation(A, &["inbox"]).contains("all done"));
+    assert!(w.asleep(B) && w.resumed(B).is_empty());
+    // Its manager asks for more, and waits for the answer: both have slept by then.
+    w.ok(&["sleep", A]);
+    next_second();
+    w.msg(A, B, "one more thing");
+    wait_for("the pointer", || (w.pointers(B) == 1).then_some(()));
+    assert!(w.asleep(A) && !w.asleep(B));
+}
+
+/// A child of `hive ask` closes once it is finished for long enough. One with a worktree, one
+/// that has something open, and one that did not report stay.
+#[test]
+fn a_finished_child_without_a_worktree_closes_by_itself() {
+    if no_tmux() {
+        return;
+    }
+    const C: &str = "cccccccc-0000-4000-8000-000000000003";
+    const D: &str = "dddddddd-0000-4000-8000-000000000004";
+    const E: &str = "eeeeeeee-0000-4000-8000-000000000005";
+    const F: &str = "ffffffff-0000-4000-8000-000000000006";
+    let mut w = World::new("findy");
+    w.open(A);
+    let kids = [B, C, D, E, F];
+    let panes = kids.map(|id| w.open(id));
+    w.spawned(&kids);
+    for id in [B, D, E, F] {
+        w.edit_overlay(id, |o| o["shared_checkout"] = json!(true));
+    }
+    w.edit_overlay(E, |o| o["pinned"] = json!(true));
+    next_second();
+    for id in [B, C, E, F] {
+        w.as_conversation(id, &["report", "--", "done"]);
+    }
+    next_second();
+    // F got more after its report.
+    w.tmux(&["send-keys", "-t", &panes[4], "and this", "Enter"]);
+    wait_for("the prompt", || {
+        let t = std::fs::read_to_string(w.transcript(F)).unwrap();
+        t.contains("and this").then_some(())
+    });
+    for id in kids {
+        w.ok(&["sleep", id]);
+    }
+    w.unused = Some(3);
+    w.start_web();
+    wait_for("B to close", || (!w.asleep(B)).then_some(()));
+    let log = || w.read("home/.hive/cache/finished.log");
+    wait_for("E to be looked at", || {
+        log().contains("it is pinned").then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(4));
+    let there = w.tmux(&["list-panes", "-a", "-F", "#{pane_id}"]);
+    let there: Vec<bool> = panes
+        .iter()
+        .map(|p| there.lines().any(|l| l == p))
+        .collect();
+    assert_eq!(there, [false, true, true, true, true], "{}", log());
+    assert!(w.transcript(B).exists() && w.root.join("proj").is_dir());
+    // Its manager is told nothing of it, and a message to it says that nobody reads it.
+    let inbox = w.read(&format!("home/.hive/cache/inbox/{A}.jsonl"));
+    assert!(!inbox.contains("WITHOUT"), "{inbox}");
+    let said = w.as_conversation(A, &["msg", B, "--", "one more thing"]);
+    assert!(said.contains("CLOSED"), "{said}");
+}
+
+/// The worktree of a child whose Claude ended after its report still has a window, and that row
+/// is folded too: while nothing came to the child, and it was the last conversation there.
+#[test]
+fn a_worktree_whose_finished_claude_ended_is_folded_too() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("finwt");
+    w.open(A);
+    let wt = w.root.join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    let entry = json!({"project_key": "proj", "branch": "x", "worktree_type": "worktree",
+        "path": wt, "session_name": "P [proj] x", "created_at": ""});
+    let file = w.root.join("home/.hive/cache/worktrees.json");
+    std::fs::write(file, json!({"worktrees": {"proj/x": entry}}).to_string()).unwrap();
+    let new = [
+        "new-session",
+        "-d",
+        "-s",
+        "P [proj] x",
+        "-P",
+        "-F",
+        "#{pane_id}",
+    ];
+    let pane = w.tmux(&[&new[..], &["-c", wt.to_str().unwrap()]].concat());
+    let run = |w: &World, id: &str| {
+        let start = format!("claude --session-id {id}");
+        w.tmux(&["send-keys", "-t", &pane, &start, "Enter"]);
+        w.record(id)
+    };
+    let end = |record: PathBuf| {
+        let pid = record
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        // SAFETY: the fake Claude that was just started.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        wait_for("it to end", || (!runs(&pid.to_string())).then_some(()));
+    };
+    let record = run(&w, B);
+    w.spawned(&[B]);
+    next_second();
+    w.as_conversation(B, &["report", "--", "done"]);
+    end(record);
+    w.start_web();
+    let session = |w: &World| {
+        let all: Value = serde_json::from_str(&w.http("GET", "/api/active", "")).ok()?;
+        let all = all.as_array()?.clone();
+        all.into_iter().find(|s| s["name"] == "P [proj] x")
+    };
+    let fold = json!({"manager": A, "project": "proj"});
+    wait_for("the fold", || {
+        (session(&w)?["finished"] == fold).then_some(())
+    });
+    // A message it can't read.
+    w.msg(A, B, "one more thing");
+    wait_for("its row", || {
+        session(&w)?["finished"].is_null().then_some(())
+    });
+    // Read since, and then a later conversation there, which nobody spawned.
+    w.as_conversation(B, &["inbox"]);
+    next_second();
+    w.as_conversation(B, &["report", "--", "done again"]);
+    wait_for("the fold", || {
+        (session(&w)?["finished"] == fold).then_some(())
+    });
+    const C: &str = "cccccccc-0000-4000-8000-000000000003";
+    next_second();
+    end(run(&w, C));
+    wait_for("its row", || {
+        let s = session(&w)?;
+        (s["finished"].is_null() && s["windows"].is_null()).then_some(())
+    });
 }

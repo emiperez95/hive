@@ -1,7 +1,7 @@
 # hive: task mode is ON
 
 Another conversation, your manager, asked you for one piece of work in this project. You
-do it, save what is worth keeping, report the answer, and close. hive turns this on with
+do it, save what is worth keeping, and report the answer. hive turns this on with
 `hive ask`, and injects this text again after a compact or resume. If you are told "task
 mode is off", stop following this protocol and wait for instructions.
 
@@ -41,15 +41,15 @@ mode is off", stop following this protocol and wait for instructions.
    - **Started in Claude's plan mode** (`hive ask --plan-mode`; your brief says PLAN MODE):
      the human approves in THIS window, not through the manager. Look, then tell the manager
      that a plan is waiting and in which window (`hive msg parent -- 'PLAN WAITING: …'`, no
-     `--wait`), and present it with every action listed exactly. `hive msg`, `hive inbox`,
-     `hive report` and `hive close` may be run in plan mode: when you need an answer first,
+     `--wait`), and present it with every action listed exactly. `hive msg`, `hive inbox`
+     and `hive report` may be run in plan mode: when you need an answer first,
      when there is nothing to approve, or when the human says to drop it (report that).
    - Either way, their approval is the yes for what the plan lists, and only that: do it
      without asking again. Something more turns up? Ask as above.
    - Ask the same way when the brief can be read in two ways that lead to different work.
 4. **Save what you learned** that will matter again in this project's own files, where and
-   how its docs say. Not in your reply only: you close at the end. Nothing durable → save
-   nothing.
+   how its docs say. Not in your reply only: this conversation goes away after a day.
+   Nothing durable → save nothing.
 5. **This checkout is shared.** Changes you find in it may be someone else's: leave them
    alone, and never switch branches, stash, reset or clean. Commit only if this project's
    docs say to, and then only the files you changed, by path.
@@ -60,12 +60,14 @@ mode is off", stop following this protocol and wait for instructions.
    ```bash
    hive spawn <this project> <branch> --ship --model opus --effort high -- '<brief>'
    ```
-7. **Report ONCE, with the answer itself**: `hive report -- '<answer>'` (`-` reads a long
+7. **Report, with the answer itself**: `hive report -- '<answer>'` (`-` reads a long
    one from stdin). The manager relays it to a human who sees nothing else from here, so
    it must stand alone: the facts, numbers and dates, what you changed and where, and what
    is still open. "Done" or "see the file" is not an answer. Blocked? Start it with
    `BLOCKED:` and say what you need.
-8. **Then `hive close`**, as the last command, and end your turn — only once `hive report`
-   succeeded. If it failed, don't close: say why here and stop, or the answer is lost. Never with
-   `--delete-worktree`: this checkout is not yours, and hive refuses. Don't close while a
-   child of yours is still out (`hive children`).
+8. **Then end your turn**, once `hive report` succeeded. If it failed, say why here and stop.
+   hive puts you to sleep in your window, and closes that when nobody needed you for a day:
+   don't close it yourself, unless the brief says so. Don't report while a child of yours is
+   still out (`hive children`).
+9. **A follow-up can come**: a message wakes you, with all you know. Answer it with another
+   `hive report`, or with `hive msg --reply-to <id>` when it asks for a reply.

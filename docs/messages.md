@@ -46,7 +46,7 @@ hive inbox [--all] [--peek]                                          # adds "owe
 hive wait --reply <id>                                               # new wait mode, beside --all / --any
 hive mode <orchestrator|coordinator|discuss|ship|off> [--id <conv>]
 hive ask <project[/branch]>[@remote] [--plan | --plan-mode] [--model m] [--effort e] [--from id] [--switch] -- <brief>   # see task / coordinator
-hive close --delete-worktree                                         # deferred like close
+hive close [--id <conv>] --delete-worktree                           # deferred like close; for another one: at once, or not at all
 ```
 
 - `--wait` = `--reply-needed` plus freeze at the end of the turn until the reply lands
@@ -57,10 +57,11 @@ hive close --delete-worktree                                         # deferred 
   they no longer owe a reply. For a child whose question the human answered in its own window.
 - **Addresses** (v1): full id, short id, `parent`, `child:<branch>`, `child:<project>` (one started by `hive ask`). Resolved and
   validated like every other id (`resolve_id`); the inbox file name is only ever a full id.
-- `hive close --delete-worktree`: after the turn ends, close the window, then
+- `hive close --delete-worktree`, run on itself: after the turn ends, close the window, then
   `hive wt delete` the worktree — **only if nothing exists only there and no other Claude runs there**
   (see [children.md](children.md), "Acting on yourself"), else close only and say why in
-  `after-turn.log`. Refuses while the conversation has children still out.
+  `after-turn.log`. Refuses while the conversation has children still out. With `--id` of another conversation it
+  runs at once, and closes nothing when the worktree has to stay.
 
 ## Delivery
 
@@ -69,7 +70,7 @@ hive close --delete-worktree                                         # deferred 
 | running (busy) | today's `hive deliver`: typed pointer, gate, receipt | Stop hook (`decision: block`, reason = the pointer) — measure first |
 | idle | typed pointer | same |
 | frozen, waiting on this reply (`Wait::Reply`) | `wake_if_due` thaws it; pointer is its next message | same |
-| frozen / closed, not waiting | filed; announced on thaw / reopen (today) | headless turn: `claude --resume <id> -p … --permission-mode auto`, never while it has a window |
+| frozen / closed, not waiting | filed, and `hive msg` says that nobody reads it for now (`reports::only_filed`); announced on thaw / reopen (today) | headless turn: `claude --resume <id> -p … --permission-mode auto`, never while it has a window |
 
 - The pointer is one line, the body stays in the inbox (typed input is cut at ~1 KB):
   `[hive msg] from hive/messages (reply needed): "<first 80 chars>" — run hive inbox`.
@@ -178,8 +179,8 @@ context, becomes the ship child.
   from before discuss fails `/api/active` once a discuss conversation is listed, and
   an old `hive web` setting a discuss conversation's mode off leaves `mode_ext`
   behind (it reads as discuss again).
-- Leaving for ship: the plan file is never committed and is deleted before `hive
-  close --delete-worktree` (an untracked file keeps the worktree), and `ship.md` says
+- Leaving for ship: the plan file is never committed and is deleted before the report
+  (an untracked file keeps the worktree after the merge), and `ship.md` says
   that a conversation that came from discuss builds from the agreed plan and asks
   the human in its window.
 - Icon `✎` (one cell; magenta in the sidebar, purple on the pages). In the selector it
@@ -194,7 +195,8 @@ answer back, with no branch or worktree: for areas that are files and notes, not
   mode, reporting to the asker. It runs under the TARGET's auth profile (crossing profiles is
   allowed on purpose), sonnet + low by default, `--permission-mode auto`.
 - `task.md`: read the project's docs, do the brief, save what lasts in the project's files,
-  report once with the answer itself, `hive close`. Code is changed right there too; a
+  report with the answer itself. Then it sleeps, and closes after a day without use
+  ([children.md](children.md#after-the-report)). Code is changed right there too; a
   worktree and a ship child only when that project's CLAUDE.md asks for that flow.
 - `--plan`: it sends its plan to the manager as a question that starts with `PLAN:`, the manager
   shows it to the human and passes their words back. `--plan-mode`: Claude's own plan mode, for
@@ -230,12 +232,13 @@ answer back, with no branch or worktree: for areas that are files and notes, not
    changed lines, `reviewers` limited to code-reviewer, error-hunter, test-analyzer;
    otherwise the full set. Fix what you agree with, say why for what you don't; push.
 6. `hive report -- PR #N: <one line> …`.
-7. `hive close --delete-worktree`.
+7. End the turn: hive puts it to sleep. More work wakes it, and it reports again. (Until 0.1.210 it removed itself with
+   `hive close --delete-worktree`; now its manager does, with the merge.)
 - Delegate down: mechanical work (renames, file moves, screenshots, running and
   summarising tests) goes to subagents with an explicit cheaper `model` (sonnet, low);
   the judgment stays with the child.
 - Spawn children only for truly independent parts; merge them into your branch yourself;
-  one PR per feature. Never remove yourself while your children are out.
+  one PR per feature. Never report while your children are out.
 
 ### orchestrator.md (draft)
 
@@ -244,7 +247,8 @@ Features we have discussed go to `hive spawn <project> <branch> --ship --model <
 brief carries everything from the discussion the child needs. Answer children's questions
 from what you know; ask the human when you can't. Use `hive wait --any` ONLY when every
 topic the human raised here is settled or handed off and no question to them is open;
-when unsure, stay. Review and merge reported PRs only when the human says so.
+when unsure, stay. Review and merge reported PRs only when the human says so; that yes also covers
+`hive close --id <child> --delete-worktree` right after the merge.
 `--discuss` instead of `--ship` only when the human asks to talk a feature through in a
 child; that child needs no brief beyond the seed of what was said so far.
 

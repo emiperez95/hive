@@ -624,6 +624,45 @@ fn a_project_on_another_machine_is_asked_answers_and_is_answered() {
     let children = w.ok("a", &["children", "--id", &manager]);
     assert!(children.contains("reported"), "{children}");
 
+    // ── Finished and asleep there, it has nothing to fetch: no ssh for as long as it sleeps.
+    //    A follow-up wakes it, and its next report comes by itself ──
+    w.ok("b", &["inbox", "--id", &child]);
+    w.ok("b", &["sleep", &child]);
+    let log = || w.read("a/.hive/cache/after-turn.log");
+    wait_for("the relay to end", || {
+        log().contains("nothing left to fetch").then_some(())
+    });
+    let calls = || w.read("ssh-args").lines().count();
+    let before = calls();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(calls(), before, "{}", log());
+    // Woken there by hand it reports again: the inbox asks for that too.
+    w.ok("b", &["wake", &child]);
+    w.ok("b", &["report", "--id", &child, "--", "By hand."]);
+    let news = w.ok("a", &["inbox", "--id", &manager]);
+    let state = w.read(&format!("a/.hive/cache/inbox/{manager}.relay-mini.json"));
+    assert!(
+        news.contains("By hand."),
+        "{news}\n{state}\n{}\n{:?}",
+        log(),
+        w.inbox("b", &manager)
+    );
+    w.ok("b", &["sleep", &child]);
+    let to = ["msg", "child:argus", "--id", &manager, "--", "And now?"];
+    let out = w.ok("a", &to);
+    assert!(
+        out.contains("on @mini") && !out.contains("only filed"),
+        "{out}"
+    );
+    wait_for("it to wake on B", || {
+        w.overlay("b", &child)["asleep"].is_null().then_some(())
+    });
+    w.ok("b", &["report", "--id", &child, "--", "Now 4 tables."]);
+    wait_for("the next report to reach A", || {
+        let all = w.inbox("a", &manager);
+        all.into_iter().find(|l| l["body"] == "Now 4 tables.")
+    });
+
     // ── Nothing twice: the cursor lost, every line is still there once ──
     let count = |body: &str| {
         w.inbox("a", &manager)

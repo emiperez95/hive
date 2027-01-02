@@ -1,5 +1,5 @@
 ---
-description: Ask a project (another one, or this one) to do something — a fresh conversation in its own checkout (no branch, no worktree) does it, reports the answer back here and closes
+description: Ask a project (another one, or this one) to do something — a fresh conversation in its own checkout (no branch, no worktree) does it, reports the answer back here and sleeps until it is needed again
 argument-hint: "<project> [--plan | --plan-mode] [--model <m>] [--effort <e>] [--switch] <what you want>"
 allowed-tools: Bash(hive ask:*), Bash(hive children:*), Bash(hive inbox:*), Bash(hive msg:*), Bash(hive link:*), Bash(hive project list:*)
 ---
@@ -54,3 +54,7 @@ what needs the human's yes; don't write that yourself.
   that they approve in the child's window: tell them which.
 - When you name a conversation to the human, write it as a link: `hive link <id>` prints one.
 - `hive children` shows where each one stands.
+- After its report it sleeps in its window, and closes by itself when it was not used for a
+  day. A follow-up goes to it with `hive msg <id> -- '<text>'`: it wakes with all it knows and
+  reports again. When it is closed by then, `hive msg` says that the message was only filed:
+  ask anew with `/hive:ask`.

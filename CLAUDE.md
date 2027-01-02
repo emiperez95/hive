@@ -47,6 +47,7 @@ the gather (common/conversations.rs; every 1 s in `hive web`, 2 s in the TUI)
 | `src/common/tmux.rs`, `gitcmd.rs`, `process.rs` | the helpers the rules below are about |
 | `src/common/foreman.rs` | the conversations another program, foreman, holds |
 | `src/common/asleep.rs`, `auto_sleep.rs`, `run_work.rs`, `input_box.rs`, `cli/sleep_view.rs` | `hive sleep`: Claude ends, its window shows a view |
+| `src/common/finished.rs`, `close_unused.rs` | children that reported and sleep; closing a window nobody uses |
 | `src/common/timers.rs` | which idle conversations wait for a wakeup, a cron or a Monitor |
 | `src/common/frozen.rs`, `activity.rs` | freeze / thaw; the activity log and the recovery frame |
 | `src/common/fork.rs`, `reports.rs`, `modes.rs` | fork; spawn, messages and waits; modes |
@@ -212,7 +213,7 @@ Unit tests are in the modules. `tests/cli_smoke.rs` runs the binary. Those with 
 | Before touching | Read |
 |---|---|
 | the gather, window → conversation, status, "last used", parents, foreman, freeze / thaw, recovery, the TUI lists, `hive overview` / `read` | `docs/conversations.md` |
-| `hive fork`, `spawn`, `ask`, `report`, `wait`, `children`, `freeze`, `close`, `stage` | `docs/children.md` |
+| `hive fork`, `spawn`, `ask`, `report`, `wait`, `children`, `freeze`, `close`, `stage`, finished children | `docs/children.md` |
 | `hive msg`, `hive inbox`, `hive mode`, `assets/modes/` | `docs/messages.md` |
 | `hive link`, a click on a link to a conversation, `/c/<id>`, `prefix+b` | `docs/links.md` |
 | `cli/sidebar/`, attention order, pings, Ghostty | `docs/sidebar.md` |

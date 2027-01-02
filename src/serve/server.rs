@@ -322,6 +322,7 @@ pub(crate) fn gather_active_views(reg: &ConversationRegistry, sys: &System) -> V
             messages: Vec::new(),
             host: None,
             unreachable: false,
+            finished: None,
             windows,
         });
     }
@@ -478,6 +479,7 @@ fn remote_session_views(
                 messages: Vec::new(),
                 unreachable: cs.iter().any(|c| c.host_unreachable),
                 host: Some(host),
+                finished: None,
                 windows,
             }
         })
@@ -537,6 +539,8 @@ fn conv_to_window_view(c: &Conversation, is_auto_approve: bool) -> WindowView {
         marks: None,
         asleep: c.asleep.clone(),
         hideable: false,
+        finished: None,
+        handed_in: false,
         kept_awake: None,
         active_why: Vec::new(),
         timers: Vec::new(),
@@ -766,6 +770,9 @@ fn phase_of(s: Option<&SessionStatus>) -> Phase {
 /// A transition is only a ping when nobody is looking: finishing a turn in the
 /// window you're typing in is not news. Going back to busy clears the mark too —
 /// someone answered it, from here or from the phone.
+///
+/// Nor is the end of the turn in which a child reported (`handed_in`, which is read before):
+/// that is its manager's news, and it was told.
 pub(crate) fn mark_pings(
     views: &mut [SessionView],
     pings: &mut UnseenPings,
@@ -788,7 +795,7 @@ pub(crate) fn mark_pings(
                         Some(Phase::Busy | Phase::Idle | Phase::Other),
                         Phase::Blocked
                     )
-            );
+            ) && !(w.handed_in && now == Phase::Idle);
             if now == Phase::Busy || focused.contains(&(view.name.clone(), w.window_index.clone()))
             {
                 pings.unseen.remove(&id);
@@ -1066,6 +1073,135 @@ pub(crate) fn mark_hideable(views: &mut [SessionView]) {
     }
 }
 
+/// Note which rows are children that reported, with nothing since. Runs after `annotate_marks`,
+/// which says who is a child, and before `mark_pings`. `turns` is kept between refreshes.
+pub(crate) fn annotate_handed_in(
+    views: &mut [SessionView],
+    turns: &mut crate::common::finished::Turns,
+) {
+    let sidecar = crate::common::registry::ConversationSidecar::load();
+    let mut asked = HashSet::new();
+    for w in views.iter_mut().flat_map(|s| s.windows.iter_mut()) {
+        let child = w.marks.as_ref().is_some_and(|m| m.reports_to.is_some());
+        // While it works its transcript grows, and it is no candidate for anything.
+        let works = phase_of(w.status.as_ref()) == Phase::Busy;
+        let Some(id) = w.session_id.as_ref().filter(|_| child && w.host.is_none()) else {
+            continue;
+        };
+        asked.insert(id.clone());
+        let o = sidecar.conversations.get(id);
+        w.handed_in = !works && o.is_some_and(|o| crate::common::finished::handed_in(id, o, turns));
+    }
+    turns.keep(&asked);
+}
+
+/// Mark the finished children, which the lists fold away: one that handed in its work, sleeps,
+/// and wants nothing of a person (as in [`mark_hideable`]). Not one that waits for something, or
+/// that started a listed conversation which is not finished itself. Together with
+/// [`mark_finished_sessions`], for those whose Claude ended, this decides it for every list.
+/// Runs after `annotate_handed_in` and `mark_hideable`.
+///
+/// What a manager's marks count as its children no longer has the finished ones in it.
+pub(crate) fn mark_finished(views: &mut [SessionView], reg: &ConversationRegistry) {
+    let waits = |w: &WindowView| w.marks.as_ref().is_some_and(|m| m.waiting.is_some());
+    let over = |w: &WindowView| w.hideable && w.handed_in && !waits(w);
+    let parent_of = |w: &WindowView| w.marks.as_ref().and_then(|m| m.reports_to.clone());
+    let all = || views.iter().flat_map(|s| &s.windows);
+    let mut done: HashSet<String> = all()
+        .filter(|w| over(w))
+        .filter_map(|w| w.session_id.clone())
+        .collect();
+    // Its child is still at it: its report comes here, and the tree keeps its shape.
+    loop {
+        let busy: HashSet<String> = all()
+            .filter(|w| w.session_id.as_ref().is_some_and(|id| !done.contains(id)))
+            .filter_map(&parent_of)
+            .filter(|p| done.contains(p))
+            .collect();
+        if busy.is_empty() {
+            break;
+        }
+        done.retain(|id| !busy.contains(id));
+    }
+    let mut finished_of: HashMap<String, u32> = HashMap::new();
+    for w in views.iter_mut().flat_map(|s| s.windows.iter_mut()) {
+        let id = w.session_id.as_ref().filter(|id| done.contains(*id));
+        w.finished = id.and_then(|id| Some(fold_of(parent_of(w)?, id, reg)));
+        if let Some(f) = &w.finished {
+            *finished_of.entry(f.manager.clone()).or_default() += 1;
+        }
+    }
+    for w in views.iter_mut().flat_map(|s| s.windows.iter_mut()) {
+        let n = w.session_id.as_ref().and_then(|id| finished_of.get(id));
+        if let (Some(m), Some(n)) = (w.marks.as_mut(), n) {
+            m.children = m.children.saturating_sub(*n);
+        }
+    }
+}
+
+/// Where the fold with `child` of `manager` goes: in the child's own project, when that of the
+/// manager is not known.
+fn fold_of(
+    manager: String,
+    child: &str,
+    reg: &ConversationRegistry,
+) -> crate::common::finished::Finished {
+    let of = |id: &str| reg.conversations.get(id).filter(|c| c.parent.is_some());
+    let project = of(&manager).or_else(|| of(child)).and_then(|c| {
+        let key = c.parent.as_deref()?.split('/').next()?;
+        // As the lists name a project there.
+        Some(match &c.host {
+            Some(host) => format!("{key} @{host}"),
+            None => key.to_string(),
+        })
+    });
+    crate::common::finished::Finished { manager, project }
+}
+
+/// Mark the sessions without a Claude that are the worktree of a finished child: it ended, and
+/// its window still stands. Only where that child was the last conversation there, and only
+/// while nothing is open with it.
+pub(crate) fn mark_finished_sessions(
+    views: &mut [SessionView],
+    reg: &ConversationRegistry,
+    turns: &mut crate::common::finished::Turns,
+) {
+    let empty = |v: &SessionView| v.windows.is_empty() && v.host.is_none() && !v.skipped;
+    let mut asked = HashSet::new();
+    if !views.iter().any(empty) {
+        return turns.keep(&asked);
+    }
+    let sidecar = crate::common::registry::ConversationSidecar::load();
+    let worktrees = crate::common::worktree::WorktreeState::load();
+    for v in views.iter_mut().filter(|v| empty(v)) {
+        let wt = worktrees.worktrees.iter();
+        let Some((key, _)) = wt.into_iter().find(|(_, e)| e.session_name == v.name) else {
+            continue;
+        };
+        let there = reg
+            .conversations
+            .values()
+            .filter(|c| !c.is_remote() && c.parent.as_ref() == Some(key));
+        let last = there.max_by(|a, b| a.last_activity.cmp(&b.last_activity));
+        // One that is set aside, or runs in another window, has a row of its own.
+        let Some(c) = last.filter(|c| c.placement.is_none() && !c.is_frozen()) else {
+            continue;
+        };
+        let id = c.id.as_str();
+        let Some(o) = sidecar.conversations.get(id) else {
+            continue;
+        };
+        let open =
+            crate::common::reports::conv_marks(id, &sidecar).is_some_and(|m| m.has_open_messages());
+        asked.insert(id.to_string());
+        if o.shared_checkout || open || !crate::common::finished::handed_in(id, o, turns) {
+            continue;
+        }
+        v.finished = o.reports_to.clone().map(|m| fold_of(m, id, reg));
+    }
+    turns.keep(&asked);
+}
+
 /// The total order behind both the sidebar's attention view and `cycle-free`.
 ///
 /// Every component is load-bearing:
@@ -1208,6 +1344,8 @@ mod tests {
             unseen: false,
             asleep: None,
             hideable: false,
+            finished: None,
+            handed_in: false,
             kept_awake: None,
             active_why: Vec::new(),
             timers: Vec::new(),
@@ -1235,6 +1373,7 @@ mod tests {
             skipped,
             todo_count: 0,
             messages: vec![],
+            finished: None,
             windows,
         }
     }
@@ -2220,6 +2359,105 @@ mod tests {
             !ping_step(Some(SessionStatus::Waiting), &mut p, false),
             "and it stays cleared"
         );
+    }
+
+    #[test]
+    fn the_end_of_a_turn_that_reported_is_its_managers_news_and_no_ping() {
+        let step = |p: &mut UnseenPings, status, handed_in| {
+            let mut w = win("c", status, "");
+            w.handed_in = handed_in;
+            let mut views = vec![session("s", false, vec![w])];
+            mark_pings(&mut views, p, &HashSet::new());
+            views[0].windows[0].unseen
+        };
+        let (works, idle) = (Some(SessionStatus::Working), Some(SessionStatus::Waiting));
+        let mut p = UnseenPings::default();
+        assert!(!step(&mut p, works.clone(), false));
+        assert!(!step(&mut p, idle.clone(), true));
+        assert!(!step(&mut p, None, true), "asleep since");
+        // More work came, and no report after it.
+        assert!(!step(&mut p, works.clone(), false));
+        assert!(step(&mut p, idle, false));
+        // A question is one for the person also after a report.
+        assert!(!step(&mut p, works, false));
+        assert!(step(&mut p, Some(SessionStatus::QuestionAsked), true));
+    }
+
+    #[test]
+    fn a_child_that_reported_and_sleeps_is_finished_unless_something_is_open() {
+        use crate::common::reports::{ConvMarks, WaitMode};
+        let marks = |parent: &str| ConvMarks {
+            reports_to: Some(parent.into()),
+            ..Default::default()
+        };
+        // A manager, its finished child (to be changed), and that one's own child.
+        let marked = |change: &dyn Fn(&mut WindowView), own: Option<bool>| {
+            let child = |id: &str, of: &str| {
+                let mut w = win(id, None, "");
+                (w.handed_in, w.asleep, w.marks) = (true, Some(String::new()), Some(marks(of)));
+                w
+            };
+            let mut mgr = win("mgr", Some(SessionStatus::Waiting), "");
+            mgr.marks = Some(ConvMarks {
+                children: 3,
+                ..Default::default()
+            });
+            let mut kid = child("kid", "mgr");
+            change(&mut kid);
+            let mut all = vec![mgr, kid];
+            if let Some(done) = own {
+                let mut w = child("leaf", "kid");
+                w.handed_in = done;
+                all.push(w);
+            }
+            let mut views = vec![session("s", false, all)];
+            mark_hideable(&mut views);
+            mark_finished(&mut views, &ConversationRegistry::default());
+            views.remove(0).windows
+        };
+        let finished = |change: &dyn Fn(&mut WindowView)| {
+            let all = marked(change, None);
+            assert!(all[0].finished.is_none(), "nobody spawned the manager");
+            all[1].finished.clone()
+        };
+        let plain = finished(&|_| {}).unwrap();
+        assert_eq!((&*plain.manager, plain.project), ("mgr", None));
+        assert!(finished(&|w| w.handed_in = false).is_none(), "more came");
+        assert!(finished(&|w| w.asleep = None).is_none(), "awake");
+        assert!(finished(&|w| w.unseen = true).is_none(), "a ping");
+        assert!(finished(&|w| w.host = Some("mini".into())).is_none());
+        assert!(finished(&|w| w.status = Some(SessionStatus::PlanReview)).is_none());
+        let open = |change: fn(&mut ConvMarks)| finished(&|w| change(w.marks.as_mut().unwrap()));
+        assert!(open(|m| m.unread = 1).is_none());
+        assert!(open(|m| m.owed = 1).is_none());
+        assert!(open(|m| m.waiting = Some(WaitMode::Any)).is_none());
+        // Its own child is still out: its report comes here.
+        let all = marked(&|_| {}, Some(false));
+        assert!(all[1].finished.is_none() && all[2].finished.is_none());
+        let all = marked(&|_| {}, Some(true));
+        assert!(all[1].finished.is_some() && all[2].finished.is_some());
+        // What a manager's marks count no longer has them in it.
+        let children = |w: &WindowView| w.marks.as_ref().unwrap().children;
+        assert_eq!(children(&all[0]), 2);
+        assert_eq!(children(&marked(&|w| w.unseen = true, None)[0]), 3);
+    }
+
+    #[test]
+    fn a_fold_names_its_managers_project_as_the_lists_do() {
+        let mut reg = ConversationRegistry::default();
+        for (id, parent, host) in [("here", "hive/feat", None), ("there", "hive", Some("mini"))] {
+            let c: Conversation = serde_json::from_value(serde_json::json!({
+                "id": id, "cwd": "/p", "lifecycle": "Closed", "parent": parent, "host": host,
+            }))
+            .unwrap();
+            reg.conversations.insert(id.to_string(), c);
+        }
+        let of = |id: &str| fold_of(id.into(), "no child", &reg).project;
+        assert_eq!(of("here").as_deref(), Some("hive"));
+        assert_eq!(of("there").as_deref(), Some("hive @mini"));
+        assert_eq!(of("unknown"), None);
+        let own = fold_of("unknown".into(), "here", &reg).project;
+        assert_eq!(own.as_deref(), Some("hive"));
     }
 
     #[test]

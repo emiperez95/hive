@@ -85,6 +85,8 @@ pub struct Prefs {
     show_archived: bool,
     /// The projects open in the Projects view.
     expanded: HashSet<String>,
+    /// The folds of finished children that are open (`model::Item::Finished`).
+    finished_open: HashSet<String>,
     details_collapsed: bool,
     project_collapsed: bool,
     notes_collapsed: bool,
@@ -107,6 +109,7 @@ impl Default for Prefs {
             frozen_open: false,
             show_archived: false,
             expanded: HashSet::new(),
+            finished_open: HashSet::new(),
             details_collapsed: false,
             project_collapsed: false,
             notes_collapsed: false,
@@ -147,8 +150,13 @@ impl Prefs {
         whole.then_some(p)
     }
 
-    /// The list that these preferences draw, without the conversations in `hidden`.
-    fn list<'a>(&'a self, hidden: &'a HashSet<String>) -> ListState<'a> {
+    /// The list that these preferences draw, without the conversations in `hidden`. `shown`: the
+    /// finished ones that are on the person's screen.
+    fn list<'a>(
+        &'a self,
+        hidden: &'a HashSet<String>,
+        shown: &'a HashSet<String>,
+    ) -> ListState<'a> {
         ListState {
             view: self.view,
             skipped_open: self.skipped_open,
@@ -156,6 +164,8 @@ impl Prefs {
             show_archived: self.show_archived,
             expanded: &self.expanded,
             hidden,
+            finished_open: &self.finished_open,
+            finished_shown: shown,
         }
     }
 
@@ -332,6 +342,8 @@ pub(crate) struct App {
     sessions: Vec<SessionView>,
     /// The sleeping conversations left out of the list, by id (`refresh_hidden`).
     hidden: HashSet<String>,
+    /// The finished children that are on the screen, and so not folded away, worked out with it.
+    finished_shown: HashSet<String>,
     /// Rows that arrived while the pointer hovered a list whose rows can move.
     pending: Option<Vec<SessionView>>,
     convs: Vec<Conv>,
@@ -582,6 +594,7 @@ impl App {
             prefs: Prefs::load(),
             sessions: Vec::new(),
             hidden: HashSet::new(),
+            finished_shown: HashSet::new(),
             pending: None,
             convs: Vec::new(),
             frozen: Vec::new(),
@@ -707,9 +720,11 @@ impl App {
                 self.error = None;
                 // Don't move a click target out from under the pointer: in the
                 // attention and recent views a row can jump between deciding to
-                // click and clicking, and one that falls asleep can be hidden.
+                // click and clicking, and one that falls asleep can be hidden, or folded away
+                // as finished.
                 let moves = matches!(self.prefs.view, View::Attention | View::Recent)
-                    || self.prefs.hide_asleep;
+                    || self.prefs.hide_asleep
+                    || self.folds_change(&v);
                 if moves && self.hovering_recently() {
                     self.pending = Some(v);
                 } else {
@@ -835,12 +850,42 @@ impl App {
         self.refresh_hidden() || held
     }
 
-    /// Work out anew what "hide sleeping" leaves out. Returns whether that changed.
+    /// Work out anew what "hide sleeping" leaves out, and which finished child is kept in the
+    /// list because it is on the screen. Returns whether that changed.
     fn refresh_hidden(&mut self) -> bool {
         let now = self.prefs.hidden(&self.convs, |c| self.is_current(c));
-        let changed = now != self.hidden;
-        self.hidden = now;
+        let shown = model::finished_on_screen(&self.convs, |c| self.is_current(c));
+        let changed = now != self.hidden || shown != self.finished_shown;
+        (self.hidden, self.finished_shown) = (now, shown);
         changed
+    }
+
+    /// Is another set of rows folded away as finished in `v` than in the list now?
+    fn folds_change(&self, v: &[SessionView]) -> bool {
+        let new = v.iter().flat_map(|s| &s.windows);
+        let new = new.filter(|w| w.finished.is_some());
+        let new: HashSet<_> = new.filter_map(|w| w.session_id.as_deref()).collect();
+        let now = self.convs.iter().filter(|c| c.finished.is_some());
+        let now: HashSet<_> = now.filter_map(|c| c.session_id.as_deref()).collect();
+        new != now
+    }
+
+    /// Open or close a fold of finished children.
+    fn toggle_finished(&mut self, key: &str) {
+        let open = &mut self.prefs.finished_open;
+        if !open.remove(key) {
+            open.insert(key.to_string());
+        }
+        // Not for ever: one whose children are gone has no line that could close it. Those of a
+        // project (`p:`) stay, there are only so many.
+        let convs = &self.convs;
+        open.retain(|k| {
+            let mut finished = convs.iter().filter_map(|c| c.finished.as_ref());
+            k == key || k.starts_with("p:") || finished.any(|f| f.manager == *k)
+        });
+        self.prefs.save();
+        self.take_pending();
+        self.refresh_hidden();
     }
 
     fn toggle_hide_asleep(&mut self) {
@@ -1010,7 +1055,7 @@ impl App {
     // ── list ────────────────────────────────────────────────────────────────
 
     pub(crate) fn items(&self) -> Vec<Item> {
-        let st = self.prefs.list(&self.hidden);
+        let st = self.prefs.list(&self.hidden, &self.finished_shown);
         model::build_items(&st, &self.convs, &self.frozen, &self.projects)
     }
 
@@ -1023,7 +1068,8 @@ impl App {
                 .position(|i| i.key(&self.convs, &self.frozen).as_ref() == Some(k))
         });
         // The line that shows the hidden ones comes first, and Enter is for a row.
-        let row = |i: &Item| i.selectable() && !matches!(i, Item::Asleep(_));
+        let row =
+            |i: &Item| i.selectable() && !matches!(i, Item::Asleep(_) | Item::Finished { .. });
         found
             .or_else(|| items.iter().position(row))
             .or_else(|| items.iter().position(Item::selectable))
@@ -1076,6 +1122,7 @@ impl App {
                 self.prefs.save();
             }
             Item::Asleep(_) | Item::AsleepHere(_) => self.toggle_hide_asleep(),
+            Item::Finished { key, .. } => self.toggle_finished(key),
             Item::ProjectHead { key, .. } => {
                 if !self.prefs.expanded.remove(key) {
                     self.prefs.expanded.insert(key.clone());
@@ -1985,6 +2032,90 @@ mod tests {
         assert!(a.settle_list());
         assert_eq!(a.convs[1].title, "renamed");
         assert_eq!(a.hidden, HashSet::from(["abc".to_string()]));
+    }
+
+    /// `app()` with a finished child of the conversation on screen.
+    fn with_finished() -> App {
+        let mut a = sleepy();
+        a.prefs.hide_asleep = false;
+        let w = &mut a.sessions[0].windows;
+        w[1].finished = Some(crate::common::finished::Finished {
+            manager: w[0].session_id.clone().unwrap(),
+            project: None,
+        });
+        a.rebuild();
+        a.refresh_hidden();
+        a
+    }
+
+    #[test]
+    fn a_click_opens_the_finished_ones_and_closes_them_and_that_is_kept() {
+        let mut a = with_finished();
+        let y = |s: &str| s.lines().position(|l| l.contains("1 finished")).unwrap();
+        let s = screen(&mut a, 40, 40);
+        assert!(
+            s.contains("▸ 1 finished") && !s.contains("the other one"),
+            "{s}"
+        );
+        assert!(s.contains("1 LIVE"), "{s}");
+        // Anywhere on the line.
+        for x in [0, 20, 39] {
+            assert!(matches!(a.hit_at(x, y(&s) as u16), Some(Hit::Item(_))));
+        }
+        let Some(Hit::Item(i)) = a.hit_at(20, y(&s) as u16) else {
+            panic!("{s}");
+        };
+        let line = a.items()[i].clone();
+        a.activate(&line);
+        let s = screen(&mut a, 40, 40);
+        assert!(
+            s.contains("▾ 1 finished") && s.contains("the other one"),
+            "{s}"
+        );
+        let kept = Prefs::from_json(&a.prefs.to_json().unwrap()).unwrap();
+        assert_eq!(kept.finished_open, a.prefs.finished_open);
+        assert_eq!(kept.finished_open.len(), 1);
+        // Enter without a choice is for a row, and not for this line.
+        a.sel_key = None;
+        let items = a.items();
+        let first = a.sel_index(&items).unwrap();
+        assert!(matches!(items[first], Item::Conv { .. }));
+        a.activate(&line);
+        assert!(a.prefs.finished_open.is_empty());
+        for w in [3, 9, 15] {
+            screen(&mut a, w, 30);
+        }
+        // One whose children are gone is forgotten with the next click.
+        a.prefs.finished_open.insert("long gone".into());
+        a.activate(&line);
+        assert_eq!(a.prefs.finished_open, kept.finished_open);
+    }
+
+    #[test]
+    fn a_child_that_finishes_or_is_left_stays_while_the_pointer_is_over_the_list() {
+        let mut a = with_finished();
+        let done = a.sessions.clone();
+        let mut before = done.clone();
+        before[0].windows[1].finished = None;
+        a.on_msg(Msg::Active(Ok(before)));
+        screen(&mut a, 40, 40);
+        a.hover = Some((5, 2, Instant::now()));
+        a.on_msg(Msg::Active(Ok(done)));
+        assert!(screen(&mut a, 40, 40).contains("the other one"));
+        a.hover = None;
+        assert!(a.settle_list());
+        assert!(!screen(&mut a, 40, 40).contains("the other one"));
+        // The one on the screen has its row, until another one is.
+        a.focus.window_index = Some("2".into());
+        assert!(a.settle_list());
+        let s = screen(&mut a, 40, 40);
+        assert!(
+            s.contains("the other one") && !s.contains("finished"),
+            "{s}"
+        );
+        a.focus.window_index = Some("1".into());
+        assert!(a.settle_list());
+        assert!(screen(&mut a, 40, 40).contains("▸ 1 finished"));
     }
 
     #[test]

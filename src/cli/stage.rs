@@ -190,7 +190,37 @@ pub fn run_close(id: Option<String>, now: bool, delete_worktree: bool) -> Result
             out.join(", ")
         );
     }
+    // Asked by another one, such as its manager after the merge: all of it, or nothing. One that
+    // closes itself (and its later step, `--now`) is done with its window in any case.
+    if !s.mid_turn && !now {
+        // First what the deletion itself refuses, which would come after the close.
+        crate::cli::worktree::check_deletable(&wt)?;
+        let why = at_work(&s.conv).or_else(|| why_kept(&wt, Some(&s.conv)));
+        if let Some(why) = why {
+            bail!(
+                "nothing was closed or deleted: {why}\n  (`--now` closes {} all the same, and \
+                 deletes its worktree only when nothing is lost)",
+                short(s.conv.id.as_str())
+            );
+        }
+    }
     close_subject(&s, now, Some(wt))
+}
+
+/// Is a turn running in `c`, or open at a question, or work in the background? Closing it ends that.
+fn at_work(c: &Conversation) -> Option<String> {
+    use crate::ipc::messages::SessionStatus;
+    match c.status.as_ref().map(|s| &s.status)? {
+        SessionStatus::Working | SessionStatus::Unknown => {
+            Some(format!("{} is working", short(c.id.as_str())))
+        }
+        SessionStatus::RunningWorkflow { summary } => Some(format!(
+            "{} has work running in the background ({summary})",
+            short(c.id.as_str())
+        )),
+        s if s.blocks_human() => Some(format!("{} waits for an answer", short(c.id.as_str()))),
+        _ => None,
+    }
 }
 
 /// The hive worktree a conversation runs in: the one `hive spawn` recorded, else the
@@ -227,23 +257,68 @@ fn own_worktree(c: &Conversation) -> Result<crate::common::worktree::WorktreeEnt
 
 /// After the window is gone: `hive wt delete` the worktree, unless something would be lost
 /// with it ([`why_kept`]). Then it stays, and the reason goes to the output
-/// (`after-turn.log` when deferred).
-fn delete_own_worktree(wt: &crate::common::worktree::WorktreeEntry) -> Result<()> {
-    if let Some(why) = why_kept(wt) {
+/// (`after-turn.log` when deferred). The other branches that were made there go too, once they
+/// are merged; one that isn't outlives the worktree anyway. `base`: what it was started from.
+fn delete_own_worktree(
+    wt: &crate::common::worktree::WorktreeEntry,
+    base: Option<&str>,
+) -> Result<()> {
+    use crate::common::prune::{self, Verdict};
+    if let Some(why) = why_kept(wt, None) {
         println!("Kept worktree {}/{}: {why}", wt.project_key, wt.branch);
         return Ok(());
     }
-    crate::cli::worktree::run_wt_delete(&wt.project_key, &wt.branch, false, true)
+    // Before it goes: its own record tells them.
+    let mut made = prune::branches_made_in(&wt.path);
+    made.retain(|b| *b != wt.branch);
+    crate::cli::worktree::run_wt_delete(&wt.project_key, &wt.branch, false, true)?;
+    if made.is_empty() {
+        return Ok(());
+    }
+    let projects = crate::common::projects::ProjectRegistry::load_strict()?;
+    let Some(project) = projects.projects.get(&wt.project_key) else {
+        return Ok(());
+    };
+    let root = crate::common::projects::expand_tilde(&project.project_root);
+    let repo = root.to_string_lossy();
+    // As `hive spawn` picks one.
+    let base = base.or(project.default_base_branch.as_deref());
+    let mut merged = prune::Merged::into(&repo, base.unwrap_or("main"));
+    for b in made {
+        let gone = match merged.verdict(&b) {
+            Verdict::Keep(why) => Err(why),
+            Verdict::Remove => {
+                prune::git_run(&repo, &["branch", "-D", "--", &b]).map_err(|e| e.to_string())
+            }
+        };
+        match gone {
+            Ok(()) => println!("  Removed branch '{b}', which was made there and is merged"),
+            Err(why) => println!("  Branch '{b}', which was made there too, stays: {why}"),
+        }
+    }
+    Ok(())
 }
 
 /// What deleting this worktree would take with it: another conversation (`hive wt delete`
 /// ends its session), commits that are on no remote, uncommitted changes. What can't be
 /// read counts as something. Both its branch and `HEAD` are asked: the branch goes too, and
-/// another one, or none, may be checked out there.
-fn why_kept(wt: &crate::common::worktree::WorktreeEntry) -> Option<String> {
+/// another one, or none, may be checked out there. `closing`: the conversation that goes first.
+fn why_kept(
+    wt: &crate::common::worktree::WorktreeEntry,
+    closing: Option<&Conversation>,
+) -> Option<String> {
     use crate::common::{instances, prune};
     let dir = std::path::Path::new(&wt.path);
-    match instances::claudes_at(&wt.session_name, dir).as_deref() {
+    let others = instances::claudes_at(&wt.session_name, dir).map(|mut all| {
+        let pane = closing.and_then(|c| c.placement.as_ref()?.pane_id.as_ref());
+        // By both: the view of one that just went to sleep may come up only now.
+        all.retain(|i| {
+            let same = |c: &Conversation| i.session_id.as_deref() == Some(c.id.as_str());
+            pane != Some(&i.pane_id) && !closing.is_some_and(same)
+        });
+        all
+    });
+    match others.as_deref() {
         Ok([]) => {}
         Ok([other, ..]) => {
             return Some(format!(
@@ -253,7 +328,11 @@ fn why_kept(wt: &crate::common::worktree::WorktreeEntry) -> Option<String> {
         }
         Err(e) => return Some(format!("couldn't tell whether a Claude runs there: {e}")),
     }
-    match crate::common::asleep::sleeping_in(dir).as_deref() {
+    let others = crate::common::asleep::sleeping_in(dir).map(|mut all| {
+        all.retain(|id| closing.is_none_or(|c| c.id.as_str() != id));
+        all
+    });
+    match others.as_deref() {
         Ok([]) => {}
         Ok([other, ..]) => return Some(format!("{} sleeps there", short(other))),
         Err(e) => {
@@ -298,11 +377,36 @@ fn close_subject(
     now: bool,
     delete: Option<crate::common::worktree::WorktreeEntry>,
 ) -> Result<()> {
-    // Its view is gone, so there is no window to close: only the sleep ends.
-    if s.conv.is_asleep() && s.conv.placement.is_none() && delete.is_none() {
-        crate::common::asleep::close_unseen(s.conv.id.as_str())?;
-        println!("Closed {}, which was asleep", short(s.conv.id.as_str()));
-        return Ok(());
+    let id = s.conv.id.as_str();
+    let base = delete.as_ref().and_then(|_| {
+        let o = ConversationSidecar::load().conversations.remove(id)?;
+        o.spawn?.base
+    });
+    let then = || match &delete {
+        Some(wt) => delete_own_worktree(wt, base.as_deref()),
+        None => Ok(()),
+    };
+    if s.conv.placement.is_none() && s.conv.remote_refusal("close").is_none() {
+        // Its view is gone, so there is no window to close: only the sleep ends.
+        if s.conv.is_asleep() {
+            // Or not up yet: it went to sleep this very moment, at the end of the same turn.
+            let asleep = s.conv.asleep.as_deref().and_then(reports::secs_since);
+            let just_now = asleep.is_some_and(|s| s < 60);
+            if just_now && crate::common::close_unused::close_asked(id, None).is_ok() {
+                crate::common::reports::note_ended(id, "closed");
+            } else {
+                // Says so when it is in a window after all.
+                crate::common::asleep::close_unseen(id)?;
+            }
+            println!("Closed {}, which was asleep", short(id));
+            return then();
+        }
+        // Closed before, with its worktree left. Not one that is set aside.
+        let runs = || crate::common::asleep::running_claude(id).is_some();
+        if delete.is_some() && !s.conv.is_frozen() && s.conv.in_foreman().is_none() && !runs() {
+            println!("{} was closed already", short(id));
+            return then();
+        }
     }
     let p = placement(&s.conv)?;
     if s.mid_turn && !now {
@@ -327,13 +431,10 @@ fn close_subject(
         println!("  End your reply now; anything after it is cut off.");
         return Ok(());
     }
-    crate::common::conversations::close_window(s.conv.id.as_str(), p.pane_id.as_deref())?;
-    crate::common::reports::note_ended(s.conv.id.as_str(), "closed");
-    println!("Closed {}", short(s.conv.id.as_str()));
-    match delete {
-        Some(wt) => delete_own_worktree(&wt),
-        None => Ok(()),
-    }
+    crate::common::close_unused::close_asked(id, p.pane_id.as_deref())?;
+    crate::common::reports::note_ended(id, "closed");
+    println!("Closed {}", short(id));
+    then()
 }
 
 fn freeze_subject(s: &Subject, note: &str, now: bool) -> Result<()> {
@@ -637,10 +738,20 @@ pub fn run_wait_turn(pid: u32, timeout_secs: Option<u64>) -> Result<()> {
     let timeout = Duration::from_secs(timeout_secs.unwrap_or(TURN_TIMEOUT_SECS));
     let start = Instant::now();
     let mut seen_busy = false;
+    let mut runs: Option<String> = None;
     loop {
         let Some(rec) = claude_sessions::for_pid(pid) else {
+            let sleeps = |id: &String| {
+                let all = ConversationSidecar::load().conversations;
+                all.get(id).is_some_and(|o| o.asleep.is_some())
+            };
+            if runs.as_ref().is_some_and(sleeps) {
+                println!("claude {pid}: turn ended, and it was put to sleep");
+                return Ok(());
+            }
             bail!("claude {pid} is gone — nothing to wait for");
         };
+        runs = rec.session_id.clone();
         if !turn_ended(rec.status) {
             seen_busy = true;
         } else if seen_busy || start.elapsed() >= STALE_GRACE {
@@ -667,6 +778,26 @@ fn short(id: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_that_does_something_is_not_removed_by_another() {
+        use crate::ipc::messages::SessionStatus as S;
+        let why = |status: Option<S>| {
+            let status = status.map(|s| serde_json::json!({"status": s, "needs_attention": false}));
+            let c =
+                serde_json::json!({"id": "x", "cwd": "/p", "lifecycle": "Live", "status": status});
+            at_work(&serde_json::from_value(c).unwrap())
+        };
+        assert_eq!(why(None), None, "asleep or closed");
+        assert_eq!(why(Some(S::Waiting)), None);
+        assert!(why(Some(S::Working)).unwrap().contains("is working"));
+        assert!(why(Some(S::PlanReview))
+            .unwrap()
+            .contains("waits for an answer"));
+        let summary = "1 shell".to_string();
+        let busy = why(Some(S::RunningWorkflow { summary })).unwrap();
+        assert!(busy.contains("in the background (1 shell)"), "{busy}");
+    }
 
     #[test]
     fn stages_parse_with_the_spellings_people_type() {
