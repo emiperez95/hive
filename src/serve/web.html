@@ -2012,6 +2012,13 @@
   .asleep-line[hidden] { display: none; }
   .asleep-line.done { width: calc(100% - 32px); min-height: 40px; opacity: 0.75; }
   .asleep-line b { margin-left: auto; color: var(--primary); }
+  .update-line {
+    display: block; min-height: 36px; margin: 2px 16px 0; padding: 0 4px;
+    border: none; background: none; cursor: pointer; text-align: left;
+    font-family: inherit; font-size: 12px; color: var(--on-surface-variant);
+  }
+  .update-line[hidden] { display: none; }
+  .update-line b { color: var(--primary); }
   .link-btn {
     min-height: 44px; padding: 0 12px; border: none; background: none; cursor: pointer;
     font-family: inherit; font-size: 12px; font-weight: 700; color: var(--primary);
@@ -2116,7 +2123,7 @@
       content: 'Select a conversation'; margin: auto;
       font-size: 14px; color: var(--on-surface-variant);
     }
-    .detail-view .back-btn { display: none; }
+    .detail-view .back-btn, .detail-view .update-line { display: none; }
     .info-overlay, .modal-overlay { align-items: center; }
     .info-sheet, .modal-sheet { max-width: 560px; border-radius: 16px; }
     .modal-handle { display: none; }
@@ -2165,6 +2172,7 @@
       <span class="material-symbols-outlined">cloud_off</span>
       <span>Can't reach hive<span class="stale" id="offlineStale"></span></span>
     </div>
+    <button class="update-line" onclick="reloadNow()" hidden>New version · <b>Reload</b></button>
     <button class="asleep-line" id="asleepLine" onclick="toggleHideAsleep()" hidden></button>
     <div class="session-list" id="sessionList">
       <div class="loading"><span class="dot-pulse">Loading sessions...</span></div>
@@ -2198,6 +2206,7 @@
       <button class="jump-bottom hidden" id="jumpBottom" onclick="jumpToBottom()" aria-label="Jump to the latest message">
         <span class="material-symbols-outlined">keyboard_arrow_down</span>
       </button>
+      <button class="update-line" onclick="reloadNow()" hidden>New version · <b>Reload</b></button>
       <div class="tts-bar" id="ttsBar">
         <button class="tts-btn" id="ttsBtn" onclick="speakLastMessage()">
           <span class="material-symbols-outlined tts-icon">volume_up</span>
@@ -3485,6 +3494,9 @@ document.addEventListener('visibilitychange', () => {
   else {
     postWebEvent('web_view', selectedSession);
     forgetWaits();
+    // Nothing was touched yet: the best moment to load a new version of this page.
+    touchedAt = 0;
+    fetchSessions();
   }
 });
 window.addEventListener('online', forgetWaits);
@@ -3896,6 +3908,7 @@ let lastConversationsJson = '';
 // changed ('' asks for all of it). The server compares what a person reads, not the figures
 // that move all the time (CPU, memory), so all of it is asked for again after `fullEvery` ms.
 const polled = new Map(); // url -> { text, etag, at }
+let serverPage = ''; // the phone page that hive has now, as /api/active says; '' from an older one
 async function pollText(url, last, fullEvery = 60000) {
   const p = polled.get(url);
   const same = p && p.etag && last && p.text === last && Date.now() - p.at < fullEvery;
@@ -3904,8 +3917,10 @@ async function pollText(url, last, fullEvery = 60000) {
   try {
     const headers = same ? { 'If-None-Match': p.etag } : {};
     const res = await fetch(url, { cache: 'no-store', headers });
-    if (same && res.status === 304) return last;
-    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const unchanged = same && res.status === 304;
+    if (!unchanged && !res.ok) throw new Error('HTTP ' + res.status);
+    if (url === '/api/active') serverPage = res.headers.get('X-Hive-Page') || '';
+    if (unchanged) return last;
     const text = await res.text();
     polled.set(url, { text, etag: res.headers.get('ETag') || '', at: Date.now() });
     return text;
@@ -3986,6 +4001,7 @@ async function fetchSessions() {
       const obj = currentDetailObj();
       if (obj) updateDetailBadges(obj);
     }
+    followBuild();
   } catch (e) {
     if (n >= sessionsApplied) markOffline();
   }
@@ -4037,6 +4053,11 @@ function retryConversations() {
 }
 
 // --- The list tabs ---
+function paintTabs() {
+  for (const el of document.querySelectorAll('.list-tab')) {
+    el.classList.toggle('active', el.dataset.tab === listTab);
+  }
+}
 // A tap on the open Attention tab flips its order; coming from another tab only switches.
 function switchListTab(tab) {
   if (tab === listTab) {
@@ -4044,9 +4065,7 @@ function switchListTab(tab) {
     return;
   }
   listTab = tab;
-  for (const el of document.querySelectorAll('.list-tab')) {
-    el.classList.toggle('active', el.dataset.tab === tab);
-  }
+  paintTabs();
   renderList();
   if (tab === 'resume') fetchConversations();
   if (tab === 'projects') fetchProjects();
@@ -5395,14 +5414,18 @@ function formMsg(text, isError) {
   el.textContent = text || '';
   el.classList.toggle('error', !!isError);
 }
+let jobsAwaited = 0; // goes on with its sheet closed, and opens the new conversation
 async function waitJob(id) {
-  for (;;) {
-    await sleep(1500);
-    const j = await (await fetch('/api/job?id=' + id)).json();
-    if (j.state === 'ok') return j.session;
-    if (j.state === 'error') throw new Error(j.message || 'Failed');
-    formMsg((j.message || 'Creating worktree…') + ' Project hooks can take a few minutes.', false);
-  }
+  jobsAwaited++;
+  try {
+    for (;;) {
+      await sleep(1500);
+      const j = await (await fetch('/api/job?id=' + id)).json();
+      if (j.state === 'ok') return j.session;
+      if (j.state === 'error') throw new Error(j.message || 'Failed');
+      formMsg((j.message || 'Creating worktree…') + ' Project hooks can take a few minutes.', false);
+    }
+  } finally { jobsAwaited--; }
 }
 
 // --- New conversation ---
@@ -5557,7 +5580,7 @@ async function todoDispatch(mode) {
 let currentInfoTodos = [];
 let currentInfoDone = [];
 let showDoneTodos = false;
-let notesTimer = null;
+let notesTimer = null; // notes that are not saved yet
 // The conversation the info sheet is about: the selected window, else the only one.
 function infoConv() {
   const s = sessions.find(x => x.name === currentInfoSession);
@@ -5817,11 +5840,12 @@ function scheduleNotesSave() {
   const id = c.id, state = document.getElementById('infoNotesState');
   if (state) state.textContent = '';
   clearTimeout(notesTimer);
-  notesTimer = setTimeout(async () => {
+  const mine = notesTimer = setTimeout(async () => {
     try {
       const r = await postJson('/api/conv-notes', { id, notes: el.value });
       if (state) state.textContent = r.error ? 'Not saved: ' + r.error : 'Saved';
     } catch (e) { if (state) state.textContent = 'Not saved'; }
+    if (notesTimer === mine) notesTimer = null;
   }, 700);
 }
 function renderDoneTodos() {
@@ -5990,6 +6014,139 @@ async function startAtLink() {
   if (at) await openLinked(at[1]);
 }
 
+// --- The page follows the build ---
+// This page stays open for days, in the iPhone app above all. Every /api/active says which page
+// hive has now (`serverPage`). When that is another one, this page loads itself anew as soon as
+// nothing would be lost by it, and shows the same place again. Until then one quiet line says so.
+const PAGE_ID = '__HIVE_PAGE__'; // put in by the server: the id of this page's content
+const RELOADED_KEY = 'hive.reloadedFor'; // the ids this tab has loaded itself anew for
+const VIEW_KEY = 'hive.viewToShow';      // what was on screen, for the page that comes next
+const QUIET_MS = 10000;
+let touchedAt = 0; // when a person last did something here
+let reloading = false;
+for (const what of ['pointerdown', 'touchmove', 'wheel', 'keydown']) {
+  document.addEventListener(what, () => { touchedAt = Date.now(); }, { capture: true, passive: true });
+}
+
+// The id of the page to load, '' when this is the one, or when either side names none.
+const newerPage = () => /^[0-9a-f]{16}$/.test(PAGE_ID) && serverPage !== PAGE_ID ? serverPage : '';
+
+// null without storage: then nothing would stop a reload that brings the old page from being
+// repeated for ever, so there is none that a person didn't ask for.
+function reloadedFor() {
+  try { return JSON.parse(sessionStorage.getItem(RELOADED_KEY) || '[]'); } catch (e) { return null; }
+}
+function noteReload(id) {
+  try { sessionStorage.setItem(RELOADED_KEY, JSON.stringify((reloadedFor() || []).concat(id).slice(-20))); } catch (e) {}
+}
+
+// A message that only this page knows of. One that is `unseen` was sent, and its bubble goes anyway.
+const messageUnderWay = () => [...outbox.values()].some(list => list.some(e => e.state !== 'unseen'));
+function wouldLose() {
+  return !!msgBox.value.trim() || messageUnderWay()
+    || micState !== 'idle' || voiceSpeaking || ttsGenerating || !!ttsActiveBtn
+    // Search, notes and the forms are all in one of these.
+    || navState().view === 'overlay' || OVERLAY_IDS.some(id => document.getElementById(id).classList.contains('active'))
+    || !!notesTimer || !!pendingOpen || !!pendingLink || jobsAwaited > 0;
+}
+
+// After every list. Never while hidden: a load that the phone cuts off leaves no page at all.
+function followBuild() {
+  const id = newerPage(), before = reloadedFor();
+  const wait = !!id && (wouldLose() || !before || before.includes(id));
+  showUpdateLine(wait);
+  if (id && !wait && !document.hidden && Date.now() - touchedAt >= QUIET_MS) return loadPage(id, false);
+}
+function showUpdateLine(on) {
+  for (const el of document.querySelectorAll('.update-line')) {
+    if (el.hidden === !on) continue;
+    el.hidden = !on;
+    fitBox(); // the chat got shorter: one read at its end stays there
+  }
+}
+function reloadNow() {
+  if (messageUnderWay() && !confirm('A message that was not delivered yet would be gone from this page. Reload?')) return;
+  return loadPage(newerPage(), true);
+}
+
+// Read first, and only then shown: a load that fails would take away the page that is here.
+async function loadPage(id, asked) {
+  if (reloading) return;
+  reloading = true;
+  const at = touchedAt;
+  try {
+    const res = await fetch('/', { cache: 'no-cache' });
+    const html = res.ok ? await res.text() : '';
+    if (!html) { touchedAt = Date.now(); return; } // later again
+    if (!asked && (touchedAt !== at || document.hidden || wouldLose())) return;
+    noteReload(id);
+    // It says one thing and gives another, or nothing could be noted: don't go round in circles.
+    if (!asked && (!html.includes(id) || !(reloadedFor() || []).includes(id))) return;
+    try { sessionStorage.setItem(VIEW_KEY, JSON.stringify(viewNow())); } catch (e) {}
+    location.reload();
+  } catch (e) { touchedAt = Date.now(); } finally { reloading = false; }
+}
+
+// Kept as it moves: behind a conversation, on a phone, the list has no size and no place.
+let listAt = 0;
+document.getElementById('sessionList').addEventListener('scroll', e => { if (e.target.clientHeight) listAt = e.target.scrollTop; });
+const chatRows = () => [...document.getElementById('chatArea').children];
+const topIn = (area, el) => el.getBoundingClientRect().top - area.getBoundingClientRect().top;
+function viewNow() {
+  const chat = document.getElementById('chatArea');
+  const row = selectedSession && !chatAtBottom() ? chatRows().findIndex(el => topIn(chat, el) + el.offsetHeight > 0) : -1;
+  return {
+    when: Date.now(), tab: listTab, list: listAt,
+    sessions: [...expandedSessions], projects: [...expandedProjects], archived: showArchived,
+    at: navBase(navState()), text: msgBox.value, typing: document.activeElement === msgBox,
+    chat: row < 0 ? null : { row, top: topIn(chat, chatRows()[row]) },
+  };
+}
+// What the page before this one left, once. Old: that load never came through.
+function takeView() {
+  try {
+    const v = JSON.parse(sessionStorage.getItem(VIEW_KEY));
+    sessionStorage.removeItem(VIEW_KEY);
+    return v && Date.now() - v.when < 60000 ? v : null;
+  } catch (e) { return null; }
+}
+
+async function startPage() {
+  const v = takeView(), began = Date.now();
+  if (v) {
+    listTab = v.tab;
+    paintTabs();
+    expandedSessions = new Set(v.sessions);
+    expandedProjects = new Set(v.projects);
+    showArchived = v.archived;
+    if (v.text) setBox(v.text);
+  }
+  await startAtLink();
+  if (!v) return;
+  while (!lastSyncAt && Date.now() - began < 15000) await sleep(200); // the first answer may fail
+  const s = sessions.find(s => s.name === v.at.session);
+  if (s && v.at.view === 'detail' && navState().view === 'list') {
+    putBack(v); // the list, before the conversation covers it
+    history.replaceState(v.at, '');
+    enterConversation(v.at.session, v.at.window);
+    if (v.typing && window.matchMedia('(pointer: fine)').matches) msgBox.focus();
+  }
+  // The list and the chat fill in with several answers, and the fonts change their height: until
+  // that is over, or a person scrolls.
+  const until = Date.now() + 3000;
+  while (touchedAt < began && Date.now() < until) {
+    putBack(v);
+    await sleep(50);
+  }
+}
+function putBack(v) {
+  document.getElementById('sessionList').scrollTop = v.list;
+  if (!selectedSession || selectedSession !== v.at.session) return;
+  const chat = document.getElementById('chatArea'), row = v.chat && chatRows()[v.chat.row];
+  if (row) chat.scrollTop += topIn(chat, row) - v.chat.top;
+  else if (!v.chat) chat.scrollTop = chat.scrollHeight; // it was read at its end
+}
+
 // --- Jump to bottom button ---
 function jumpToBottom() {
   const chatArea = document.getElementById('chatArea');
@@ -6028,7 +6185,7 @@ updateAppHeight();
 
 // Start polling
 fetchAux();
-startAtLink();
+startPage();
 pollTimer = setInterval(() => { if (!waitingForList('/api/active')) fetchSessions(); }, 1500);
 // Warm the resumable set once at startup so the Resume tab paints on first tap
 // instead of opening on a spinner. It's only refetched while that tab is showing.

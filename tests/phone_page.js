@@ -131,7 +131,7 @@ function openSessions() {
     var auxTick = 1, selectedSession = null, lastSyncAt = 0, online = 0, offline = 0, draws = 0;
     const markOnline = () => { online++; lastSyncAt = 1; }, markOffline = () => { offline++; };
     const renderList = () => { draws++; }, tickAges = () => {}, refreshInfoMode = () => {};
-    const checkPendingOpen = () => {}, checkPendingLink = () => {}, fetchAux = () => {}, fetchConversations = () => {};
+    const checkPendingOpen = () => {}, checkPendingLink = () => {}, followBuild = () => {}, fetchAux = () => {}, fetchConversations = () => {};
   ` + sessionsCode, context);
   return {
     fetch: () => vm.runInContext('fetchSessions()', context),
@@ -1014,6 +1014,228 @@ tests['an unsent draft is named on its row, and the info sheet says why it stays
   assert.equal(page.split('infoCacheRows(c.w)').length, 3);
 };
 
+// An open page and the dashboard's newer one. `mine` and `theirs` are their ids; `tab` is what the
+// browser tab keeps over a reload, and `world.page` what hive gives for a page.
+const followCode = section('// --- The page follows the build ---', '// --- Jump to bottom button ---');
+const [OLD, NEW, NEWER] = ['0123456789abcdef', 'fedcba9876543210', '00000000ffffffff'];
+function openFollower({ mine = OLD, theirs = NEW, tab = new Map(), storage = true } = {}) {
+  const world = { clock: 100000, reloads: 0, asked: 0, page: theirs, listeners: {}, confirms: [], yes: true, entered: [] };
+  const element = () => ({ hidden: true, scrollTop: 0, clientHeight: 500, children: [], active: false, offsetHeight: 100,
+    addEventListener() {}, getBoundingClientRect: () => ({ top: 0 }),
+    classList: { contains() { return world.sheet === true; } } });
+  const elements = {}, lines = [element(), element()];
+  const need = () => { if (!storage) throw new Error('storage is off'); };
+  const c = vm.createContext({
+    JSON, Math, Map, Set, Error, Date: { now: () => world.clock },
+    document: {
+      hidden: false, activeElement: null,
+      addEventListener: (what, f) => { world.listeners[what] = f; },
+      getElementById: id => (elements[id] ||= element()), querySelectorAll: () => lines,
+    },
+    window: { matchMedia: () => ({ matches: false }) },
+    sessionStorage: {
+      getItem: k => { need(); return tab.has(k) ? tab.get(k) : null; },
+      setItem: (k, v) => { need(); tab.set(k, v); }, removeItem: k => { need(); tab.delete(k); },
+    },
+    history: { state: { view: 'list' }, replaceState(st) { this.state = st; } },
+    location: { reload: () => { world.reloads++; } },
+    confirm: m => { world.confirms.push(m); return world.yes; },
+    sleep: async ms => { world.clock += ms; },
+    fetch: async url => {
+      world.asked++;
+      assert.equal(url, '/');
+      if (world.during) world.during();
+      if (world.page === 'down') throw new Error('no network');
+      return { ok: true, text: async () => `const PAGE_ID = '${world.page}';` };
+    },
+    enterConversation: (...to) => { world.entered.push(to); vm.runInContext(`selectedSession = ${JSON.stringify(to[0])}`, c); },
+  });
+  vm.runInContext(`var serverPage = '${theirs}', msgBox = { value: '', focus() {} }, outbox = new Map(), micState = 'idle', voiceSpeaking = false,
+    ttsGenerating = false, ttsActiveBtn = null, notesTimer = null, pendingOpen = null, pendingLink = null, jobsAwaited = 0,
+    listTab = 'attention', selectedSession = null, sessions = [], lastSyncAt = 0, showArchived = false,
+    expandedSessions = new Set(), expandedProjects = new Set(), atEnd = true;
+    const OVERLAY_IDS = ['infoModal'], navState = () => history.state, navBase = st => st.view === 'overlay' ? st.base : st;
+    const fitBox = () => {}, paintTabs = () => {}, chatAtBottom = () => atEnd, setBox = t => { msgBox.value = t; };
+    const startAtLink = async () => { lastSyncAt = 1; };` + followCode.replace('__HIVE_PAGE__', mine), c);
+  const run = js => vm.runInContext(js, c);
+  return Object.assign(world, { run, tab, elements, document: c.document, history: c.history,
+    poll: () => run('followBuild()'), line: () => !lines[0].hidden && !lines[1].hidden,
+    touch: () => world.listeners.pointerdown() });
+}
+
+tests['an open page loads the new one once, and never twice for the same'] = async () => {
+  const w = openFollower();
+  await w.poll();
+  assert.deepEqual([w.reloads, w.line()], [1, false]);
+  // The new page is there: nothing more to do.
+  const next = openFollower({ mine: NEW, tab: w.tab });
+  await next.poll();
+  assert.deepEqual([next.reloads, next.asked, next.line()], [0, 0, false]);
+  // The old one came again, from some cache: the line says so, and a tap still works.
+  const again = openFollower({ tab: w.tab });
+  await again.poll();
+  await again.poll();
+  assert.deepEqual([again.reloads, again.asked, again.line()], [0, 0, true]);
+  await again.run('reloadNow()');
+  assert.equal(again.reloads, 1);
+  // Another build after that is another page. Two servers that take turns end it all the same.
+  const third = openFollower({ tab: w.tab, theirs: NEWER });
+  await third.poll();
+  assert.equal(third.reloads, 1);
+  for (const [mine, theirs] of [[NEWER, NEW], [NEW, NEWER]]) {
+    const turn = openFollower({ tab: w.tab, mine, theirs });
+    await turn.poll();
+    assert.deepEqual([turn.reloads, turn.line()], [0, true]);
+  }
+};
+
+tests['the same page, or no id on one of the sides, reloads nothing and says nothing'] = async () => {
+  for (const ids of [{ theirs: OLD }, { theirs: '' }, { mine: '__HIVE_PAGE__' }]) {
+    const w = openFollower(ids);
+    await w.poll();
+    assert.deepEqual([w.reloads, w.asked, w.line()], [0, 0, false], JSON.stringify(ids));
+  }
+};
+
+tests['nothing that a reload would lose is lost: the line waits with it'] = async () => {
+  const sheet = w => { w.sheet = !w.sheet; };
+  for (const [what, on, off] of [
+    ['text in the box', "msgBox.value = 'half a thought'", "msgBox.value = ''"],
+    ['a message on its way', "outbox.set('a', [{ state: 'sending' }])", 'outbox.clear()'],
+    ['one not in the chat yet', "outbox.set('a', [{ state: 'sent' }])", "outbox.set('a', [{ state: 'unseen' }])"],
+    ['one that failed', "outbox.set('a', [{ state: 'failed' }])", "outbox.set('a', [])"],
+    ['the microphone', "micState = 'listening'", "micState = 'idle'"],
+    ["the phone's voice", 'voiceSpeaking = true', 'voiceSpeaking = false'],
+    ["the server's voice", "ttsActiveBtn = 'ttsBtn'", 'ttsActiveBtn = null'],
+    ['a sheet', sheet, sheet],
+    ['a sheet, by the history', "history.state = { view: 'overlay', base: { view: 'list' }, open: [] }", "history.state = { view: 'list' }"],
+    ['notes not saved yet', 'notesTimer = 7', 'notesTimer = null'],
+    ['a conversation being started', 'pendingOpen = {}', 'pendingOpen = null'],
+    ['one being reopened', 'pendingLink = {}', 'pendingLink = null'],
+    ['a worktree being made', 'jobsAwaited = 1', 'jobsAwaited = 0'],
+  ]) {
+    const w = openFollower(), set = x => (typeof x === 'string' ? w.run(x) : x(w));
+    set(on);
+    await w.poll();
+    assert.deepEqual([w.reloads, w.asked, w.line()], [0, 0, true], what);
+    set(off);
+    await w.poll();
+    assert.deepEqual([w.reloads, w.line()], [1, false], `${what}, over`);
+  }
+};
+
+tests['not under a finger, not in the background, and at once on coming back'] = async () => {
+  const w = openFollower();
+  w.touch();
+  await w.poll();
+  assert.deepEqual([w.reloads, w.line()], [0, false]);
+  w.clock += 10000;
+  w.document.hidden = true;
+  await w.poll();
+  assert.equal(w.reloads, 0);
+  w.document.hidden = false;
+  await w.poll();
+  assert.equal(w.reloads, 1);
+  // What `visibilitychange` does before it asks for the list.
+  assert.match(page, /touchedAt = 0;\s*fetchSessions\(\);/);
+};
+
+tests['a page that cannot be read stays, and what happens while it is read counts'] = async () => {
+  const w = openFollower();
+  w.page = 'down';
+  await w.poll();
+  await w.poll();
+  assert.deepEqual([w.reloads, w.asked], [0, 1], 'not at every poll');
+  w.clock += 10000;
+  w.page = NEW;
+  w.during = () => w.run("msgBox.value = 'typed meanwhile'");
+  await w.poll();
+  assert.equal(w.reloads, 0);
+  w.run("msgBox.value = ''");
+  w.during = () => w.touch();
+  await w.poll();
+  assert.equal(w.reloads, 0);
+  w.during = null;
+  w.clock += 10000;
+  await w.poll();
+  assert.equal(w.reloads, 1);
+  // It names one page and gives another: read once, and left at that.
+  const odd = openFollower();
+  odd.page = NEWER;
+  await odd.poll();
+  await odd.poll();
+  assert.deepEqual([odd.reloads, odd.asked, odd.line()], [0, 1, true]);
+};
+
+tests['without storage only a tap reloads, since nothing would end a circle'] = async () => {
+  const w = openFollower({ storage: false });
+  await w.poll();
+  assert.deepEqual([w.reloads, w.line()], [0, true]);
+  await w.run('reloadNow()');
+  assert.equal(w.reloads, 1);
+};
+
+tests['a tap with a message under way asks first, and keeps what stands in the box'] = async () => {
+  const w = openFollower();
+  w.run("msgBox.value = 'half a thought'; outbox.set('a', [{ state: 'failed' }])");
+  w.yes = false;
+  await w.run('reloadNow()');
+  assert.deepEqual([w.reloads, w.confirms.length], [0, 1]);
+  w.yes = true;
+  await w.run('reloadNow()');
+  assert.equal(w.reloads, 1);
+  const next = openFollower({ mine: NEW, tab: w.tab });
+  await next.run('startPage()');
+  assert.equal(next.run('msgBox.value'), 'half a thought');
+};
+
+tests['the next page shows the same tab, conversation and place, once'] = async () => {
+  const w = openFollower();
+  w.run("listTab = 'recent'; selectedSession = 'hive'; listAt = 300; atEnd = false; expandedProjects.add('hive'); showArchived = true;"
+    + "history.state = { view: 'detail', session: 'hive', window: '%2' }");
+  // The third message is cut by the upper edge, 40 of its 100 above it.
+  const rows = at => [0, 1, 2, 3].map(i => ({ offsetHeight: 100, getBoundingClientRect: () => ({ top: i * 100 - at() }) }));
+  w.run("document.getElementById('chatArea')").children = rows(() => 240);
+  await w.poll();
+  assert.equal(w.reloads, 1);
+  const show = async (tab, before = '') => {
+    const n = openFollower({ mine: NEW, tab });
+    const chat = n.run("document.getElementById('chatArea')");
+    chat.children = rows(() => chat.scrollTop);
+    n.run("sessions = [{ name: 'hive' }];" + before);
+    await n.run('startPage()');
+    return { n, chat, state: n.run("JSON.stringify([listTab, [...expandedProjects], showArchived, document.getElementById('sessionList').scrollTop])") };
+  };
+  const kept = new Map(w.tab);
+  const { n, chat, state } = await show(w.tab);
+  assert.equal(state, '["recent",["hive"],true,300]');
+  assert.deepEqual(n.entered, [['hive', '%2']]);
+  assert.equal(JSON.stringify(n.history.state), '{"view":"detail","session":"hive","window":"%2"}');
+  assert.equal(chat.scrollTop, 240);
+  // Taken: the next load, which a person asked for, starts as ever.
+  assert.deepEqual((await show(w.tab)).n.entered, []);
+  // Its session has ended, or the load never came through until now.
+  assert.deepEqual((await show(new Map(kept), 'sessions = [];')).n.entered, []);
+  const late = JSON.parse(kept.get('hive.viewToShow'));
+  kept.set('hive.viewToShow', JSON.stringify({ ...late, when: late.when - 90000 }));
+  assert.deepEqual((await show(kept)).n.entered, []);
+};
+
+tests['the list says which page hive has, also when nothing changed'] = async () => {
+  const answers = [[200, { 'X-Hive-Page': OLD, ETag: 'e' }], [304, { 'X-Hive-Page': NEW }], [200, {}]];
+  const c = vm.createContext({ Map, Error, Date, fetch: async () => {
+    const [status, h] = answers.shift();
+    return { status, ok: status === 200, headers: { get: k => h[k] || null }, text: async () => '[]' };
+  } });
+  vm.runInContext(pollCode, c);
+  const seen = [];
+  for (const last of ['', '[]', '']) {
+    await vm.runInContext(`pollText('/api/active', '${last}')`, c);
+    seen.push(vm.runInContext('serverPage', c));
+  }
+  assert.deepEqual(seen, [OLD, NEW, '']);
+};
+
 // Links to conversations: what is one, and what a tap on it does.
 const LINKED = '38139292-442c-47ff-8169-51a81aae73fa';
 const linkTo = id => `http://localhost:8375/c/${id}`;
@@ -1051,7 +1273,7 @@ function openLinks({ sessions = [], conversations = [], host = '10.0.0.5', at = 
     + section('function navState()', 'function closeOverlay(id)').replace('function openOverlay', 'const OVERLAY_IDS = []; function openOverlay')
     + section('function closeAllOverlays()', '// Leave the conversation too')
     + section('const inForeman', 'function renderResumeItem')
-    + section('// --- Links to conversations ---', '// --- Jump to bottom button ---'), c);
+    + section('// --- Links to conversations ---', '// --- The page follows the build ---'), c);
   const run = js => vm.runInContext(js, c);
   return { run, calls, shown, said, entries, world, go: n => c.history.go(n), button: () => elements.sheetGo, sheet: () => (elements.sheetContent || {}).innerHTML || '' };
 }
