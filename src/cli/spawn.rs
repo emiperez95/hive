@@ -1473,7 +1473,7 @@ const MAX_ANNOUNCE_TRIES: u32 = 4;
 
 /// What became of one attempt to put the pointer in front of the manager.
 #[derive(Debug, PartialEq, Eq)]
-enum Announced {
+pub(crate) enum Announced {
     /// The manager's transcript holds the pointer.
     Submitted,
     /// A prompt opened before Enter could be pressed: the text is typed, unsent.
@@ -1488,7 +1488,12 @@ enum Announced {
 /// message, or a `queue-operation` when mid-turn), so that is the receipt: no receipt,
 /// press Enter again — unless a prompt has opened meanwhile, where Enter is an answer.
 /// `already_typed`: an earlier pass left the text in the box; only Enter is needed.
-fn announce(manager: &str, target: &str, text: &str, already_typed: bool) -> Result<Announced> {
+pub(crate) fn announce(
+    manager: &str,
+    target: &str,
+    text: &str,
+    already_typed: bool,
+) -> Result<Announced> {
     // No transcript, no receipt to look for — and typing blind is how a report gets
     // marked delivered when it wasn't.
     let transcript = crate::common::jsonl::find_jsonl_by_session_id_anywhere(manager)

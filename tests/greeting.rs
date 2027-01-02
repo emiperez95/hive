@@ -17,11 +17,21 @@ const RULE: &str = "────────────────────
 const TOLD: &str =
     "---\nSay what's new, \"today\": $(touch pwned) `touch pwned`\n\n- and the rest\n";
 
+const AWAKE: &str = "CPU Graphics Audio Network ";
+const DARK: &str = "CPU Network ";
+
+/// How a turn ends whose Mac went to sleep.
+const SLEPT: &str = r#""error":"server_error","apiError":"computer_slept","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: Your computer went to sleep mid-response.""#;
+const LIMIT: &str = r#""error":"rate_limit","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your weekly limit""#;
+
 struct World {
     root: PathBuf,
     path: String,
     webs: Vec<Child>,
     port: u16,
+    /// What answers when hive asks for a network: nobody looks at it.
+    net: std::net::SocketAddr,
+    _net: Option<std::net::TcpListener>,
 }
 
 impl World {
@@ -42,7 +52,9 @@ impl World {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         let fake = root.join("bin/claude");
-        // Works for two seconds, then is idle. With a file `dies` it ends right after its start.
+        // A turn takes two seconds, then it is idle. With a file `dies` it ends right after its
+        // start, with `works` a turn lasts until that file goes, and with `errs` (fields of the
+        // entry, and its text) it ends in that error.
         std::fs::write(
             &fake,
             format!(
@@ -51,32 +63,68 @@ root='{root}'
 {{ printf '%s|%s' "${{CLAUDE_CONFIG_DIR:-default}}" "$PWD"; for a in "$@"; do printf '|%s' "$a"; done; printf '\036'; }} >> "$root/started"
 cfg="${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
 if [ -e "$root/dies" ]; then sleep 1; echo "cannot start today"; exit 1; fi
+said=hi
 while [ $# -gt 0 ]; do
-  case "$1" in --session-id|--resume) id=$2; shift;; --name) name=$2; shift;; esac
+  case "$1" in
+    --session-id) id=$2; shift;;
+    --resume) id=$2; said=; shift;;
+    --name) name=$2; shift;;
+    *) [ -z "$name" ] || said=$1;;
+  esac
   shift
 done
 slug=$(printf %s "$PWD" | tr / -)
 mkdir -p "$cfg/sessions" "$cfg/projects/$slug"
 t="$cfg/projects/$slug/$id.jsonl"
-now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+record() {{ printf '{{"pid":%s,"sessionId":"%s","status":"%s","startedAt":%s000}}' $$ "$id" "$1" "$(date +%s)" > "$cfg/sessions/$$.json"; }}
+turn() {{
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  text=$(printf %s "$1" | tr '\n"\\' '   ')
+  printf '{{"type":"user","cwd":"%s","sessionId":"%s","timestamp":"%s","message":{{"role":"user","content":"%s"}}}}\n' "$PWD" "$id" "$now" "$text" >> "$t"
+  if [ -n "$name$2" ]; then record busy; sleep 2; fi
+  while [ -e "$root/works" ]; do sleep 0.2; done
+  if [ -e "$root/errs" ]; then
+    printf '{{"type":"assistant","timestamp":"%s","isApiErrorMessage":true,%s}}]}}}}\n' "$now" "$(cat "$root/errs")" >> "$t"
+  else
+    printf '{{"type":"assistant","timestamp":"%s","message":{{"role":"assistant","content":[{{"type":"text","text":"Good morning"}}]}}}}\n' "$now" >> "$t"
+  fi
+}}
+idle() {{ record idle; printf '\n{RULE}\n❯ \n{RULE}\n'; }}
 [ -z "$name" ] || printf '{{"type":"custom-title","customTitle":"%s","sessionId":"%s"}}\n' "$name" "$id" >> "$t"
 [ -n "$name" ] || printf '{{"type":"custom-title","customTitle":"old %s"}}\n' "$id" >> "$t"
-printf '{{"type":"user","cwd":"%s","sessionId":"%s","timestamp":"%s","message":{{"role":"user","content":"hi"}}}}\n' "$PWD" "$id" "$now" >> "$t"
-record() {{ printf '{{"pid":%s,"sessionId":"%s","status":"%s","startedAt":%s000}}' $$ "$id" "$1" "$(date +%s)" > "$cfg/sessions/$$.json"; }}
 trap 'trap "" HUP; rm -f "$cfg/sessions/$$.json"' EXIT
 trap 'exit 0' HUP TERM
-if [ -n "$name" ]; then record busy; sleep 2; fi
-printf '{{"type":"assistant","timestamp":"%s","message":{{"role":"assistant","content":[{{"type":"text","text":"Good morning"}}]}}}}\n' "$now" >> "$t"
+[ -z "$said" ] || turn "$said"
 [ -n "$name" ] && printf '{{"type":"ai-title","aiTitle":"Something else"}}\n' >> "$t"
-record idle
-printf '\n{RULE}\n❯ \n{RULE}\n'
-while read -r line; do :; done
+idle
+while read -r line; do turn "$line" typed; idle; done
 "#,
                 root = root.display(),
             ),
         )
         .unwrap();
-        Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+        // The Mac itself: what it can do is in the file `power`, and who keeps it awake in `awake`.
+        let pmset = root.join("bin/pmset");
+        let caffeinate = root.join("bin/caffeinate");
+        let r = root.display();
+        std::fs::write(
+            &pmset,
+            format!("#!/bin/sh\necho \"Current System Capabilities are: $(cat '{r}/power')\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &caffeinate,
+            format!("#!/bin/sh\necho \"$$ $*\" >> '{r}/awake'\nexec sleep 30\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join("power"), AWAKE).unwrap();
+        for program in [&fake, &pmset, &caffeinate] {
+            Command::new("chmod")
+                .arg("+x")
+                .arg(program)
+                .status()
+                .unwrap();
+        }
         let r = root.display();
         std::fs::write(
             root.join("home/.hive/projects.toml"),
@@ -97,11 +145,14 @@ while read -r line; do :; done
         );
         let any = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = any.local_addr().unwrap().port();
+        let net = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let w = World {
             root,
             path,
             webs: Vec::new(),
             port,
+            net: net.local_addr().unwrap(),
+            _net: Some(net),
         };
         w.trust(&["proj"], "home/.claude.json");
         w.trust(&["work"], "home/.claude-work/.claude.json");
@@ -137,6 +188,7 @@ while read -r line; do :; done
             .env("SHELL", "/bin/sh")
             .env("TMUX_TMPDIR", self.root.join("tmux"))
             .env("HIVE_NO_NOTIFY", "1")
+            .env("HIVE_ONLINE_PROBE", self.net.to_string())
             .env(
                 "LC_ALL",
                 if cfg!(target_os = "macos") {
@@ -254,6 +306,78 @@ while read -r line; do :; done
         std::fs::write(file, all.to_string()).unwrap();
     }
 
+    fn put(&self, file: &str, text: &str) {
+        std::fs::write(self.root.join(file), text).unwrap();
+    }
+
+    fn remove(&self, file: &str) {
+        std::fs::remove_file(self.root.join(file)).unwrap();
+    }
+
+    /// The last try, once its run `n` of the day has no answer.
+    fn broke(&self, n: usize) -> Value {
+        wait_for("a run without an answer", || {
+            let tries = self.tries("proj");
+            let again = |t: &Value| t["again"].as_array().map_or(0, Vec::len);
+            let runs: usize = tries.iter().map(|t| 1 + again(t)).sum();
+            let t = tries.last()?;
+            (runs == n && !t["broke"].is_null()).then(|| t.clone())
+        })
+    }
+
+    fn done(&self) -> String {
+        wait_for("an answer on record", || {
+            let t = self.tries("proj").last()?.clone();
+            (t["done"] == true).then(|| t["id"].as_str().unwrap().to_string())
+        })
+    }
+
+    /// All runs of today were 20 minutes ago. `old`: as an older hive writes the file.
+    fn long_ago(&mut self, old: bool) {
+        self.stop_webs();
+        let ago = (chrono::Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
+        let mut tries = self.tries("proj");
+        for t in &mut tries {
+            t["at"] = json!(ago);
+            let again = t.get_mut("again").and_then(Value::as_array_mut);
+            for a in again.into_iter().flatten() {
+                *a = json!(ago);
+            }
+            if old {
+                let t = t.as_object_mut().unwrap();
+                t.retain(|k, _| ["day", "id", "at", "opened"].contains(&k.as_str()));
+            }
+        }
+        self.write_tries(&tries);
+    }
+
+    /// Who keeps the Mac awake right now.
+    fn kept_awake(&self) -> usize {
+        let all = self.read("awake");
+        let pids = all.lines().filter_map(|l| l.split(' ').next());
+        pids.filter(|pid| lives(pid)).count()
+    }
+
+    /// End the window of the one conversation that runs.
+    fn close(&self, id: &str) {
+        let pane = self.panes().pop().unwrap();
+        self.tmux(&["kill-pane", "-t", &pane]);
+        let runs = || {
+            self.tmux(&["list-panes", "-a", "-F", "#{pane_id}"])
+                .contains(&pane)
+        };
+        wait_for("its end", || (!runs()).then_some(()));
+        // By its process: one that was killed leaves its record behind.
+        let dir = self.root.join("home/.claude/sessions");
+        wait_for("its Claude to end", || {
+            let all = std::fs::read_dir(&dir).unwrap();
+            let all = all.filter_map(|f| std::fs::read_to_string(f.unwrap().path()).ok());
+            let mine = all.filter(|t| t.contains(id));
+            let pids = mine.filter_map(|t| serde_json::from_str::<Value>(&t).ok()?["pid"].as_i64());
+            (!pids.into_iter().any(|pid| lives(&pid.to_string()))).then_some(())
+        });
+    }
+
     fn overlay(&self, id: &str) -> Value {
         let all: Value = serde_json::from_str(&self.read("home/.hive/cache/conversations.json"))
             .unwrap_or_default();
@@ -346,6 +470,13 @@ while read -r line; do :; done
 
 impl Drop for World {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "greeting.log:\n{}\ntries: {:#?}",
+                self.log(),
+                self.tries("proj")
+            );
+        }
         self.stop_webs();
         support::kill_server(&self.root.join("tmux"));
         let _ = std::fs::remove_dir_all(&self.root);
@@ -370,6 +501,11 @@ fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
         assert!(t.elapsed() < Duration::from_secs(30), "timed out: {what}");
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn lives(pid: &str) -> bool {
+    let run = Command::new("kill").args(["-0", pid]).output().unwrap();
+    run.status.success()
 }
 
 fn today() -> String {
@@ -848,4 +984,275 @@ fn what_keeps_it_from_opening_is_said_and_costs_no_try() {
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(w.started().len(), 1);
     assert!(w.dry().contains("[greeting]"));
+}
+
+/// As on 2 January 2027: due at five, in a wake of 45 seconds.
+#[test]
+fn in_a_dark_wake_it_waits_and_a_mac_that_is_awake_stays_so_for_its_run() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("dark");
+    w.put("power", DARK);
+    // Yesterday's broke just before midnight: nothing is made up for it.
+    let yesterday = (chrono::Local::now() - chrono::Duration::days(1)).format("%F");
+    w.write_tries(&[a_try(&yesterday.to_string(), A, true)]);
+    let gone = "the Mac is asleep with its screen off: it opens once it is awake";
+    assert!(w.dry().contains(&format!("due, but {gone}")), "{}", w.dry());
+    w.web();
+    wait_for("the log", || w.log().contains(gone).then_some(()));
+    assert!(w.started().is_empty() && w.tries("proj").len() == 1);
+
+    w.put("power", AWAKE);
+    w.put("works", "");
+    w.web();
+    let id = w.opened("proj");
+    wait_for("the Mac to be kept awake", || {
+        (w.kept_awake() == 1).then_some(())
+    });
+    let held = w.read("awake");
+    let secs = held.split("-i -t ").nth(1).expect(&held).split(' ').next();
+    let secs: u64 = secs.unwrap().parse().unwrap();
+    assert!(
+        (500..=600).contains(&secs) && held.contains(" -w "),
+        "{held}"
+    );
+    assert!(w.dry().contains("is at work"), "{}", w.dry());
+    w.remove("works");
+    assert_eq!(w.done(), id);
+    wait_for("the Mac to be left alone", || {
+        (w.kept_awake() == 0).then_some(())
+    });
+    assert_eq!((w.started().len(), w.tries("proj").len()), (1, 2));
+    assert!(w.tries("proj")[0]["again"].is_null());
+    assert!(w.log().contains("is done"), "{}", w.log());
+}
+
+#[test]
+fn by_hand_it_opens_in_a_dark_wake_too() {
+    if no_tmux() {
+        return;
+    }
+    let w = World::new("darkhand");
+    w.put("power", DARK);
+    assert!(w.ok(&["greeting", "--no-switch"]).contains("Opened"));
+}
+
+#[test]
+fn without_a_network_it_waits_for_one() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("net");
+    w._net = None;
+    w.web();
+    wait_for("the log", || {
+        w.log().contains("there is no network").then_some(())
+    });
+    assert!(w.started().is_empty() && w.tries("proj").is_empty());
+    // It comes while a pass waits for it.
+    w.web();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(w.started().is_empty());
+    w._net = Some(std::net::TcpListener::bind(w.net).unwrap());
+    w.opened("proj");
+}
+
+/// Twice: in the conversation as it is, and in one that sleeps by then. An older hive that
+/// saves the file in between drops what this one wrote.
+#[test]
+fn a_run_that_ends_in_an_error_starts_over_in_its_conversation() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("again");
+    w.open(A);
+    w.put("errs", SLEPT);
+    w.web();
+    let id = w.opened("proj");
+    let t = w.broke(1);
+    assert!(t["opened"] == true && t["failed"].is_null(), "{t}");
+    assert!(t["broke"]["why"]
+        .as_str()
+        .unwrap()
+        .contains("went to sleep"));
+    let dry = w.dry();
+    assert!(
+        dry.contains("went to sleep") && dry.contains("the next try comes in"),
+        "{dry}"
+    );
+    // Not before its pause.
+    w.web();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(w.tries("proj")[0]["again"].is_null());
+
+    w.long_ago(true);
+    w.web();
+    w.broke(2);
+    let panes = w.panes();
+    w.long_ago(false);
+    w.started_long_ago();
+    w.ok(&["sleep", &id]);
+    w.remove("errs");
+    w.web();
+    assert_eq!(w.done(), id);
+
+    let text = std::fs::read_to_string(w.transcript(&id)).unwrap();
+    let told = "[hive greeting] Your last run ended without an answer (API Error: Your computer";
+    assert_eq!(text.matches(told).count(), 2, "{text}");
+    assert!(text.contains(&format!("It is {} ", today())), "{text}");
+    assert_eq!((w.started().len(), w.panes()), (1, panes));
+    let tries = w.tries("proj");
+    assert_eq!(
+        (tries.len(), tries[0]["again"].as_array().unwrap().len()),
+        (1, 2)
+    );
+    let log = w.log();
+    for said in [
+        "has no answer: API Error",
+        "(run 2 today",
+        "(run 3 today",
+        "is done",
+    ] {
+        assert!(log.contains(said), "{said}: {log}");
+    }
+    // It answered: an error after that, or its end, changes nothing.
+    w.close(&id);
+    w.long_ago(true);
+    w.web();
+    assert_eq!(w.done(), id);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!((w.started().len(), w.tries("proj").len()), (1, 1));
+}
+
+#[test]
+fn one_that_was_closed_on_an_error_gets_a_new_one_of_the_same_name() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("closed");
+    // Or nothing would open once the greeting is closed, as after a reboot.
+    w.open(A);
+    w.put("errs", SLEPT);
+    w.web();
+    let id = w.opened("proj");
+    w.broke(1);
+    w.close(&id);
+    w.long_ago(false);
+    w.remove("errs");
+    w.web();
+    let new = w.done();
+    assert_ne!(new, id);
+    let names: Vec<Vec<String>> = w.started();
+    let name = format!("Greeting {}", today());
+    assert!(
+        names.len() == 2 && names.iter().all(|a| a.contains(&name)),
+        "{names:?}"
+    );
+    let tries = w.tries("proj");
+    assert!(
+        tries.len() == 2 && tries.iter().all(|t| t["opened"] == true),
+        "{tries:?}"
+    );
+}
+
+#[test]
+fn one_that_a_person_wrote_in_is_theirs() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("person");
+    // Or nothing would open once the greeting is closed, as after a reboot.
+    w.open(A);
+    w.put("errs", SLEPT);
+    w.web();
+    w.opened("proj");
+    w.broke(1);
+    // A message that they did not send yet is not typed over, and they are told.
+    w.long_ago(false);
+    let pane = w.panes().pop().unwrap();
+    let tty = w.tmux(&["display-message", "-p", "-t", &pane, "#{pane_tty}"]);
+    std::fs::write(&tty, format!("{RULE}\r\n❯ half a thought\r\n{RULE}\r\n")).unwrap();
+    wait_for("the draft", || {
+        let s = w.tmux(&["capture-pane", "-p", "-t", &pane]);
+        s.contains("half a thought").then_some(())
+    });
+    w.web();
+    wait_for("the log", || {
+        w.log()
+            .contains("a message that was not sent")
+            .then_some(())
+    });
+    assert!(w.tries("proj")[0]["again"].is_null());
+    w.stop_webs();
+    w.tmux(&["send-keys", "-t", &pane, "never mind", "Enter"]);
+    let id = w.tries("proj")[0]["id"].as_str().unwrap().to_string();
+    wait_for("their turn", || {
+        let text = std::fs::read_to_string(w.transcript(&id)).unwrap();
+        (text.matches("isApiErrorMessage").count() == 2).then_some(())
+    });
+    w.web();
+    assert_eq!(w.done(), id);
+    w.close(&id);
+    w.web();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!((w.started().len(), w.tries("proj").len()), (1, 1));
+}
+
+#[test]
+fn after_three_runs_without_an_answer_a_person_is_told_and_can_run_it_again() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("three");
+    w.put("errs", SLEPT);
+    for n in 1..=3 {
+        w.web();
+        w.broke(n);
+        w.long_ago(false);
+    }
+    w.web();
+    wait_for("the log", || {
+        w.log().contains("it failed 3 times").then_some(())
+    });
+    let told = || {
+        let all: Value = serde_json::from_str(&w.read("home/.hive/cache/greetings.json")).unwrap();
+        all["projects"]["proj"]["told"].as_str().map(str::to_string)
+    };
+    let said = wait_for("the notification", told);
+    assert!(
+        said.contains("went to sleep") && said.contains("`hive greeting`"),
+        "{said}"
+    );
+    assert!(w.dry().contains("it failed 3 times today"));
+    assert_eq!(w.started().len(), 1);
+    w.remove("errs");
+    let said = w.ok(&["greeting", "--no-switch"]);
+    assert!(said.contains("starts over"), "{said}");
+    w.web();
+    w.done();
+    assert_eq!(w.started().len(), 1);
+}
+
+#[test]
+fn a_usage_limit_is_told_at_once_and_not_tried_again_soon() {
+    if no_tmux() {
+        return;
+    }
+    let mut w = World::new("limit");
+    w.put("errs", LIMIT);
+    w.web();
+    w.opened("proj");
+    assert_eq!(w.broke(1)["broke"]["slow"], true);
+    w.long_ago(false);
+    w.web();
+    wait_for("the log", || {
+        let log = w.log();
+        let said = log.lines().find(|l| l.contains("The next try comes at"))?;
+        assert!(said.contains("You've hit your weekly limit"), "{said}");
+        Some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(w.tries("proj")[0]["again"].is_null());
+    assert!(w.dry().contains("the next try comes in"), "{}", w.dry());
 }
