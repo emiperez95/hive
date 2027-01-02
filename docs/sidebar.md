@@ -95,8 +95,7 @@ started it stands one dim line, `▸ 2 finished`, and a click opens and closes i
 - What is open is in `sidebar.json` (`finished_open`), so `Ctrl+n` / `Ctrl+p` pass a closed fold and visit an open one.
 - **A worktree session whose Claude ended** is folded too (`SessionView::finished`), when that child was the last conversation there.
 - With an older dashboard nothing is folded. An older sidebar lists them all, as before.
-- The phone page does the same in all its lists. There the line for a manager without a card ends the
-  Live list.
+- The phone page does the same in all its lists. [web.md](web.md#the-pages) has what differs there.
 
 ## The list
 

@@ -67,9 +67,8 @@ pub struct SessionView {
     /// (`WindowView::finished`): its Claude ended, the window is still there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished: Option<crate::common::finished::Finished>,
-    /// One entry per Claude instance running in this tmux session. When more than
-    /// one window is present the web dashboard renders the session as an accordion
-    /// so a specific window can be selected. Empty when no Claude is running.
+    /// One entry per Claude instance running in this tmux session. Every list has a row
+    /// for each of them. Empty when no Claude is running.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<WindowView>,
 }

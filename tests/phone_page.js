@@ -224,8 +224,7 @@ function openList(sessions, stored = new Map(), { loaded = true, storage = true 
     const renderConvRow = (s, w, place, why) => w.title + (why ? ' (' + why + ')' : '') + ';';
     const renderFolds = () => '';
     const fetchConversations = () => {}, fetchProjects = () => {}, renderResumeList = () => {};
-    const renderFrozenItem = f => f.key + ';', esc = s => s;
-    const renderSessionItem = s => 'session ' + s.name + ': ' + awake(s).map(w => w.title).join(', ') + ';';
+    const renderFrozenItem = f => f.key + ';', esc = s => s, waitsFrozen = () => false, modeOf = () => null;
     var selectedSession = null, selectedWindow = null, frozenList = [], ambient = {}, showArchived = false;
     var projectsData = null, expandedProjects = new Set();
   ` + listCode + (loaded ? 'renderList();' : ''), context);
@@ -314,7 +313,7 @@ const tests = {
     assert.deepEqual(p.rows(), ['# Today', 'first', 'second', '# Older', 'fourth']);
     assert.equal(p.quiet(), '2 asleep Show');
     p.tap('active');
-    assert.match(p.list.innerHTML, /session a: fourth, first;session b: second;<div class="proj-empty">All asleep: c</);
+    assert.deepEqual(p.rows(), ['# 💻 a', 'fourth', 'first', '# 💻 b', 'second', '<div class="proj-empty">All asleep: c 1</div>']);
     // Closed conversations are another list: nothing is hidden there.
     p.tap('resume');
     assert.equal(p.quiet(), null);
@@ -343,12 +342,11 @@ const tests = {
     assert.deepEqual(text(p), ['# Today', 'boss', '▾ 2 finished', 'done', '▸ 1 finished', 'ended', 'beside']);
     p.run("toggleFinished('id%20done')");
     assert.deepEqual(text(p).slice(3, 6), ['done', '▾ 1 finished', 'leaf']);
-    // Live has a card for a session without a Claude too.
+    // In Live each stands under its project.
     p.tap('active');
-    assert.deepEqual(text(p), ['# ACTIVE SESSIONS', 'session hive: boss, beside', '▾ 2 finished',
-      'done', '▾ 1 finished', 'leaf', 'session ended: ']);
+    assert.deepEqual(text(p), ['# 💻 hive', 'boss', '▾ 2 finished', 'done', '▾ 1 finished', 'leaf', 'ended', 'beside']);
     p.run("toggleFinished('id%20boss')");
-    assert.deepEqual(text(p), ['# ACTIVE SESSIONS', 'session hive: boss, beside', '▸ 3 finished']);
+    assert.deepEqual(text(p), ['# 💻 hive', 'boss', '▸ 3 finished', 'beside']);
     // The one that is open here keeps its row.
     p.tap('attention');
     p.run("selectedSession = 'wt'; renderList()");
@@ -374,21 +372,6 @@ const tests = {
     assert.match(text(p), /\[▾ 1 finished\]done;/);
   },
 
-  // The page's own accordion: `openList` draws a session with a stand-in.
-  async 'an open session lists only its awake windows and counts the others'() {
-    const p = openList(mixed());
-    p.run('var expandedSessions = new Set(), windowLabel = w => w.title, modeMark = () => "", msgMark = () => "", statusInfo = () => ({});'
-      + 'var renderWindowRow = (s, w) => "[" + w.title + "]";'
-      + section('function renderSessionItem(', '// One row inside an expanded accordion').replace('function renderSessionItem', 'var drawSession = function'));
-    const drawn = () => {
-      const html = p.run('drawSession(sessions[1], false)');
-      return [html.match(/\[.*?\]/g).join(''), /grid_view<\/span>(.*?)</.exec(html)[1]];
-    };
-    assert.deepEqual(drawn(), ['[third nap][second]', '2 windows']);
-    p.run('toggleHideAsleep()');
-    assert.deepEqual(drawn(), ['[second]', '1 of 2 asleep']);
-  },
-
   async 'one the server does not mark, or that is open here, is never hidden'() {
     const list = mixed();
     delete list[1].windows[0].hideable; // it sleeps, and something is open
@@ -412,13 +395,15 @@ const tests = {
     p.tap('projects');
     const html = p.list.innerHTML;
     assert.deepEqual([...html.matchAll(/proj-name.*?>(.*?)<.*?\n.*?proj-count">(.*?)</g)].map(m => [m[1], m[2]]),
-      [['b', '1 · 1 asleep'], ['c', '1 asleep'], ['muted', '1 asleep'], ['empty', '']]);
+      [['a', '2'], ['b', '1 · 1 asleep'], ['c', 'archived · 1 asleep'], ['muted', '1 asleep'], ['empty', '']]);
     assert.deepEqual([...html.matchAll(/proj-empty">(.*?)</g)].map(m => m[1]), ['1 asleep', 'No conversations']);
     // Projects lists the skipped ones with the others, so it hides one more.
     assert.equal(p.quiet(), '3 asleep Show');
-    // And only what belongs to a project.
-    p.run('projectsData = projectsData.slice(0, 2); renderList()');
-    assert.equal(p.quiet(), '1 asleep Show');
+    // What runs outside of a project is listed like one (`a` above), without what needs a project.
+    p.run("expandedProjects.add('a'); renderList()");
+    const a = p.list.innerHTML.split('class="proj-head"')[1];
+    assert.ok(a.includes('fourth;first;') && !/proj-mute|New conversation/.test(a));
+    assert.match(p.list.innerHTML.split('class="proj-head"')[3], /proj-mute[^]*New conversation/);
   },
 
   async 'with all of them asleep the list says that, and the choice survives a reload'() {
@@ -1039,8 +1024,8 @@ tests['a message mark stands before the draft and the time, and says what it is'
   }
   // None, one that only a newer dashboard knows, and an older dashboard.
   for (const w of [{ marks: { mode: 'ship' } }, { marks: { mark: 'shouts' } }, {}]) assert.deepEqual(said(drawRow(w)), []);
-  // Every other kind of row: a session, a window of it, a frozen one.
-  for (const use of ['${windows.map(msgMark).join(\'\')}', '${msgMark(w)}', '${msgMark(f)}']) assert.ok(page.includes(use), use);
+  // Every other kind of row: a skipped session, a frozen one.
+  for (const use of ['${windows.map(msgMark).join(\'\')}', '${msgMark(w)}', ': msgMark(f)}']) assert.ok(page.includes(use), use);
 };
 
 tests['a child says who started it in the flat lists, by a title, and opens nothing for it'] = () => {
@@ -1070,6 +1055,30 @@ tests['an open fold of finished children is open after a reload, until its child
   const off = openList(list('boss'), new Map(), { storage: false });
   off.run("toggleFinished('boss')");
   assert.match(off.list.innerHTML, /▾ 1 finished/);
+};
+
+tests['a row in Live opens, is skipped by a swipe and carries the todos of its session once'] = () => {
+  const c = vm.createContext({ sessions: [], boardById: {}, listTab: 'active', frozenList: [], projectsData: [], selectedSession: null, selectedWindow: null,
+    hideAsleep: false, finishedBy: new Map(), openFinished: new Set() });
+  vm.runInContext('const esc = s => s, rowAge = () => "", statusInfo = () => ({}), statusDetail = () => "", modeMark = () => "", modeOf = w => w.marks && w.marks.mode,'
+    + ' isFinished = () => false, awake = s => s.windows, msgMark = () => "", draftMark = () => "", waitsFrozen = () => false, windowLabel = () => "w";'
+    + section('function extractEmoji', '// A session that is set aside') + section('const todoBadge', 'function renderList()') + section('function convTitle(', '// Blocked and working rows show')
+    + section('function renderConvRow(', 'function foldHead(') + section('// --- Where a conversation lives ---', "// A silent machine's rows are not")
+    + section('const startedOf', 'function renderLiveList()'), c);
+  const rows = s => vm.runInContext(`entriesOf(${JSON.stringify(s)}).map(e => entryRow(e, 0, true))`, c);
+  const [one, two] = rows({ name: '🐝 hive', todo_count: 3, windows: [{ pane_id: '%1' }, { pane_id: '%2' }] });
+  assert.match(one, /class="conv-row-wrap session-item-wrapper" data-session-name="🐝 hive"/);
+  assert.match(one, /swipe-action skip-action">Skip</);
+  assert.match(one, /onclick="selectWindow\('.*?','%251'\)"/);
+  assert.match(one, /checklist<\/span>3</);
+  assert.ok(two.includes('%252') && !two.includes('checklist'));
+  const [bare] = rows({ name: '🧰 3d prints', todo_count: 1 });
+  assert.match(bare, /onclick="selectSession\('.*?'\)"/);
+  assert.match(bare, /class="name">3d prints</);
+  assert.match(bare, /checklist/);
+  // An emoji of several parts is one, and a digit is none.
+  const parts = name => vm.runInContext(`Object.values(extractEmoji(${JSON.stringify(name)}))`, c).join('|');
+  assert.deepEqual(['👩‍💻 me', '🇦🇷 ar', '3d prints', 'plain', '🗃️ Old'].map(parts), ['👩‍💻|me', '🇦🇷|ar', '|3d prints', '|plain', '🗃️|Old']);
 };
 
 // An open page and the dashboard's newer one. `mine` and `theirs` are their ids; `tab` is what the

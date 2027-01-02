@@ -130,7 +130,18 @@ into some other program. Starting a todo never completes it.
 - In the flat lists (Attention, Recent) a child's row says who started it (`↰ <title>`), cut like the place. It is no link.
 - **The lists are the sidebar's.** `cli/sidebar/parity.rs` draws one set of data in both (the page in node, through
   `tests/phone_lists.js`) and compares rows, order, headings, marks and folds, with and without hide sleeping. A change to one list fails
-  there until the other has it. A place is named as there, by `placeOf`.
+  there until the other has it. Groups and nesting of Live and Projects are built here as well (`renderLiveList`, `projectInfo`), from `placeOf`.
+  **Different on purpose:**
+  - A row that works reads "for 40m" in Recent, and a blocked one "waiting 8m", where the sidebar has the age of the last use.
+  - The Attention order can be turned around. Several projects can be open, and a tap on the moon or an arrow is this device's own.
+  - Titles are the conversations' own, also in Live, where the sidebar names a worktree's only row by its branch and takes other names from the tmux window.
+    The branch is on the second line.
+  - A message mark and "Unsent draft" both show. A draft is marked on the open conversation too: the page doesn't show that input box.
+  - In Live a swipe skips the session, and its first row has its count of todos. Muting a project is in Projects.
+  - Projects lists the worktrees where nothing runs, for starting a conversation there. What runs outside of a project has no bell and no buttons.
+  - Skipped is one row per session, for the swipe that brings it back, and Frozen is not grouped by project: each row names its session.
+  - A refresh is drawn at once. The sidebar holds one back while the pointer is over the list.
+  - How many need you, which the sidebar has in its header, is the first heading of Attention.
 - A machine that doesn't answer has no rows in Attention, a `✗` after its name elsewhere, and a line above the lists. Its rows show
   when they were last used, never "for 40m": that state may be over.
 - "Unsent draft" on a row, and "Stays awake" in the info sheet, are `kept_awake` ([conversations.md](conversations.md#asleep)).

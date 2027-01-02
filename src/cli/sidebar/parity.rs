@@ -17,7 +17,9 @@ use crate::serve::server::{annotate_attention, mark_hideable, rank_recent, State
 use crate::serve::web_types::SessionView;
 
 /// The open tab of the page and the view that it is, for the two to be told apart by name.
-const VIEWS: [(&str, &str, View); 2] = [
+const VIEWS: [(&str, &str, View); 4] = [
+    ("active", "Live", View::Live),
+    ("projects", "Projects", View::Projects),
     ("attention", "Attention", View::Attention),
     ("recent", "Recent", View::Recent),
 ];
@@ -262,10 +264,26 @@ fn join(parts: &[&str]) -> String {
 
 fn lines(view: View, items: &[Item], convs: &[Conv], frozen: &[FrozenItem]) -> Vec<String> {
     let deep = |tree: u8| vec!["↳"; usize::from(tree)].join(" ");
+    let projects = view == View::Projects;
     let one = |it: &Item| {
         Some(match it {
-            Item::Blank => return None,
-            Item::Note(s) => s.clone(),
+            // The page says how many projects are hidden below them, and heads every worktree.
+            Item::Blank | Item::Worktree(_) => return None,
+            Item::Note(s) if projects && s.contains(" project") => return None,
+            Item::Note(s) => s.trim().to_string(),
+            Item::ProjectHead {
+                label,
+                archived,
+                count,
+                asleep,
+                ..
+            } => {
+                let count = (*count > 0).then(|| count.to_string());
+                let asleep = (*asleep > 0).then(|| format!("{asleep} asleep"));
+                let tail = [archived.then(|| "archived".to_string()), count, asleep];
+                let tail: Vec<String> = tail.into_iter().flatten().collect();
+                join(&["#", &label.to_uppercase(), &tail.join(" · ")])
+            }
             Item::Asleep(n) => format!("{n} asleep"),
             Item::AsleepHere(s) => s.clone(),
             Item::When(s) => format!("# {s}"),
@@ -281,7 +299,10 @@ fn lines(view: View, items: &[Item], convs: &[Conv], frozen: &[FrozenItem]) -> V
                 Sect::Skipped => format!("SKIPPED {n}"),
                 Sect::Frozen => format!("FROZEN {n}"),
             },
-            Item::Group { emoji, label, .. } => join(&["#", emoji, &label.to_uppercase()]),
+            Item::Group { emoji, label, .. } => {
+                let emoji = if emoji.is_empty() { "💻" } else { emoji };
+                join(&["#", emoji, &label.to_uppercase()])
+            }
             Item::Conv {
                 idx,
                 flat,
@@ -308,7 +329,11 @@ fn lines(view: View, items: &[Item], convs: &[Conv], frozen: &[FrozenItem]) -> V
                 let why = c.why.first().filter(|_| view == View::Recent);
                 let why = why.map(|w| format!("({w})")).unwrap_or_default();
                 let ping = if c.unseen { "•" } else { "" };
-                let place = place(c, *flat, *tree, branch.as_ref());
+                // In Projects the page has the worktree in a heading, where the row has it here.
+                let place = match projects {
+                    true => String::new(),
+                    false => place(c, *flat, *tree, branch.as_ref()),
+                };
                 join(&[
                     &deep(*tree),
                     ping,
@@ -330,7 +355,6 @@ fn lines(view: View, items: &[Item], convs: &[Conv], frozen: &[FrozenItem]) -> V
                     .map_or("", |m| m.glyph());
                 join(&[&deep(*tree), &format!("~{}", f.key), mark])
             }
-            Item::Worktree(_) | Item::ProjectHead { .. } => unreachable!("only in Projects"),
         })
     };
     items.iter().filter_map(one).collect()
@@ -357,7 +381,10 @@ fn the_phone_page_lists_what_the_sidebar_lists() {
         .filter_map(|w| Some((w.session_id.as_deref()?, json!({"title": w.window_name}))))
         .collect();
 
-    for open in [&[][..], &["boss"], &["boss", "over", "p:hive"]] {
+    let all = ["hive", "avateen", "brain", "hive @mini", "nowhere", "radio"];
+    let folds = [&[][..], &["boss"], &["boss", "over", "p:hive"]];
+    for (open, expanded) in folds.into_iter().zip([&[][..], &["hive"], &all]) {
+        let expanded_keys: HashSet<String> = expanded.iter().map(|k| k.to_string()).collect();
         let finished_open: HashSet<String> = open.iter().map(|k| k.to_string()).collect();
         let mut ours: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (_, name, view) in VIEWS {
@@ -371,7 +398,7 @@ fn the_phone_page_lists_what_the_sidebar_lists() {
                     skipped_open: false,
                     frozen_open: false,
                     show_archived: false,
-                    expanded: &HashSet::new(),
+                    expanded: &expanded_keys,
                     hidden: &hidden,
                     finished_open: &finished_open,
                     finished_shown: &HashSet::new(),
@@ -384,7 +411,7 @@ fn the_phone_page_lists_what_the_sidebar_lists() {
         let data = json!({
             "sessions": sessions, "frozen": frozen(), "projects": projects(), "cards": cards,
             "views": VIEWS.iter().map(|(tab, name, _)| (*tab, *name)).collect::<BTreeMap<_, _>>(),
-            "expanded": [], "finished_open": open,
+            "expanded": expanded, "finished_open": open,
         });
         let file = std::env::temp_dir().join(format!("hive-lists-{}.json", std::process::id()));
         std::fs::write(&file, data.to_string()).unwrap();
@@ -400,7 +427,7 @@ fn the_phone_page_lists_what_the_sidebar_lists() {
         assert!(out.status.success(), "{said}");
         let theirs: BTreeMap<String, Vec<String>> = serde_json::from_slice(&out.stdout).unwrap();
         for (name, ours) in &ours {
-            assert!(ours.len() > 10, "{name} lists next to nothing: {ours:#?}");
+            assert!(ours.len() > 8, "{name} lists next to nothing: {ours:#?}");
             let theirs = &theirs[name];
             let at = ours.iter().zip(theirs).position(|(a, b)| a != b);
             let at = at.unwrap_or(ours.len().min(theirs.len()));
