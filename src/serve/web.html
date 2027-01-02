@@ -1881,8 +1881,6 @@
   .tree-1 { margin-left: 16px; }
   .tree-2 { margin-left: 32px; }
   .tree-1 .name::before, .tree-2 .name::before, .tree-1 .frozen-name::before, .tree-2 .frozen-name::before { content: '↳ '; color: var(--outline); }
-  .conv-row .todo-badge { margin-left: auto; }
-  .conv-row .todo-badge + .msg-mark, .conv-row .todo-badge + .draft-mark { margin-left: 0; }
   .session-item.selected { background: var(--primary-fixed); }
   .emoji-box { position: relative; }
   .ping-dot {
@@ -1892,7 +1890,8 @@
   }
   .conv-row .meta { justify-content: space-between; }
   .conv-row .meta .msg-mark, .conv-row .meta .draft-mark { margin-left: auto; }
-  .conv-row .meta .msg-mark + .draft-mark { margin-left: 0; }
+  .conv-row .meta .todo-badge { margin-left: auto; }
+  .conv-row .meta .msg-mark + .draft-mark, .conv-row .meta .todo-badge + .msg-mark, .conv-row .meta .todo-badge + .draft-mark { margin-left: 0; }
   .draft-mark { color: var(--tertiary); }
   .msg-mark { font-size: 13px; line-height: 1; color: var(--on-surface); }
   .msg-mark.unread { font-size: 16px; line-height: 12px; }
@@ -2891,7 +2890,7 @@ function renderSkippedItem(s) {
   return `<div class="session-item-wrapper" data-session-name="${esc(s.name)}">
     <div class="swipe-action unskip-action">Unskip</div>
     <div class="session-item skipped" onclick="selectSession('${encodeURIComponent(s.name)}')">
-      <div class="emoji-box">${emoji || '\u{1F4BB}'}</div>
+      <div class="emoji-box">${esc(emoji || '\u{1F4BB}')}</div>
       <div class="info">
         <div class="name-row">
           <div class="name">${windows.length === 1 ? modeMark(windows[0]) : ''}${esc(rest || s.name)}</div>
@@ -3841,6 +3840,8 @@ async function fetchSessions() {
     // garbage is not "connected", and marking it so would suppress the banner forever.
     markOnline();
     lastSessionsJson = json;
+    // Before anything is drawn: a page that fails on a newer hive's list needs the new one most.
+    followBuild();
 
     // Only re-render the list when it changed. (The Resume tab renders from
     // `conversations`, refreshed separately by fetchConversations.)
@@ -3860,7 +3861,6 @@ async function fetchSessions() {
       const obj = currentDetailObj();
       if (obj) updateDetailBadges(obj);
     }
-    followBuild();
   } catch (e) {
     if (n >= sessionsApplied) markOffline();
   }
@@ -4876,6 +4876,8 @@ function msgMark(x) {
   const says = label + (marks.mark !== 'waiting_reply' ? '' : marks.waiting === 'reply' ? ' for an answer' : ' for a report');
   return `<span class="msg-mark ${marks.mark}" role="img" title="${says}" aria-label="${says}">${glyph}\uFE0E</span>`;
 }
+// The lists without projects: every row says where it lives and who started it.
+const isFlat = () => listTab === 'attention' || listTab === 'recent';
 // The title of the conversation that started this one, '' when none did. It may be in no list any more.
 function startedBy(w) {
   const id = w.marks && w.marks.reports_to;
@@ -4924,9 +4926,9 @@ const draftMark = w => w.kept_awake && w.kept_awake.draft
 // info sheet, the first on its row in Recent, on the line that says what a busy one runs.
 const renderWhyRow = why => !why || !why.length ? '' : `<div class="stat-row"><span class="m" style="flex:none;font-weight:400;color:var(--on-surface-variant)">Waits</span><span style="margin-left:auto;text-align:right">${why.map(esc).join(' · ')}</span></div>`;
 const infoCacheRows = w => renderCacheRow(w.cache) + renderWhyRow(w.active_why) + renderAwakeRow(w.kept_awake);
-// `more`: `tree`, how deep it is nested under who started it; `own`, its session is skipped by a
-// swipe here; `todos`, the row that carries its session's count.
-function renderConvRow(s, w, place, why, { tree = 0, own, todos } = {}) {
+// `tree`: how deep it is nested under who started it. `todos`: it carries its session's count.
+function renderConvRow(s, w, place, why, { tree = 0, todos } = {}) {
+  const own = listTab === 'active'; // a swipe skips its session
   const si = (w.attention === 1 && w.asleep == null)
     ? { label: 'Review', color: 'var(--primary)', dotColor: 'var(--primary)' }
     : statusInfo(w);
@@ -4936,11 +4938,11 @@ function renderConvRow(s, w, place, why, { tree = 0, own, todos } = {}) {
   // One that has a status to detail works or asks, and then there is no `why`.
   const detail = statusDetail(w) || why;
   // Where nothing above the row says whose child it is.
-  const by = listTab === 'attention' || listTab === 'recent' ? startedBy(w) : '';
+  const by = isFlat() ? startedBy(w) : '';
   return `<div class="conv-row-wrap${tree ? ' tree-' + tree : ''}${own ? ' session-item-wrapper' : ''}"${own ? ` data-session-name="${esc(s.name)}"` : ''}>
     ${own ? '<div class="swipe-action skip-action">Skip</div>' : ''}
     <div class="session-item conv-row${sel}" onclick="${w.pane_id ? `selectWindow('${encodeURIComponent(s.name)}','${encodeURIComponent(w.pane_id)}')` : `selectSession('${encodeURIComponent(s.name)}')`}">
-      <div class="emoji-box">${emoji || '\u{1F4BB}'}${ping}</div>
+      <div class="emoji-box">${esc(emoji || '\u{1F4BB}')}${ping}</div>
       <div class="info">
         <div class="name-row">
           <div class="name">${modeMark(w)}${esc(convTitle(s, w))}</div>
@@ -5045,7 +5047,7 @@ function placeOf(s) {
 }
 const placeLine = p => p.label + (p.branch ? ' · ' + p.branch : '');
 // The row of a session that holds no Claude.
-const bareRow = s => ({ title: extractEmoji(s.name).rest || s.name, status: s.status, attention: 2, last_activity: s.last_activity });
+const bareRow = s => ({ pane_id: null, title: extractEmoji(s.name).rest || s.name, status: s.status, attention: 2, last_activity: s.last_activity });
 // A silent machine's rows are not in Attention, so the page says that it is silent.
 function renderSilentLine() {
   const down = ambient.remotes_down || [], line = document.getElementById('silentLine');
@@ -5127,33 +5129,34 @@ function collectFinished() {
     for (const w of s.windows || []) add(s, w, { s, w, f: w.finished });
   }
 }
-const finishedRow = ({ s, w }) => renderConvRow(s, w || bareRow(s), placeLine(placeOf(s)));
+const finishedRow = ({ s, w }, tree) => (isFlat() ? renderConvRow(s, w || bareRow(s), placeLine(placeOf(s)))
+  : entryRow({ s, w: w || bareRow(s), place: placeOf(s) }, tree, true));
 const finishedIdOf = r => r.w && r.w.session_id;
 function takeFinished(id, deep) {
   const mine = finishedBy.get(id) || [];
   finishedBy.delete(id);
   return deep ? mine.concat(...mine.map(r => takeFinished(finishedIdOf(r), true))) : mine;
 }
-// `tree`: how deep the rows are nested. A flat list has no depth, and its `row` ignores it.
-function finishedLine(key, mine, row, of, tree = 0) {
+// `tree`: how deep the rows are nested, which a flat list doesn't show.
+function finishedLine(key, mine, of, tree = 0) {
   if (!mine.length) return '';
   const open = openFinished.has(key);
-  const rows = open ? mine.map(r => row(r, tree) + finishedUnder(finishedIdOf(r), row, tree + 1)).join('') : '';
+  const rows = open ? mine.map(r => finishedRow(r, tree) + finishedUnder(finishedIdOf(r), tree + 1)).join('') : '';
   const n = mine.length + (open ? 0 : mine.reduce((n, r) => n + takeFinished(finishedIdOf(r), true).length, 0));
-  const deep = tree && row !== finishedRow ? ' tree-' + Math.min(tree, 2) : '';
+  const deep = tree && !isFlat() ? ' tree-' + Math.min(tree, 2) : '';
   return `<button class="asleep-line done${deep}" aria-expanded="${open}" onclick="toggleFinished('${encodeURIComponent(key)}')">${open ? '▾' : '▸'} ${n} finished${of ? ' · ' + esc(of) : ''}</button>${rows}`;
 }
-const finishedUnder = (id, row = finishedRow, tree = 1) => finishedLine(id, takeFinished(id), row, '', tree);
+const finishedUnder = (id, tree = 1) => finishedLine(id, takeFinished(id), '', tree);
 // Those of `project` whose manager has no row; one that is finished itself brings its own along.
-function finishedIn(project, row = finishedRow, of = '') {
+function finishedIn(project, of = '') {
   const ids = new Set([...finishedBy.values()].flat().map(finishedIdOf));
   const mine = [...finishedBy].filter(([m, rows]) => !ids.has(m) && (rows[0].f.project || '') === project);
-  return finishedLine('p:' + project, mine.flatMap(([m]) => takeFinished(m)), row, of);
+  return finishedLine('p:' + project, mine.flatMap(([m]) => takeFinished(m)), of);
 }
-function finishedRest(row) {
+function finishedRest() {
   const left = new Set([...finishedBy.values()].flat().map(r => r.f.project || ''));
   const nameOf = k => ((projectsData || []).find(p => p.key === k) || {}).display_name || k;
-  return [...left].map(k => finishedIn(k, row, nameOf(k))).join('');
+  return [...left].map(k => finishedIn(k, nameOf(k))).join('');
 }
 function toggleFinished(k) {
   k = decodeURIComponent(k);
@@ -5184,9 +5187,8 @@ function entryRow(e, tree, named) {
   if (e.f) return renderFrozenItem(e.f, tree);
   // One that was asked to work in another project's checkout says which, away from its heading.
   const asked = tree > 0 && modeOf(e.w) === 'task';
-  return renderConvRow(e.s, e.w, asked ? placeLine(e.place) : (named && e.place.branch) || '', '', { tree, own: listTab === 'active', todos: e.first });
+  return renderConvRow(e.s, e.w, asked ? placeLine(e.place) : (named && e.place.branch) || '', '', { tree, todos: e.first });
 }
-const finishedEntry = ({ s, w }, tree) => entryRow({ s, w: w || bareRow(s), place: placeOf(s) }, tree, true);
 
 function renderLiveList() {
   const entries = sessions.filter(s => !s.skipped).flatMap(entriesOf).concat(frozenList.filter(waitsFrozen).map(frozenEntry));
@@ -5215,20 +5217,21 @@ function renderLiveList() {
     if (drawn.has(e)) return '';
     drawn.add(e);
     return entryRow(e, tree, named || tree > 0)
-      + (e.id ? all.filter(k => k.of === e.id && isChild(k)).map(k => draw(k, tree + 1)).join('') + finishedUnder(e.id, finishedEntry, tree + 1) : '');
+      + (e.id ? all.filter(k => k.of === e.id && isChild(k)).map(k => draw(k, tree + 1)).join('') + finishedUnder(e.id, tree + 1) : '');
   };
   for (const g of groups) g.html = g.rows.filter(e => !isChild(e)).map(e => draw(e, 0, g.named)).join('');
-  const circle = all.map(e => draw(e, 0, true)).join(''); // hand-edited data: each started the other
+  // Hand-edited data, where each started the other: as they are, at the end.
+  const circle = all.filter(e => !drawn.has(e)).map(e => entryRow(e, 0, true) + finishedUnder(e.id)).join('');
   // Their managers have no row: at the end of the project, once every row above took its own.
   const shown = groups.filter(g => g.html), seen = new Set();
   let html = shown.map(g => {
-    const done = seen.has(g.key) ? '' : finishedIn(g.key, finishedEntry);
+    const done = seen.has(g.key) ? '' : finishedIn(g.key);
     seen.add(g.key);
-    return `<div class="section-header">${g.emoji || '\u{1F4BB}'} ${esc(g.label)}</div>${g.html}${done}`;
+    return `<div class="section-header">${esc(g.emoji || '\u{1F4BB}')} ${esc(g.label)}</div>${g.html}${done}`;
   }).join('') + circle;
   if (!entries.length) html = noneLive();
   const set = frozenList.filter(f => !waitsFrozen(f) && !parked.some(e => e.f === f));
-  document.getElementById('sessionList').innerHTML = html + allAsleepNote(new Set(all.map(e => e.place.key))) + finishedRest(finishedEntry) + renderFolds(set);
+  document.getElementById('sessionList').innerHTML = html + allAsleepNote(new Set(all.map(e => e.place.key))) + finishedRest() + renderFolds(set);
 }
 // The projects that are gone from Live altogether, with how many sleep there.
 function allAsleepNote(shown) {
@@ -5282,7 +5285,7 @@ function renderProjectsList() {
     html += `<div class="arch-row"><span>${showArchived ? 'Showing ' + hidden + ' archived projects' : hidden + ' archived projects hidden'}</span>
       <button class="link-btn" onclick="toggleArchived()">${showArchived ? 'Hide' : 'Show'}</button></div>`;
   }
-  el.innerHTML = html + finishedRest(finishedEntry) || '<div class="loading">No projects</div>';
+  el.innerHTML = html + finishedRest() || '<div class="loading">No projects</div>';
 }
 function renderProject(i) {
   const p = i.p, key = encodeURIComponent(p.key);
@@ -5291,7 +5294,7 @@ function renderProject(i) {
   let h = `<div class="proj-head">
     <button class="proj-toggle" aria-expanded="${open}" onclick="toggleProject('${key}')">
       <span class="material-symbols-outlined">${open ? 'expand_more' : 'chevron_right'}</span>
-      <span class="proj-emoji">${p.emoji || '\u{1F4C1}'}</span>
+      <span class="proj-emoji">${esc(p.emoji || '\u{1F4C1}')}</span>
       <span class="proj-name${i.holds ? ' has' : ''}">${esc(p.display_name)}</span>
       <span class="proj-count">${[p.archived ? 'archived' : '', i.rows.length || '', i.asleep ? i.asleep + ' asleep' : ''].filter(Boolean).join(' · ')}</span>
     </button>
@@ -5307,7 +5310,7 @@ function renderProject(i) {
   }
   h += '<div class="proj-body">';
   const draw = (e, place) => (e.f ? renderFrozenItem(e.f) : renderConvRow(e.s, e.w, place, '', { todos: e.first })
-    + (e.id ? finishedUnder(e.id, finishedEntry) : ''));
+    + (e.id ? finishedUnder(e.id) : ''));
   h += i.rows.filter(e => !e.place.branch).map(e => draw(e, 'project checkout')).join('');
   // The worktrees with one conversation, those with several, and the ones where nothing is.
   const wts = new Map();
@@ -5319,7 +5322,7 @@ function renderProject(i) {
     h += `<div class="proj-wt"><span class="material-symbols-outlined">account_tree</span>${esc(branch)}<span class="proj-wt-state">${runs ? 'running' : 'not running'}</span></div>`;
     h += rows.map(e => draw(e, branch)).join('');
   }
-  const done = finishedIn(p.key, finishedEntry);
+  const done = finishedIn(p.key);
   h += done;
   if (i.asleep) h += `<div class="proj-empty">${i.asleep} asleep</div>`;
   else if (!i.rows.length && !done) h += '<div class="proj-empty">No conversations</div>';
@@ -6063,9 +6066,12 @@ function showUpdateLine(on) {
     fitBox(); // the chat got shorter: one read at its end stays there
   }
 }
-function reloadNow() {
-  if (messageUnderWay() && !confirm('A message that was not delivered yet would be gone from this page. Reload?')) return;
-  return loadPage(newerPage(), true);
+const reloadNow = () => loadPage(newerPage(), true);
+
+// What a person who tapped is asked about first. Text in the box goes along, where that can be kept.
+function mayGo(kept) {
+  const gone = [messageUnderWay() && 'A message that was not delivered yet', !kept && msgBox.value.trim() && 'The text in the message box'].filter(Boolean);
+  return !gone.length || confirm(gone.join(', and then: ') + ' would be gone from this page. Reload?');
 }
 
 // Read first, and only then shown: a load that fails would take away the page that is here.
@@ -6077,11 +6083,13 @@ async function loadPage(id, asked) {
     const res = await fetch('/', { cache: 'no-cache' });
     const html = res.ok ? await res.text() : '';
     if (!html) { touchedAt = Date.now(); return; } // later again
-    if (!asked && (touchedAt !== at || document.hidden || wouldLose())) return;
+    if (touchedAt !== at || document.hidden || (!asked && wouldLose())) return; // something began meanwhile
     noteReload(id);
     // It says one thing and gives another, or nothing could be noted: don't go round in circles.
     if (!asked && (!html.includes(id) || !(reloadedFor() || []).includes(id))) return;
-    try { sessionStorage.setItem(VIEW_KEY, JSON.stringify(viewNow())); } catch (e) {}
+    let kept = true;
+    try { sessionStorage.setItem(VIEW_KEY, JSON.stringify(viewNow())); } catch (e) { kept = false; }
+    if (asked && !mayGo(kept)) { takeView(); return; }
     location.reload();
   } catch (e) { touchedAt = Date.now(); } finally { reloading = false; }
 }
@@ -6091,13 +6099,19 @@ let listAt = 0;
 document.getElementById('sessionList').addEventListener('scroll', e => { if (e.target.clientHeight) listAt = e.target.scrollTop; });
 const chatRows = () => [...document.getElementById('chatArea').children];
 const topIn = (area, el) => el.getBoundingClientRect().top - area.getBoundingClientRect().top;
+// The conversation that is open: a pane can hold another one by the time the page is back.
+function openId() {
+  const s = sessions.find(s => s.name === selectedSession);
+  const w = s && (s.windows || []).find(w => !selectedWindow || w.pane_id === selectedWindow);
+  return (w && w.session_id) || null;
+}
 function viewNow() {
   const chat = document.getElementById('chatArea');
   const row = selectedSession && !chatAtBottom() ? chatRows().findIndex(el => topIn(chat, el) + el.offsetHeight > 0) : -1;
   return {
     when: Date.now(), tab: listTab, list: listAt,
     projects: [...expandedProjects], archived: showArchived,
-    at: navBase(navState()), text: msgBox.value, typing: document.activeElement === msgBox,
+    at: navBase(navState()), id: openId(), text: msgBox.value, typing: document.activeElement === msgBox,
     chat: row < 0 ? null : { row, top: topIn(chat, chatRows()[row]) },
   };
 }
@@ -6121,21 +6135,31 @@ async function startPage() {
   }
   await startAtLink();
   if (!v) return;
-  while (!lastSyncAt && Date.now() - began < 15000) await sleep(200); // the first answer may fail
-  const s = sessions.find(s => s.name === v.at.session);
-  if (s && v.at.view === 'detail' && navState().view === 'list') {
-    putBack(v); // the list, before the conversation covers it
-    history.replaceState(v.at, '');
-    enterConversation(v.at.session, v.at.window);
-    if (v.typing && window.matchMedia('(pointer: fine)').matches) msgBox.focus();
-  }
-  // The list and the chat fill in with several answers, and the fonts change their height: until
-  // that is over, or a person scrolls.
-  const until = Date.now() + 3000;
+  // A hive that has just started lists nothing at first, so the conversation may take a while. Then
+  // the list and the chat fill in with several answers, and the fonts change their height. All that
+  // until a person touches the page.
+  let until = began + 15000, there = false;
   while (touchedAt < began && Date.now() < until) {
+    if (!there && (there = showAgain(v))) until = Date.now() + 3000;
     putBack(v);
     await sleep(50);
   }
+}
+// Whether what was open is there again: the conversation, wherever it runs now, or the list.
+function showAgain(v) {
+  if (v.at.view !== 'detail') return sessions.length > 0;
+  if (navState().view !== 'list') return true; // a link was followed
+  for (const s of sessions) {
+    const w = v.id ? (s.windows || []).find(w => w.session_id === v.id) : null;
+    if (!w && (v.id || s.name !== v.at.session)) continue;
+    putBack(v); // the list, before the conversation covers it
+    v.at = { view: 'detail', session: s.name, window: w ? w.pane_id : v.at.window };
+    history.replaceState(v.at, '');
+    enterConversation(v.at.session, v.at.window);
+    if (v.typing && window.matchMedia('(pointer: fine)').matches) msgBox.focus();
+    return true;
+  }
+  return false;
 }
 function putBack(v) {
   document.getElementById('sessionList').scrollTop = v.list;

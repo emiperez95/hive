@@ -24,17 +24,22 @@ const VIEWS: [(&str, &str, View); 4] = [
     ("recent", "Recent", View::Recent),
 ];
 
+/// `base` with the fields of `more` written over it.
+fn with(mut base: Value, more: Value) -> Value {
+    for (k, v) in more.as_object().unwrap() {
+        base[k] = v.clone();
+    }
+    base
+}
+
 fn window(id: &str, minutes: i64, fields: Value) -> Value {
     let used = chrono::Utc::now() - chrono::TimeDelta::minutes(minutes);
-    let mut w = json!({
-        "pane_id": format!("%{id}"), "window_index": "1", "window_name": format!("the {id}"),
-        "session_id": id, "status": "Waiting", "cpu": 0.0, "mem_kb": 0, "ports": [], "cwd": null,
+    let base = json!({
+        "pane_id": format!("%{id}"), "window_name": format!("the {id}"), "session_id": id,
+        "status": "Waiting", "cpu": 0.0, "mem_kb": 0, "ports": [], "cwd": null,
         "last_activity": used.to_rfc3339(), "pane": null,
     });
-    for (k, v) in fields.as_object().unwrap() {
-        w[k] = v.clone();
-    }
-    w
+    with(base, fields)
 }
 
 fn session(name: &str, windows: Vec<Value>, fields: Value) -> Value {
@@ -45,21 +50,12 @@ fn session(name: &str, windows: Vec<Value>, fields: Value) -> Value {
     for (i, w) in s["windows"].as_array_mut().unwrap().iter_mut().enumerate() {
         w["window_index"] = json!((i + 1).to_string());
     }
-    for (k, v) in fields.as_object().unwrap() {
-        s[k] = v.clone();
-    }
-    s
+    with(s, fields)
 }
 
 /// A bit of everything the lists tell apart.
 fn sessions() -> Vec<SessionView> {
-    let nap = |more: Value| {
-        let mut w = json!({"status": null, "asleep": ""});
-        for (k, v) in more.as_object().unwrap() {
-            w[k] = v.clone();
-        }
-        w
-    };
+    let nap = |more: Value| with(json!({"status": null, "asleep": ""}), more);
     let child = |of: &str, mode: &str| json!({"reports_to": of, "depth": 1, "mode": mode});
     let draft = json!({"why": "unsent draft", "seen_ms": 1, "draft": true});
     let done = |of: &str| json!({"manager": of, "project": "hive"});
@@ -68,6 +64,20 @@ fn sessions() -> Vec<SessionView> {
     asks["mark"] = json!("owes");
     asks["owed"] = json!(1);
     let all = json!([
+        // Hand-edited: each started the other. And one that is deeper than the lists draw.
+        session(
+            "🌀 Loop",
+            vec![
+                window("egg", 100, json!({"marks": child("hen", "ship")})),
+                window("hen", 101, json!({"marks": child("egg", "ship")})),
+            ],
+            none()
+        ),
+        session(
+            "🐝 [hive] lower",
+            vec![window("lower", 71, json!({"marks": child("leaf", "ship")}))],
+            none()
+        ),
         session(
             "🐝 hive",
             vec![

@@ -2554,8 +2554,6 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    /// The iPhone app (`ios/`, docs/ios-app.md) and the phone page talk over two names.
-    /// Neither side fails loudly when they differ: the mic button just never shows.
     #[test]
     fn the_phone_page_carries_the_id_of_its_own_content() {
         let id = phone_page_id(&None);
@@ -2578,6 +2576,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The iPhone app (`ios/`, docs/ios-app.md) and the phone page talk over two names.
+    /// Neither side fails loudly when they differ: the mic button just never shows.
     #[test]
     fn the_phone_page_and_the_ios_app_use_the_same_bridge_names() {
         let swift = include_str!("../../ios/App/HivePage.swift");

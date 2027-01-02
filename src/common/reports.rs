@@ -1569,6 +1569,10 @@ mod tests {
         let list = list.split_once("};").unwrap().0;
         let marks = [MsgMark::Owes, MsgMark::Unread, MsgMark::Waiting];
         for m in marks {
+            // A new one doesn't compile until it is in the list above and in the page's.
+            match m {
+                MsgMark::Owes | MsgMark::Unread | MsgMark::Waiting => {}
+            }
             let name = serde_json::to_value(m).unwrap();
             let entry = format!("{}: ['{}', '", name.as_str().unwrap(), m.glyph());
             assert!(list.contains(&entry), "{entry} is not in {list}");

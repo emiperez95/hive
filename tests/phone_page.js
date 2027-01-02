@@ -128,13 +128,14 @@ function openSessions() {
   });
   vm.runInContext(`
     var lastSessionsJson = '', lastFrozenJson = '', sessions = [], frozenList = [], listTab = 'attention';
-    var auxTick = 1, selectedSession = null, lastSyncAt = 0, online = 0, offline = 0, draws = 0;
+    var auxTick = 1, selectedSession = null, lastSyncAt = 0, online = 0, offline = 0, draws = 0, follows = 0, broken = false;
     const markOnline = () => { online++; lastSyncAt = 1; }, markOffline = () => { offline++; };
-    const renderList = () => { draws++; }, tickAges = () => {}, refreshInfoMode = () => {};
-    const checkPendingOpen = () => {}, checkPendingLink = () => {}, followBuild = () => {}, fetchAux = () => {}, fetchConversations = () => {};
+    const renderList = () => { draws++; if (broken) throw new Error('an old page, a new list'); }, tickAges = () => {}, refreshInfoMode = () => {};
+    const checkPendingOpen = () => {}, checkPendingLink = () => {}, followBuild = () => { follows++; }, fetchAux = () => {}, fetchConversations = () => {};
   ` + sessionsCode, context);
   return {
     fetch: () => vm.runInContext('fetchSessions()', context),
+    run: js => vm.runInContext(js, context),
     get: js => JSON.parse(vm.runInContext(`JSON.stringify(${js})`, context)),
     waiting: url => calls.filter(c => c.open && c.url === url),
     // Requests go out as frozen, active, frozen, active: number them as active first.
@@ -160,8 +161,8 @@ function openAges() {
       now.clock = clock;
       if (readAt) vm.runInContext(`sessionsAt = ${readAt}`, context);
     },
-    row(w) {
-      const html = vm.runInContext(`rowAge(${JSON.stringify(w)})`, context);
+    row(w, silent = false) {
+      const html = vm.runInContext(`rowAge(${JSON.stringify(w)}, ${silent})`, context);
       const dataset = Object.fromEntries([...html.matchAll(/data-(\w+)="([^"]*)"/g)].map(m => [m[1], m[2]]));
       return { dataset, textContent: html.replace(/<[^>]*>/g, '') };
     },
@@ -170,6 +171,20 @@ function openAges() {
       vm.runInContext('tickAges()', context);
     },
   };
+}
+
+// The notes of the info sheet and the wait for a worktree, over timers and answers that the test sets.
+function openWork() {
+  const w = { timers: [], replies: [] };
+  const box = { value: 'n', dataset: {} }, reply = () => w.replies.shift()();
+  const c = vm.createContext({
+    Error, setTimeout: f => w.timers.push(f), clearTimeout() {}, infoConv: () => ({ id: 'a' }),
+    document: { getElementById: id => (id === 'infoNotes' ? box : null) },
+    postJson: async () => reply(), sleep: async () => {}, formMsg() {}, fetch: async () => ({ json: async () => reply() }),
+  });
+  vm.runInContext('let notesTimer = null;' + section('let jobsAwaited', '// --- New conversation ---')
+    + section('function scheduleNotesSave()', 'function renderDoneTodos()'), c);
+  return Object.assign(w, { run: js => vm.runInContext(js, c) });
 }
 
 // The page's `pollText`, over a clock and an answer that the test sets.
@@ -222,9 +237,9 @@ function openList(sessions, stored = new Map(), { loaded = true, storage = true 
     var listTab = 'attention', lastSyncAt = ${loaded ? 1 : 0}, sessions = ${JSON.stringify(sessions)};
     const extractEmoji = name => ({ emoji: '', rest: name });
     const renderConvRow = (s, w, place, why) => w.title + (why ? ' (' + why + ')' : '') + ';';
-    const renderFolds = () => '';
+    var renderFolds = () => '';
     const fetchConversations = () => {}, fetchProjects = () => {}, renderResumeList = () => {};
-    const renderFrozenItem = f => f.key + ';', esc = s => s, waitsFrozen = () => false, modeOf = () => null;
+    const renderFrozenItem = f => f.key + ';', esc = s => s, waitsFrozen = () => false, modeOf = () => null, isFlat = () => ['attention', 'recent'].includes(listTab);
     var selectedSession = null, selectedWindow = null, frozenList = [], ambient = {}, showArchived = false;
     var projectsData = null, expandedProjects = new Set();
   ` + listCode + (loaded ? 'renderList();' : ''), context);
@@ -868,6 +883,14 @@ const tests = {
 
   async 'the ages in the list count on between two answers'() {
     const w = openAges();
+    // On a machine that doesn't answer a state may be over: then only the last use is known.
+    w.set({ clock: 1000000, readAt: 1000000 });
+    for (const attention of [0, 3]) {
+      const held = { attention, status: 'Working', state_secs: 2400, last_activity: new Date(1000000 - 300000).toISOString() };
+      assert.match(w.row(held).textContent, /(waiting|for) 40m/);
+      assert.equal(w.row(held, true).textContent, '5m ago');
+      assert.ok(!('held' in w.row(held, true).dataset));
+    }
     const age = (attention, more) => w.row({ attention, last_activity: '2026-12-01T00:00:00Z', ...more });
     w.set({ clock: Date.parse('2026-12-01T00:10:00Z'), readAt: Date.parse('2026-12-01T00:10:00Z') });
     const blocked = age(0, { status: 'NeedsPermission', state_secs: 0 });
@@ -988,7 +1011,7 @@ tests['an unsent draft is named on its row, and the info sheet says why it stays
   assert.match(page, /\$\{why\.map\(esc\)\.join\(' · '\)\}/);
   assert.match(page, /conv-detail\$\{.*?\}">\$\{esc\(detail\)\}</);
   // On its row it stands where a busy one says what it runs, and only where a list hands it over.
-  vm.runInContext('var selectedSession, selectedWindow, listTab; const msgMark = () => "", placeOf = () => ({ emoji: "" }),'
+  vm.runInContext('var selectedSession, selectedWindow, listTab; const isFlat = () => false, msgMark = () => "", placeOf = () => ({ emoji: "" }),'
     + ' statusInfo = () => ({}), statusDetail = w => w.detail || "", modeMark = () => "", convTitle = () => "t", rowAge = () => "";'
     + section('function renderConvRow(', 'function foldHead('), c);
   const line = (w, why) => (/conv-detail[^"]*">(.*?)</.exec(vm.runInContext(
@@ -1060,8 +1083,8 @@ tests['an open fold of finished children is open after a reload, until its child
 tests['a row in Live opens, is skipped by a swipe and carries the todos of its session once'] = () => {
   const c = vm.createContext({ sessions: [], boardById: {}, listTab: 'active', frozenList: [], projectsData: [], selectedSession: null, selectedWindow: null,
     hideAsleep: false, finishedBy: new Map(), openFinished: new Set() });
-  vm.runInContext('const esc = s => s, rowAge = () => "", statusInfo = () => ({}), statusDetail = () => "", modeMark = () => "", modeOf = w => w.marks && w.marks.mode,'
-    + ' isFinished = () => false, awake = s => s.windows, msgMark = () => "", draftMark = () => "", waitsFrozen = () => false, windowLabel = () => "w";'
+  vm.runInContext('const esc = s => String(s).replace(/</g, "&lt;"), rowAge = () => "", statusInfo = () => ({}), statusDetail = () => "", modeMark = () => "", modeOf = w => w.marks && w.marks.mode,'
+    + ' isFinished = () => false, awake = s => s.windows, msgMark = () => "", draftMark = () => "", waitsFrozen = () => false, isFlat = () => false, windowLabel = () => "w";'
     + section('function extractEmoji', '// A session that is set aside') + section('const todoBadge', 'function renderList()') + section('function convTitle(', '// Blocked and working rows show')
     + section('function renderConvRow(', 'function foldHead(') + section('// --- Where a conversation lives ---', "// A silent machine's rows are not")
     + section('const startedOf', 'function renderLiveList()'), c);
@@ -1076,9 +1099,47 @@ tests['a row in Live opens, is skipped by a swipe and carries the todos of its s
   assert.match(bare, /onclick="selectSession\('.*?'\)"/);
   assert.match(bare, /class="name">3d prints</);
   assert.match(bare, /checklist/);
+  // What stands before the bracket is anything, and no markup.
+  const [odd] = rows({ name: '<img src=x> [gone] try', windows: [{ pane_id: '%1' }] });
+  assert.ok(odd.includes('&lt;img') && !odd.includes('<img'));
   // An emoji of several parts is one, and a digit is none.
   const parts = name => vm.runInContext(`Object.values(extractEmoji(${JSON.stringify(name)}))`, c).join('|');
   assert.deepEqual(['👩‍💻 me', '🇦🇷 ar', '3d prints', 'plain', '🗃️ Old'].map(parts), ['👩‍💻|me', '🇦🇷|ar', '|3d prints', '|plain', '🗃️|Old']);
+};
+
+tests['a frozen child stands once in Live, and every worktree of an open project says whether it runs'] = () => {
+  const p = openList([{ name: 'hive', windows: [{ ...used('boss', 0, 0), session_id: 'boss' }] }, { name: 'x [hive] full', windows: [used('full', 1, 0)] },
+    { name: 'x [hive] bare', windows: [] }], new Map([['hive.folds', '{"frozen":true}']]));
+  p.run('frozenList = [{ key: "kid", session_name: "x [hive] kid", marks: { reports_to: "boss" } }, { key: "idea", session_name: "hive" }];'
+    + 'renderFolds = set => "fold " + set.map(f => f.key) + ";";');
+  p.tap('active');
+  assert.deepEqual(p.rows().filter(r => /kid|idea/.test(r)), ['kid', 'fold idea']);
+  p.run(`projectsData = [{ key: 'hive', display_name: 'hive', session_name: 'hive', worktrees: [
+    { branch: 'bare', session_name: 'x [hive] bare' }, { branch: 'none', session_name: 'x [hive] none' }] }]; expandedProjects.add('hive')`);
+  p.tap('projects');
+  assert.deepEqual([...p.list.innerHTML.matchAll(/account_tree<\/span>(.*?)<span.*?>(.*?)</g)].map(m => m.slice(1)),
+    [['full', 'running'], ['bare', 'running'], ['kid', 'not running'], ['none', 'not running']]);
+};
+
+tests['what the lists decorate themselves with is drawn when it comes'] = async () => {
+  const c = vm.createContext({ JSON, draws: 0, listTab: 'recent', lastSyncAt: 1, lastProjectsJson: '', projectsData: null, ambient: {}, silent: 0, auxTick: 2, boardById: {}, lastBoardJson: 'b' });
+  vm.runInContext('const renderList = () => { draws++; }, renderMuteBtn = () => {}, renderSilentLine = () => { silent = ambient.remotes_down.length; }, waitingForList = () => false;'
+    + 'let answer = "[1]"; const pollText = async url => url === "/api/board" ? "b" : answer, fetch = async () => ({ json: async () => ({ remotes_down: ["attic"] }) });'
+    + section('async function fetchProjects() {', '// Every project, and what runs') + section('async function fetchAmbient()', '// After starting a conversation, open it'), c);
+  const draws = async js => { await vm.runInContext(js, c); return vm.runInContext('draws', c); };
+  assert.equal(await draws('fetchProjects()'), 1);
+  assert.equal(await draws('fetchProjects()'), 1);
+  assert.equal(await draws('answer = "[2]"; listTab = "resume"; fetchProjects()'), 1);
+  assert.equal(await draws('answer = "[3]"; listTab = "recent"; lastSyncAt = 0; fetchProjects()'), 1);
+  // Known once, they are asked for again from time to time.
+  const again = async tick => { await vm.runInContext(`lastSyncAt = 1; lastProjectsJson = ""; auxTick = ${tick}; fetchAux()`, c); await tick_(); };
+  const tick_ = () => new Promise(r => setImmediate(r));
+  const before = await draws('0');
+  await again(4);
+  assert.equal(await draws('0'), before);
+  await again(31);
+  assert.equal(await draws('0'), before + 1);
+  assert.equal(vm.runInContext('silent', c), 1);
 };
 
 // An open page and the dashboard's newer one. `mine` and `theirs` are their ids; `tab` is what the
@@ -1087,8 +1148,8 @@ const followCode = section('// --- The page follows the build ---', '// --- Jump
 const [OLD, NEW, NEWER] = ['0123456789abcdef', 'fedcba9876543210', '00000000ffffffff'];
 function openFollower({ mine = OLD, theirs = NEW, tab = new Map(), storage = true } = {}) {
   const world = { clock: 100000, reloads: 0, asked: 0, page: theirs, listeners: {}, confirms: [], yes: true, entered: [] };
-  const element = () => ({ hidden: true, scrollTop: 0, clientHeight: 500, children: [], active: false, offsetHeight: 100,
-    addEventListener() {}, getBoundingClientRect: () => ({ top: 0 }),
+  const element = () => ({ hidden: true, scrollTop: 0, clientHeight: 500, children: [], offsetHeight: 100, on: {},
+    addEventListener(what, f) { this.on[what] = f; }, getBoundingClientRect: () => ({ top: 0 }),
     classList: { contains() { return world.sheet === true; } } });
   const elements = {}, lines = [element(), element()];
   const need = () => { if (!storage) throw new Error('storage is off'); };
@@ -1107,20 +1168,20 @@ function openFollower({ mine = OLD, theirs = NEW, tab = new Map(), storage = tru
     history: { state: { view: 'list' }, replaceState(st) { this.state = st; } },
     location: { reload: () => { world.reloads++; } },
     confirm: m => { world.confirms.push(m); return world.yes; },
-    sleep: async ms => { world.clock += ms; },
+    sleep: async ms => { world.clock += ms; if (world.tick) world.tick(); },
     fetch: async url => {
       world.asked++;
       assert.equal(url, '/');
       if (world.during) world.during();
       if (world.page === 'down') throw new Error('no network');
-      return { ok: true, text: async () => `const PAGE_ID = '${world.page}';` };
+      return { ok: world.page !== 'broken', text: async () => `const PAGE_ID = '${world.page}';` };
     },
     enterConversation: (...to) => { world.entered.push(to); vm.runInContext(`selectedSession = ${JSON.stringify(to[0])}`, c); },
   });
   vm.runInContext(`var serverPage = '${theirs}', msgBox = { value: '', focus() {} }, outbox = new Map(), micState = 'idle', voiceSpeaking = false,
     ttsGenerating = false, ttsActiveBtn = null, notesTimer = null, pendingOpen = null, pendingLink = null, jobsAwaited = 0,
-    listTab = 'attention', selectedSession = null, sessions = [], lastSyncAt = 0, showArchived = false,
-    expandedSessions = new Set(), expandedProjects = new Set(), atEnd = true;
+    listTab = 'attention', selectedSession = null, selectedWindow = null, sessions = [], lastSyncAt = 0, showArchived = false,
+    expandedProjects = new Set(), atEnd = true;
     const OVERLAY_IDS = ['infoModal'], navState = () => history.state, navBase = st => st.view === 'overlay' ? st.base : st;
     const fitBox = () => {}, paintTabs = () => {}, chatAtBottom = () => atEnd, setBox = t => { msgBox.value = t; };
     const startAtLink = async () => { lastSyncAt = 1; };` + followCode.replace('__HIVE_PAGE__', mine), c);
@@ -1191,6 +1252,44 @@ tests['nothing that a reload would lose is lost: the line waits with it'] = asyn
   }
 };
 
+tests['notes not saved yet and a worktree being made are known for as long as they last'] = async () => {
+  const w = openWork();
+  for (const reply of [() => ({}), () => ({ error: 'full' }), () => { throw new Error('no network'); }]) {
+    w.replies.push(reply);
+    w.run('scheduleNotesSave()');
+    assert.ok(w.run('notesTimer'));
+    await w.timers.at(-1)();
+    assert.equal(w.run('notesTimer'), null);
+  }
+  // An older save that ends late says nothing of a newer one.
+  w.run('scheduleNotesSave(); scheduleNotesSave()');
+  w.replies.push(() => ({}));
+  await w.timers.at(-2)();
+  assert.equal(w.run('notesTimer'), w.timers.length);
+  for (const [reply, want] of [[() => ({ state: 'ok', session: 's' }), 's'], [() => ({ state: 'error' }), 'Failed'], [() => { throw new Error('down'); }, 'down']]) {
+    w.replies.push(reply);
+    const wait = w.run('waitJob(1)').catch(e => e.message);
+    assert.equal(w.run('jobsAwaited'), 1);
+    assert.equal(await wait, want);
+    assert.equal(w.run('jobsAwaited'), 0);
+  }
+};
+
+tests['every list that was read asks for the newer page, also when it cannot be drawn'] = async () => {
+  const w = openSessions(), follows = () => w.get('follows');
+  const poll = async f => { const p = w.fetch(); f(w.waiting('/api/active')[0]); await p; };
+  await poll(c => c.reply(200, '[]'));
+  await poll(c => c.reply(200, '[]'));
+  assert.equal(follows(), 2);
+  await poll(c => c.fail());
+  assert.equal(follows(), 2);
+  w.run('broken = true');
+  await poll(c => c.reply(200, '[{"name":"a"}]'));
+  assert.equal(follows(), 3);
+  // And the page starts with what the one before it left.
+  assert.match(page, /\/\/ Start polling\nfetchAux\(\);\nstartPage\(\);/);
+};
+
 tests['not under a finger, not in the background, and at once on coming back'] = async () => {
   const w = openFollower();
   w.touch();
@@ -1222,10 +1321,20 @@ tests['a page that cannot be read stays, and what happens while it is read count
   w.during = () => w.touch();
   await w.poll();
   assert.equal(w.reloads, 0);
-  w.during = null;
   w.clock += 10000;
+  w.during = () => { w.document.hidden = true; };
   await w.poll();
-  assert.equal(w.reloads, 1);
+  assert.equal(w.reloads, 0);
+  w.document.hidden = false;
+  w.during = null;
+  w.page = 'broken';
+  await w.poll();
+  await w.poll();
+  assert.deepEqual([w.reloads, w.asked], [0, 5], 'an error is no page, and not tried again at once');
+  w.clock += 10000;
+  w.page = NEW;
+  await Promise.all([w.poll(), w.poll()]);
+  assert.deepEqual([w.reloads, w.asked], [1, 6]);
   // It names one page and gives another: read once, and left at that.
   const odd = openFollower();
   odd.page = NEWER;
@@ -1239,7 +1348,13 @@ tests['without storage only a tap reloads, since nothing would end a circle'] = 
   await w.poll();
   assert.deepEqual([w.reloads, w.line()], [0, true]);
   await w.run('reloadNow()');
+  assert.deepEqual([w.reloads, w.confirms.length], [1, 0]);
+  // Text in the box can't be kept then: that is asked.
+  w.run("msgBox.value = 'half a thought'");
+  w.yes = false;
+  await w.run('reloadNow()');
   assert.equal(w.reloads, 1);
+  assert.match(w.confirms[0], /text in the message box/);
 };
 
 tests['a tap with a message under way asks first, and keeps what stands in the box'] = async () => {
@@ -1248,7 +1363,13 @@ tests['a tap with a message under way asks first, and keeps what stands in the b
   w.yes = false;
   await w.run('reloadNow()');
   assert.deepEqual([w.reloads, w.confirms.length], [0, 1]);
+  assert.ok(!w.tab.has('hive.viewToShow'), 'nothing is left for a later load');
+  // Begun while the page was read: the tap didn't know of it.
   w.yes = true;
+  w.during = () => w.touch();
+  await w.run('reloadNow()');
+  assert.equal(w.reloads, 0);
+  w.during = null;
   await w.run('reloadNow()');
   assert.equal(w.reloads, 1);
   const next = openFollower({ mine: NEW, tab: w.tab });
@@ -1258,7 +1379,13 @@ tests['a tap with a message under way asks first, and keeps what stands in the b
 
 tests['the next page shows the same tab, conversation and place, once'] = async () => {
   const w = openFollower();
-  w.run("listTab = 'recent'; selectedSession = 'hive'; listAt = 300; atEnd = false; expandedProjects.add('hive'); showArchived = true;"
+  const list = w.run("document.getElementById('sessionList')");
+  list.scrollTop = 300;
+  list.on.scroll({ target: list });
+  // Behind a conversation it has no size, and says 0.
+  list.on.scroll({ target: { clientHeight: 0, scrollTop: 0 } });
+  w.run("sessions = [{ name: 'hive', windows: [{ pane_id: '%2', session_id: 'c1' }] }]; selectedWindow = '%2';"
+    + "listTab = 'recent'; selectedSession = 'hive'; atEnd = false; expandedProjects.add('hive'); showArchived = true;"
     + "history.state = { view: 'detail', session: 'hive', window: '%2' }");
   // The third message is cut by the upper edge, 40 of its 100 above it.
   const rows = at => [0, 1, 2, 3].map(i => ({ offsetHeight: 100, getBoundingClientRect: () => ({ top: i * 100 - at() }) }));
@@ -1269,7 +1396,7 @@ tests['the next page shows the same tab, conversation and place, once'] = async 
     const n = openFollower({ mine: NEW, tab });
     const chat = n.run("document.getElementById('chatArea')");
     chat.children = rows(() => chat.scrollTop);
-    n.run("sessions = [{ name: 'hive' }];" + before);
+    n.run("sessions = [{ name: 'hive', windows: [{ pane_id: '%2', session_id: 'c1' }] }];" + before);
     await n.run('startPage()');
     return { n, chat, state: n.run("JSON.stringify([listTab, [...expandedProjects], showArchived, document.getElementById('sessionList').scrollTop])") };
   };
@@ -1281,6 +1408,25 @@ tests['the next page shows the same tab, conversation and place, once'] = async 
   assert.equal(chat.scrollTop, 240);
   // Taken: the next load, which a person asked for, starts as ever.
   assert.deepEqual((await show(w.tab)).n.entered, []);
+  // A hive that has just started lists nothing at first. The conversation may be in another pane by then.
+  const later = openFollower({ mine: NEW, tab: new Map(kept) });
+  let polls = 0;
+  later.tick = () => { if (++polls === 40) later.run("sessions = [{ name: 'moved', windows: [{ pane_id: '%9', session_id: 'c1' }] }]"); };
+  await later.run('startPage()');
+  assert.deepEqual(later.entered, [['moved', '%9']]);
+  // Another conversation in that pane is not the one that was open.
+  assert.deepEqual((await show(new Map(kept), "sessions = [{ name: 'hive', windows: [{ pane_id: '%2', session_id: 'c2' }] }];")).n.entered, []);
+  // A touch ends it, and a conversation that a link opened stays.
+  const held = openFollower({ mine: NEW, tab: new Map(kept) });
+  held.tick = () => held.touch();
+  await held.run('startPage()');
+  assert.ok(held.clock < 100000 + 200);
+  assert.deepEqual((await show(new Map(kept), "history.state = { view: 'detail', session: 'other' };")).n.entered, []);
+  // One that was read at its end is at its end.
+  const end = new Map(kept);
+  end.set('hive.viewToShow', JSON.stringify({ ...JSON.parse(kept.get('hive.viewToShow')), chat: null }));
+  const tail = await show(end, "document.getElementById('chatArea').scrollHeight = 900;");
+  assert.equal(tail.chat.scrollTop, 900);
   // Its session has ended, or the load never came through until now.
   assert.deepEqual((await show(new Map(kept), 'sessions = [];')).n.entered, []);
   const late = JSON.parse(kept.get('hive.viewToShow'));

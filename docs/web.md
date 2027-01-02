@@ -159,7 +159,7 @@ into some other program. Starting a todo never completes it.
 - **An open page follows the build** ("The page follows the build"). The server puts an id of the page's own content into it
   (`PAGE_ID`, `phone_page`) and sends the one it has now with every `/api/active`, as `X-Hive-Page`, a `304` too. So a build that left the
   page alone reloads nothing, and the id says nothing of the machine. When they differ the page reads `/` and loads itself anew, then shows the same tab,
-  conversation and place (`viewNow`, `startPage`).
+  conversation and place (`viewNow`, `startPage`). The conversation is found by its id, and waited for: a hive that has just started lists nothing at first.
   - **It waits while something would be lost** (`wouldLose`): text in the message box, a message that is not in the chat yet or failed,
     the microphone, reading aloud, an open overlay, notes that are not saved, a conversation that is being started. Meanwhile a line reads "New version · Reload".
     **What can be lost by a reload and is in no overlay goes into `wouldLose`.**
